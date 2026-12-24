@@ -13,14 +13,14 @@ usage rules and scalar veiling are external boundary concerns.
 ## Decision
 
 1. `ScopeExt` identifies a base source. Each implementation supplies one way
-   to seal a row predicate, `scoped_filter`. Its scoped handle implements
+   to seal a row predicate, `seal`. Its scoped handle implements
    `NarrowScope` for additional predicates. A failed capture remains a failed
    filter, even if no stage was emitted. Joins and semi-joins compose these
    scoped sources independently. Only the base source can create a checked
    binding. Execution family alone cannot establish that a source is a base.
-2. `linqr::guard` supplies `PermitSourceExt`. Its `scoped_permit` method applies
-   only the row scope for trusted relational composition. Its `permit` method
-   creates a single-entity binding with the row scope and column rules.
+2. `source.under(&rule)` applies a separately authorized row scope for
+   relational composition. `source.under(&permit)` retains the row scope
+   and column restrictions on a single entity.
    All applicable grants validate distinct column uses before any `on_access`
    callback fires. A denial takes precedence over a cursor decoding error.
 3. A logical cursor window retains its effective ordering expressions as
@@ -30,8 +30,8 @@ usage rules and scalar veiling are external boundary concerns.
    captured prefix without allowing execution of a refused plan.
    The terminal supplies the final projection, so a count checks cursor keys
    without requiring every field of the entity.
-4. `BoundSelection` owns execution through `.run()` and `.await` and applies
-   `Columns::projected()` when encoding JSON. `ColumnUsage::Explain` controls
+4. `source.ask(&question)` runs the selected terminal and the wire adapter
+   applies `Columns::projected()` to the visible cells. `ColumnUsage::Explain` controls
    diagnostic rendering.
 5. Terminals describe their inspection demand in core. An audit uses `Fetch::All`
    on the violation plan. Storage inspects the same demand as other row reads.

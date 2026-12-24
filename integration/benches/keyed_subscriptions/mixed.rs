@@ -48,7 +48,7 @@ struct Subscriber {
 }
 
 fn snapshot(selection: &KeyedSelection<Ticket>, input: &[Ticket], rev: u64) -> Snapshot {
-    let rows = selection.bind(input).unwrap().run().unwrap();
+    let rows = input.ask(selection).unwrap();
     CompleteSnapshot::with_revision(rows, rev)
 }
 
@@ -167,11 +167,11 @@ fn replay(case: Case, policy: Policy, pass: Pass) -> Cost {
     for i in 0..case.subs {
         let p = case.profile(i);
         let permit = make_permit_for(p.tenant, p.veil_assignee);
-        let selection = make_wire_query_for(p.min_points, p.select_assignee)
-            .compile_keyed_selection(Some(&permit), case.rows)
+        let selection = permit.keyed(case.rows).compile(&make_wire_query_for(p.min_points, p.select_assignee))
             .unwrap();
         if log {
-            let (id, presenter) = selection.subscribe_router(&mut router, None).unwrap();
+            let presenter = selection.subscribe(&mut router).unwrap();
+            let id = presenter.id();
             assert!(presenter.columns().iter().all(|c| !c.validates));
             routes.insert(id, (i, presenter));
         }

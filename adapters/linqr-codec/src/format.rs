@@ -52,6 +52,12 @@ pub(crate) fn encode_clauses(codec: &Codec, decoded: &DecodedQuery) -> String {
         parts.push(format!("take {take}"));
     }
 
+    if q.page {
+        parts.push("page".into());
+    }
+    if let Some(cursor) = &q.cursor {
+        parts.push(format!("cursor {}", quote_double(cursor)));
+    }
     if let Some(terminal) = q.terminal {
         match terminal {
             WireTerminal::Count => parts.push("count".into()),

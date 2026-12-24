@@ -40,7 +40,7 @@ pub struct Restricted<'g, S: NarrowScope> {
     pub(super) columns: Columns<'g, S::Entity>,
 }
 
-/// Internal owned runnable wrapper around [`Restricted`] used by wire compilation handles.
+/// Owned execution handle for a checked question.
 #[doc(hidden)]
 pub struct OwnedRestricted<'g, S: NarrowScope>(pub(crate) Restricted<'g, S>);
 
@@ -61,16 +61,8 @@ impl<S: NarrowScope + Clone> Clone for OwnedRestricted<'_, S> {
 }
 
 impl<'g, S: NarrowScope> OwnedRestricted<'g, S> {
-    pub fn under(self, permit: &Grant<'g, S::Entity>) -> Self {
-        Self(self.0.add_permit(permit))
-    }
-
     pub fn columns(&self) -> &Columns<'g, S::Entity> {
         self.0.columns()
-    }
-
-    pub fn validate_rows(&self, plan: &LogicalPlan<S::Entity>) -> Result<(), Denied> {
-        self.0.validate_rows(plan)
     }
 }
 
@@ -94,7 +86,7 @@ impl<S: NarrowScope> LinqSource for OwnedRestricted<'_, S> {
 pub trait IntoRestricted: Sized {
     type Entity: Queryable;
     type Base: NarrowScope<Entity = Self::Entity>;
-    fn into_restricted<'g>(self) -> OwnedRestricted<'g, Self::Base>
+    fn into_restricted<'g>(self, permit: &Grant<'g, Self::Entity>) -> OwnedRestricted<'g, Self::Base>
     where
         Self: 'g;
 }
@@ -103,44 +95,33 @@ impl<R: ScopeExt> IntoRestricted for R {
     type Entity = R::Entity;
     type Base = R::Scoped;
 
-    fn into_restricted<'g>(self) -> OwnedRestricted<'g, Self::Base>
+    fn into_restricted<'g>(self, permit: &Grant<'g, Self::Entity>) -> OwnedRestricted<'g, Self::Base>
     where
         Self: 'g,
     {
-        OwnedRestricted(Restricted::from_scope(self, &Permit::unrestricted()))
+        OwnedRestricted(Restricted::from_scope(self, permit))
     }
 }
 
 impl<S: NarrowScope> IntoRestricted for Restricted<'_, S> {
     type Entity = S::Entity;
     type Base = S;
-    fn into_restricted<'g>(self) -> OwnedRestricted<'g, S>
+    fn into_restricted<'g>(self, permit: &Grant<'g, Self::Entity>) -> OwnedRestricted<'g, S>
     where
         Self: 'g,
     {
-        OwnedRestricted(self)
+        OwnedRestricted(self.add_permit(permit))
     }
 }
 
 impl<S: ReusableScope> IntoRestricted for &Restricted<'_, S> {
     type Entity = S::Entity;
     type Base = S;
-    fn into_restricted<'g>(self) -> OwnedRestricted<'g, S>
+    fn into_restricted<'g>(self, permit: &Grant<'g, Self::Entity>) -> OwnedRestricted<'g, S>
     where
         Self: 'g,
     {
-        OwnedRestricted(self.clone())
-    }
-}
-
-impl<S: NarrowScope> IntoRestricted for OwnedRestricted<'_, S> {
-    type Entity = S::Entity;
-    type Base = S;
-    fn into_restricted<'g>(self) -> OwnedRestricted<'g, S>
-    where
-        Self: 'g,
-    {
-        self
+        self.clone().into_restricted(permit)
     }
 }
 
@@ -217,9 +198,9 @@ impl<'g, S: NarrowScope> Restricted<'g, S> {
         &self.columns
     }
 
-    /// Validate a refused row question before reporting its preparation error.
-    pub fn validate_rows(&self, plan: &LogicalPlan<S::Entity>) -> Result<(), Denied> {
-        self.columns.check_access(plan, false)
+    #[doc(hidden)]
+    pub fn into_owned(self) -> OwnedRestricted<'g, S> {
+        OwnedRestricted(self)
     }
 }
 
@@ -275,6 +256,6 @@ impl<'q, T: Queryable, K: Terminal> Checked<'q, T, K> {
         S: IntoRestricted<Entity = T> + 's,
         (): Answer<OwnedRestricted<'s, S::Base>, &'q Question<T, K>>,
     {
-        source.into_restricted().under(self.permit).ask(self.question)
+        source.into_restricted(self.permit).ask(self.question)
     }
 }

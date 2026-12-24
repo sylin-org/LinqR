@@ -2,7 +2,7 @@
 //!
 //! Measures full-refresh (`KeyedView::follow`), host-shared immutable sample
 //! acquisition, and incremental CDC (`Router::subscribe_permitted` +
-//! `KeyedSelection::subscribe_router` + `KeyedView`) across two explicit,
+//! `KeyedSelection::subscribe` + `KeyedView`) across two explicit,
 //! deterministic workloads:
 //!
 //! - `growth`: preserves the original growing-result fixture (10 rows sparse /
@@ -34,7 +34,7 @@ mod mixed;
 
 use futures_util::Stream;
 use linqr::entity::ColumnDef;
-use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError, Permit};
+use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Permit};
 use linqr::ir::{Delta, Scalar};
 use linqr::prelude::*;
 use linqr::router::{Router, SubId};
@@ -43,7 +43,7 @@ use linqr_stream::{
     CompleteSnapshot, KeyedEdit, KeyedView, KeyedChange, Changes,
     KeyedError,
 };
-use linqr_wire::{KeyedRow, KeyedRowPresenter, KeyedSelection, WireQuery};
+use linqr_wire::{WirePermit, KeyedRow, Subscription, KeyedSelection, WireQuery};
 use serde_json::{Value, json};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1070,7 +1070,7 @@ fn run_sqlite_full_refresh_once(
         let wq = make_wire_query(i, GrantMode::Identical);
         let permit = make_permit(i, GrantMode::Identical);
         let compiled: Arc<KeyedSelection<Ticket>> = Arc::new(
-            wq.compile_keyed_selection(Some(&permit), max_rows)
+            permit.keyed(max_rows).compile(&wq)
                 .expect("compile keyed selection"),
         );
         preparations += 1;
@@ -1087,8 +1087,8 @@ fn run_sqlite_full_refresh_once(
             async move {
                 reads_ref.fetch_add(1, Relaxed);
                 let table = db_ref.table::<Ticket>();
-                let keyed_rows: Vec<KeyedRow> = compiled.bind(&table)?.run()?;
-                Ok::<_, linqr_wire::WireExecError<GuardedError<linqr_store::StorageError>>>(
+                let keyed_rows: Vec<KeyedRow> = (&table).ask(compiled.as_ref())?;
+                Ok::<_, linqr_wire::WireExecError<linqr_store::StorageError>>(
                     CompleteSnapshot::with_revision(keyed_rows, rev_ref.load(Relaxed) as u64),
                 )
             }
@@ -1254,7 +1254,7 @@ type WireOp = KeyedEdit<Vec<Scalar>, Value>;
 type WireSource = Arc<Mutex<(u64, Arc<Vec<Ticket>>)>>;
 type WireUpdate = Result<
     KeyedChange<Vec<Scalar>, Value>,
-    KeyedError<linqr_wire::WireExecError<GuardedError<EvalError>>>,
+    KeyedError<linqr_wire::WireExecError<EvalError>>,
 >;
 
 fn wire_watch(
@@ -1302,9 +1302,9 @@ fn wire_watch(
                                 .collect()
                         })
                     })
-                    .map_err(|e| linqr_wire::WireExecError::Source(GuardedError::Source(e)))?,
+                    .map_err(linqr_wire::WireExecError::Source)?,
             };
-            let pairs = compiled.bind(sample.as_slice())?.run()?;
+            let pairs = sample.as_slice().ask(compiled.as_ref())?;
             Ok(CompleteSnapshot::with_revision(pairs, rev))
         }
     })
@@ -1356,7 +1356,7 @@ fn run_wire_refresh_once(
         let wq = make_wire_query(i, grant_mode);
         let permit = make_permit(i, grant_mode);
         let compiled: Arc<KeyedSelection<Ticket>> = Arc::new(
-            wq.compile_keyed_selection(Some(&permit), max_rows)
+            permit.keyed(max_rows).compile(&wq)
                 .expect("compile keyed selection"),
         );
         preparations += 1;
@@ -1540,7 +1540,7 @@ fn run_sqlite_shared_sample_once(
         let wq = make_wire_query(i, GrantMode::Identical);
         let permit = make_permit(i, GrantMode::Identical);
         let compiled: Arc<KeyedSelection<Ticket>> = Arc::new(
-            wq.compile_keyed_selection(Some(&permit), max_rows)
+            permit.keyed(max_rows).compile(&wq)
                 .expect("compile keyed selection"),
         );
         preparations += 1;
@@ -1564,21 +1564,12 @@ fn run_sqlite_shared_sample_once(
                         let table = db_ref.table::<Ticket>();
                         table.query(|t| t.tenant == 0).all()
                     })
-                    .map_err(|e| linqr_wire::WireExecError::Source(GuardedError::Source(e)))?;
-                let keyed_rows: Vec<KeyedRow> = compiled
-                    .bind(sample.as_slice())
-                    .map_err(linqr_wire::WireExecError::Wire)?
-                    .run()
-                    .map_err(|err| match err {
-                        linqr_wire::WireExecError::Wire(w) => linqr_wire::WireExecError::Wire(w),
-                        linqr_wire::WireExecError::Source(GuardedError::Denied(d)) => {
-                            linqr_wire::WireExecError::Source(GuardedError::Denied(d))
-                        }
-                        linqr_wire::WireExecError::Source(GuardedError::Source(e)) => {
-                            panic!("eval error over sampled rows: {e}")
-                        }
-                    })?;
-                Ok::<_, linqr_wire::WireExecError<GuardedError<linqr_store::StorageError>>>(
+                    .map_err(linqr_wire::WireExecError::Source)?;
+                let keyed_rows = sample.as_slice().ask(compiled.as_ref()).map_err(|err| match err {
+                    linqr_wire::WireExecError::Wire(w) => linqr_wire::WireExecError::Wire(w),
+                    linqr_wire::WireExecError::Source(e) => panic!("eval error over sampled rows: {e}"),
+                })?;
+                Ok::<_, linqr_wire::WireExecError<linqr_store::StorageError>>(
                     CompleteSnapshot::with_revision(keyed_rows, r),
                 )
             }
@@ -1704,7 +1695,7 @@ fn run_sqlite_shared_sample_once(
     }
 }
 
-// --- Incremental CDC via Router + KeyedSelection::subscribe_router + KeyedView ---
+// --- Incremental CDC via Router + KeyedSelection::subscribe + KeyedView ---
 
 fn route_membership_pairs<T: Queryable>(
     router: &Router<T>,
@@ -1974,22 +1965,22 @@ enum BeforeImage {
 }
 
 fn wire_op(
-    presenter: &KeyedRowPresenter<Ticket>,
+    presenter: &Subscription<Ticket>,
     before: Option<&Ticket>,
     after: Option<&Ticket>,
     image: BeforeImage,
 ) -> WireOp {
     // This experiment only covers the infallible Ticket fixture. Router matched the row,
-    // and subscribe_router already required every key column to be selected and unveiled.
+    // and subscribe already required every key column to be selected and unveiled.
     let old_key = before.map(|row| match image {
-        BeforeImage::Full => presenter.present_row(row).unwrap().0,
+        BeforeImage::Full => presenter.present(row).unwrap().expect("routed row").0,
         BeforeImage::KeyOnly => Ticket::schema()
             .key
             .iter()
             .map(|&id| row.field_scalar(id).checked().unwrap())
             .collect(),
     });
-    let new = after.map(|row| presenter.present_row(row).unwrap());
+    let new = after.map(|row| presenter.present(row).unwrap().expect("routed row"));
     match (old_key, new) {
         (Some(key), None) => KeyedEdit::Exited(key),
         (None, Some((key, value))) => KeyedEdit::Entered(key, value),
@@ -2023,7 +2014,7 @@ fn run_wire_cdc_once(case: WireCase, image: BeforeImage, measure_memory: bool) -
     let t0 = Instant::now();
     let mut router = Router::<Ticket>::new();
     let mut sub_index: BTreeMap<SubId, usize> = BTreeMap::new();
-    let mut presenters: Vec<KeyedRowPresenter<Ticket>> = Vec::with_capacity(subs);
+    let mut presenters: Vec<Subscription<Ticket>> = Vec::with_capacity(subs);
     let mut cdc_states: Vec<KeyedView<Vec<Scalar>, Value>> = Vec::with_capacity(subs);
     let mut materialized: Vec<WireMap> = Vec::with_capacity(subs);
     let mut baseline_rows: Vec<Vec<(Vec<Scalar>, Value)>> = vec![Vec::new(); subs];
@@ -2031,12 +2022,10 @@ fn run_wire_cdc_once(case: WireCase, image: BeforeImage, measure_memory: bool) -
     for i in 0..subs {
         let wq = make_wire_query(i, grant_mode);
         let permit = make_permit(i, grant_mode);
-        let sel = wq
-            .compile_keyed_selection(Some(&permit), max_rows)
+        let sel = permit.keyed(max_rows).compile(&wq)
             .expect("compile keyed selection");
-        let (sid, presenter) = sel
-            .subscribe_router(&mut router, None)
-            .expect("subscribe router");
+        let presenter = sel.subscribe(&mut router).expect("subscribe router");
+        let sid = presenter.id();
         if matches!(image, BeforeImage::KeyOnly) {
             assert!(
                 presenter.columns().iter().all(|column| !column.validates),
@@ -2056,7 +2045,7 @@ fn run_wire_cdc_once(case: WireCase, image: BeforeImage, measure_memory: bool) -
         router.route_into(row, &mut hits).expect("baseline route");
         for &sid in &hits {
             let idx = sub_index[&sid];
-            let kr = presenters[idx].present_row(row).expect("present row");
+            let kr = presenters[idx].present(row).unwrap().expect("routed row");
             baseline_rows[idx].push(kr);
         }
     }
@@ -2150,11 +2139,8 @@ fn run_wire_cdc_once(case: WireCase, image: BeforeImage, measure_memory: bool) -
     for check_idx in [0, subs - 1] {
         let wq = make_wire_query(check_idx, grant_mode);
         let permit = make_permit(check_idx, grant_mode);
-        let sel = wq.compile_keyed_selection(Some(&permit), max_rows).unwrap();
-        let expected: BTreeMap<_, _> = sel
-            .bind(driver.rows())
-            .unwrap()
-            .run()
+        let sel = permit.keyed(max_rows).compile(&wq).unwrap();
+        let expected: BTreeMap<_, _> = driver.rows().ask(&sel)
             .unwrap()
             .into_iter()
             .collect();
@@ -2224,7 +2210,7 @@ fn run_slow_reader_once(
         let wq = make_wire_query(i, GrantMode::Identical);
         let permit = make_permit(i, GrantMode::Identical);
         let compiled: Arc<KeyedSelection<Ticket>> = Arc::new(
-            wq.compile_keyed_selection(Some(&permit), max_rows)
+            permit.keyed(max_rows).compile(&wq)
                 .expect("compile keyed selection"),
         );
         preparations += 1;
@@ -2244,8 +2230,8 @@ fn run_slow_reader_once(
                         let g = current_ref.lock().unwrap();
                         (g.0, Arc::clone(&g.1))
                     };
-                    let keyed_rows: Vec<KeyedRow> = compiled.bind(sample.as_slice())?.run()?;
-                    Ok::<_, linqr_wire::WireExecError<GuardedError<EvalError>>>(
+                    let keyed_rows: Vec<KeyedRow> = sample.as_slice().ask(compiled.as_ref())?;
+                    Ok::<_, linqr_wire::WireExecError<EvalError>>(
                         CompleteSnapshot::with_revision(keyed_rows, rev),
                     )
                 }),
@@ -2351,10 +2337,9 @@ fn run_slow_reader_once(
 
     let expected_wq = make_wire_query(0, GrantMode::Identical);
     let expected_permit = make_permit(0, GrantMode::Identical);
-    let expected_sel = expected_wq
-        .compile_keyed_selection(Some(&expected_permit), max_rows)
+    let expected_sel = expected_permit.keyed(max_rows).compile(&expected_wq)
         .unwrap();
-    let expected_rows = expected_sel.bind(driver.rows()).unwrap().run().unwrap();
+    let expected_rows = driver.rows().ask(&expected_sel).unwrap();
     let expected_map: BTreeMap<_, _> = expected_rows
         .into_iter()
         .collect();
@@ -2585,7 +2570,7 @@ fn run_steady_validation() {
         let mut router = Router::<Ticket>::new();
         let mut sub_index: BTreeMap<SubId, usize> = BTreeMap::new();
         let mut selections: Vec<Arc<KeyedSelection<Ticket>>> = Vec::with_capacity(profiles.len());
-        let mut presenters: Vec<KeyedRowPresenter<Ticket>> = Vec::with_capacity(profiles.len());
+        let mut presenters: Vec<Subscription<Ticket>> = Vec::with_capacity(profiles.len());
         let mut cdc_states: Vec<KeyedView<Vec<Scalar>, Value>> =
             Vec::with_capacity(profiles.len());
         let mut cdc_maps: Vec<WireMap> = Vec::with_capacity(profiles.len());
@@ -2598,8 +2583,9 @@ fn run_steady_validation() {
         for (i, &prof) in profiles.iter().enumerate() {
             let wq = make_wire_query_for(prof.min_points, prof.select_assignee);
             let permit = make_permit_for(prof.tenant, prof.veil_assignee);
-            let sel = Arc::new(wq.compile_keyed_selection(Some(&permit), rows).unwrap());
-            let (sid, presenter) = sel.subscribe_router(&mut router, None).unwrap();
+            let sel = Arc::new(permit.keyed(rows).compile(&wq).unwrap());
+            let presenter = sel.subscribe(&mut router).unwrap();
+            let sid = presenter.id();
             sub_index.insert(sid, i);
             selections.push(Arc::clone(&sel));
             presenters.push(presenter);
@@ -2638,10 +2624,7 @@ fn run_steady_validation() {
                 assert_eq!(*map, oracle_maps[i]);
             }
 
-            let fresh: Vec<(Vec<Scalar>, Value)> = selections[i]
-                .bind(driver.rows())
-                .unwrap()
-                .run()
+            let fresh: Vec<(Vec<Scalar>, Value)> = driver.rows().ask(selections[i].as_ref())
                 .unwrap();
             let base = cdc_states[i]
                 .reset(CompleteSnapshot::with_revision(fresh, 0))
@@ -2762,10 +2745,7 @@ fn run_steady_validation() {
 
                 // Cross-check against fresh authorized KeyedSelection query on final tick (and every 1k tick).
                 if rows == 1_000 || step == ticks {
-                    let fresh: BTreeMap<_, _> = selections[i]
-                        .bind(driver.rows())
-                        .unwrap()
-                        .run()
+                    let fresh: BTreeMap<_, _> = driver.rows().ask(selections[i].as_ref())
                         .unwrap()
                         .into_iter()
                         .collect();

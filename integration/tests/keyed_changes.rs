@@ -1,22 +1,27 @@
 use futures_util::{Stream, StreamExt, stream};
 use linqr::entity::ColumnDef;
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Permit};
-use linqr::ir::{Delta, Scalar};
+use linqr::exec::AsyncAdapter;
+use linqr::ir::{Delta, LogicalPlan, Scalar};
 use linqr::prelude::*;
-use linqr::router::{Router, SubId};
+use linqr::query::{AsyncExecutor, Executor, Fetch, LinqSource};
+use linqr::question::{Measures, Question};
+use linqr::router::Router;
 use linqr_codec::Codec;
 use linqr_sqlite::Sqlite;
 use linqr_stream::{
     CompleteSnapshot, KeyedChange, KeyedEdit, KeyedError, KeyedView,
 };
 use linqr_wire::{
-    KeyedRowPresenter, WireDelivery, WireError, WireExecError, WireLimits, WireQuery,
-    mcp_keyed_subscription_descriptor,
+    WireDelivery, WireError, WireExecError, WireLimits, WireQuery,
+    WirePermit,
 };
 use proptest::prelude::*;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Queryable, Clone, Debug, PartialEq)]
@@ -114,6 +119,61 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
     let tenant1_permit = Permit::new(Ticket::rule(|t| t.tenant_id == 1), guard, ());
     let codec = build_codec();
 
+    // The tool, text and JSON all describe the same bounded question.
+    use linqr_codec::WireFormat;
+    use linqr_stream::Feed;
+    use linqr_wire::{SelectFields, WireResponse};
+    let answers = tenant1_permit.answers(WireLimits { default_take: 1, max_take: 4 });
+    let tool = answers.describe_tool("tickets");
+    assert_eq!(tool["inputSchema"]["properties"]["take"]["maximum"], 4);
+    assert!(!tool.to_string().contains("secret_note"));
+    let text = "t orderby id asc select id, assignee take 1 page";
+    let command = codec.parse(text).unwrap();
+    assert_eq!(command.entity, "tickets");
+    assert_eq!(codec.parse(&codec.encode(&command)).unwrap(), command);
+    let json = json!({"order_by":[{"field":"id","dir":"asc"}], "select":["id","assignee"], "take":1, "page":true});
+    assert_eq!(serde_json::to_value(&command.query).unwrap(), json);
+    let page = answers.compile(&WireQuery::from_json_value(json).unwrap()).unwrap();
+    let answer = tickets.ask(&page).unwrap();
+    let replay = || Feed::replay(tickets.clone());
+    assert!(matches!(replay().ask(&page).await, Err(WireExecError::Source(linqr_stream::FeedError::UnsupportedSort))));
+    let entries = Arc::new(AtomicUsize::new(0));
+    let provider = || BarrierAsyncProvider::counted(tickets.clone(), entries.clone());
+    drop(provider().ask(&page));
+    assert_eq!(entries.load(Ordering::SeqCst), 0);
+    assert_eq!(provider().ask(&page).await.unwrap(), answer);
+    assert_eq!(entries.load(Ordering::SeqCst), 1);
+    let WireResponse::Page(first) = &answer else { panic!("page") };
+    assert_eq!(first.items, [json!({"id":41, "assignee":"redacted"})]);
+    let token = first.next_cursor.as_ref().unwrap();
+    let next = codec.parse(&format!("t orderby id select id, assignee take 1 cursor \"{token}\"")).unwrap();
+    assert_eq!(codec.parse(&codec.encode(&next)).unwrap(), next);
+    let WireResponse::Page(second) = tickets.ask(&answers.compile(&next.query).unwrap()).unwrap() else { panic!("page") };
+    assert_eq!(second.items, [json!({"id":42, "assignee":"redacted"})]);
+    for format in [WireFormat::Json, WireFormat::Ndjson] {
+        let mut bytes = Vec::new();
+        format.write(&answer, &mut bytes).unwrap();
+        assert_eq!(serde_json::from_slice::<WireResponse>(&bytes).unwrap(), answer);
+    }
+    assert_eq!(entries.load(Ordering::SeqCst), 1);
+    for request in [
+        json!({ "terminal": "count" }),
+        json!({ "terminal": "exists" }),
+        json!({ "summarize": {"sum":{"op":"sum","field":"points"}} }),
+        json!({ "group_by": ["open"], "aggregates":{"n":{"op":"count"}} }),
+        json!({ "select": ["assignee"] }),
+    ] {
+        let question = answers.compile(&WireQuery::from_json_value(request).unwrap()).unwrap();
+        assert_eq!(provider().ask(&question).await.unwrap(), tickets.ask(&question).unwrap());
+    }
+    let names = ["assignee".to_string()];
+    let masked = replay().under(&tenant1_permit).select_fields(&names).unwrap().all().await.unwrap();
+    assert_eq!(masked, vec![json!({"assignee":"redacted"}); 3]);
+    assert!(codec.parse("tickets watch").is_err());
+    assert!(codec.parse("tickets page page").is_err());
+    assert!(codec.parse("tickets cursor").is_err());
+    assert!(codec.parse("tickets cursor a cursor b").is_err());
+
     // 1. Unadorned Rust closure
     let plan_closure = Ticket::plan()
         .query(|t| t.open && t.points >= 8)
@@ -163,13 +223,20 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
             .unwrap(),
     );
 
-    let keyed_codec = decoded
-        .query
-        .compile_keyed_selection::<Ticket>(Some(&tenant1_permit), 16)
-        .unwrap();
-    let keyed_json = json_query
-        .compile_keyed_selection::<Ticket>(Some(&tenant1_permit), 16)
-        .unwrap();
+    let watch = tenant1_permit.keyed(16);
+    let keyed_codec = watch.compile(&decoded.query).unwrap();
+    let keyed_json = watch.compile(&json_query).unwrap();
+    let mut router = Router::new();
+    let subscription = keyed_json.subscribe(&mut router).unwrap();
+    assert!(router.route(&tickets[0]).unwrap().contains(&subscription.id()));
+    // Even with a valid routing hit, swapping in another row grants nothing.
+    assert_eq!(subscription.present(&tickets[2]).unwrap(), None);
+    assert_eq!(subscription.present(&tickets[3]).unwrap(), None);
+    assert_eq!(subscription.present(&tickets[0]).unwrap().unwrap().1, json!({"id":42,"points":8}));
+    let small = tenant1_permit.keyed(1).compile(&json_query).unwrap();
+    assert!(matches!(replay().ask(&small).await,
+        Err(WireExecError::Wire(WireError::SnapshotCapacityExceeded { max_rows: 1 }))));
+
 
     let to_pairs = |rows: Vec<linqr_wire::KeyedRow>| {
         canonical_sorted_pairs(
@@ -184,10 +251,9 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
         )
     };
 
-    let codec_mem = to_pairs(keyed_codec.bind(&tickets).unwrap().run().unwrap());
-    let json_mem = to_pairs(keyed_json.bind(&tickets).unwrap().run().unwrap());
-    let json_sql = to_pairs(keyed_json.bind(&sql_table).unwrap().run().unwrap());
-    let json_async = to_pairs(keyed_json.bind(&tickets).unwrap().await.unwrap());
+    let codec_mem = to_pairs((&tickets).ask(&keyed_codec).unwrap());
+    let json_mem = to_pairs((&tickets).ask(&keyed_json).unwrap());
+    let json_sql = to_pairs((&sql_table).ask(&keyed_json).unwrap());
 
     assert_eq!(mem_closure, expected);
     assert_eq!(mem_q, expected);
@@ -195,17 +261,12 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
     assert_eq!(codec_mem, expected);
     assert_eq!(json_mem, expected);
     assert_eq!(json_sql, expected);
-    assert_eq!(json_async, expected);
 
     // Refusals agree across surfaces:
     // - Protected field `secret_note` is denied in Rust plan, codec text, and JSON wire, and
     //   omitted from keyed discovery.
-    let desc = mcp_keyed_subscription_descriptor::<Ticket>(
-        "watch_tickets",
-        "Watch tickets",
-        Some(&tenant1_permit),
-        16,
-    );
+    let desc = watch.describe_tool("watch_tickets");
+    assert_eq!(desc["inputSchema"]["x-linqr-max-rows"], keyed_json.max_rows());
     let advertised_select = desc["inputSchema"]["properties"]["select"]["items"]["enum"]
         .as_array()
         .unwrap();
@@ -224,18 +285,16 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
     }))
     .unwrap();
     assert!(matches!(
-        secret_wire.compile_keyed_selection::<Ticket>(Some(&tenant1_permit), 16),
+        tenant1_permit.keyed(16).compile(&secret_wire),
         Err(WireError::AccessDenied(d)) if d.field == "secret_note"
     ));
 
     // - Disallowed `order_by` on keyed subscription refused in both codec-decoded and JSON paths.
     let sorted_decoded = codec
-        .decode("tickets where open = true order_by points desc select id, points")
+        .parse("tickets where open = true order_by points desc select id, points")
         .unwrap();
     assert!(matches!(
-        sorted_decoded
-            .query
-            .compile_keyed_selection::<Ticket>(Some(&tenant1_permit), 16),
+        tenant1_permit.keyed(16).compile(&sorted_decoded.query),
         Err(WireError::UnsupportedOperation {
             operation: "order_by",
             delivery: WireDelivery::KeyedSnapshot,
@@ -314,7 +373,7 @@ async fn revocation_mid_subscription_and_zero_reads_on_refused_queries() {
         "select": ["id", "points"]
     }))
     .unwrap();
-    let prepared = Arc::new(wire_q.compile_keyed_selection::<Ticket>(None, 16).unwrap());
+    let prepared = Arc::new(Permit::<Ticket>::unrestricted().keyed(16).compile(&wire_q).unwrap());
 
     let (sig_tx, sig_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let sig_stream = stream::unfold(sig_rx, |mut rx| async move {
@@ -340,22 +399,14 @@ async fn revocation_mid_subscription_and_zero_reads_on_refused_queries() {
                 snaps.lock().unwrap()[idx].clone()
             };
 
-            // Bind under CURRENT authority BEFORE counting a source read.
+            let scoped = BarrierAsyncProvider::counted(rows_owned, reads).under(&tenant);
             let keyed_rows = if rev.load(Ordering::SeqCst) {
                 let deny_points = Guard::allow_unclassified().with(DenyColumn("points"));
-                let bound = prep
-                    .bind((&rows_owned).under(&tenant).under(&deny_points.on(&())))
-                    .map_err(WireExecError::Wire)?;
-                reads.fetch_add(1, Ordering::SeqCst);
-                bound.run()?
+                scoped.under(&deny_points.on(&())).ask(prep.as_ref()).await?
             } else {
-                let bound = prep
-                    .bind((&rows_owned).under(&tenant))
-                    .map_err(WireExecError::Wire)?;
-                reads.fetch_add(1, Ordering::SeqCst);
-                bound.run()?
+                scoped.ask(prep.as_ref()).await?
             };
-            Ok::<_, WireExecError<linqr::guard::GuardedError<linqr::EvalError>>>(
+            Ok::<_, WireExecError<linqr::EvalError>>(
                 CompleteSnapshot::new(keyed_rows),
             )
         }
@@ -389,8 +440,7 @@ async fn revocation_mid_subscription_and_zero_reads_on_refused_queries() {
     );
     assert_eq!(source_reads.load(Ordering::SeqCst), 2);
 
-    // Revoke `points` mid-subscription: refresh #3 fails at `bind()` with ZERO source reads
-    // and ZERO partial batches or false exits!
+    // Revoke `points` mid-subscription: the third ask must fail before entering the provider.
     step.store(2, Ordering::SeqCst);
     revoked.store(true, Ordering::SeqCst);
     sig_tx.send(()).unwrap();
@@ -403,7 +453,7 @@ async fn revocation_mid_subscription_and_zero_reads_on_refused_queries() {
     assert_eq!(
         source_reads.load(Ordering::SeqCst),
         2,
-        "revoked refresh must refuse at bind() without reading the source"
+        "revoked refresh must refuse without reading the source"
     );
     assert_eq!(sub.next().await, None);
 }
@@ -444,23 +494,22 @@ fn mutation_checks_catch_dropped_operator_false_exit_and_hidden_leak() {
     }))
     .unwrap();
     assert!(matches!(
-        bad_count.answer_sync(&rows, None, WireLimits::default()),
-        Err(WireExecError::Wire(WireError::UnsupportedOperation {
+        Permit::<Ticket>::unrestricted().answers(WireLimits::default()).compile(&bad_count),
+        Err(WireError::UnsupportedOperation {
             operation: "take",
             delivery: WireDelivery::Answer,
             ..
-        }))
+        })
     ));
 
     // 2. False-deletion after cap overflow check: `KeyedSelection` with `max_rows = 2` on 3 rows
     //    MUST fail with `SnapshotCapacityExceeded` rather than truncating to 2 rows (which would
     //    have caused `Changes` to emit a false `Delta::Exited` for ticket 3!).
-    let keyed = WireQuery::from_json_value(json!({ "select": ["id", "points"] }))
-        .unwrap()
-        .compile_keyed_selection::<Ticket>(None, 2)
+    let keyed = Permit::<Ticket>::unrestricted().keyed(2).compile(&WireQuery::from_json_value(json!({ "select": ["id", "points"] }))
+        .unwrap())
         .unwrap();
     assert!(matches!(
-        keyed.bind(&rows).unwrap().run(),
+        (&rows).ask(&keyed),
         Err(WireExecError::Wire(WireError::SnapshotCapacityExceeded {
             max_rows: 2
         }))
@@ -469,19 +518,12 @@ fn mutation_checks_catch_dropped_operator_false_exit_and_hidden_leak() {
     // 3. Hidden-field change check: mutating `assignee` (not in `select`) produces zero deltas.
     let mut rows_hidden_change = rows.clone();
     rows_hidden_change[0].assignee = "changed-hidden-owner".into();
-    let keyed_big = WireQuery::from_json_value(json!({ "select": ["id", "points"] }))
-        .unwrap()
-        .compile_keyed_selection::<Ticket>(None, 8)
+    let keyed_big = Permit::<Ticket>::unrestricted().keyed(8).compile(&WireQuery::from_json_value(json!({ "select": ["id", "points"] }))
+        .unwrap())
         .unwrap();
-    let snap1: Vec<(Vec<Scalar>, Value)> = keyed_big
-        .bind(&rows)
-        .unwrap()
-        .run()
+    let snap1: Vec<(Vec<Scalar>, Value)> = (&rows).ask(&keyed_big)
         .unwrap();
-    let snap2: Vec<(Vec<Scalar>, Value)> = keyed_big
-        .bind(&rows_hidden_change)
-        .unwrap()
-        .run()
+    let snap2: Vec<(Vec<Scalar>, Value)> = (&rows_hidden_change).ask(&keyed_big)
         .unwrap();
     let mut view = KeyedView::new(8);
     view.reset(snap1.into()).unwrap();
@@ -581,116 +623,120 @@ fn mutation_checks_catch_dropped_operator_false_exit_and_hidden_leak() {
     );
 }
 
+struct DropFlag(Arc<AtomicBool>);
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+type ProviderGate = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+    Arc<AtomicBool>,
+);
+
+/// Pause inside the provider to test cancellation after the first read starts.
+#[derive(Clone)]
+struct BarrierAsyncProvider {
+    rows: Vec<Ticket>,
+    scope: linqr::Rule<Ticket>,
+    entries: Arc<AtomicUsize>,
+    completions: Arc<AtomicUsize>,
+    gate: Arc<Mutex<Option<ProviderGate>>>,
+}
+
+impl BarrierAsyncProvider {
+    fn counted(rows: Vec<Ticket>, entries: Arc<AtomicUsize>) -> Self {
+        Self {
+            rows,
+            entries,
+            scope: Ticket::rule(|_| true),
+            completions: Arc::default(),
+            gate: Arc::default(),
+        }
+    }
+}
+
+impl linqr::scoped::OneShotSource for BarrierAsyncProvider {}
+
+impl LinqSource for BarrierAsyncProvider {
+    type Entity = Ticket;
+    type Family = AsyncAdapter;
+}
+
+impl linqr::ScopeExt for BarrierAsyncProvider {
+    type Scoped = Self;
+    fn seal(self, filter: &linqr::Rule<Ticket>) -> Self {
+        linqr::scoped::NarrowScope::narrow(self, filter)
+    }
+}
+
+impl linqr::scoped::NarrowScope for BarrierAsyncProvider {
+    type Entity = Ticket;
+    type OwnedSource = Self;
+    fn narrow(mut self, filter: &linqr::Rule<Ticket>) -> Self {
+        self.scope = self.scope.then(filter);
+        self
+    }
+    fn into_owned_source(self) -> Self {
+        self
+    }
+}
+
+impl AsyncExecutor for BarrierAsyncProvider {
+    type Error = linqr::EvalError;
+    type FetchFuture<Out: linqr::FromRow> =
+        Pin<Box<dyn Future<Output = Result<Vec<Out>, linqr::EvalError>> + Send>>;
+    type CountFuture = Pin<Box<dyn Future<Output = Result<usize, linqr::EvalError>> + Send>>;
+    type AggregateFuture<Out: linqr::FromRow> =
+        Pin<Box<dyn Future<Output = Result<Out, linqr::EvalError>> + Send>>;
+
+    fn fetch_async<Out: linqr::FromRow>(
+        self,
+        plan: LogicalPlan<Ticket>,
+        fetch: Fetch,
+    ) -> Self::FetchFuture<Out> {
+        Box::pin(async move {
+            self.entries.fetch_add(1, Ordering::SeqCst);
+            let gate = self.gate.lock().unwrap().take();
+            let _drop_guard = if let Some((entered_tx, gate_rx, dropped)) = gate {
+                let _ = entered_tx.send(());
+                let guard = DropFlag(dropped);
+                let _ = gate_rx.await;
+                Some(guard)
+            } else {
+                None
+            };
+            self.completions.fetch_add(1, Ordering::SeqCst);
+            let scoped = (&self.rows).under(&self.scope);
+            (&scoped).exec_fetch(&plan, fetch)
+        })
+    }
+
+    fn count_async(self, plan: LogicalPlan<Ticket>) -> Self::CountFuture {
+        Box::pin(async move {
+            self.entries.fetch_add(1, Ordering::SeqCst);
+            let scoped = (&self.rows).under(&self.scope);
+            (&scoped).exec_count(&plan)
+        })
+    }
+
+    fn aggregate_async<Out: linqr::FromRow>(
+        self,
+        question: Question<Ticket, Measures<Out>>,
+    ) -> Self::AggregateFuture<Out> {
+        Box::pin(async move {
+            self.entries.fetch_add(1, Ordering::SeqCst);
+            let scoped = (&self.rows).under(&self.scope);
+            (&scoped).exec_aggregate(&question)
+        })
+    }
+}
+
 #[tokio::test]
 async fn deterministic_revocation_races_mid_pending_read_and_in_hand_delivery() {
     use futures_util::FutureExt;
-    use linqr::exec::AsyncAdapter;
-    use linqr::ir::LogicalPlan;
-    use linqr::query::{AsyncExecutor, Executor, Fetch, LinqSource};
-    use linqr::question::{Measures, Question};
-    use std::collections::VecDeque;
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::sync::atomic::AtomicU64;
-
-    struct DropFlag(Arc<AtomicBool>);
-    impl Drop for DropFlag {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
-
-    type ProviderGate = (
-        tokio::sync::oneshot::Sender<()>,
-        tokio::sync::oneshot::Receiver<()>,
-        Arc<AtomicBool>,
-    );
-
-    /// Async provider whose barrier lives *inside* `fetch_async` after `KeyedSelection::bind`
-    /// and provider entry, proving cancellation of an actively running provider read.
-    #[derive(Clone)]
-    struct BarrierAsyncProvider {
-        rows: Vec<Ticket>,
-        scope: linqr::Rule<Ticket>,
-        entries: Arc<AtomicUsize>,
-        completions: Arc<AtomicUsize>,
-        gate: Arc<Mutex<Option<ProviderGate>>>,
-    }
-
-    impl LinqSource for BarrierAsyncProvider {
-        type Entity = Ticket;
-        type Family = AsyncAdapter;
-    }
-
-    impl linqr::ScopeExt for BarrierAsyncProvider {
-        type Scoped = Self;
-        fn seal(self, filter: &linqr::Rule<Ticket>) -> Self {
-            linqr::scoped::NarrowScope::narrow(self, filter)
-        }
-    }
-
-    impl linqr::scoped::NarrowScope for BarrierAsyncProvider {
-        type Entity = Ticket;
-        type OwnedSource = Self;
-        fn narrow(mut self, filter: &linqr::Rule<Ticket>) -> Self {
-            self.scope = self.scope.then(filter);
-            self
-        }
-        fn into_owned_source(self) -> Self {
-            self
-        }
-    }
-
-    impl AsyncExecutor for BarrierAsyncProvider {
-        type Error = linqr::EvalError;
-        type FetchFuture<Out: linqr::FromRow> =
-            Pin<Box<dyn Future<Output = Result<Vec<Out>, linqr::EvalError>> + Send>>;
-        type CountFuture = Pin<Box<dyn Future<Output = Result<usize, linqr::EvalError>> + Send>>;
-        type AggregateFuture<Out: linqr::FromRow> =
-            Pin<Box<dyn Future<Output = Result<Out, linqr::EvalError>> + Send>>;
-
-        fn fetch_async<Out: linqr::FromRow>(
-            self,
-            plan: LogicalPlan<Ticket>,
-            fetch: Fetch,
-        ) -> Self::FetchFuture<Out> {
-            Box::pin(async move {
-                self.entries.fetch_add(1, Ordering::SeqCst);
-                let gate = self.gate.lock().unwrap().take();
-                let _drop_guard = if let Some((entered_tx, gate_rx, dropped)) = gate {
-                    let _ = entered_tx.send(());
-                    let guard = DropFlag(dropped);
-                    let _ = gate_rx.await;
-                    Some(guard)
-                } else {
-                    None
-                };
-                self.completions.fetch_add(1, Ordering::SeqCst);
-                let scoped = (&self.rows).under(&self.scope);
-                (&scoped).exec_fetch(&plan, fetch)
-            })
-        }
-
-        fn count_async(self, plan: LogicalPlan<Ticket>) -> Self::CountFuture {
-            Box::pin(async move {
-                self.entries.fetch_add(1, Ordering::SeqCst);
-                let scoped = (&self.rows).under(&self.scope);
-                (&scoped).exec_count(&plan)
-            })
-        }
-
-        fn aggregate_async<Out: linqr::FromRow>(
-            self,
-            question: Question<Ticket, Measures<Out>>,
-        ) -> Self::AggregateFuture<Out> {
-            Box::pin(async move {
-                self.entries.fetch_add(1, Ordering::SeqCst);
-                let scoped = (&self.rows).under(&self.scope);
-                (&scoped).exec_aggregate(&question)
-            })
-        }
-    }
-
     struct DeliveryHost {
         active_gen: Arc<AtomicU64>,
         queue: VecDeque<(u64, KeyedChange<Vec<Scalar>, Value>)>,
@@ -738,7 +784,7 @@ async fn deterministic_revocation_races_mid_pending_read_and_in_hand_delivery() 
         "select": ["id", "points"]
     }))
     .unwrap();
-    let prepared = Arc::new(wire_q.compile_keyed_selection::<Ticket>(None, 16).unwrap());
+    let prepared = Arc::new(Permit::<Ticket>::unrestricted().keyed(16).compile(&wire_q).unwrap());
     let snap0 = vec![Ticket {
         id: 42,
         tenant_id: 1,
@@ -797,7 +843,7 @@ async fn deterministic_revocation_races_mid_pending_read_and_in_hand_delivery() 
             },
         };
         async move {
-            let keyed_rows = prep.bind(provider).unwrap().await.unwrap();
+            let keyed_rows = provider.ask(prep.as_ref()).await.unwrap();
             Ok::<_, ()>(CompleteSnapshot::new(keyed_rows))
         }
     });
@@ -855,7 +901,7 @@ async fn deterministic_revocation_races_mid_pending_read_and_in_hand_delivery() 
             gate: Arc::new(Mutex::new(None)),
         };
         async move {
-            let keyed_rows = prep.bind(provider).unwrap().await.unwrap();
+            let keyed_rows = provider.ask(prep.as_ref()).await.unwrap();
             Ok::<_, ()>(CompleteSnapshot::new(keyed_rows))
         }
     });
@@ -936,10 +982,8 @@ proptest! {
             let permit = Permit::from(Ticket::rule(|t| t.tenant_id == 1));
             let codec = build_codec();
             let text_cmd = format!("tickets where open = true and points >= {threshold} select id, points");
-            let decoded = codec.decode(&text_cmd).unwrap();
-            let keyed = decoded
-                .query
-                .compile_keyed_selection::<Ticket>(Some(&permit), max_rows)
+            let decoded = codec.parse(&text_cmd).unwrap();
+            let keyed = permit.keyed(max_rows).compile(&decoded.query)
                 .unwrap();
 
             let typed_plan = Ticket::plan()
@@ -958,13 +1002,13 @@ proptest! {
                 .collect();
             let first_overflow = oracle_maps.iter().position(|m| m.len() > max_rows);
 
-            // 1. Keyed stream via `linqr-codec` -> `WireQuery::compile_keyed_selection`.
-            type SnapshotError = WireExecError<linqr::guard::GuardedError<linqr::EvalError>>;
+            // 1. Keyed stream via `linqr-codec` -> `permit.keyed(capacity).compile`.
+            type SnapshotError = WireExecError<linqr::EvalError>;
             let wire_snaps: Vec<Result<CompleteSnapshot<Vec<Scalar>, Value>, SnapshotError>> =
                 history
                     .iter()
                     .map(|snap| {
-                        keyed.bind(snap).map_err(WireExecError::Wire)?.run().map(|rows| {
+                        snap.ask(&keyed).map(|rows| {
                             CompleteSnapshot::new(rows)
                         })
                     })
@@ -1149,11 +1193,11 @@ async fn m4_shared_sample_hub_reduces_reads_isolates_grants_and_tears_down_on_la
 
     // Subscriber A: tenant 1, assignee unveiled.
     let permit_a = Permit::from(Ticket::rule(|t| t.tenant_id == 1));
-    let sel_a = Arc::new(wq.compile_keyed_selection(Some(&permit_a), 16).unwrap());
+    let sel_a = Arc::new(permit_a.keyed(16).compile(&wq).unwrap());
     // Subscriber B: tenant 2, assignee veiled (`redacted`).
     let guard_b = Guard::allow_unclassified().with(DenySecretVeilAssignee);
     let permit_b = Permit::new(Ticket::rule(|t| t.tenant_id == 2), guard_b, ());
-    let sel_b = Arc::new(wq.compile_keyed_selection(Some(&permit_b), 16).unwrap());
+    let sel_b = Arc::new(permit_b.keyed(16).compile(&wq).unwrap());
 
     let sig_a = Arc::new(Mutex::new(std::collections::VecDeque::<()>::new()));
     let sig_b = Arc::new(Mutex::new(std::collections::VecDeque::<()>::new()));
@@ -1194,8 +1238,8 @@ async fn m4_shared_sample_hub_reduces_reads_isolates_grants_and_tears_down_on_la
                         fresh
                     }
                 };
-                let rows = sel.bind(sample.as_slice())?.run()?;
-                Ok::<_, WireExecError<linqr::guard::GuardedError<EvalError>>>(
+                let rows = sample.as_slice().ask(sel.as_ref())?;
+                Ok::<_, WireExecError<EvalError>>(
                     CompleteSnapshot::with_revision(rows, rev),
                 )
             }
@@ -1267,20 +1311,20 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
     .unwrap();
     let guard = Guard::allow_unclassified().with(DenySecretVeilAssignee);
     let permit = Permit::new(Ticket::rule(|t| t.tenant_id == 1), guard, ());
-    let sel = wq.compile_keyed_selection(Some(&permit), 64).unwrap();
+    let sel = permit.keyed(64).compile(&wq).unwrap();
 
     // Narrower extra permit denying `points` is refused before touching the router.
     let deny_points =
         Permit::from_guard(Guard::allow_unclassified().with(DenyColumn("points")), ());
     let mut router = Router::<Ticket>::new();
     assert!(matches!(
-        sel.subscribe_router(&mut router, Some(&deny_points)),
+        permit.keyed(64).compile(&wq).unwrap().under(&deny_points).subscribe(&mut router),
         Err(WireError::AccessDenied(_))
     ));
     assert!(router.is_empty());
 
-    let (sub_id, presenter): (SubId, KeyedRowPresenter<Ticket>) =
-        sel.subscribe_router(&mut router, None).unwrap();
+    let presenter = sel.subscribe(&mut router).unwrap();
+    let sub_id = presenter.id();
 
     let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
         cases: 96,
@@ -1315,7 +1359,7 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
             let mut cdc_map: BTreeMap<Vec<Scalar>, Value> = BTreeMap::new();
 
             // Baseline at rev 0.
-            let initial_rows = sel.bind(&snapshots[0]).unwrap().run().unwrap();
+            let initial_rows = (&snapshots[0]).ask(&sel).unwrap();
             let base = cdc
                 .reset(CompleteSnapshot::with_revision(initial_rows, 0))
                 .unwrap();
@@ -1347,7 +1391,7 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
                     );
                     prop_assert_eq!(mixed.advance(gap_rev, []).unwrap_err(), outcome);
                     prop_assert!(!cdc.has_baseline() && !mixed.has_baseline());
-                    let recovered_rows = sel.bind(snap).unwrap().run().unwrap();
+                    let recovered_rows = snap.ask(&sel).unwrap();
                     let snapshot = CompleteSnapshot::with_revision(recovered_rows, gap_rev);
                     cdc.reset(snapshot.clone())
                         .unwrap()
@@ -1383,16 +1427,16 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
                         });
                         match (was_in, now_in) {
                             (true, false) => {
-                                let (key, _) = presenter.present_row(b.unwrap()).unwrap();
+                                let (key, _) = presenter.present(b.unwrap()).unwrap().expect("routed row");
                                 ops.push(KeyedEdit::Exited(key));
                             }
                             (false, true) => {
-                                let (key, value) = presenter.present_row(a.unwrap()).unwrap();
+                                let (key, value) = presenter.present(a.unwrap()).unwrap().expect("routed row");
                                 ops.push(KeyedEdit::Entered(key, value));
                             }
                             (true, true) => {
-                                let (before_key, _) = presenter.present_row(b.unwrap()).unwrap();
-                                let (after_key, after_value) = presenter.present_row(a.unwrap()).unwrap();
+                                let (before_key, _) = presenter.present(b.unwrap()).unwrap().expect("routed row");
+                                let (after_key, after_value) = presenter.present(a.unwrap()).unwrap().expect("routed row");
                                 ops.push(KeyedEdit::Modified {
                                     before_key,
                                     after_key,
@@ -1404,7 +1448,7 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
                     }
 
                     let observed = if step % 2 == 0 {
-                        let rows = sel.bind(snap).unwrap().run().unwrap();
+                        let rows = snap.ask(&sel).unwrap();
                         mixed
                             .refresh(CompleteSnapshot::with_revision(rows, rev))
                             .unwrap()
@@ -1423,10 +1467,7 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
                 }
 
                 // Compare CDC-reconstructed state against fresh KeyedSelection query!
-                let expected: BTreeMap<Vec<Scalar>, Value> = sel
-                    .bind(snap)
-                    .unwrap()
-                    .run()
+                let expected: BTreeMap<Vec<Scalar>, Value> = snap.ask(&sel)
                     .unwrap()
                     .into_iter()
                     .collect();

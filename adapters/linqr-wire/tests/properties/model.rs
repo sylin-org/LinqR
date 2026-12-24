@@ -473,11 +473,6 @@ impl Policy {
         Policy { beside: None, ..self.clone() }
     }
 
-    /// Whether the policy restricts nothing.
-    pub fn is_open(&self) -> bool {
-        self.rules.is_none() && self.scope == Scope::All && self.beside.is_none()
-    }
-
     /// The permit of this grant alone.
     pub fn permit(&self) -> Permit<Parcel> {
         match &self.rules {

@@ -156,7 +156,7 @@ macro_rules! guarded_rows {
 
             fn open_rows<'a>(self, plan: Plan<Self::Entity, O, M>, total: bool) -> Self::OpenFuture<'a>
             where Self: 'a, O: 'a, M: 'a {
-                match self.split_restricted(|cols| cols.check_access(&plan, true)) {
+                match self.split_restricted(|cols| cols.check_access(&plan)) {
                     Ok(source) => GuardedOpenFuture::Opening(source.open_rows(plan, total)),
                     Err(denied) => GuardedOpenFuture::Denied(Some(denied)),
                 }
@@ -170,7 +170,7 @@ macro_rules! guarded_rows {
             fn open_rows_sync<'a>(self, plan: Plan<Self::Entity, O, M>, total: bool)
                 -> Result<(RunFacts, Self::Cursor<'a>), Self::Error>
             where Self: 'a, O: 'a, M: 'a {
-                let source = self.split_restricted(|cols| cols.check_access(&plan, true))?;
+                let source = self.split_restricted(|cols| cols.check_access(&plan))?;
                 let (facts, cursor) = source.open_rows_sync(plan, total).map_err(GuardedError::Source)?;
                 Ok((facts, GuardedCursor(cursor)))
             }

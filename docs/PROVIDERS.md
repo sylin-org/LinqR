@@ -110,7 +110,7 @@ Use `plan.on(source)` to bind a [saved plan](QUERY.md#rules-plans-and-questions)
 | Live streams & watches | `linqr-stream` | `1.89` / none | `Feed` folds arrivals; `follow` refreshes scalars on signals; `changes(capacity)?` / `KeyedView::follow` reconcile keyed deltas. |
 | Filesystem | `linqr-fs` | `1.91` / `tokio` | [List entries or follow live changes](SCENARIOS.md#16-which-rust-files-change) from a directory. |
 | JSON queries & MCP | `linqr-wire` | `1.89` / none | [Check fields, permits, veiling, and limits](../adapters/linqr-wire/README.md) and emit JSON Schema / MCP tool descriptors. |
-| Text console & codecs | `linqr-codec` | `1.89` / none | [Decode console commands](../adapters/linqr-codec/README.md) into `WireQuery` + host clauses, and encode rows to JSON/NDJSON/CBOR/Protobuf. |
+| Text console & codecs | `linqr-codec` | `1.89` / none | [Parse console commands](../adapters/linqr-codec/README.md) into `WireQuery` and write presented answers to JSON, NDJSON, CBOR or SSE. Protobuf rows require a schema. |
 | Cedar / Garde bridges | `linqr-cedar`, `linqr-garde` | `1.89` / none | Emit Cedar `when` clauses / lift partial auth into `Rule<T>`, or run `Policy<T>` inside Garde validation. |
 
 ### JSON request limits

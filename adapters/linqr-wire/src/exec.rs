@@ -1,46 +1,92 @@
-use super::*;
 use super::compile::*;
+use super::*;
 
 type Checked<'g, S> = OwnedRestricted<'g, <S as IntoRestricted>::Base>;
 type RowOp = AllOp<ScalarRow, Projected>;
 type PageOp = SeekOp<ScalarRow>;
+use linqr::exec::{Answer, AnswerOf};
+use linqr::guard::Restricted;
+use std::{
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll, ready},
+};
 
-/// Bound execution keeps the result and the exact presentation rules together.
-#[must_use = "a BoundSelection does nothing unless `.await`ed or `.run()` is called"]
-pub struct BoundSelection<'g, S: NarrowScope, K> {
-    source: OwnedRestricted<'g, S>,
-    question: Question<S::Entity, K>,
-    columns: Vec<&'static ColumnDef>,
-    presenter: Columns<'g, S::Entity>,
-    nested: bool,
+/// The same authority and budget drive discovery and compilation.
+pub struct Requests<T: Queryable, L> {
+    pub(crate) permit: Permit<T>,
+    pub(crate) limit: L,
 }
 
-impl<'g, S: NarrowScope, K> BoundSelection<'g, S, K> {
-    pub fn columns(&self) -> &[&'static ColumnDef] {
-        &self.columns
+/// An untrusted predicate cannot be separated from its mandatory scope.
+pub struct AuthorizedRule<T: Queryable> {
+    permit: Permit<T>,
+    filter: Rule<T>,
+}
+
+impl<T: Queryable> AuthorizedRule<T> {
+    pub(crate) fn new(permit: Permit<T>, query: &WireQuery) -> Result<Self, WireError> {
+        validate(query, WireDelivery::Rule)?;
+        let filter = compile_user_filter(query, &mut DemandRecorder::new(permit.columns()))?;
+        Ok(Self { permit, filter })
     }
 
-    /// Return nested objects for fields with a multi-part path.
-    pub fn nested(mut self) -> Self {
-        self.nested = true;
-        self
+    pub fn matches(&self, row: &T) -> Result<bool, GuardedError<linqr::EvalError>> {
+        self.permit.matches(&self.filter, row)
     }
 }
 
-fn encode_rows(
-    columns: &[&ColumnDef],
-    veil: &dyn ScalarPresenter,
-    nested: bool,
-    rows: &[ScalarRow],
-) -> Vec<Value> {
-    let encode_row = if nested {
-        scalar_row_to_nested_json
-    } else {
-        scalar_row_to_json
-    };
-    rows.iter()
-        .map(|row| encode_row(columns, row, Some(veil)))
-        .collect()
+impl WireQuery {
+    /// Compile a trusted predicate. For untrusted input use [`WirePermit::compile`].
+    pub fn compile<T: Queryable>(&self) -> Result<Rule<T>, WireError> {
+        validate(self, WireDelivery::Rule)?;
+        compile_user_filter(self, &mut DemandRecorder::new(Permit::<T>::unrestricted().columns()))
+    }
+}
+
+type Cols = Vec<&'static ColumnDef>;
+
+/// Omitted projections can shrink when a source further restricts the grant.
+/// An explicit selection is exact and is checked by replaying its demands.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct Projection {
+    ids: Vec<FieldId>,
+    columns: Cols,
+    keys: Vec<usize>,
+    implicit: bool,
+}
+
+impl Projection {
+    fn resolve<T: Queryable>(
+        fields: Option<&[String]>,
+        rec: &mut DemandRecorder<'_>,
+        keyed: bool,
+    ) -> Result<Self, WireError> {
+        let (ids, columns, keys) = if keyed {
+            resolve_keyed_projection(T::schema(), fields, rec)?
+        } else {
+            let (ids, columns) = resolve_projection(T::schema(), fields, rec, false)?;
+            (ids, columns, Vec::new())
+        };
+        Ok(Self { ids, columns, keys, implicit: fields.is_none() })
+    }
+
+    fn narrow<T: Queryable>(&self, columns: &Columns<'_, T>) -> Result<Option<Self>, WireError> {
+        if !self.implicit || self.columns.iter().all(|c| columns.allows(c, ColumnUsage::Project)) {
+            return Ok(None);
+        }
+        Self::resolve::<T>(None, &mut DemandRecorder::new(columns), !self.keys.is_empty()).map(Some)
+    }
+
+    fn project<T: Queryable>(&self, plan: Plan<T>) -> Result<Plan<T, ScalarRow, Projected>, WireError> {
+        plan.select_fields(&self.ids).map_err(|_| WireError::EmptyProjection)
+    }
+
+    fn keyed(&self, row: &ScalarRow, veil: &dyn ScalarPresenter, nested: bool) -> KeyedRow {
+        let key = self.keys.iter().map(|&i| row[i].clone()).collect();
+        (key, present_row(&self.columns, row, veil, nested))
+    }
 }
 
 fn encode<T: Queryable>(
@@ -50,1237 +96,546 @@ fn encode<T: Queryable>(
     rows: &[ScalarRow],
 ) -> Vec<Value> {
     let veil = presenter.projected();
-    encode_rows(columns, &veil, nested, rows)
+    rows.iter().map(|row| present_row(columns, row, &veil, nested)).collect()
 }
 
-#[doc(hidden)]
-pub struct BoundSelectionFuture<'g, T: Queryable, Fut, Raw, Out> {
-    fut: Fut,
-    columns: Vec<&'static ColumnDef>,
-    presenter: Columns<'g, T>,
-    nested: bool,
-    finish: fn(&[&ColumnDef], &Columns<'_, T>, bool, Raw) -> Out,
-}
-
-impl<'g, T: Queryable, Fut, Raw, Out, E> std::future::Future
-    for BoundSelectionFuture<'g, T, Fut, Raw, Out>
-where
-    Fut: std::future::Future<Output = Result<Raw, E>> + Unpin,
-{
-    type Output = Result<Out, E>;
-
-    fn poll(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        let this = self.get_mut();
-        std::pin::Pin::new(&mut this.fut)
-            .poll(cx)
-            .map_ok(|raw| (this.finish)(&this.columns, &this.presenter, this.nested, raw))
-    }
-}
-
-macro_rules! bound_output {
-    ($op:ty, $rows:ty, $output:ty, |$value:ident, $format:ident| $body:expr) => {
-        impl<'g, S: NarrowScope> BoundSelection<'g, S, $op> {
-            fn finish_output(
-                columns: &[&ColumnDef],
-                presenter: &Columns<'_, S::Entity>,
-                nested: bool,
-                $value: $rows,
-            ) -> $output {
-                let $format = |rows: &[ScalarRow]| encode(columns, presenter, nested, rows);
-                $body
-            }
-
-            pub fn run<E>(self) -> Result<$output, E>
-            where
-                Question<S::Entity, $op>: ExecSync<OwnedRestricted<'g, S>, Output = $rows, Error = E>,
-            {
-                let (rows, _) = self.question.exec_sync(self.source, ())?;
-                Ok(Self::finish_output(
-                    &self.columns,
-                    &self.presenter,
-                    self.nested,
-                    rows,
-                ))
-            }
-        }
-
-        impl<'g, S: NarrowScope> std::future::IntoFuture for BoundSelection<'g, S, $op>
-        where
-            Question<S::Entity, $op>: ExecAsync<OwnedRestricted<'g, S>, Output = $rows>,
-        {
-            type Output = Result<
-                $output,
-                <Question<S::Entity, $op> as ExecAsync<OwnedRestricted<'g, S>>>::Error,
-            >;
-            type IntoFuture = BoundSelectionFuture<
-                'g,
-                S::Entity,
-                linqr::exec::Dispatch<OwnedRestricted<'g, S>, Question<S::Entity, $op>>,
-                $rows,
-                $output,
-            >;
-
-            fn into_future(self) -> Self::IntoFuture {
-                BoundSelectionFuture {
-                    fut: linqr::exec::Dispatch::new(self.source, self.question, ()),
-                    columns: self.columns,
-                    presenter: self.presenter,
-                    nested: self.nested,
-                    finish: Self::finish_output,
-                }
-            }
-        }
-    };
-}
-
-bound_output!(RowOp, Vec<ScalarRow>, Vec<Value>, |rows, format| format(&rows));
-bound_output!(PageOp, SeekPage<ScalarRow>, WireSeekPage, |page, format| WireSeekPage {
-    items: format(&page.items),
-    next_cursor: page.next_cursor.map(Cursor::into_string),
-    has_more: page.has_more,
-});
-
-/// A compiled caller operation together with its sealed source restriction and recorded
-/// original column demands. Binding combines the caller permit with the base source restrictions
-/// and replays every recorded demand before touching the source.
-pub struct Compiled<T: Queryable, Op> {
-    operation: Op,
-    demands: Vec<WireColumnDemand>,
-    permit: Option<Permit<T>>,
-}
-
-impl<T: Queryable, Op> Compiled<T, Op> {
-    fn new(operation: Op, demands: Vec<WireColumnDemand>, permit: Option<&Permit<T>>) -> Self {
-        Self {
-            operation,
-            demands,
-            permit: permit.cloned(),
-        }
-    }
-}
-
-fn restrict<'g, S: IntoRestricted + 'g>(
-    source: S,
-    permit: Option<&Permit<S::Entity>>,
-) -> Checked<'g, S> {
-    let checked = source.into_restricted();
-    match permit {
-        Some(p) => checked.under(p),
-        None => checked,
-    }
-}
-
-/// An ordinary window or a complete keyset question, including deferred errors.
-pub enum Window<T: Queryable, Out = T, M = linqr::ir::WholeRow> {
-    Rows(Plan<T, Out, M>),
-    Page(Question<T, SeekOp<Out>>),
-}
-
-impl<T: Queryable, Out, M> Window<T, Out, M> {
-    fn plan(&self) -> &linqr::ir::LogicalPlan<T> {
-        match self {
-            Self::Rows(plan) => plan,
-            Self::Page(page) => page.plan(),
-        }
-    }
-
-    fn bind<S: NarrowScope<Entity = T>>(
-        &self, source: &OwnedRestricted<'_, S>,
-        window: impl FnOnce(linqr::seek::PreparedSeek<T, Out>) -> Plan<T, Out, M>,
-    ) -> Result<Plan<T, Out, M>, WireError> {
-        match self {
-            Self::Rows(plan) => Ok(plan.clone()),
-            Self::Page(page) => match page.clone().into_prepared_seek() {
-                Ok(prepared) => Ok(window(prepared)),
-                Err(error) => {
-                    source.validate_rows(page.plan()).map_err(WireError::AccessDenied)?;
-                    Err(map_seek_error(error))
-                }
-            },
-        }
-    }
-}
-
-impl<T: Queryable> Compiled<T, Window<T>> {
-    pub fn bind<'g, S: IntoRestricted<Entity = T> + 'g>(
-        &self, source: S,
-    ) -> Result<linqr::Query<Checked<'g, S>, T, linqr::ir::WholeRow>, WireError> {
-        let source = restrict(source, self.permit.as_ref());
-        check_wire_demands(&self.demands, source.columns())?;
-        let plan = self.operation.bind(&source, |p| p.into_windowed_plan())?;
-        Ok(plan.on(source))
-    }
-
-    pub fn plan(&self) -> &linqr::ir::LogicalPlan<T> {
-        self.operation.plan()
-    }
-}
-
-impl<T: Queryable> Compiled<T, Rule<T>> {
-    pub fn bind<'g, S: IntoRestricted<Entity = T> + 'g>(
-        &self, source: S,
-    ) -> Result<linqr::Query<Checked<'g, S>, T, linqr::ir::Predicate>, WireError> {
-        let source = restrict(source, self.permit.as_ref());
-        check_wire_demands(&self.demands, source.columns())?;
-        Ok(self.operation.on(source))
-    }
-
-    pub fn plan(&self) -> &linqr::ir::LogicalPlan<T> {
-        &self.operation
-    }
-
-    pub fn matches(&self, row: &T) -> Result<bool, GuardedError<linqr::EvalError>> {
-        match &self.permit {
-            Some(p) => p.matches(&self.operation, row),
-            None => self
-                .operation
-                .matches(row)
-                .map_err(GuardedError::Source),
-        }
-    }
-}
-
-struct PageRequest {
-    after: Option<Cursor>,
-    limit: usize,
-}
-
-impl PageRequest {
-    fn question<T: Queryable, Out: FromRow, M>(&self, plan: Plan<T, Out, M>) -> Question<T, SeekOp<Out>> {
-        plan.seek_after(self.after.as_ref(), self.limit)
-    }
-}
-
-/// Rebuild only implicit selections narrowed by a source.
-pub struct Selection<T: Queryable, K> {
-    intent: K,
-    columns: Vec<&'static ColumnDef>,
-    demands: Vec<WireColumnDemand>,
-    implicit: Option<(Plan<T>, Option<PageRequest>)>,
-    permit: Option<Permit<T>>,
-}
-
-type ScalarWindow<T> = Window<T, ScalarRow, Projected>;
-
-fn project<T: Queryable>(
-    plan: Plan<T>,
-    ids: &[FieldId],
-) -> Result<Plan<T, ScalarRow, Projected>, WireError> {
-    plan.select_fields(ids).map_err(|_| WireError::EmptyProjection)
-}
-
-fn window<T: Queryable, O: FromRow, M>(plan: Plan<T, O, M>, page: Option<&PageRequest>) -> Window<T, O, M> {
-    match page {
-        Some(page) => Window::Page(page.question(plan)),
-        None => Window::Rows(plan),
-    }
-}
-
-impl<T: Queryable, K> Selection<T, K> {
-    fn request<'g, S: IntoRestricted<Entity = T> + 'g, Op>(
-        &self,
-        source: S,
-        validate_plan: bool,
-        rebuild: impl FnOnce(Plan<T, ScalarRow, Projected>, Option<&PageRequest>) -> K,
-        finish: impl FnOnce(&K, &Checked<'g, S>) -> Result<Question<T, Op>, WireError>,
-    ) -> Result<BoundSelection<'g, S::Base, Op>, WireError> {
-        let source = restrict(source, self.permit.as_ref());
-        let presenter = source.columns().clone();
-        check_wire_demands(&self.demands, &presenter)?;
-        let rebuilt;
-        let (columns, intent) = match &self.implicit {
-            Some((plan, page)) => {
-                let mut implicit_rec = DemandRecorder::new(None);
-                let (ids, columns) = resolve_projection(
-                    T::schema(),
-                    None,
-                    &mut implicit_rec,
-                    Some(&presenter as &dyn ColumnAccess),
-                )?;
-                if columns.len() == self.columns.len() {
-                    (columns, &self.intent)
-                } else {
-                    rebuilt = rebuild(project(plan.clone(), &ids)?, page.as_ref());
-                    (columns, &rebuilt)
-                }
-            }
-            None => (self.columns.clone(), &self.intent),
-        };
-        let question = finish(intent, &source)?;
-        if validate_plan {
-            source
-                .validate_rows(question.plan())
-                .map_err(WireError::AccessDenied)?;
-        }
-        Ok(BoundSelection {
-            columns, presenter, nested: false, source, question,
-        })
-    }
-}
-
-impl<T: Queryable> Selection<T, ScalarWindow<T>> {
-    pub fn plan(&self) -> &linqr::ir::LogicalPlan<T> { self.intent.plan() }
-
-    pub fn bind<'g, S: IntoRestricted<Entity = T> + 'g>(
-        &self, source: S,
-    ) -> Result<BoundSelection<'g, S::Base, RowOp>, WireError> {
-        self.request(source, false, window, |intent, source| {
-            Ok(intent.bind(source, |p| p.into_projected_window())?.all())
-        })
-    }
-
-    fn bind_checked<'g, S: IntoRestricted<Entity = T> + 'g>(
-        &self, source: S,
-    ) -> Result<BoundSelection<'g, S::Base, RowOp>, WireError> {
-        self.request(source, true, window, |intent, source| {
-            Ok(intent.bind(source, |p| p.into_projected_window())?.all())
-        })
-    }
-}
-
-impl<T: Queryable> Selection<T, Question<T, PageOp>> {
-    pub fn plan(&self) -> &linqr::ir::LogicalPlan<T> { self.intent.plan() }
-
-    pub fn bind<'g, S: IntoRestricted<Entity = T> + 'g>(
-        &self, source: S,
-    ) -> Result<BoundSelection<'g, S::Base, PageOp>, WireError> {
-        self.request(source, false, |plan, page| page.expect("page selection").question(plan),
-            |question, _| Ok(question.clone()))
-    }
-}
-
-impl WireQuery {
-    fn ordered<T: Queryable>(
-        &self,
-        rec: &mut DemandRecorder<'_>,
-    ) -> Result<Plan<T>, WireError> {
-        let filter = compile_user_filter(self, rec)?;
-        let order = resolve_sort_specs(T::schema(), &self.order_by, rec)?;
-        let plan = filter.into_plan();
-        Ok(if order.is_empty() { plan } else { plan.order_by(|_| Q(order.as_slice())) })
-    }
-
-    fn page(&self, limits: WireLimits) -> Result<PageRequest, WireError> {
-        if self.skip.is_some() {
-            return Err(WireError::InvalidCursor(
-                "skip cannot be combined with cursor pagination".into(),
-            ));
-        }
-        let limit = resolve_take(self.take, limits)?;
-        let cursor = self
-            .cursor
-            .as_deref()
-            .map(|raw| Cursor::from_str(raw).expect("Cursor::from_str is infallible"));
-        Ok(PageRequest {
-            after: cursor,
-            limit,
-        })
-    }
-
-    fn window<T: Queryable>(
-        &self,
-        plan: Plan<T>,
-        limits: WireLimits,
-    ) -> Result<Plan<T>, WireError> {
-        Ok(plan
-            .skip_opt(self.skip)
-            .take(resolve_take(self.take, limits)?))
-    }
-
-    /// Compile a predicate with its mandatory restriction sealed outside the predicate.
-    pub fn compile_filter<T: Queryable>(
-        &self,
-        permit: Option<&Permit<T>>,
-    ) -> Result<Compiled<T, Rule<T>>, WireError> {
-        let grants = permit.map(|p| p.columns() as &dyn ColumnAccess);
-        let mut rec = DemandRecorder::new(grants);
-        let filter = compile_user_filter(self, &mut rec)?;
-        Ok(Compiled::new(filter, rec.finish(), permit))
-    }
-
-    fn base<T: Queryable>(
-        &self,
-        rec: &mut DemandRecorder<'_>,
-        limits: WireLimits,
-    ) -> Result<(Plan<T>, Option<PageRequest>), WireError> {
-        let plan = self.ordered(rec)?;
-        if self.cursor.is_some() {
-            Ok((plan, Some(self.page(limits)?)))
-        } else {
-            Ok((self.window(plan, limits)?, None))
-        }
-    }
-
-    /// Compile a restricted, reusable whole-row query.
-    ///
-    /// Refuses explicit `select` projections and `distinct`; use [`Self::compile_scalar_plan`]
-    /// or [`Self::compile_answer`] when projecting or deduplicating columns.
-    pub fn compile_whole_plan<T: Queryable>(
-        &self, permit: Option<&Permit<T>>, limits: WireLimits,
-    ) -> Result<Compiled<T, Window<T>>, WireError> {
-        validate_rows_delivery(self, false, false)?;
-        let grants = permit.map(|p| p.columns() as &dyn ColumnAccess);
-        let mut rec = DemandRecorder::new(grants);
-        let (base, page) = self.base(&mut rec, limits)?;
-        Ok(Compiled::new(window(base, page.as_ref()), rec.finish(), permit))
-    }
-
-    /// Compile the caller's selection. Binding determines the final visible columns.
-    ///
-    /// Only `permit` is asked here. A grant that a source carries is asked at binding, after
-    /// the operands have been read. The `execute_*` methods ask both before any operand.
-    pub fn compile_scalar_plan<T: Queryable>(
-        &self, permit: Option<&Permit<T>>, limits: WireLimits,
-    ) -> Result<Selection<T, ScalarWindow<T>>, WireError> {
-        let grants = permit.map(|p| p.columns() as &dyn ColumnAccess);
-        self.scalar_plan(grants, permit, limits)
-    }
-
-    /// `grants` are asked about every field the request names before its operand is read.
-    fn scalar_plan<T: Queryable>(
-        &self,
-        grants: Option<&dyn ColumnAccess>,
-        permit: Option<&Permit<T>>,
-        limits: WireLimits,
-    ) -> Result<Selection<T, ScalarWindow<T>>, WireError> {
-        validate_rows_delivery(self, true, true)?;
-        let schema = T::schema();
-        let mut rec = DemandRecorder::new(grants);
-        if self.distinct {
-            let (ids, columns, order, take) =
-                resolve_distinct_specs(schema, self, &mut rec, limits)?;
-            let filter = compile_user_filter(self, &mut rec)?;
-            let projected = filter
-                .into_plan()
-                .group_by_fields(&ids, &[], &order)
-                .map_err(|e| WireError::QueryComplexity(e.to_string()))?;
-            let windowed = projected.skip_opt(self.skip).take(take);
-            return Ok(Selection {
-                intent: Window::Rows(windowed),
-                columns,
-                demands: rec.finish(),
-                implicit: None,
-                permit: permit.cloned(),
-            });
-        }
-        let (base, page) = self.base(&mut rec, limits)?;
-        let (ids, columns) = resolve_projection(schema, self.select.as_deref(), &mut rec, None)?;
-        let intent = window(project(base.clone(), &ids)?, page.as_ref());
-        Ok(Selection {
-            intent,
-            columns,
-            demands: rec.finish(),
-            implicit: self.select.is_none().then_some((base, page)),
-            permit: permit.cloned(),
-        })
-    }
-
-    /// Prepare a keyset page, keeping the implicit key demand through binding.
-    pub fn compile_seek_plan<T: Queryable>(
-        &self, permit: Option<&Permit<T>>, limits: WireLimits,
-    ) -> Result<Selection<T, Question<T, PageOp>>, WireError> {
-        let grants = permit.map(|p| p.columns() as &dyn ColumnAccess);
-        self.seek_plan(grants, permit, limits)
-    }
-
-    fn seek_plan<T: Queryable>(
-        &self,
-        grants: Option<&dyn ColumnAccess>,
-        permit: Option<&Permit<T>>,
-        limits: WireLimits,
-    ) -> Result<Selection<T, Question<T, PageOp>>, WireError> {
-        validate_seek_delivery(self)?;
-        let mut rec = DemandRecorder::new(grants);
-        let base = self.ordered(&mut rec)?;
-        let (ids, columns) = resolve_projection(T::schema(), self.select.as_deref(), &mut rec, None)?;
-        let page = self.page(limits)?;
-        let intent = page.question(project(base.clone(), &ids)?);
-        Ok(Selection {
-            intent,
-            columns,
-            demands: rec.finish(),
-            implicit: self.select.is_none().then_some((base, Some(page))),
-            permit: permit.cloned(),
-        })
-    }
-
-    /// Atomically compiles, authorizes (both [`Permit`] column usages and mandatory row scope),
-    /// executes synchronously against `source`, and serializes veiled flat JSON row objects.
-    ///
-    /// Every `execute_*` method asks `permit` and the grants `source` carries about each field
-    /// the request names before it reads that field's operand.
-    pub fn execute_sync<'g, S>(
-        &self,
-        source: S,
-        permit: Option<&Permit<S::Entity>>,
-        limits: WireLimits,
-    ) -> Result<
-        Vec<Value>,
-        WireExecError<
-            <Question<S::Entity, AllOp<ScalarRow, Projected>> as ExecSync<Checked<'g, S>>>::Error,
-        >,
-    >
-    where
-        S: IntoRestricted + 'g,
-        Question<S::Entity, AllOp<ScalarRow, Projected>>:
-            ExecSync<Checked<'g, S>, Output = Vec<ScalarRow>>,
-    {
-        let source = restrict(source, permit);
-        let selection = self.scalar_plan(Some(source.columns()), None, limits)?;
-        selection.bind(source)?.run().map_err(WireExecError::Source)
-    }
-
-    /// Atomically compiles, authorizes (both [`Permit`] column usages and mandatory row scope),
-    /// executes asynchronously against `source`, and serializes veiled flat JSON row objects.
-    pub async fn execute_async<'g, S>(
-        &self,
-        source: S,
-        permit: Option<&Permit<S::Entity>>,
-        limits: WireLimits,
-    ) -> Result<
-        Vec<Value>,
-        WireExecError<
-            <Question<S::Entity, AllOp<ScalarRow, Projected>> as ExecAsync<Checked<'g, S>>>::Error,
-        >,
-    >
-    where
-        S: IntoRestricted + 'g,
-        Question<S::Entity, AllOp<ScalarRow, Projected>>:
-            ExecAsync<Checked<'g, S>, Output = Vec<ScalarRow>>,
-    {
-        let source = restrict(source, permit);
-        let selection = self.scalar_plan(Some(source.columns()), None, limits)?;
-        selection.bind(source)?.await.map_err(WireExecError::Source)
-    }
-
-    /// Atomically compiles, authorizes, executes synchronously against `source`, and serializes
-    /// veiled nested JSON row objects following each column's structural `path`.
-    pub fn execute_nested_sync<'g, S>(
-        &self,
-        source: S,
-        permit: Option<&Permit<S::Entity>>,
-        limits: WireLimits,
-    ) -> Result<
-        Vec<Value>,
-        WireExecError<
-            <Question<S::Entity, AllOp<ScalarRow, Projected>> as ExecSync<Checked<'g, S>>>::Error,
-        >,
-    >
-    where
-        S: IntoRestricted + 'g,
-        Question<S::Entity, AllOp<ScalarRow, Projected>>:
-            ExecSync<Checked<'g, S>, Output = Vec<ScalarRow>>,
-    {
-        let source = restrict(source, permit);
-        let selection = self.scalar_plan(Some(source.columns()), None, limits)?;
-        selection.bind(source)?.nested().run().map_err(WireExecError::Source)
-    }
-
-    /// Atomically compiles, authorizes, executes asynchronously against `source`, and serializes
-    /// veiled nested JSON row objects following each column's structural `path`.
-    pub async fn execute_nested_async<'g, S>(
-        &self,
-        source: S,
-        permit: Option<&Permit<S::Entity>>,
-        limits: WireLimits,
-    ) -> Result<
-        Vec<Value>,
-        WireExecError<
-            <Question<S::Entity, AllOp<ScalarRow, Projected>> as ExecAsync<Checked<'g, S>>>::Error,
-        >,
-    >
-    where
-        S: IntoRestricted + 'g,
-        Question<S::Entity, AllOp<ScalarRow, Projected>>:
-            ExecAsync<Checked<'g, S>, Output = Vec<ScalarRow>>,
-    {
-        let source = restrict(source, permit);
-        let selection = self.scalar_plan(Some(source.columns()), None, limits)?;
-        selection.bind(source)?.nested().await.map_err(WireExecError::Source)
-    }
-
-    /// Atomically compiles, authorizes, executes stateless keyset pagination synchronously against
-    /// `source`, and returns a veiled [`WireSeekPage`].
-    pub fn execute_seek_sync<'g, S>(
-        &self,
-        source: S,
-        permit: Option<&Permit<S::Entity>>,
-        limits: WireLimits,
-    ) -> Result<
-        WireSeekPage,
-        WireExecError<<Question<S::Entity, SeekOp<ScalarRow>> as ExecSync<Checked<'g, S>>>::Error>,
-    >
-    where
-        S: IntoRestricted + 'g,
-        Question<S::Entity, SeekOp<ScalarRow>>:
-            ExecSync<Checked<'g, S>, Output = SeekPage<ScalarRow>>,
-    {
-        let source = restrict(source, permit);
-        let selection = self.seek_plan(Some(source.columns()), None, limits)?;
-        selection.bind(source)?.run().map_err(WireExecError::Source)
-    }
-
-    /// Atomically compiles, authorizes, executes stateless keyset pagination asynchronously against
-    /// `source`, and returns a veiled [`WireSeekPage`].
-    pub async fn execute_seek_async<'g, S>(
-        &self,
-        source: S,
-        permit: Option<&Permit<S::Entity>>,
-        limits: WireLimits,
-    ) -> Result<
-        WireSeekPage,
-        WireExecError<<Question<S::Entity, SeekOp<ScalarRow>> as ExecAsync<Checked<'g, S>>>::Error>,
-    >
-    where
-        S: IntoRestricted + 'g,
-        Question<S::Entity, SeekOp<ScalarRow>>:
-            ExecAsync<Checked<'g, S>, Output = SeekPage<ScalarRow>>,
-    {
-        let source = restrict(source, permit);
-        let selection = self.seek_plan(Some(source.columns()), None, limits)?;
-        selection.bind(source)?.await.map_err(WireExecError::Source)
-    }
-
-    fn build_group_plan<T: Queryable>(
-        &self,
-        key_names: &[String],
-        rec: &mut DemandRecorder<'_>,
-        limits: WireLimits,
-    ) -> Result<(Plan<T, ScalarRow, Projected>, Vec<String>), WireError> {
-        let (key_ids, aggs, order, out_names, take) =
-            resolve_group_specs(T::schema(), self, key_names, rec, limits)?;
-        let filter = compile_user_filter(self, rec)?;
-        let grouped = filter
-            .into_plan()
-            .group_by_fields(&key_ids, &aggs, &order)
-            .map_err(|e| WireError::QueryComplexity(e.to_string()))?;
-        Ok((grouped.skip_opt(self.skip).take(take), out_names))
-    }
-
-    fn prepare_answer<T: Queryable>(
-        &self,
-        grants: Option<&dyn ColumnAccess>,
-        permit: Option<&Permit<T>>,
-        limits: WireLimits,
-    ) -> Result<PreparedAnswer<T>, WireError> {
-        validate_answer_delivery(self)?;
-        let mut rec = DemandRecorder::new(grants);
-        let kind = if let Some(terminal) = self.terminal {
-            let plan = compile_user_filter(self, &mut rec)?.into_plan();
-            match terminal {
-                WireTerminal::Count => PreparedAnswerKind::Count(plan.count()),
-                WireTerminal::Exists => PreparedAnswerKind::Exists(plan.exists()),
-            }
-        } else if let Some(summarize) = &self.summarize {
-            let (names, aggs) = resolve_wire_aggs(T::schema(), summarize, &mut rec)?;
-            let question = compile_user_filter::<T>(self, &mut rec)?
-                .into_plan()
-                .summarize_fields(&aggs)
-                .map_err(|e| WireError::QueryComplexity(e.to_string()))?;
-            PreparedAnswerKind::Summary { question, names }
-        } else if let Some(group_by) = &self.group_by {
-            let (plan, out_names) = self.build_group_plan(group_by, &mut rec, limits)?;
-            PreparedAnswerKind::Groups {
-                question: plan.all(),
-                out_names,
-            }
-        } else {
-            let selection = self.scalar_plan(grants, None, limits)?;
-            PreparedAnswerKind::Rows(Box::new(selection))
-        };
-        Ok(PreparedAnswer {
-            kind,
-            demands: rec.finish(),
-            permit: permit.cloned(),
-        })
-    }
-
-    /// Compiles any [`WireQuery`] once into a reusable [`PreparedAnswer`] that preserves the
-    /// complete requested operation and can be bound repeatedly against sources with current
-    /// authority.
-    pub fn compile_answer<T: Queryable>(
-        &self,
-        permit: Option<&Permit<T>>,
-        limits: WireLimits,
-    ) -> Result<PreparedAnswer<T>, WireError> {
-        let grants = permit.map(|p| p.columns() as &dyn ColumnAccess);
-        self.prepare_answer(grants, permit, limits)
-    }
-
-    /// Compiles a complete, completeness-checked [`KeyedSelection`] suitable for keyed snapshot
-    /// reconciliation (`linqr-stream`).
-    ///
-    /// Accepts only `filter` and `select`. Refuses ordering, windows (`skip`, `take`), cursors,
-    /// `distinct`, `terminal`, `summarize`, `group_by`, and `aggregates`. Requires every declared
-    /// `HasKey` column to be selected, permitted, and unmasked, and probes `max_rows + 1` rows on
-    /// execution so a truncated result never masquerades as a complete inventory.
-    pub fn compile_keyed_selection<T: Queryable>(
-        &self,
-        permit: Option<&Permit<T>>,
-        max_rows: usize,
-    ) -> Result<KeyedSelection<T>, WireError> {
-        let grants = permit.map(|p| p.columns() as &dyn ColumnAccess);
-        self.keyed_selection(grants, permit, max_rows)
-    }
-
-    fn keyed_selection<T: Queryable>(
-        &self,
-        grants: Option<&dyn ColumnAccess>,
-        permit: Option<&Permit<T>>,
-        max_rows: usize,
-    ) -> Result<KeyedSelection<T>, WireError> {
-        validate_keyed_snapshot_delivery(self)?;
-        let schema = T::schema();
-        let mut rec = DemandRecorder::new(grants);
-        let filter = compile_user_filter::<T>(self, &mut rec)?;
-        let (ids, columns, key_positions) =
-            resolve_keyed_projection(schema, self.select.as_deref(), &mut rec, None)?;
-        let probe_limit = max_rows.saturating_add(1);
-        let base = filter.clone().into_plan();
-        let projected = project(base, &ids)?.take(probe_limit);
-        Ok(KeyedSelection {
-            question: projected.all(),
-            filter,
-            field_ids: ids,
-            columns,
-            key_positions,
-            demands: rec.finish(),
-            max_rows,
-            implicit_select: self.select.is_none(),
-            permit: permit.cloned(),
-        })
-    }
-
-    /// Executes any [`WireQuery`] synchronously — row queries (`Rows`), `distinct`, scalar
-    /// terminals (`Count`, `Exists`), `summarize` (`Summary`), or `group_by` (`Groups`) —
-    /// enforcing `permit` row scopes, column grants, veils, and `WireLimits`.
-    pub fn answer_sync<'g, S, E>(
-        &self,
-        source: S,
-        permit: Option<&Permit<S::Entity>>,
-        limits: WireLimits,
-    ) -> Result<WireResponse, WireExecError<E>>
-    where
-        S: IntoRestricted + 'g,
-        Question<S::Entity, AllOp<ScalarRow, Projected>>:
-            ExecSync<Checked<'g, S>, Output = Vec<ScalarRow>, Error = E>,
-        Question<S::Entity, RowCount>: ExecSync<Checked<'g, S>, Output = usize, Error = E>,
-        Question<S::Entity, Exists>: ExecSync<Checked<'g, S>, Output = bool, Error = E>,
-        Question<S::Entity, Measures<ScalarRow>>:
-            ExecSync<Checked<'g, S>, Output = ScalarRow, Error = E>,
-    {
-        let source = restrict(source, permit);
-        let prepared = self.prepare_answer(Some(source.columns()), None, limits)?;
-        prepared.run_checked_sync(source)
-    }
-
-    /// Executes any [`WireQuery`] asynchronously — row queries (`Rows`), `distinct`, scalar
-    /// terminals (`Count`, `Exists`), `summarize` (`Summary`), or `group_by` (`Groups`) —
-    /// enforcing `permit` row scopes, column grants, veils, and `WireLimits`.
-    pub async fn answer_async<'g, S, E>(
-        &self,
-        source: S,
-        permit: Option<&Permit<S::Entity>>,
-        limits: WireLimits,
-    ) -> Result<WireResponse, WireExecError<E>>
-    where
-        S: IntoRestricted + 'g,
-        Question<S::Entity, AllOp<ScalarRow, Projected>>:
-            ExecAsync<Checked<'g, S>, Output = Vec<ScalarRow>, Error = E>,
-        Question<S::Entity, RowCount>: ExecAsync<Checked<'g, S>, Output = usize, Error = E>,
-        Question<S::Entity, Exists>: ExecAsync<Checked<'g, S>, Output = bool, Error = E>,
-        Question<S::Entity, Measures<ScalarRow>>:
-            ExecAsync<Checked<'g, S>, Output = ScalarRow, Error = E>,
-    {
-        let source = restrict(source, permit);
-        let prepared = self.prepare_answer(Some(source.columns()), None, limits)?;
-        prepared.run_checked_async(source).await
-    }
-}
-
-/// A compiled, reusable single-answer wire operation that retains its complete requested mode
-/// (`Rows`, `Count`, `Exists`, `Summary`, or `Groups`) and recorded column demands, applying
-/// current source grants on every execution before reading rows.
+/// One question with a runtime answer shape.
 pub struct PreparedAnswer<T: Queryable> {
-    kind: PreparedAnswerKind<T>,
+    permit: Permit<T>,
     demands: Vec<WireColumnDemand>,
-    permit: Option<Permit<T>>,
+    intent: Intent<T>,
+    nested: bool,
 }
 
-enum PreparedAnswerKind<T: Queryable> {
+enum Intent<T: Queryable> {
     Count(Question<T, RowCount>),
     Exists(Question<T, Exists>),
-    Summary {
-        question: Question<T, Measures<ScalarRow>>,
-        names: Vec<String>,
-    },
-    Groups {
-        question: Question<T, RowOp>,
-        out_names: Vec<String>,
-    },
-    Rows(Box<Selection<T, ScalarWindow<T>>>),
+    Summary(Question<T, Measures<ScalarRow>>, Vec<String>),
+    Groups(Question<T, RowOp>, Vec<String>),
+    Rows(Question<T, RowOp>, Projection, Option<Plan<T>>),
+    Page(Question<T, PageOp>, Projection, Option<Plan<T>>, Option<Cursor>, usize),
+}
+
+impl<T: Queryable> Requests<T, WireLimits> {
+    /// Preserve the complete request, including terminal and page metadata.
+    pub fn compile(&self, request: &WireQuery) -> Result<PreparedAnswer<T>, WireError> {
+        validate(request, WireDelivery::Answer)?;
+        let mut rec = DemandRecorder::new(self.permit.columns());
+        let plan = compile_user_filter::<T>(request, &mut rec)?.into_plan();
+        let schema = T::schema();
+        let intent = if let Some(terminal) = request.terminal {
+            match terminal {
+                WireTerminal::Count => Intent::Count(plan.count()),
+                WireTerminal::Exists => Intent::Exists(plan.exists()),
+            }
+        } else if let Some(summary) = &request.summarize {
+            let (names, aggs) = resolve_wire_aggs(schema, summary, &mut rec)?;
+            Intent::Summary(
+                plan.summarize_fields(&aggs).map_err(|e| WireError::QueryComplexity(e.to_string()))?,
+                names,
+            )
+        } else if let Some(keys) = &request.group_by {
+            let (ids, aggs, order, names, take) =
+                resolve_group_specs(schema, request, keys, &mut rec, self.limit)?;
+            Intent::Groups(
+                plan.group_by_fields(&ids, &aggs, &order)
+                    .map_err(|e| WireError::QueryComplexity(e.to_string()))?
+                    .skip_opt(request.skip)
+                    .take(take)
+                    .all(),
+                names,
+            )
+        } else if request.distinct {
+            let (ids, columns, order, take) = resolve_distinct_specs(schema, request, &mut rec, self.limit)?;
+            let rows = plan
+                .group_by_fields(&ids, &[], &order)
+                .map_err(|e| WireError::QueryComplexity(e.to_string()))?
+                .skip_opt(request.skip)
+                .take(take);
+            // Changing a distinct tuple would change membership. Keep its full demands.
+            Intent::Rows(rows.all(), Projection { ids, columns, keys: Vec::new(), implicit: false }, None)
+        } else {
+            let order = resolve_sort_specs(schema, &request.order_by, &mut rec)?;
+            let plan = if order.is_empty() { plan } else { plan.order_by(|_| Q(order.as_slice())) };
+            let fields = Projection::resolve::<T>(request.select.as_deref(), &mut rec, false)?;
+            let take = resolve_take(request.take, self.limit)?;
+            let projected = fields.project(plan.clone())?;
+            if request.page || request.cursor.is_some() {
+                let cursor = request.cursor.as_deref().map(|s| Cursor::from_str(s).expect("infallible"));
+                let question = projected.seek_after(cursor.as_ref(), take);
+                Intent::Page(question, fields, request.select.is_none().then_some(plan), cursor, take)
+            } else {
+                let rows = projected.skip_opt(request.skip).take(take);
+                let base = fields.implicit.then(|| plan.skip_opt(request.skip).take(take));
+                Intent::Rows(rows.all(), fields, base)
+            }
+        };
+        Ok(PreparedAnswer { permit: self.permit.clone(), demands: rec.finish(), intent, nested: false })
+    }
 }
 
 impl<T: Queryable> PreparedAnswer<T> {
-    /// Returns the logical plan backing this prepared answer.
+    pub fn nested(mut self) -> Self {
+        self.nested = true;
+        self
+    }
+
     pub fn plan(&self) -> &linqr::ir::LogicalPlan<T> {
-        match &self.kind {
-            PreparedAnswerKind::Count(q) => q.plan(),
-            PreparedAnswerKind::Exists(q) => q.plan(),
-            PreparedAnswerKind::Summary { question, .. } => question.plan(),
-            PreparedAnswerKind::Groups { question, .. } => question.plan(),
-            PreparedAnswerKind::Rows(selection) => selection.plan(),
-        }
-    }
-    /// Executes this prepared operation synchronously against `source`, combining any compiled
-    /// [`Permit`] with `source`'s current restrictions.
-    pub fn run_sync<'g, S, E>(&self, source: S) -> Result<WireResponse, WireExecError<E>>
-    where
-        S: IntoRestricted<Entity = T> + 'g,
-        Question<T, AllOp<ScalarRow, Projected>>:
-            ExecSync<Checked<'g, S>, Output = Vec<ScalarRow>, Error = E>,
-        Question<T, RowCount>: ExecSync<Checked<'g, S>, Output = usize, Error = E>,
-        Question<T, Exists>: ExecSync<Checked<'g, S>, Output = bool, Error = E>,
-        Question<T, Measures<ScalarRow>>:
-            ExecSync<Checked<'g, S>, Output = ScalarRow, Error = E>,
-    {
-        let source = restrict(source, self.permit.as_ref());
-        self.run_checked_sync(source)
-    }
-
-    /// Executes this prepared operation asynchronously against `source`, combining any compiled
-    /// [`Permit`] with `source`'s current restrictions.
-    pub async fn run_async<'g, S, E>(&self, source: S) -> Result<WireResponse, WireExecError<E>>
-    where
-        S: IntoRestricted<Entity = T> + 'g,
-        Question<T, AllOp<ScalarRow, Projected>>:
-            ExecAsync<Checked<'g, S>, Output = Vec<ScalarRow>, Error = E>,
-        Question<T, RowCount>: ExecAsync<Checked<'g, S>, Output = usize, Error = E>,
-        Question<T, Exists>: ExecAsync<Checked<'g, S>, Output = bool, Error = E>,
-        Question<T, Measures<ScalarRow>>:
-            ExecAsync<Checked<'g, S>, Output = ScalarRow, Error = E>,
-    {
-        let source = restrict(source, self.permit.as_ref());
-        self.run_checked_async(source).await
-    }
-
-    fn run_checked_sync<'g, S, E>(
-        &self,
-        source: OwnedRestricted<'g, S>,
-    ) -> Result<WireResponse, WireExecError<E>>
-    where
-        S: NarrowScope<Entity = T> + 'g,
-        Question<T, AllOp<ScalarRow, Projected>>:
-            ExecSync<OwnedRestricted<'g, S>, Output = Vec<ScalarRow>, Error = E>,
-        Question<T, RowCount>: ExecSync<OwnedRestricted<'g, S>, Output = usize, Error = E>,
-        Question<T, Exists>: ExecSync<OwnedRestricted<'g, S>, Output = bool, Error = E>,
-        Question<T, Measures<ScalarRow>>:
-            ExecSync<OwnedRestricted<'g, S>, Output = ScalarRow, Error = E>,
-    {
-        check_wire_demands(&self.demands, source.columns())?;
-        match &self.kind {
-            PreparedAnswerKind::Count(q) => {
-                source.validate_rows(q.plan()).map_err(WireError::AccessDenied)?;
-                let (n, _) = q.clone().exec_sync(source, ())
-                    .map_err(WireExecError::Source)?;
-                Ok(WireResponse::Count(n as u64))
-            }
-            PreparedAnswerKind::Exists(q) => {
-                source.validate_rows(q.plan()).map_err(WireError::AccessDenied)?;
-                let (b, _) = q.clone().exec_sync(source, ())
-                    .map_err(WireExecError::Source)?;
-                Ok(WireResponse::Exists(b))
-            }
-            PreparedAnswerKind::Summary { question, names } => {
-                source
-                    .validate_rows(question.plan())
-                    .map_err(WireError::AccessDenied)?;
-                let (row, _) = question.clone().exec_sync(source, ())
-                    .map_err(WireExecError::Source)?;
-                Ok(encode_summary_row(names.clone(), &row))
-            }
-            PreparedAnswerKind::Groups {
-                question,
-                out_names,
-            } => {
-                source
-                    .validate_rows(question.plan())
-                    .map_err(WireError::AccessDenied)?;
-                let (rows, _) = question.clone().exec_sync(source, ())
-                    .map_err(WireExecError::Source)?;
-                Ok(encode_group_rows(out_names, rows))
-            }
-            PreparedAnswerKind::Rows(selection) => {
-                let rows = selection
-                    .bind_checked(source)?
-                    .run()
-                    .map_err(WireExecError::Source)?;
-                Ok(WireResponse::Rows(rows))
-            }
+        match &self.intent {
+            Intent::Count(q) => q.plan(),
+            Intent::Exists(q) => q.plan(),
+            Intent::Summary(q, _) => q.plan(),
+            Intent::Groups(q, _) | Intent::Rows(q, ..) => q.plan(),
+            Intent::Page(q, ..) => q.plan(),
         }
     }
 
-    async fn run_checked_async<'g, S, E>(
-        &self,
-        source: OwnedRestricted<'g, S>,
-    ) -> Result<WireResponse, WireExecError<E>>
-    where
-        S: NarrowScope<Entity = T> + 'g,
-        Question<T, AllOp<ScalarRow, Projected>>:
-            ExecAsync<OwnedRestricted<'g, S>, Output = Vec<ScalarRow>, Error = E>,
-        Question<T, RowCount>: ExecAsync<OwnedRestricted<'g, S>, Output = usize, Error = E>,
-        Question<T, Exists>: ExecAsync<OwnedRestricted<'g, S>, Output = bool, Error = E>,
-        Question<T, Measures<ScalarRow>>:
-            ExecAsync<OwnedRestricted<'g, S>, Output = ScalarRow, Error = E>,
-    {
-        check_wire_demands(&self.demands, source.columns())?;
-        match &self.kind {
-            PreparedAnswerKind::Count(q) => {
-                source.validate_rows(q.plan()).map_err(WireError::AccessDenied)?;
-                let (n, _) = q.clone().exec_async(source, ()).await
-                    .map_err(WireExecError::Source)?;
-                Ok(WireResponse::Count(n as u64))
+    fn narrow(&self, access: &Columns<'_, T>) -> Result<Option<Intent<T>>, WireError> {
+        check_wire_demands(&self.demands, access)?;
+        Ok(match &self.intent {
+            Intent::Rows(_, fields, Some(base)) => {
+                let Some(fields) = fields.narrow(access)? else { return Ok(None) };
+                Some(Intent::Rows(fields.project(base.clone())?.all(), fields, None))
             }
-            PreparedAnswerKind::Exists(q) => {
-                source.validate_rows(q.plan()).map_err(WireError::AccessDenied)?;
-                let (b, _) = q.clone().exec_async(source, ()).await
-                    .map_err(WireExecError::Source)?;
-                Ok(WireResponse::Exists(b))
+            Intent::Page(_, fields, Some(base), cursor, take) => {
+                let Some(fields) = fields.narrow(access)? else { return Ok(None) };
+                let page = fields.project(base.clone())?.seek_after(cursor.as_ref(), *take);
+                Some(Intent::Page(page, fields, None, cursor.clone(), *take))
             }
-            PreparedAnswerKind::Summary { question, names } => {
-                source
-                    .validate_rows(question.plan())
-                    .map_err(WireError::AccessDenied)?;
-                let (row, _) = question.clone().exec_async(source, ()).await
-                    .map_err(WireExecError::Source)?;
-                Ok(encode_summary_row(names.clone(), &row))
-            }
-            PreparedAnswerKind::Groups {
-                question,
-                out_names,
-            } => {
-                source
-                    .validate_rows(question.plan())
-                    .map_err(WireError::AccessDenied)?;
-                let (rows, _) = question.clone().exec_async(source, ()).await
-                    .map_err(WireExecError::Source)?;
-                Ok(encode_group_rows(out_names, rows))
-            }
-            PreparedAnswerKind::Rows(selection) => {
-                let rows = selection
-                    .bind_checked(source)?
-                    .await
-                    .map_err(WireExecError::Source)?;
-                Ok(WireResponse::Rows(rows))
-            }
-        }
+            _ => None,
+        })
     }
 }
 
-/// One authorized, presented row together with its exact unmasked key tuple in declared
-/// `HasKey::KEY_FIELDS` order.
+/// A presented row and its visible, unmasked key in declaration order.
 pub type KeyedRow = (Vec<Scalar>, Value);
 
-/// A compiled, reusable keyed snapshot selection guaranteed to preserve complete filtered and
-/// projected rows with visible unmasked identity keys and completeness overflow detection.
+/// A complete view, bounded by a capacity probe and identified by visible keys.
 pub struct KeyedSelection<T: Queryable> {
-    question: Question<T, RowOp>,
-    filter: Rule<T>,
-    field_ids: Vec<FieldId>,
-    columns: Vec<&'static ColumnDef>,
-    key_positions: Vec<usize>,
+    rule: AuthorizedRule<T>,
     demands: Vec<WireColumnDemand>,
+    fields: Projection,
+    question: Question<T, RowOp>,
     max_rows: usize,
-    implicit_select: bool,
-    permit: Option<Permit<T>>,
+    nested: bool,
+}
+
+impl<T: Queryable> Requests<T, usize> {
+    pub fn compile(&self, request: &WireQuery) -> Result<KeyedSelection<T>, WireError> {
+        validate(request, WireDelivery::KeyedSnapshot)?;
+        let mut rec = DemandRecorder::new(self.permit.columns());
+        let filter = compile_user_filter::<T>(request, &mut rec)?;
+        let fields = Projection::resolve::<T>(request.select.as_deref(), &mut rec, true)?;
+        let question = fields.project(filter.clone().into_plan())?.take(self.limit.saturating_add(1)).all();
+        Ok(KeyedSelection {
+            rule: AuthorizedRule { permit: self.permit.clone(), filter },
+            demands: rec.finish(),
+            fields,
+            question,
+            max_rows: self.limit,
+            nested: false,
+        })
+    }
 }
 
 impl<T: Queryable> KeyedSelection<T> {
-    /// Returns the logical plan backing this keyed selection.
     pub fn plan(&self) -> &linqr::ir::LogicalPlan<T> {
         self.question.plan()
     }
-
-    /// Returns the configured complete-snapshot capacity budget.
     pub fn max_rows(&self) -> usize {
         self.max_rows
     }
 
-    /// Binds this prepared keyed selection to `source` under current authority, replaying all
-    /// recorded filter, projection, and unmasked-key demands before execution.
-    pub fn bind<'g, S: IntoRestricted<Entity = T> + 'g>(
-        &self,
-        source: S,
-    ) -> Result<BoundKeyedSelection<'g, S::Base>, WireError> {
-        let source = restrict(source, self.permit.as_ref());
-        let presenter = source.columns().clone();
-        let access = &presenter as &dyn ColumnAccess;
+    pub fn nested(mut self) -> Self {
+        self.nested = true;
+        self
+    }
+
+    /// Prepend an additional mandatory source grant before routing or asking.
+    pub fn under(mut self, source: &Permit<T>) -> Self {
+        self.rule.permit = source.and(&self.rule.permit);
+        self
+    }
+
+    fn narrow(&self, access: &Columns<'_, T>) -> Result<Option<Projection>, WireError> {
         check_wire_demands(&self.demands, access)?;
-        let (columns, key_positions, question) = if self.implicit_select {
-            let mut implicit_rec = DemandRecorder::new(None);
-            let (ids, columns, key_positions) =
-                resolve_keyed_projection(T::schema(), None, &mut implicit_rec, Some(access))?;
-            let question = if columns.len() == self.columns.len() {
-                self.question.clone()
-            } else {
-                project(self.filter.clone().into_plan(), &ids)?
-                    .take(self.max_rows.saturating_add(1))
-                    .all()
-            };
-            (columns, key_positions, question)
-        } else {
-            (
-                self.columns.clone(),
-                self.key_positions.clone(),
-                self.question.clone(),
-            )
-        };
-        source
-            .validate_rows(question.plan())
-            .map_err(WireError::AccessDenied)?;
-        Ok(BoundKeyedSelection {
-            source, question,
-            columns,
-            key_positions,
-            presenter,
-            max_rows: self.max_rows,
-            nested: false,
+        self.fields.narrow(access)
+    }
+
+    pub fn subscribe(&self, router: &mut linqr::router::Router<T>) -> Result<Subscription<T>, WireError> {
+        let permit = &self.rule.permit;
+        let fields = self.narrow(permit.columns())?.unwrap_or_else(|| self.fields.clone());
+        let id = router.subscribe_permitted(permit, self.rule.filter.clone()).map_err(|err| match err {
+            GuardedError::Denied(denied) => WireError::AccessDenied(denied),
+            GuardedError::Source(eval) => WireError::QueryComplexity(eval.to_string()),
+        })?;
+        Ok(Subscription {
+            id,
+            fields,
+            nested: self.nested,
+            rule: AuthorizedRule { permit: permit.clone(), filter: self.rule.filter.clone() },
         })
     }
-
-    /// Registers this selection's authorized filter (with any compiled and `extra_permit` sealed
-    /// row scopes prepended) in `router` and returns its [`linqr::router::SubId`] together with a
-    /// reusable [`KeyedRowPresenter`] for incremental CDC projection and masking.
-    ///
-    /// Replays all recorded filter, projection, and unmasked-key demands against the combined
-    /// authority before registering anything in `router`. When supplied, `extra_permit`
-    /// represents the source restrictions and runs before the selection's compiled permit,
-    /// matching the scope order of `bind(source.under(extra_permit))`.
-    pub fn subscribe_router(
-        &self,
-        router: &mut linqr::router::Router<T>,
-        extra_permit: Option<&Permit<T>>,
-    ) -> Result<(linqr::router::SubId, KeyedRowPresenter<T>), WireError> {
-        let combined = match (&self.permit, extra_permit) {
-            (Some(base), Some(extra)) => extra.and(base),
-            (Some(base), None) => base.clone(),
-            (None, Some(extra)) => extra.clone(),
-            (None, None) => Permit::unrestricted(),
-        };
-        let access = combined.columns() as &dyn ColumnAccess;
-        check_wire_demands(&self.demands, access)?;
-        let (field_ids, columns, key_positions) = if self.implicit_select {
-            let mut implicit_rec = DemandRecorder::new(None);
-            resolve_keyed_projection(T::schema(), None, &mut implicit_rec, Some(access))?
-        } else {
-            (
-                self.field_ids.clone(),
-                self.columns.clone(),
-                self.key_positions.clone(),
-            )
-        };
-        let sub_id = router
-            .subscribe_permitted(&combined, self.filter.clone())
-            .map_err(|err| match err {
-                GuardedError::Denied(denied) => WireError::AccessDenied(denied),
-                GuardedError::Source(eval) => WireError::QueryComplexity(eval.to_string()),
-            })?;
-        Ok((
-            sub_id,
-            KeyedRowPresenter {
-                field_ids,
-                columns,
-                key_positions,
-                permit: combined,
-                nested: false,
-            },
-        ))
-    }
 }
 
-/// Authorized single-row presenter returned by [`KeyedSelection::subscribe_router`].
-///
-/// Projects and masks only the permitted output columns of a matched entity without touching
-/// denied or unselected fields, producing the exact same [`KeyedRow`] representation as
-/// [`BoundKeyedSelection::run`].
-pub struct KeyedRowPresenter<T: Queryable> {
-    field_ids: Vec<FieldId>,
-    columns: Vec<&'static ColumnDef>,
-    key_positions: Vec<usize>,
-    permit: Permit<T>,
+/// A routing ID is a hint. Only this checked projection can release an insert.
+pub struct Subscription<T: Queryable> {
+    id: linqr::router::SubId,
+    rule: AuthorizedRule<T>,
+    fields: Projection,
     nested: bool,
 }
 
-impl<T: Queryable> KeyedRowPresenter<T> {
-    /// Returns the projected columns in output order.
+impl<T: Queryable> Subscription<T> {
+    pub fn id(&self) -> linqr::router::SubId {
+        self.id
+    }
     pub fn columns(&self) -> &[&'static ColumnDef] {
-        &self.columns
+        &self.fields.columns
     }
 
-    /// Emit nested JSON objects for multi-segment column paths.
-    pub fn nested(mut self) -> Self {
-        self.nested = true;
-        self
-    }
-
-    /// Projects and veils a single matched `row` into a [`KeyedRow`].
-    pub fn present_row(&self, row: &T) -> Result<KeyedRow, linqr::EvalError> {
-        let mut scalars = Vec::with_capacity(self.field_ids.len());
-        for &fid in &self.field_ids {
-            scalars.push(row.field_scalar(fid).checked()?);
+    /// Check membership even when the caller supplies a different row from the routing hit.
+    pub fn present(&self, row: &T) -> Result<Option<KeyedRow>, GuardedError<linqr::EvalError>> {
+        if !self.rule.matches(row)? {
+            return Ok(None);
         }
-        let key = self
-            .key_positions
+        let values = self
+            .fields
+            .ids
             .iter()
-            .map(|&pos| scalars[pos].clone())
-            .collect();
-        let scalar_row = ScalarRow(scalars);
-        let veil = self.permit.columns().projected();
-        let value = if self.nested {
-            scalar_row_to_nested_json(&self.columns, &scalar_row, Some(&veil))
-        } else {
-            scalar_row_to_json(&self.columns, &scalar_row, Some(&veil))
-        };
-        Ok((key, value))
+            .map(|&id| row.field_scalar(id).checked())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(GuardedError::Source)?;
+        let veil = self.rule.permit.columns().projected();
+        Ok(Some(self.fields.keyed(&ScalarRow(values), &veil, self.nested)))
     }
 }
 
-/// Bound completeness-checked keyed selection ready for `.run()` or `.await`.
-#[must_use = "a BoundKeyedSelection does nothing unless `.await`ed or `.run()` is called"]
-pub struct BoundKeyedSelection<'g, S: NarrowScope> {
-    source: OwnedRestricted<'g, S>,
-    question: Question<S::Entity, RowOp>,
-    columns: Vec<&'static ColumnDef>,
-    key_positions: Vec<usize>,
-    presenter: Columns<'g, S::Entity>,
-    max_rows: usize,
-    nested: bool,
+type Raw<O, E> = Result<(O, RunReport), GuardedError<E>>;
+type Delivered<O, E> = Result<(O, RunReport), WireExecError<E>>;
+
+fn failure<E>(err: GuardedError<E>) -> WireExecError<E> {
+    match err {
+        GuardedError::Denied(d) => WireError::AccessDenied(d).into(),
+        GuardedError::Source(e) => WireExecError::Source(e),
+    }
 }
 
-fn finish_keyed<T: Queryable, E>(
-    columns: &[&ColumnDef],
-    key_positions: &[usize],
-    presenter: &Columns<'_, T>,
-    max_rows: usize,
-    nested: bool,
-    rows: Vec<ScalarRow>,
-) -> Result<Vec<KeyedRow>, WireExecError<E>> {
-    if rows.len() > max_rows {
-        return Err(WireExecError::Wire(WireError::SnapshotCapacityExceeded {
-            max_rows,
-        }));
+fn page_error<E: fmt::Display>(err: GuardedError<SeekError<E>>) -> WireExecError<E> {
+    match err {
+        GuardedError::Denied(d) => WireError::AccessDenied(d).into(),
+        GuardedError::Source(SeekError::Source(e)) => WireExecError::Source(e),
+        GuardedError::Source(e) => map_seek_error(e).into(),
     }
-    let veil = presenter.projected();
-    let encode_row = if nested {
-        scalar_row_to_nested_json
-    } else {
-        scalar_row_to_json
-    };
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let key = key_positions
-            .iter()
-            .map(|&pos| row.as_slice()[pos].clone())
-            .collect();
-        let value = encode_row(columns, &row, Some(&veil));
-        out.push((key, value));
-    }
-    Ok(out)
 }
 
-impl<'g, S: NarrowScope> BoundKeyedSelection<'g, S> {
-    /// Returns the projected columns in output order.
-    pub fn columns(&self) -> &[&'static ColumnDef] {
-        &self.columns
-    }
+// Only the chosen terminal runs. The payload is its result for a ready
+// source, or its concrete future for a deferred source.
+#[doc(hidden)]
+pub enum Reply<'g, T: Queryable, C, X, A, R, P> {
+    Count(C),
+    Exists(X),
+    Summary(A, Vec<String>),
+    Groups(R, Vec<String>),
+    Rows(R, Cols, Columns<'g, T>, bool),
+    Page(P, Cols, Columns<'g, T>, bool),
+}
 
-    /// Emit nested JSON objects for multi-segment column paths.
-    pub fn nested(mut self) -> Self {
-        self.nested = true;
-        self
-    }
+macro_rules! dispatch {
+    ($this:ident, $source:ident, $exec:ident) => {{
+        let source: Checked<'g, S> = $source.into_restricted(&$this.permit);
+        let narrowed = $this.narrow(source.columns())?;
+        Ok(match narrowed.as_ref().unwrap_or(&$this.intent) {
+            Intent::Count(q) => Reply::Count(q.clone().$exec(source, ())),
+            Intent::Exists(q) => Reply::Exists(q.clone().$exec(source, ())),
+            Intent::Summary(q, names) => Reply::Summary(q.clone().$exec(source, ()), names.clone()),
+            Intent::Groups(q, names) => Reply::Groups(q.clone().$exec(source, ()), names.clone()),
+            Intent::Rows(q, fields, _) => {
+                let cols = source.columns().clone();
+                Reply::Rows(q.clone().$exec(source, ()), fields.columns.clone(), cols, $this.nested)
+            }
+            Intent::Page(q, fields, ..) => {
+                let cols = source.columns().clone();
+                Reply::Page(q.clone().$exec(source, ()), fields.columns.clone(), cols, $this.nested)
+            }
+        })
+    }};
+}
 
-    /// Executes the completeness-checked keyed snapshot synchronously.
-    pub fn run<E>(self) -> Result<Vec<KeyedRow>, WireExecError<E>>
-    where
-        Question<S::Entity, RowOp>: ExecSync<OwnedRestricted<'g, S>, Output = Vec<ScalarRow>, Error = E>,
-    {
-        let (rows, _) = self.question.exec_sync(self.source, ()).map_err(WireExecError::Source)?;
-        finish_keyed(
-            &self.columns,
-            &self.key_positions,
-            &self.presenter,
-            self.max_rows,
-            self.nested,
-            rows,
-        )
+type Complete<'g, T, E> = Reply<
+    'g,
+    T,
+    Raw<usize, E>,
+    Raw<bool, E>,
+    Raw<ScalarRow, E>,
+    Raw<Vec<ScalarRow>, E>,
+    Raw<SeekPage<ScalarRow>, SeekError<E>>,
+>;
+
+impl<T: Queryable, E: fmt::Display> Complete<'_, T, E> {
+    fn finish(self) -> Delivered<WireResponse, E> {
+        Ok(match self {
+            Reply::Count(r) => {
+                let (n, report) = r.map_err(failure)?;
+                (WireResponse::Count(n as u64), report)
+            }
+            Reply::Exists(r) => {
+                let (b, report) = r.map_err(failure)?;
+                (WireResponse::Exists(b), report)
+            }
+            Reply::Summary(r, names) => {
+                let (row, report) = r.map_err(failure)?;
+                (encode_summary_row(names, &row), report)
+            }
+            Reply::Groups(r, names) => {
+                let (rows, report) = r.map_err(failure)?;
+                (encode_group_rows(&names, rows), report)
+            }
+            Reply::Rows(r, cols, presenter, nested) => {
+                let (rows, report) = r.map_err(failure)?;
+                (WireResponse::Rows(encode(&cols, &presenter, nested, &rows)), report)
+            }
+            Reply::Page(r, cols, presenter, nested) => {
+                let (page, report) = r.map_err(page_error)?;
+                (
+                    WireResponse::Page(WireSeekPage {
+                        items: encode(&cols, &presenter, nested, &page.items),
+                        next_cursor: page.next_cursor.map(Cursor::into_string),
+                        has_more: page.has_more,
+                    }),
+                    report,
+                )
+            }
+        })
     }
 }
 
 #[doc(hidden)]
-pub struct BoundKeyedSelectionFuture<'g, T: Queryable, Fut> {
-    fut: Fut,
-    columns: Vec<&'static ColumnDef>,
-    key_positions: Vec<usize>,
-    presenter: Columns<'g, T>,
-    max_rows: usize,
-    nested: bool,
-}
+pub struct Pending<F>(Result<F, WireError>);
 
-impl<'g, T: Queryable, Fut, E> std::future::Future for BoundKeyedSelectionFuture<'g, T, Fut>
+impl<'g, T: Queryable, C, X, A, R, P, E: fmt::Display> Future for Pending<Reply<'g, T, C, X, A, R, P>>
 where
-    Fut: std::future::Future<Output = Result<Vec<ScalarRow>, E>> + Unpin,
+    C: Future<Output = Raw<usize, E>> + Unpin,
+    X: Future<Output = Raw<bool, E>> + Unpin,
+    A: Future<Output = Raw<ScalarRow, E>> + Unpin,
+    R: Future<Output = Raw<Vec<ScalarRow>, E>> + Unpin,
+    P: Future<Output = Raw<SeekPage<ScalarRow>, SeekError<E>>> + Unpin,
 {
-    type Output = Result<Vec<KeyedRow>, WireExecError<E>>;
-
-    fn poll(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        let this = self.get_mut();
-        match std::pin::Pin::new(&mut this.fut).poll(cx) {
-            std::task::Poll::Pending => std::task::Poll::Pending,
-            std::task::Poll::Ready(Err(err)) => {
-                std::task::Poll::Ready(Err(WireExecError::Source(err)))
+    type Output = Delivered<WireResponse, E>;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let reply = match self.get_mut().0.as_mut().map_err(|e| e.clone())? {
+            Reply::Count(f) => Reply::Count(ready!(Pin::new(f).poll(cx))),
+            Reply::Exists(f) => Reply::Exists(ready!(Pin::new(f).poll(cx))),
+            Reply::Summary(f, n) => Reply::Summary(ready!(Pin::new(f).poll(cx)), std::mem::take(n)),
+            Reply::Groups(f, n) => Reply::Groups(ready!(Pin::new(f).poll(cx)), std::mem::take(n)),
+            Reply::Rows(f, cols, p, n) => {
+                Reply::Rows(ready!(Pin::new(f).poll(cx)), std::mem::take(cols), p.clone(), *n)
             }
-            std::task::Poll::Ready(Ok(rows)) => std::task::Poll::Ready(finish_keyed(
-                &this.columns,
-                &this.key_positions,
-                &this.presenter,
-                this.max_rows,
-                this.nested,
-                rows,
-            )),
-        }
+            Reply::Page(f, cols, p, n) => {
+                Reply::Page(ready!(Pin::new(f).poll(cx)), std::mem::take(cols), p.clone(), *n)
+            }
+        };
+        Poll::Ready(reply.finish())
     }
 }
 
-impl<'g, S: NarrowScope> std::future::IntoFuture for BoundKeyedSelection<'g, S>
+type Deferred<'g, T, S, K> = <Question<T, K> as ExecAsync<Checked<'g, S>>>::Fut;
+
+impl<'g, T: Queryable, S: IntoRestricted<Entity = T> + 'g, E: fmt::Display> ExecSync<S>
+    for &'g PreparedAnswer<T>
 where
-    Question<S::Entity, RowOp>: ExecAsync<OwnedRestricted<'g, S>, Output = Vec<ScalarRow>>,
+    Question<T, RowCount>: ExecSync<Checked<'g, S>, Output = usize, Error = GuardedError<E>>,
+    Question<T, Exists>: ExecSync<Checked<'g, S>, Output = bool, Error = GuardedError<E>>,
+    Question<T, Measures<ScalarRow>>: ExecSync<Checked<'g, S>, Output = ScalarRow, Error = GuardedError<E>>,
+    Question<T, RowOp>: ExecSync<Checked<'g, S>, Output = Vec<ScalarRow>, Error = GuardedError<E>>,
+    Question<T, PageOp>:
+        ExecSync<Checked<'g, S>, Output = SeekPage<ScalarRow>, Error = GuardedError<SeekError<E>>>,
 {
-    type Output = Result<
-        Vec<KeyedRow>,
-        WireExecError<<Question<S::Entity, RowOp> as ExecAsync<OwnedRestricted<'g, S>>>::Error>,
-    >;
-    type IntoFuture = BoundKeyedSelectionFuture<
-        'g,
-        S::Entity,
-        linqr::exec::Dispatch<OwnedRestricted<'g, S>, Question<S::Entity, RowOp>>,
-    >;
+    type Item = ();
+    type Output = WireResponse;
+    type Error = WireExecError<E>;
 
-    fn into_future(self) -> Self::IntoFuture {
-        BoundKeyedSelectionFuture {
-            fut: linqr::exec::Dispatch::new(self.source, self.question, ()),
-            columns: self.columns,
-            key_positions: self.key_positions,
-            presenter: self.presenter,
-            max_rows: self.max_rows,
-            nested: self.nested,
-        }
+    fn exec_sync(self, source: S, _: ()) -> Delivered<WireResponse, E> {
+        let result: Result<Complete<'g, T, E>, WireError> = dispatch!(self, source, exec_sync);
+        result?.finish()
     }
 }
 
+impl<'g, T: Queryable, S: IntoRestricted<Entity = T> + 'g, E: fmt::Display> ExecAsync<S>
+    for &'g PreparedAnswer<T>
+where
+    Question<T, RowCount>: ExecAsync<Checked<'g, S>, Output = usize, Error = GuardedError<E>>,
+    Question<T, Exists>: ExecAsync<Checked<'g, S>, Output = bool, Error = GuardedError<E>>,
+    Question<T, Measures<ScalarRow>>: ExecAsync<Checked<'g, S>, Output = ScalarRow, Error = GuardedError<E>>,
+    Question<T, RowOp>: ExecAsync<Checked<'g, S>, Output = Vec<ScalarRow>, Error = GuardedError<E>>,
+    Question<T, PageOp>:
+        ExecAsync<Checked<'g, S>, Output = SeekPage<ScalarRow>, Error = GuardedError<SeekError<E>>>,
+{
+    type Item = ();
+    type Output = WireResponse;
+    type Error = WireExecError<E>;
+
+    type Fut = Pending<
+        Reply<
+            'g,
+            T,
+            Deferred<'g, T, S, RowCount>,
+            Deferred<'g, T, S, Exists>,
+            Deferred<'g, T, S, Measures<ScalarRow>>,
+            Deferred<'g, T, S, RowOp>,
+            Deferred<'g, T, S, PageOp>,
+        >,
+    >;
+
+    fn exec_async(self, source: S, _: ()) -> Self::Fut {
+        Pending((|| dispatch!(self, source, exec_async))())
+    }
+}
+
+/// Choose the output paths of a restricted source before asking for its rows.
+pub trait SelectFields<'g, S: NarrowScope> {
+    fn select_fields(self, paths: &[String]) -> Result<Fields<'g, S>, WireError>;
+}
+
+pub struct Fields<'g, S: NarrowScope> {
+    source: OwnedRestricted<'g, S>,
+    fields: Projection,
+}
+
+impl<'g, S: NarrowScope + 'g> SelectFields<'g, S> for Restricted<'g, S> {
+    fn select_fields(self, paths: &[String]) -> Result<Fields<'g, S>, WireError> {
+        let fields =
+            Projection::resolve::<S::Entity>(Some(paths), &mut DemandRecorder::new(self.columns()), false)?;
+        Ok(Fields { source: self.into_owned(), fields })
+    }
+}
+
+impl<'g, S: NarrowScope + 'g> Fields<'g, S> {
+    pub fn all(self) -> AnswerOf<OwnedRestricted<'g, S>, Projection>
+    where
+        (): Answer<OwnedRestricted<'g, S>, Projection>,
+    {
+        ().answer(self.source, self.fields)
+    }
+}
+
+#[doc(hidden)]
+pub struct ProjectedRows<'g, T: Queryable, F, K> {
+    rows: F,
+    fields: Projection,
+    presenter: Columns<'g, T>,
+    kind: K,
+}
+
+type Snapshot = (usize, bool);
+
+impl<T: Queryable, E> ProjectedRows<'_, T, Raw<Vec<ScalarRow>, E>, Snapshot> {
+    fn finish(self) -> Delivered<Vec<KeyedRow>, E> {
+        let (rows, report) = self.rows.map_err(failure)?;
+        let (max_rows, nested) = self.kind;
+        if rows.len() > max_rows {
+            return Err(WireError::SnapshotCapacityExceeded { max_rows }.into());
+        }
+        let veil = self.presenter.projected();
+        Ok((rows.iter().map(|row| self.fields.keyed(row, &veil, nested)).collect(), report))
+    }
+}
+
+impl<T: Queryable, E> ProjectedRows<'_, T, Raw<Vec<ScalarRow>, E>, ()> {
+    fn finish(self) -> Delivered<Vec<Value>, E> {
+        let (rows, report) = self.rows.map_err(failure)?;
+        Ok((encode(&self.fields.columns, &self.presenter, false, &rows), report))
+    }
+}
+
+impl<T: Queryable> KeyedSelection<T> {
+    fn read(&self, access: &Columns<'_, T>) -> Result<(Question<T, RowOp>, Projection, Snapshot), WireError> {
+        let Some(fields) = self.narrow(access)? else {
+            return Ok((self.question.clone(), self.fields.clone(), (self.max_rows, self.nested)));
+        };
+        let q =
+            fields.project(self.rule.filter.clone().into_plan())?.take(self.max_rows.saturating_add(1)).all();
+        Ok((q, fields, (self.max_rows, self.nested)))
+    }
+}
+
+macro_rules! row_read {
+    ($input:ty, $scope:ident, $checked:ty, $request:ty, $kind:ty, $item:ty, |$this:ident, $source:ident| $prepare:block) => {
+        impl<'g, T: Queryable, F, E> Future for Pending<ProjectedRows<'g, T, F, $kind>>
+        where
+            F: Future<Output = Raw<Vec<ScalarRow>, E>> + Unpin,
+        {
+            type Output = Delivered<Vec<$item>, E>;
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                let p = self.get_mut().0.as_mut().map_err(|e| e.clone())?;
+                let rows = ready!(Pin::new(&mut p.rows).poll(cx));
+                Poll::Ready(
+                    ProjectedRows {
+                        rows,
+                        presenter: p.presenter.clone(),
+                        fields: p.fields.clone(),
+                        kind: p.kind,
+                    }
+                    .finish(),
+                )
+            }
+        }
+
+        impl<'g, T: Queryable, S: $scope<Entity = T> + 'g, E: fmt::Display> ExecSync<$input> for $request
+        where
+            Question<T, RowOp>: ExecSync<$checked, Output = Vec<ScalarRow>, Error = GuardedError<E>>,
+        {
+            type Item = ();
+            type Output = Vec<$item>;
+            type Error = WireExecError<E>;
+            fn exec_sync(self, source: $input, _: ()) -> Delivered<Vec<$item>, E> {
+                let ($this, $source) = (self, source);
+                let (source, (question, fields, kind)): ($checked, _) = $prepare;
+                let presenter = source.columns().clone();
+                ProjectedRows { rows: question.exec_sync(source, ()), presenter, fields, kind }.finish()
+            }
+        }
+
+        impl<'g, T: Queryable, S: $scope<Entity = T> + 'g, E: fmt::Display> ExecAsync<$input> for $request
+        where
+            Question<T, RowOp>: ExecAsync<$checked, Output = Vec<ScalarRow>, Error = GuardedError<E>>,
+        {
+            type Item = ();
+            type Output = Vec<$item>;
+            type Error = WireExecError<E>;
+            type Fut = Pending<ProjectedRows<'g, T, <Question<T, RowOp> as ExecAsync<$checked>>::Fut, $kind>>;
+            fn exec_async(self, source: $input, _: ()) -> Self::Fut {
+                Pending((|| {
+                    let ($this, $source) = (self, source);
+                    let (source, (question, fields, kind)): ($checked, _) = $prepare;
+                    let presenter = source.columns().clone();
+                    Ok(ProjectedRows { rows: question.exec_async(source, ()), presenter, fields, kind })
+                })())
+            }
+        }
+    };
+}
+
+row_read!(
+    S,
+    IntoRestricted,
+    Checked<'g, S>,
+    &'g KeyedSelection<T>,
+    Snapshot,
+    KeyedRow,
+    |selection, source| {
+        let source = source.into_restricted(&selection.rule.permit);
+        let read = selection.read(source.columns())?;
+        (source, read)
+    }
+);
+
+row_read!(
+    OwnedRestricted<'g, S>,
+    NarrowScope,
+    OwnedRestricted<'g, S>,
+    Projection,
+    (),
+    Value,
+    |fields, source| { (source, (fields.project(Plan::<T>::new())?.all(), fields, ())) }
+);

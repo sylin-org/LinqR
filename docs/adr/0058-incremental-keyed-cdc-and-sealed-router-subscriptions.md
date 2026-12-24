@@ -37,11 +37,13 @@ three distinct bottlenecks:
   `feature = "router"`) checks column access on the user filter and prepends `permit`'s sealed
   mandatory scope ahead of user filter stages inside `core/linqr`. Mandatory scopes remain private
   (Invariant 4) and short-circuit before fallible user expressions can evaluate on out-of-scope rows.
-- `KeyedSelection::subscribe_router(&self, router, extra_permit)` replays all recorded
-  `DemandRecorder` column and unmasked-key checks against the combined `Permit`, registers the
-  effective filter into `router`, and returns `(SubId, KeyedRowPresenter<T>)`.
-- `KeyedRowPresenter::present_row` reads only permitted projected `FieldId`s and applies veils,
-  avoiding whole-entity scalar extraction on denied or unselected columns.
+- `selection.subscribe(&mut router)?` rechecks the demands and registers the
+  permitted filter. Use `selection.under(&source_permit)` to prepend any
+  mandatory source scope, in the same order as a complete refresh.
+- `subscription.id()` identifies a routing hit. `subscription.present(&row)?`
+  checks the actual row against the scope and filter before reading projected
+  fields. It returns `None` for a miss and the same masked pair as a snapshot
+  for a match.
 
 ### 3. Per-subscription incremental CDC state with explicit gap reporting (`linqr-stream`)
 

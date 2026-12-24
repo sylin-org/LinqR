@@ -4,7 +4,7 @@ use linqr_codec::{
     ClauseKind, ClauseSpec, Codec, CodecBuildError, CodecError, HotCodecCache, RESERVED_KEYWORDS,
     Span,
 };
-use linqr_wire::{WireFilter, WireLimits, WireOp, WireSort, WireSortDir, WireTerminal};
+use linqr_wire::{WirePermit, WireFilter, WireLimits, WireOp, WireSort, WireSortDir, WireTerminal};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -485,10 +485,12 @@ fn executes_decoded_wire_query_with_permit_enforcement() {
 
     // Caller is restricted to owner_tenant == 42; row 3 MUST be hidden by Permit!
     let permit = Permit::from(Service::rule(|s| s.owner_tenant == 42));
-    let out = decoded
-        .query
-        .execute_sync(&rows, Some(&permit), WireLimits::default())
-        .unwrap();
+    assert!(codec.parse("services as json").is_err());
+    assert!(codec.parse("services bogus").is_err());
+    let parsed = codec.parse(r#"services where state=running and name starts_with "Rpc" orderby cpu_pct desc select id, name, state"#).unwrap();
+    assert_eq!(parsed.query, decoded.query);
+    let question = permit.answers(WireLimits::default()).compile(&parsed.query).unwrap();
+    let linqr_wire::WireResponse::Rows(out) = (&rows).ask(&question).unwrap() else { panic!("rows") };
 
     assert_eq!(
         out,
@@ -688,7 +690,7 @@ fn m0_decoded_queries_preserve_all_clauses_and_reject_unhandled_host_clauses() {
         .decode("services where state=running skip 1 select id")
         .unwrap();
     assert!(matches!(
-        with_skip.query.compile_keyed_selection::<Service>(None, 32),
+        Permit::<Service>::unrestricted().keyed(32).compile(&with_skip.query),
         Err(WireError::UnsupportedOperation {
             operation: "skip",
             delivery: WireDelivery::KeyedSnapshot,
@@ -700,7 +702,7 @@ fn m0_decoded_queries_preserve_all_clauses_and_reject_unhandled_host_clauses() {
         .decode("services where state=running count")
         .unwrap();
     assert!(matches!(
-        with_count.query.compile_keyed_selection::<Service>(None, 32),
+        Permit::<Service>::unrestricted().keyed(32).compile(&with_count.query),
         Err(WireError::UnsupportedOperation {
             operation: "terminal",
             delivery: WireDelivery::KeyedSnapshot,
@@ -708,12 +710,10 @@ fn m0_decoded_queries_preserve_all_clauses_and_reject_unhandled_host_clauses() {
         })
     ));
     assert!(matches!(
-        with_count
-            .query
-            .compile_scalar_plan::<Service>(None, WireLimits::default()),
+        with_count.query.compile::<Service>(),
         Err(WireError::UnsupportedOperation {
             operation: "terminal",
-            delivery: WireDelivery::Rows,
+            delivery: WireDelivery::Rule,
             ..
         })
     ));

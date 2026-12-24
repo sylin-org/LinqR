@@ -6,87 +6,43 @@ Refines: [0046](0046-question-binding-run.md), [0048](0048-binding-demands-and-p
 
 ## Context
 
-External callers submitting dynamic queries via JSON (`linqr-wire`) or text (`linqr-codec`), as
-well as consumers following a live review queue or inventory (`linqr-stream`), exposed three gaps:
-
-1. **Silently dropped request fields across delivery modes.** Row execution (`execute_*`),
-   seek pagination (`execute_seek_*`), and analytical terminals (`answer_*`) only inspected the
-   fields each path used. Submitting `terminal`, `summarize`, `group_by`, or `aggregates` to
-   `execute_sync`, or submitting `order_by`, `skip`, `take`, `select`, `distinct`, or `cursor`
-   alongside `count` / `exists` / `summarize` in `answer_sync`, silently dropped those fields and
-   returned a plausible-looking answer for a different question. Similarly, host-defined clauses
-   in `linqr-codec::ClauseBag` had no built-in way to reject unconsumed clauses.
-2. **One-shot compilation vs. reusable preparation with live authority.** Single-answer calls
-   (`answer_*`) re-parsed and re-compiled on every invocation, while keyed snapshot consumers
-   needed a completeness-checked reusable selection that keeps declared `HasKey` columns visible
-   and unmasked, detects cap overflow instead of truncating, and re-checks current source grants
-   on every refresh.
-3. **Keyed set membership changes.** `Feed::running` folds append-only arrivals and cannot undo
-   prior arrivals; `follow` with `Changes` compares whole answers so an unchanged count hides
-   a simultaneous exit and entry. Consumers following a complete keyed inventory needed exact
-   exits, entries, and modifications over visible projected columns without pulling JSON, wire
-   types, clocks, or task spawning into `linqr-stream` or adding new traits/dependencies to
-   `core/linqr`.
+A JSON tool or console command must have the same meaning on each source.
+A complete inventory additionally needs stable, visible identities. A truncated
+result would turn missing rows into false exits during reconciliation.
 
 ## Decision
 
-### 1. Exhaustive Delivery Validation (`linqr-wire` & `linqr-codec`)
+### 1. Exhaustive delivery validation
 
-- `linqr-wire` defines `WireDelivery::{Rows, SeekPage, Answer, KeyedSnapshot}` and
-  `WireError::{UnsupportedOperation, MissingKeyColumn, SnapshotCapacityExceeded}`.
-- Every compilation and execution entry point (`compile_whole_plan`, `compile_scalar_plan`,
-  `compile_seek_plan`, `compile_answer`, `compile_keyed_selection`, `execute_*`, `execute_seek_*`,
-  `answer_*`) validates the request through an exhaustive destructuring of all 11 `WireQuery`
-  fields (no `..` wildcard), refusing unsupported or contradictory combinations before touching
-  any source. In particular, `compile_whole_plan` refuses explicit `select` and `distinct` rather
-  than silently dropping selected columns. `compile_filter` remains explicitly predicate-only.
-  Adding a field to `WireQuery` forces every delivery validator to handle it.
-- `mcp_keyed_subscription_descriptor` derives its canonical keyed input surface (`filter` and
-  `select`) from the same permit-aware column rules as `compile_keyed_selection`, sharing `filter`
-  and `select` schema builders with `mcp_query_tool_descriptor`:
-  - When an entity declares no keys, or any key column is denied `Project` or veiled under the
-    permit, keyed delivery is advertised as unavailable (`"x-linqr-keyed-available": false`,
-    `"x-linqr-key-fields": []`, and `"not": {}`) without disclosing hidden key names.
-  - Otherwise, omitting `select` remains valid for implicit selection while any explicit `select`
-    requires every visible key component via JSON Schema `allOf` + `contains`. Note that the
-    descriptor advertises the canonical minimal subset (`filter`, `select`), while Rust
-    `WireQuery` serde defaults normalize explicit defaults (`"order_by": []`, `"distinct": false`)
-    identically to omission.
-- `mcp_query_tool_descriptor` encodes structural delivery compatibility (`take` minimum `0`,
-  `dependentRequired` for `aggregates -> group_by`, `allOf` constraints matching
-  `validate_answer_delivery` and `validate_seek_delivery`, and `$defs.row_order_by` applied when
-  `group_by` is absent so grouped queries may sort by dynamic `aggregates` aliases). Cross-field
-  output-slot validation (referencing ungrouped fields or unselected `distinct` sort columns) is
-  enforced at runtime by the query compiler rather than duplicated in JSON Schema. `outputSchema`
-  uses a dedicated projection-aware row schema (`projected_row_json_schema_inner`) containing only
-  projectable columns, omitting `required` so arbitrary `select` subsets validate, and allowing
-  string presentation values for veiled columns (including constrained `char` fields) while keeping
-  full entity metadata in `x-linqr-entity`.
-- `linqr-codec::ClauseBag` adds `unconsumed(&[&str])` and `reject_unhandled(&[&str])` so hosts
-  never silently ignore parsed host clauses they do not execute.
+`WireDelivery` distinguishes a rule, an answer and a keyed snapshot. One
+exhaustive match on `WireQuery` rejects unconsumed clauses. A rule accepts a
+filter. A keyed snapshot can also select columns. An answer can ask for rows,
+a page, a count, existence, a summary or grouped rows. The selected terminal
+owns its question, including any cursor keys and deferred seek errors.
 
-### 2. Single Authorization & Demand-Recording Pipeline (`linqr-wire`)
+`codec.parse(text)?` rejects unclaimed host clauses. Hosts implementing extra
+verbs use `decode` and `ClauseBag::reject_unhandled` for the clauses they
+actually handle. The host maps the canonical entity to a source.
 
-- Every wire compilation path uses a single `DemandRecorder` pipeline that checks caller-named
-  column demands against any compile-time permit AND records every `WireColumnDemand` in exact
-  request order **before** `PlanArena` IR simplification runs (covering filter predicates—even
-  those later folded into constant `true`/`false`—sort keys, explicit projections, `distinct`,
-  aggregate operands, group keys, and keyed snapshot identity columns).
-- Every reusable artifact (`Compiled<T, Filter<T>>`, `Compiled<T, Window<T>>`, `Selection<T, K>`,
-  `PreparedAnswer<T>`, and `KeyedSelection<T>`) retains that recorded `Vec<WireColumnDemand>` and
-  replays `check_wire_demands` against current source grants on every bind/run before touching any
-  provider, guaranteeing that preparing a query early can never drop a simplified-away filter
-  demand or widen what a caller can do later.
-- `WireQuery::compile_answer` returns a reusable `PreparedAnswer<T>` (`run_sync`, `run_async`,
-  `plan`) preserving the complete requested mode (`Rows`, `Count`, `Exists`, `Summary`, `Groups`)
-  with zero provider reads on denial. Ordinary `Rows` with implicit `select: None` late-binds and
-  narrows out newly denied columns; a previously fixed `distinct` projection with `select: None`
-  safely refuses if a later source denies or veils a fixed column.
-- `WireQuery::compile_keyed_selection` returns a reusable `KeyedSelection<T>` accepting only
-  `filter` and `select`. It checks `Project` authorization for every declared `HasKey` column
-  before reporting `EmptyProjection` or `MissingKeyColumn` (never injecting hidden or unselected
-  keys), probes `max_rows + 1` rows to surface `WireError::SnapshotCapacityExceeded` instead of
-  silent truncation, and replays all recorded demands on every `bind(source)`.
+`permit.answers(limits)` and `permit.keyed(capacity)` each supply `describe_tool`
+and `compile`. Discovery advertises projectable columns and allowed operations.
+An unavailable key produces a rejecting schema without naming hidden keys.
+The compiler checks cross-field references such as aggregate aliases and
+distinct sort slots. Each output object includes its kind and presented data.
+A page preserves its cursor and `has_more` flag.
+
+### 2. Authorization and presentation
+
+The compiling grant checks each requested use before its operand is read.
+A demand recorder retains those uses across simplification. Each ask replays
+them against the combined grants before reading. Implicit projections shrink
+under additional restrictions. Explicit selections and distinct tuples retain
+their exact field requirements. A veiled field cannot serve as a group key,
+aggregate operand, distinct component or keyed identity.
+
+`KeyedSelection` requires all key components, checks capacity with one extra
+row, and returns only complete `(key, visible_value)` pairs. The snapshot and
+the checked insert presenter use the same key order and column veils.
 
 ### 3. Complete Keyed Snapshot Reconciliation (`linqr-stream`)
 
@@ -120,33 +76,26 @@ well as consumers following a live review queue or inventory (`linqr-stream`), e
 
 ### 4. Tier & Dependency Boundaries Preserved
 
-- `core/linqr` required zero changes: `Queryable` remains the only universal entity derive, and
-  existing `HasKey`, `Scalar: Ord`, `Delta`, `Permit`, `except`, and `verify` were reused as-is.
-- `linqr-stream` does not depend on `serde_json` or `linqr-wire`; `linqr-wire` does not depend
-  on `linqr-stream`. Composition lives in `integration/tests/keyed_changes.rs` and the
+- Core `ask` dispatches a borrowed question through the existing execution family.
+  Only the adapter depends on the request grammar, JSON and presentation.
+- `linqr-stream` has no dependency on `serde_json` or `linqr-wire`. The wire adapter
+  has no dependency on `linqr-stream`. Composition lives in `integration/tests/keyed_changes.rs` and the
   standalone `examples/review_queue` consumer.
 
 ## Consequences
 
-- Callers can no longer receive silently downgraded answers from mismatched wire fields or
-  unhandled host clauses.
+- Mismatched fields and unclaimed host clauses fail before execution.
 - Hosts can compile external queries once (`PreparedAnswer`, `KeyedSelection`) and re-bind per
   refresh against current authority without risking stale grants, veiled keys, or silent
   truncation masquerading as row deletions.
 - Keyed subscriptions reconstruct exact visible snapshot state across replacements, hidden-field
   edits, key changes, failures, revocations, and cancellation.
-- Future incremental optimizations (M4) and time windows (M5) have a clean semantic reference
-  and acceptance oracle without complicating `core/linqr`.
 
 ## Verification
 
-- `adapters/linqr-wire/tests/wire.rs`: exhaustive delivery refusal table across all 11 fields,
-  direct-vs-prepared sync and async authorization parity matrix (instrumented provider boundary
-  confirming zero reads on denial across `Rows`, `Count`, `Exists`, `Summary`, `Groups`,
-  `distinct`, and simplified-away constant-true/constant-false/nested filter demands across all
-  reusable entry points), whole-row `select` refusal, implicit/explicit/composite key
-  authorization precedence, and JSON Schema vs. runtime agreement for both input descriptors and
-  serialized `outputSchema` responses (full, projected, veiled, and narrowed).
+- [Wire tests](../../adapters/linqr-wire/tests/wire.rs) cover all delivery shapes,
+  zero provider reads on refusal, implicit and composite keys, folded filters
+  and schema agreement for presented responses.
 - `adapters/linqr-codec/tests/codec.rs`: clause preservation and `reject_unhandled` refusals.
 - `adapters/linqr-stream/tests/keyed.rs`: roadmap worked trace, empty baselines, composite keys,
   key changes, duplicate keys, capacity and revision semantics (`5 -> 4`, `5 -> 5`, `5 -> 8`,

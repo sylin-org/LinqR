@@ -23,11 +23,11 @@ Copy the [first program](Run-the-example.md) into `src/main.rs`, keeping the pre
 <!-- example: wiki_codec -->
 ```rust
 use linqr_codec::Codec;
-use linqr_wire::{WireLimits, WireResponse};
+use linqr_wire::{WirePermit, WireLimits, WireResponse};
 
 let codec = Codec::builder().entity::<Ticket>("tickets").build()?;
 let input = "tickets where open = true and assignee is null count";
-let command = codec.decode(input)?;
+let command = codec.parse(input)?;
 ```
 
 The codec validates field names and types against `Ticket`'s schema; misspelling `open` as `opne` fails at decode time.
@@ -41,7 +41,9 @@ The application restricts this console to open tickets, regardless of what the c
 let tickets = backlog();
 let permit = Permit::from(Ticket::rule(|t| t.open));
 let limits = WireLimits { default_take: 10, max_take: 50 };
-let answer = command.query.answer_sync(&tickets, Some(&permit), limits)?;
+let answers = permit.answers(limits);
+let question = answers.compile(&command.query)?;
+let answer = tickets.ask(&question)?;
 assert_eq!(answer, WireResponse::Count(2));
 println!("{answer:?}");
 ```
@@ -54,11 +56,11 @@ To tell a UI or CLI which fields a caller may filter, sort, or select, generate 
 
 <!-- example: wiki_discovery -->
 ```rust
-let schema = linqr_wire::entity_json_schema::<Ticket>(Some(&permit));
+let schema = permit.schema();
 println!("{}", schema["properties"]["points"]);
 ```
 
-The schema reports `points` as an integer along with its allowed operations. Call `codec.describe()` for the full registered vocabulary, including custom flags. Pass the caller's `Permit` both when building suggestions and when executing queries.
+The schema reports `points` as an integer along with its allowed operations. Call `codec.describe()` for the full registered vocabulary, including custom flags. Use `answers.describe_tool("tickets")` for a tool scoped to this caller and budget.
 
 ## Adding a custom verb
 
@@ -71,7 +73,7 @@ Here `watch` tells the CLI to print the current answer and keep printing after e
 <!-- example: wiki_cli -->
 ```rust
 use linqr_codec::Codec;
-use linqr_wire::WireLimits;
+use linqr_wire::{WirePermit, WireLimits};
 
 let codec = Codec::builder().entity::<Ticket>("tickets").flag("watch", &[]).build()?;
 let input = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
@@ -90,8 +92,9 @@ let tickets = backlog();
 let mut edited = backlog();
 edited[0].assignee = Some("Jo".into());
 
+let question = permit.answers(limits).compile(&command.query)?;
 for snapshot in [&tickets, &edited] {
-    let answer = command.query.answer_sync(snapshot, Some(&permit), limits)?;
+    let answer = snapshot.ask(&question)?;
     println!("{answer:?}");
     if !command.clauses.has_flag("watch") {
         break;

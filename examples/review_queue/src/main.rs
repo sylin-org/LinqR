@@ -1,7 +1,7 @@
 //! Standalone LinqR consumer demonstrating the end-to-end review queue workflow:
 //! - Four-surface query agreement (unadorned Rust closure, `q!`, `linqr-codec` text, JSON `WireQuery`)
-//! - Permission-aware discovery (`Codec::describe`, `mcp_query_tool_descriptor`, `mcp_keyed_subscription_descriptor`)
-//! - Prepare-once / bind-with-current-authority (`PreparedAnswer` & `KeyedSelection`) with read counters
+//! - Permission-aware discovery (`Codec::describe`, `describe_tool`)
+//! - Ask each question under current authority and count provider reads
 //! - Complete keyed snapshot reconciliation (`Changes` & `KeyedView::follow`) across the worked trace,
 //!   contrasted against scalar `follow` count and append-only `Feed::running`
 //! - Deterministic grant revocation mid-subscription and drop cancellation
@@ -21,7 +21,7 @@ use linqr_stream::{
     KeyedView, Follow, CompleteSnapshot, Feed, KeyedChange, KeyedError,
 };
 use linqr_wire::{
-    mcp_keyed_subscription_descriptor, mcp_query_tool_descriptor, WireDelivery, WireError,
+    WirePermit, WireDelivery, WireError,
     WireExecError, WireLimits, WireQuery, WireResponse,
 };
 use serde_json::{json, Value};
@@ -173,6 +173,8 @@ impl linqr::scoped::NarrowScope for ScopedLiveProvider {
     }
 }
 
+impl linqr::scoped::OneShotSource for ScopedLiveProvider {}
+
 impl Executor for ScopedLiveProvider {
     type Error = linqr::EvalError;
 
@@ -253,8 +255,7 @@ type AsyncGate = (
     Arc<AtomicBool>,
 );
 
-/// Async provider whose barrier runs *inside* `fetch_async` after `KeyedSelection::bind` and
-/// provider entry, demonstrating cancellation of a running provider read on revocation.
+/// Pause inside `fetch_async` to exercise revocation during a provider read.
 #[derive(Clone)]
 struct AsyncTicketProvider {
     rows: Vec<Ticket>,
@@ -381,18 +382,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(manifest.entities.len(), 1);
     assert_eq!(manifest.entities[0].name, "tickets");
 
-    let query_desc = mcp_query_tool_descriptor::<Ticket>(
-        "query_tickets",
-        "Query authorized review tickets",
-        Some(&tenant1_permit),
-        limits.max_take,
-    );
-    let keyed_desc = mcp_keyed_subscription_descriptor::<Ticket>(
-        "watch_review_queue",
-        "Watch complete keyed review queue snapshots",
-        Some(&tenant1_permit),
-        64,
-    );
+    let answers = tenant1_permit.answers(limits);
+    let watch = tenant1_permit.keyed(16);
+    let query_desc = answers.describe_tool("query_tickets");
+    let keyed_desc = watch.describe_tool("watch_review_queue");
     let keyed_props = keyed_desc["inputSchema"]["properties"].as_object().unwrap();
     assert_eq!(keyed_props.len(), 2, "keyed discovery advertises only filter and select");
     assert!(keyed_props.contains_key("filter"));
@@ -444,12 +437,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut keyed_preparations = 0usize;
     let keyed_from_codec = {
         keyed_preparations += 1;
-        decoded
-            .query
-            .compile_keyed_selection::<Ticket>(Some(&tenant1_permit), 16)?
+        watch.compile(&decoded.query)?
     };
-    let keyed_from_json = wire_json.compile_keyed_selection::<Ticket>(Some(&tenant1_permit), 16)?;
-    let prepared_count = WireQuery::from_json_value(json!({
+    let keyed_from_json = watch.compile(&wire_json)?;
+    let prepared_count = answers.compile(&WireQuery::from_json_value(json!({
         "filter": {
             "and": [
                 { "field": "open", "op": "eq", "value": true },
@@ -457,8 +448,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ]
         },
         "terminal": "count"
-    }))?
-    .compile_answer::<Ticket>(Some(&tenant1_permit), limits)?;
+    }))?)?;
 
     let to_sorted = |mut v: Vec<(u64, i64)>| {
         v.sort_by_key(|(id, _)| *id);
@@ -473,17 +463,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .all()?,
     );
     let codec_rows = to_sorted(
-        keyed_from_codec
-            .bind(&snap0)?
-            .run()?
+        (&snap0).ask(&keyed_from_codec)?
             .into_iter()
             .map(|(_, value)| (value["id"].as_u64().unwrap(), value["points"].as_i64().unwrap()))
             .collect(),
     );
     let json_rows = to_sorted(
-        keyed_from_json
-            .bind(&snap0)?
-            .run()?
+        (&snap0).ask(&keyed_from_json)?
             .into_iter()
             .map(|(_, value)| (value["id"].as_u64().unwrap(), value["points"].as_i64().unwrap()))
             .collect(),
@@ -493,7 +479,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(closure_rows, codec_rows);
     assert_eq!(closure_rows, json_rows);
     assert_eq!(
-        prepared_count.run_sync(&snap0)?,
+        (&snap0).ask(&prepared_count)?,
         WireResponse::Count(2)
     );
 
@@ -504,13 +490,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .all()
         .is_err());
     assert!(matches!(
-        WireQuery::from_json_value(json!({ "select": ["id", "secret_note"] }))?
-            .compile_keyed_selection::<Ticket>(Some(&tenant1_permit), 16),
+        watch.compile(&WireQuery::from_json_value(json!({ "select": ["id", "secret_note"] }))?),
         Err(WireError::AccessDenied(d)) if d.field == "secret_note"
     ));
-    let sorted_text = codec.decode("tickets where open = true order_by points desc select id, points")?;
+    let sorted_text = codec.parse("tickets where open = true order_by points desc select id, points")?;
     assert!(matches!(
-        sorted_text.query.compile_keyed_selection::<Ticket>(Some(&tenant1_permit), 16),
+        watch.compile(&sorted_text.query),
         Err(WireError::UnsupportedOperation {
             operation: "order_by",
             delivery: WireDelivery::KeyedSnapshot,
@@ -518,13 +503,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     ));
     assert!(matches!(
-        WireQuery::from_json_value(json!({ "terminal": "count", "take": 1 }))?
-            .answer_sync(&snap0, Some(&tenant1_permit), limits),
-        Err(WireExecError::Wire(WireError::UnsupportedOperation {
+        answers.compile(&WireQuery::from_json_value(json!({ "terminal": "count", "take": 1 }))?),
+        Err(WireError::UnsupportedOperation {
             operation: "take",
             delivery: WireDelivery::Answer,
             ..
-        }))
+        })
     ));
     println!(
         "[2/6] Four-surface equivalence and explicit refusals verified (keyed_preparations = {keyed_preparations})"
@@ -624,8 +608,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         async move {
             // Check snapshot transport health first (simulating mid-read transport error at step 4).
             let _ = provider.current().map_err(std::io::Error::other)?;
-            let bound = keyed.bind(provider).map_err(std::io::Error::other)?;
-            let keyed_rows = bound.run().map_err(std::io::Error::other)?;
+            let keyed_rows = provider.ask(keyed.as_ref()).map_err(std::io::Error::other)?;
             Ok::<_, std::io::Error>(CompleteSnapshot::new(keyed_rows))
         }
     });
@@ -717,14 +700,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         async move {
             let keyed_rows = if flag.load(Ordering::SeqCst) {
                 let deny = Guard::allow_unclassified().with(RevokePoints);
-                keyed
-                    .bind(prov.under(&deny.on(&())))
-                    .map_err(WireExecError::Wire)?
-                    .run()?
+                prov.under(&deny.on(&())).ask(keyed.as_ref())?
             } else {
-                keyed.bind(prov).map_err(WireExecError::Wire)?.run()?
+                prov.ask(keyed.as_ref())?
             };
-            Ok::<_, WireExecError<linqr::guard::GuardedError<linqr::EvalError>>>(
+            Ok::<_, WireExecError<linqr::EvalError>>(
                 CompleteSnapshot::new(keyed_rows),
             )
         }
@@ -733,7 +713,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!(rev_sub.next().await.unwrap()?.is_baseline());
     assert_eq!(revoke_provider_reads.load(Ordering::SeqCst), 1);
 
-    // 4a. Revoke `points` between reads: bind() fails immediately with zero extra provider reads.
+    // 4a. Revoke `points` between reads: the next ask fails before entering the provider.
     revoked.store(true, Ordering::SeqCst);
     rev_tx.send(())?;
     let rev_err = rev_sub.next().await.unwrap();
@@ -786,7 +766,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let ks = ks.clone();
         async move {
-            let keyed_rows = ks.bind(prov).unwrap().await.unwrap();
+            let keyed_rows = prov.ask(ks.as_ref()).await.unwrap();
             Ok::<_, ()>(CompleteSnapshot::new(keyed_rows))
         }
     });
@@ -836,7 +816,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let p = prov_gen2.clone();
         let k = keyed_gen2.clone();
         async move {
-            let rows = k.bind(p).unwrap().await.unwrap();
+            let rows = p.ask(k.as_ref()).await.unwrap();
             Ok::<_, ()>(CompleteSnapshot::new(rows))
         }
     });

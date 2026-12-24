@@ -27,6 +27,26 @@ pub enum WireFormat {
 }
 
 impl WireFormat {
+    /// Write one complete, already presented answer per record. A page keeps
+    /// its cursor even when empty. Schema-driven rows and multipart streams
+    /// require a schema or a boundary and cannot encode an arbitrary answer.
+    pub fn write(self, answer: &linqr_wire::WireResponse, mut sink: impl std::io::Write) -> std::io::Result<()> {
+        match self {
+            Self::Json | Self::Ndjson | Self::Sse => {
+                if self == Self::Sse { sink.write_all(b"data: ")?; }
+                serde_json::to_writer(&mut sink, answer)?;
+                match self {
+                    Self::Ndjson => sink.write_all(b"\n"),
+                    Self::Sse => sink.write_all(b"\n\n"),
+                    _ => Ok(()),
+                }
+            }
+            Self::Cbor | Self::CborSeq => sink.write_all(&cbor::encode_cbor_value(&serde_json::to_value(answer)?)),
+            Self::Protobuf | Self::ProtoSchema | Self::MultipartMixedReplace =>
+                Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "format requires a row schema or multipart boundary")),
+        }
+    }
+
     /// Parses a MIME type or short format alias (case-insensitive, ignoring
     /// trailing `;charset=...` / `;boundary=...` parameters).
     pub fn parse(raw: &str) -> Option<Self> {

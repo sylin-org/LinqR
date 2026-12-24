@@ -103,30 +103,24 @@ pub(crate) fn check_wire_demands(
 
 /// Single authorization and demand-recording pipeline used by all wire compilation paths.
 ///
-/// Every caller-referenced column use is validated against `grants` (when present) and recorded
+/// Every caller-referenced column use is validated against `grants` and recorded
 /// in exact original request order before any IR simplification runs. Prepared artifacts replay
-/// the recorded demands against current source grants on every bind/run before touching the source.
+/// the recorded demands against current source grants on every ask before touching the source.
 pub(crate) struct DemandRecorder<'a> {
-    grants: Option<&'a dyn ColumnAccess>,
+    grants: &'a dyn ColumnAccess,
     demands: Vec<WireColumnDemand>,
 }
 
 impl<'a> DemandRecorder<'a> {
-    pub(crate) fn new(grants: Option<&'a dyn ColumnAccess>) -> Self {
+    pub(crate) fn new(grants: &'a dyn ColumnAccess) -> Self {
         Self {
             grants,
             demands: Vec::new(),
         }
     }
 
-    pub(crate) fn grants(&self) -> Option<&'a dyn ColumnAccess> {
-        self.grants
-    }
-
     pub(crate) fn require(&mut self, demand: WireColumnDemand) -> Result<(), WireError> {
-        if let Some(grants) = self.grants {
-            check_wire_demand(demand, grants)?;
-        }
+        check_wire_demand(demand, self.grants)?;
         self.demands.push(demand);
         Ok(())
     }
@@ -460,7 +454,7 @@ pub(crate) fn resolve_projection(
     schema: &'static Schema,
     select: Option<&[String]>,
     rec: &mut DemandRecorder<'_>,
-    bound: Option<&dyn ColumnAccess>,
+    distinct: bool,
 ) -> Result<(Vec<FieldId>, Vec<&'static ColumnDef>), WireError> {
     match select {
         Some(fields) => {
@@ -483,7 +477,7 @@ pub(crate) fn resolve_projection(
             let mut ids = Vec::new();
             let mut cols = Vec::new();
             for (idx, col) in schema.columns.iter().enumerate() {
-                if bound.is_none_or(|grants| grants.allows(col, ColumnUsage::Project)) {
+                if rec.grants.allows(col, ColumnUsage::Project) && !(distinct && rec.grants.veils(col)) {
                     ids.push(FieldId(idx as u16));
                     cols.push(col);
                 }
@@ -496,308 +490,50 @@ pub(crate) fn resolve_projection(
     }
 }
 
-
-fn refuse_op(
-    operation: &'static str,
-    delivery: WireDelivery,
-    alternative: Option<&'static str>,
-) -> WireError {
-    WireError::UnsupportedOperation {
-        operation,
-        delivery,
-        alternative,
+/// Each accepted clause must have one consumer. Destructure exhaustively so a
+/// new wire operation cannot disappear into a less expressive delivery.
+pub(crate) fn validate(wire: &WireQuery, delivery: WireDelivery) -> Result<(), WireError> {
+    let WireQuery { filter: _, order_by, select, distinct, terminal, summarize, group_by,
+        aggregates, skip, take, page, cursor } = wire;
+    let answer = delivery == WireDelivery::Answer;
+    if answer {
+        validate_analytical_mode(wire)?;
     }
-}
-
-/// Exhaustively validates all [`WireQuery`] fields for [`WireDelivery::Rows`].
-pub(crate) fn validate_rows_delivery(
-    wire: &WireQuery,
-    allow_distinct: bool,
-    allow_select: bool,
-) -> Result<(), WireError> {
-    let WireQuery {
-        filter: _,
-        order_by: _,
-        select,
-        distinct,
-        terminal,
-        summarize,
-        group_by,
-        aggregates,
-        skip: _,
-        take: _,
-        cursor: _,
-    } = wire;
-    if !allow_select && select.is_some() {
-        return Err(refuse_op(
-            "select",
-            WireDelivery::Rows,
-            Some("compile_scalar_plan / execute_sync for projected rows"),
-        ));
-    }
-    if *distinct && !allow_distinct {
-        return Err(refuse_op(
-            "distinct",
-            WireDelivery::Rows,
-            Some("compile_scalar_plan or answer_sync"),
-        ));
-    }
-    if terminal.is_some() {
-        return Err(refuse_op(
-            "terminal",
-            WireDelivery::Rows,
-            Some("answer_sync / answer_async / compile_answer"),
-        ));
-    }
-    if summarize.is_some() {
-        return Err(refuse_op(
-            "summarize",
-            WireDelivery::Rows,
-            Some("answer_sync / answer_async / compile_answer"),
-        ));
-    }
-    if group_by.is_some() {
-        return Err(refuse_op(
-            "group_by",
-            WireDelivery::Rows,
-            Some("answer_sync / answer_async / compile_answer"),
-        ));
-    }
-    if aggregates.is_some() {
-        return Err(refuse_op(
-            "aggregates",
-            WireDelivery::Rows,
-            Some("group_by with answer_sync / answer_async"),
-        ));
-    }
-    Ok(())
-}
-
-/// Exhaustively validates all [`WireQuery`] fields for [`WireDelivery::SeekPage`].
-pub(crate) fn validate_seek_delivery(wire: &WireQuery) -> Result<(), WireError> {
-    let WireQuery {
-        filter: _,
-        order_by: _,
-        select: _,
-        distinct,
-        terminal,
-        summarize,
-        group_by,
-        aggregates,
-        skip: _,
-        take: _,
-        cursor: _,
-    } = wire;
-    if *distinct {
-        return Err(refuse_op(
-            "distinct",
-            WireDelivery::SeekPage,
-            Some("execute_sync / answer_sync without cursor"),
-        ));
-    }
-    if terminal.is_some() {
-        return Err(refuse_op(
-            "terminal",
-            WireDelivery::SeekPage,
-            Some("answer_sync / answer_async"),
-        ));
-    }
-    if summarize.is_some() {
-        return Err(refuse_op(
-            "summarize",
-            WireDelivery::SeekPage,
-            Some("answer_sync / answer_async"),
-        ));
-    }
-    if group_by.is_some() {
-        return Err(refuse_op(
-            "group_by",
-            WireDelivery::SeekPage,
-            Some("answer_sync / answer_async"),
-        ));
-    }
-    if aggregates.is_some() {
-        return Err(refuse_op(
-            "aggregates",
-            WireDelivery::SeekPage,
-            Some("group_by with answer_sync / answer_async"),
-        ));
-    }
-    Ok(())
-}
-
-/// Exhaustively validates all [`WireQuery`] fields for [`WireDelivery::Answer`].
-pub(crate) fn validate_answer_delivery(wire: &WireQuery) -> Result<(), WireError> {
-    validate_analytical_mode(wire)?;
-    let WireQuery {
-        filter: _,
-        order_by,
-        select,
-        distinct,
-        terminal,
-        summarize,
-        group_by,
-        aggregates,
-        skip,
-        take,
-        cursor,
-    } = wire;
-
-    if terminal.is_some() || summarize.is_some() {
-        let alt = Some("a row query without terminal/summarize");
-        if !order_by.is_empty() {
-            return Err(refuse_op("order_by", WireDelivery::Answer, alt));
+    let scalar = terminal.is_some() || summarize.is_some();
+    let grouped = group_by.is_some();
+    let window = answer && !scalar;
+    let rows = window && !grouped;
+    for (operation, refused) in [
+        ("order_by", !order_by.is_empty() && !window),
+        ("select", select.is_some() && !(rows || delivery == WireDelivery::KeyedSnapshot)),
+        ("distinct", *distinct && !rows),
+        ("terminal", terminal.is_some() && !answer),
+        ("summarize", summarize.is_some() && !answer),
+        ("group_by", grouped && !answer),
+        ("aggregates", aggregates.is_some() && !(answer && grouped)),
+        ("skip", skip.is_some() && !window),
+        ("take", take.is_some() && !window),
+        ("page", *page && !rows),
+        ("cursor", cursor.is_some() && !rows),
+    ] {
+        if refused {
+            return Err(WireError::UnsupportedOperation { operation, delivery });
         }
-        if select.is_some() {
-            return Err(refuse_op("select", WireDelivery::Answer, alt));
-        }
-        if *distinct {
-            return Err(refuse_op("distinct", WireDelivery::Answer, alt));
-        }
-        if aggregates.is_some() {
-            return Err(refuse_op(
-                "aggregates",
-                WireDelivery::Answer,
-                Some("summarize or group_by"),
-            ));
-        }
-        if skip.is_some() {
-            return Err(refuse_op("skip", WireDelivery::Answer, alt));
-        }
-        if take.is_some() {
-            return Err(refuse_op("take", WireDelivery::Answer, alt));
-        }
-        if cursor.is_some() {
-            return Err(refuse_op("cursor", WireDelivery::Answer, Some("execute_seek_sync")));
-        }
-        return Ok(());
     }
-
-    if group_by.is_some() {
-        if select.is_some() {
-            return Err(refuse_op(
-                "select",
-                WireDelivery::Answer,
-                Some("group_by keys and aggregates"),
-            ));
-        }
-        if *distinct {
-            return Err(refuse_op(
-                "distinct",
-                WireDelivery::Answer,
-                Some("group_by without distinct"),
-            ));
-        }
-        if cursor.is_some() {
-            return Err(refuse_op(
-                "cursor",
-                WireDelivery::Answer,
-                Some("skip/take with group_by"),
-            ));
-        }
-        return Ok(());
-    }
-
-    if aggregates.is_some() {
-        return Err(refuse_op(
-            "aggregates",
-            WireDelivery::Answer,
-            Some("group_by with aggregates, or summarize"),
-        ));
-    }
-    Ok(())
-}
-
-/// Exhaustively validates all [`WireQuery`] fields for [`WireDelivery::KeyedSnapshot`].
-pub(crate) fn validate_keyed_snapshot_delivery(wire: &WireQuery) -> Result<(), WireError> {
-    let WireQuery {
-        filter: _,
-        order_by,
-        select: _,
-        distinct,
-        terminal,
-        summarize,
-        group_by,
-        aggregates,
-        skip,
-        take,
-        cursor,
-    } = wire;
-    if !order_by.is_empty() {
-        return Err(refuse_op(
-            "order_by",
-            WireDelivery::KeyedSnapshot,
-            Some("execute_sync / answer_sync for ordered snapshots"),
-        ));
-    }
-    if *distinct {
-        return Err(refuse_op(
-            "distinct",
-            WireDelivery::KeyedSnapshot,
-            Some("answer_sync for distinct projections"),
-        ));
-    }
-    if terminal.is_some() {
-        return Err(refuse_op(
-            "terminal",
-            WireDelivery::KeyedSnapshot,
-            Some("follow(signals) for scalar refreshes, or answer_sync"),
-        ));
-    }
-    if summarize.is_some() {
-        return Err(refuse_op(
-            "summarize",
-            WireDelivery::KeyedSnapshot,
-            Some("follow(signals) for summary refreshes, or answer_sync"),
-        ));
-    }
-    if group_by.is_some() {
-        return Err(refuse_op(
-            "group_by",
-            WireDelivery::KeyedSnapshot,
-            Some("answer_sync for grouped results"),
-        ));
-    }
-    if aggregates.is_some() {
-        return Err(refuse_op(
-            "aggregates",
-            WireDelivery::KeyedSnapshot,
-            Some("group_by with answer_sync"),
-        ));
-    }
-    if skip.is_some() {
-        return Err(refuse_op(
-            "skip",
-            WireDelivery::KeyedSnapshot,
-            Some("execute_sync for windowed reads"),
-        ));
-    }
-    if take.is_some() {
-        return Err(refuse_op(
-            "take",
-            WireDelivery::KeyedSnapshot,
-            Some("max_rows snapshot capacity budget"),
-        ));
-    }
-    if cursor.is_some() {
-        return Err(refuse_op(
-            "cursor",
-            WireDelivery::KeyedSnapshot,
-            Some("execute_seek_sync for cursor pagination"),
-        ));
+    if (*page || cursor.is_some()) && (*distinct || skip.is_some()) {
+        return Err(WireError::InvalidCursor("pagination excludes distinct and skip".into()));
     }
     Ok(())
 }
 
 /// Validates that `schema` has declared keys and every key column is selected, permitted, and
-/// unmasked under `rec` / `bound`. Authorizes and records all required key columns before
+/// unmasked under `rec`. Authorizes and records all required key columns before
 /// reporting `EmptyProjection` or `MissingKeyColumn`, and never injects a hidden or unselected
 /// key column.
 pub(crate) fn resolve_keyed_projection(
     schema: &'static Schema,
     select: Option<&[String]>,
     rec: &mut DemandRecorder<'_>,
-    bound: Option<&dyn ColumnAccess>,
 ) -> Result<(Vec<FieldId>, Vec<&'static ColumnDef>, Vec<usize>), WireError> {
     if schema.key.is_empty() {
         return Err(WireError::MissingKeyColumn {
@@ -814,12 +550,9 @@ pub(crate) fn resolve_keyed_projection(
             usages: PROJECT_ONLY_USAGES,
             veil_refusal: None,
         };
-        if let Some(access) = bound {
-            check_wire_demand(demand, access)?;
-        }
         rec.require(demand)?;
     }
-    let (ids, columns) = resolve_projection(schema, select, rec, bound)?;
+    let (ids, columns) = resolve_projection(schema, select, rec, false)?;
     let mut key_positions = Vec::with_capacity(schema.key.len());
     for &key_fid in schema.key {
         let key_col = schema.col(key_fid);
@@ -837,9 +570,6 @@ pub(crate) fn resolve_keyed_projection(
                 "veiled key column cannot identify keyed rows",
             )),
         };
-        if let Some(access) = bound {
-            check_wire_demand(veil_demand, access)?;
-        }
         rec.require(veil_demand)?;
         key_positions.push(pos);
     }
@@ -867,29 +597,7 @@ pub(crate) fn resolve_distinct_specs(
     rec: &mut DemandRecorder<'_>,
     limits: WireLimits,
 ) -> Result<(Vec<FieldId>, Vec<&'static ColumnDef>, Vec<(usize, SortDir)>, usize), WireError> {
-    if wire.cursor.is_some() {
-        return Err(WireError::InvalidCursor(
-            "distinct cannot be combined with cursor pagination".into(),
-        ));
-    }
-    let grants = rec.grants();
-    let (ids, columns) = match wire.select.as_deref() {
-        Some(fields) => resolve_projection(schema, Some(fields), rec, None)?,
-        None => {
-            let mut ids = Vec::new();
-            let mut cols = Vec::new();
-            for (idx, col) in schema.columns.iter().enumerate() {
-                if grants.is_none_or(|g| g.allows(col, ColumnUsage::Project) && !g.veils(col)) {
-                    ids.push(FieldId(idx as u16));
-                    cols.push(col);
-                }
-            }
-            if ids.is_empty() {
-                return Err(WireError::EmptyProjection);
-            }
-            (ids, cols)
-        }
-    };
+    let (ids, columns) = resolve_projection(schema, wire.select.as_deref(), rec, true)?;
     for &col in &columns {
         rec.require(WireColumnDemand {
             col,

@@ -35,7 +35,7 @@ Jump straight to: [Architecture](docs/ARCHITECTURE.md) · [Providers & conforman
 | Append-only arrival streams & running counts | `Feed::new`, `.rows()`, `.running().ask(&q)` | `linqr-stream` |
 | Signal-driven refresh & keyed snapshot diffs | `follow(signals)`, `changes(capacity)?`, `KeyedView::follow` | `linqr-stream` |
 | Ordered change data capture (CDC) | `Router`, [`KeyedView`](docs/wiki/Watch-a-queue.md#following-a-versioned-change-log) | `linqr` with `router`, `linqr-stream` |
-| Guarded JSON / MCP / operator text consoles | `WireQuery`, `Permit`, `WireLimits`, `Codec` | `linqr-wire`, `linqr-codec` |
+| Guarded JSON / MCP / operator text consoles | `WireQuery`, `WirePermit`, `WireLimits`, `Codec` | `linqr-wire`, `linqr-codec` |
 
 ---
 
@@ -282,9 +282,7 @@ alerts.take(5).try_for_each(send_alert).await?;
 
 ## Exposing a text query syntax
 
-With [`linqr-codec`](adapters/linqr-codec/README.md) and [`linqr-wire`](adapters/linqr-wire/README.md), you can [expose a bounded text or JSON query interface](docs/wiki/Build-a-query-language.md) to operators or tools. For a caller-facing console, pass the caller's `Permit` when generating the schema and executing the query. Passing `None` preserves existing source restrictions and adds no caller-specific scope. Use `Permit::from(rule)` for row scope and `Permit::new` to add column grants and veiling.
-
-`WireLimits` sets the default and maximum row counts. The wire compiler separately limits filter depth to 64 levels and all `in` lists combined to 1,024 values.
+[`linqr-codec`](adapters/linqr-codec/README.md) turns a command into the same request that [`linqr-wire`](adapters/linqr-wire/README.md) reads from JSON. The caller's permit determines which questions a tool can offer and which answers the caller can receive. Use `Permit::from(rule)` for row scope and `Permit::new` to add column grants and veiling.
 
 The opening count query looks like this:
 
@@ -292,7 +290,22 @@ The opening count query looks like this:
 tickets where open = true and assignee is null count
 ```
 
-Applications can register trailing verbs of their own, such as `watch` for a live count:
+With the [ticket catalog](docs/wiki/Build-a-query-language.md), compile that command once. Ask again when the tickets change.
+
+<!-- example: readme_console -->
+```rust
+use linqr_wire::{WireLimits, WirePermit};
+
+let command = catalog.parse(input)?;
+let answers = permit.answers(WireLimits::default());
+let tool = answers.describe_tool("search_tickets");
+let question = answers.compile(&command.query)?;
+let answer = tickets.ask(&question)?;
+```
+
+`WireLimits` sets default and maximum row counts. A filter can nest up to 64 levels and contain up to 1,024 values across all `in` lists. A catalog with multiple entities uses `command.entity` to choose the authorized source.
+
+`parse` rejects unhandled host clauses. Applications implementing custom verbs use `decode` and explicitly check the clauses they handle, such as `watch` for a live count.
 
 ```text
 tickets where open = true and assignee is null count watch

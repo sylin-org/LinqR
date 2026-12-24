@@ -4,7 +4,7 @@ use linqr::prelude::*;
 use linqr::router::Router;
 use linqr_codec::Codec;
 use linqr_stream::{CompleteSnapshot, KeyedEdit, KeyedError, KeyedView};
-use linqr_wire::{WireError, mcp_keyed_subscription_descriptor};
+use linqr_wire::{WireError, WirePermit};
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -29,17 +29,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (),
     );
     let budget = 16;
-    let tool = mcp_keyed_subscription_descriptor("watch", "Follow tickets", Some(&permit), budget);
+    let watch = permit.keyed(budget);
+    let tool = watch.describe_tool("watch");
     let fields = &tool["inputSchema"]["properties"]["select"]["items"]["enum"];
     assert!(fields.as_array().unwrap().contains(&json!("points")));
     assert!(!fields.as_array().unwrap().contains(&json!("note")));
 
     let prepare = |text: &str| -> Result<_, Box<dyn std::error::Error>> {
-        let request = codec.decode(text)?;
-        request.clauses.reject_unhandled(&[])?;
-        Ok(request
-            .query
-            .compile_keyed_selection(Some(&permit), budget)?)
+        let request = codec.parse(text)?;
+        Ok(watch.compile(&request.query)?)
     };
     let denied = prepare("tickets select id, note").err().unwrap();
     assert!(matches!(
@@ -60,7 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let selection = prepare("tickets where open = true and points >= 8 select id, points")?;
     println!("{}", selection.plan().describe());
     let snapshot = |rows: &[Ticket], revision| -> Result<_, Box<dyn std::error::Error>> {
-        let answer = selection.bind(rows)?.run()?;
+        let answer = rows.ask(&selection)?;
         Ok(CompleteSnapshot::with_revision(answer, revision))
     };
     let ticket = |id, tenant, points| Ticket {
@@ -83,11 +81,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // This source emits inserts and complete refreshes. Project only routed rows.
     let mut router = Router::new();
-    let (id, presenter) = selection.subscribe_router(&mut router, None)?;
+    let subscription = selection.subscribe(&mut router)?;
     let mut inserts = Vec::new();
     for row in [ticket(4, 2, 9), ticket(5, 1, 8)] {
-        if router.route(&row)?.contains(&id) {
-            let (key, value) = presenter.present_row(&row)?;
+        if router.route(&row)?.contains(&subscription.id())
+            && let Some((key, value)) = subscription.present(&row)?
+        {
             inserts.push(KeyedEdit::Entered(key, value));
         }
         source.push(row);

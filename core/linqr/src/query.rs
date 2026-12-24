@@ -947,10 +947,9 @@ pub trait LinqSource: Sized {
     type Family;
 
     /// Ask a saved question without taking ownership of it.
-    fn ask<'q, K>(self, question: &'q Question<Self::Entity, K>)
-        -> AnswerOf<Self, &'q Question<Self::Entity, K>>
+    fn ask<'q, Q>(self, question: &'q Q) -> AnswerOf<Self, &'q Q>
     where
-        (): Answer<Self, &'q Question<Self::Entity, K>>,
+        (): Answer<Self, &'q Q>,
     {
         ().answer(self, question)
     }

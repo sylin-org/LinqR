@@ -78,116 +78,62 @@ impl<'a> Parser<'a> {
     fn parse_top_level(&mut self) -> Result<DecodedQuery, CodecError> {
         let mut query = WireQuery::default();
         let mut clauses = ClauseBag::default();
-        let mut seen_where = false;
-        let mut seen_orderby = false;
-        let mut seen_select = false;
-        let mut seen_distinct = false;
-        let mut seen_skip = false;
-        let mut seen_take = false;
-        let mut seen_terminal = false;
-
         while let Some(tok) = self.peek() {
             if !tok.quoted {
-                let lower = tok.text.to_ascii_lowercase();
-                match lower.as_str() {
-                    "where" => {
-                        let kw = self.next().unwrap();
-                        if seen_where {
-                            return Err(CodecError::DuplicateClause {
-                                clause: "where".into(),
-                                span: kw.span,
-                            });
+                if let Some(clause) = relational_clause(&tok.text) {
+                    self.next();
+                    let once = |seen| {
+                        if seen {
+                            Err(CodecError::DuplicateClause { clause: clause.into(), span: tok.span })
+                        } else {
+                            Ok(())
                         }
-                        seen_where = true;
-                        let filter = self.parse_or_expr(1)?;
-                        query.filter = Some(filter);
-                        continue;
-                    }
-                    "orderby" | "order_by" | "sortby" | "sort_by" => {
-                        let kw = self.next().unwrap();
-                        if seen_orderby {
-                            return Err(CodecError::DuplicateClause {
-                                clause: "orderby".into(),
-                                span: kw.span,
-                            });
+                    };
+                    match clause {
+                        "where" => {
+                            once(query.filter.is_some())?;
+                            query.filter = Some(self.parse_or_expr(1)?);
                         }
-                        seen_orderby = true;
-                        query.order_by = self.parse_orderby(kw.span)?;
-                        continue;
-                    }
-                    "select" | "fields" => {
-                        let kw = self.next().unwrap();
-                        if seen_select {
-                            return Err(CodecError::DuplicateClause {
-                                clause: "select".into(),
-                                span: kw.span,
-                            });
+                        "orderby" => {
+                            once(!query.order_by.is_empty())?;
+                            query.order_by = self.parse_orderby(tok.span)?;
                         }
-                        seen_select = true;
-                        query.select = Some(self.parse_select(kw.span)?);
-                        continue;
-                    }
-                    "distinct" => {
-                        let kw = self.next().unwrap();
-                        if seen_distinct {
-                            return Err(CodecError::DuplicateClause {
-                                clause: "distinct".into(),
-                                span: kw.span,
-                            });
+                        "select" => {
+                            once(query.select.is_some())?;
+                            query.select = Some(self.parse_select(tok.span)?);
                         }
-                        seen_distinct = true;
-                        query.distinct = true;
-                        continue;
-                    }
-                    "skip" | "offset" => {
-                        let kw = self.next().unwrap();
-                        if seen_skip {
-                            return Err(CodecError::DuplicateClause {
-                                clause: "skip".into(),
-                                span: kw.span,
-                            });
+                        "distinct" => {
+                            once(query.distinct)?;
+                            query.distinct = true;
                         }
-                        seen_skip = true;
-                        query.skip = Some(self.parse_usize_arg("skip", kw.span)?);
-                        continue;
-                    }
-                    "take" | "limit" | "top" => {
-                        let kw = self.next().unwrap();
-                        if seen_take {
-                            return Err(CodecError::DuplicateClause {
-                                clause: "take".into(),
-                                span: kw.span,
-                            });
+                        "skip" => {
+                            once(query.skip.is_some())?;
+                            query.skip = Some(self.parse_usize_arg(clause, tok.span)?);
                         }
-                        seen_take = true;
-                        query.take = Some(self.parse_usize_arg("take", kw.span)?);
-                        continue;
-                    }
-                    "count" => {
-                        let kw = self.next().unwrap();
-                        if seen_terminal {
-                            return Err(CodecError::DuplicateClause {
-                                clause: "count".into(),
-                                span: kw.span,
-                            });
+                        "take" => {
+                            once(query.take.is_some())?;
+                            query.take = Some(self.parse_usize_arg(clause, tok.span)?);
                         }
-                        seen_terminal = true;
-                        query.terminal = Some(WireTerminal::Count);
-                        continue;
-                    }
-                    "exists" => {
-                        let kw = self.next().unwrap();
-                        if seen_terminal {
-                            return Err(CodecError::DuplicateClause {
-                                clause: "exists".into(),
-                                span: kw.span,
-                            });
+                        "page" => {
+                            once(query.page)?;
+                            query.page = true;
                         }
-                        seen_terminal = true;
-                        query.terminal = Some(WireTerminal::Exists);
-                        continue;
+                        "cursor" => {
+                            once(query.cursor.is_some())?;
+                            let token = self.next().ok_or_else(|| CodecError::Syntax {
+                                message: "expected a cursor token".into(),
+                                span: tok.span,
+                                hint: None,
+                            })?;
+                            query.cursor = Some(token.text.clone());
+                        }
+                        "count" | "exists" => {
+                            once(query.terminal.is_some())?;
+                            query.terminal = Some(if clause == "count" { WireTerminal::Count } else { WireTerminal::Exists });
+                        }
+                        _ => unreachable!(),
                     }
-                    _ => {}
+                    continue;
                 }
 
                 // Try host clause inline `key=value` / `keyword=value`.
@@ -612,7 +558,7 @@ impl<'a> Parser<'a> {
         if tok.quoted {
             return false;
         }
-        if is_relational_clause_keyword(&tok.text) {
+        if relational_clause(&tok.text).is_some() {
             return true;
         }
         if let Some((lhs, _, _)) = split_inline_kv(tok)
@@ -1084,25 +1030,20 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn is_relational_clause_keyword(word: &str) -> bool {
-    matches!(
-        word.to_ascii_lowercase().as_str(),
-        "where"
-            | "orderby"
-            | "order_by"
-            | "sortby"
-            | "sort_by"
-            | "select"
-            | "fields"
-            | "distinct"
-            | "skip"
-            | "offset"
-            | "take"
-            | "limit"
-            | "top"
-            | "count"
-            | "exists"
-    )
+fn relational_clause(word: &str) -> Option<&'static str> {
+    Some(match word.to_ascii_lowercase().as_str() {
+        "where" => "where",
+        "orderby" | "order_by" | "sortby" | "sort_by" => "orderby",
+        "select" | "fields" => "select",
+        "distinct" => "distinct",
+        "skip" | "offset" => "skip",
+        "take" | "limit" | "top" => "take",
+        "page" => "page",
+        "cursor" => "cursor",
+        "count" => "count",
+        "exists" => "exists",
+        _ => return None,
+    })
 }
 
 fn split_inline_kv(tok: &Token) -> Option<(&str, &str, bool)> {

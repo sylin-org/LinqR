@@ -319,7 +319,7 @@ fn protobuf_row_and_batch_encode_exact_proto3_wire_tags_and_values() {
 }
 
 #[test]
-fn proto_schema_and_codec_encode_rows_cover_all_formats() {
+fn schema_driven_rows_and_presented_answers() {
     let codec = build_wire_codec();
     let proto = codec.proto_schema("tel", Some("acme.telemetry.v1")).unwrap();
 
@@ -335,14 +335,7 @@ fn proto_schema_and_codec_encode_rows_cover_all_formats() {
     assert!(proto.contains("  optional bytes payload = 8;\n"));
     assert!(proto.contains("message TelemetryBatch {\n  repeated Telemetry rows = 1;\n}\n"));
 
-    // Standalone `schema_to_proto3` without package matches `WireFormat::ProtoSchema`.
-    let raw_proto = codec
-        .encode_rows("telemetry", &[], WireFormat::ProtoSchema)
-        .unwrap();
-    assert_eq!(
-        String::from_utf8(raw_proto).unwrap(),
-        schema_to_proto3(Telemetry::schema(), None)
-    );
+    assert_eq!(codec.proto_schema("telemetry", None).unwrap(), schema_to_proto3(Telemetry::schema(), None));
 
     let rows = vec![json!({
         "id": 1,
@@ -355,33 +348,33 @@ fn proto_schema_and_codec_encode_rows_cover_all_formats() {
         "payload": "cafe"
     })];
 
-    // JSON
-    let json_bytes = codec.encode_rows("tel", &rows, WireFormat::Json).unwrap();
-    assert_eq!(serde_json::from_slice::<Vec<Value>>(&json_bytes).unwrap(), rows);
-
-    // NDJSON
-    let ndjson_bytes = codec.encode_rows("tel", &rows, WireFormat::Ndjson).unwrap();
-    let ndjson_str = String::from_utf8(ndjson_bytes).unwrap();
-    assert_eq!(ndjson_str.lines().count(), 1);
-
-    // CBOR
-    let cbor_bytes = codec.encode_rows("tel", &rows, WireFormat::Cbor).unwrap();
-    let (cbor_val, used) = decode_cbor_value(&cbor_bytes).unwrap();
-    assert_eq!(used, cbor_bytes.len());
-    assert_eq!(cbor_val, Value::Array(rows.clone()));
-
-    // CBOR-Seq
-    let cbor_seq = codec.encode_rows("tel", &rows, WireFormat::CborSeq).unwrap();
-    let (first, used_seq) = decode_cbor_value(&cbor_seq).unwrap();
-    assert_eq!(used_seq, cbor_seq.len());
-    assert_eq!(first, rows[0]);
-
-    // Protobuf
-    let pb_bytes = codec.encode_rows("tel", &rows, WireFormat::Protobuf).unwrap();
+    let pb_bytes = linqr_codec::wire::protobuf::encode_protobuf_rows(Telemetry::schema(), &rows).unwrap();
     assert_eq!(parse_raw_pb(&pb_bytes).len(), 1);
-
-    // SSE
-    let sse_bytes = codec.encode_rows("tel", &rows, WireFormat::Sse).unwrap();
-    let sse_str = String::from_utf8(sse_bytes).unwrap();
-    assert!(sse_str.starts_with("data: ") && sse_str.ends_with("\n\n"));
+    use linqr_wire::{WireResponse, WireSeekPage};
+    for answer in [
+        WireResponse::Page(WireSeekPage { items: rows.clone(), next_cursor: Some("next".into()), has_more: true }),
+        WireResponse::Rows(rows), WireResponse::Count(5), WireResponse::Exists(false),
+    ] {
+        let expected = serde_json::to_value(&answer).unwrap();
+        for format in [WireFormat::Json, WireFormat::Ndjson, WireFormat::Sse, WireFormat::Cbor, WireFormat::CborSeq] {
+            let mut bytes = Vec::new();
+            format.write(&answer, &mut bytes).unwrap();
+            match format {
+                WireFormat::Cbor | WireFormat::CborSeq => assert_eq!(decode_cbor_value(&bytes).unwrap(), (expected.clone(), bytes.len())),
+                _ => {
+                    let raw = match format {
+                        WireFormat::Sse => bytes.strip_prefix(b"data: ").unwrap().strip_suffix(b"\n\n").unwrap(),
+                        WireFormat::Ndjson => bytes.strip_suffix(b"\n").unwrap(),
+                        _ => bytes.as_slice(),
+                    };
+                    assert_eq!(serde_json::from_slice::<Value>(raw).unwrap(), expected);
+                }
+            }
+        }
+        for format in [WireFormat::Protobuf, WireFormat::ProtoSchema, WireFormat::MultipartMixedReplace] {
+            let mut bytes = Vec::new();
+            assert!(format.write(&answer, &mut bytes).is_err());
+            assert!(bytes.is_empty());
+        }
+    }
 }

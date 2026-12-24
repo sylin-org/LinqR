@@ -42,7 +42,7 @@ mod readme {
     #[tokio::test]
     async fn coming_from_dotnet() -> anyhow::Result<()> {
         use linqr_codec::Codec;
-        use linqr_wire::{WireLimits, WireResponse};
+        use linqr_wire::WireResponse;
 
         let tickets = backlog();
         example!(net_count);
@@ -110,11 +110,10 @@ mod readme {
             .lines()
             .find(|line| line.starts_with("tickets where "))
             .expect("the support team's console query");
-        let codec = Codec::builder().entity::<Ticket>("tickets").build()?;
-        let command = codec.decode(input)?;
-        let answer = command
-            .query
-            .answer_sync(&tickets, None, WireLimits::default())?;
+        let catalog = Codec::builder().entity::<Ticket>("tickets").build()?;
+        let permit = Permit::from(Ticket::rule(|t| t.open));
+        example!(readme_console);
+        assert_eq!(tool["name"], "search_tickets");
         assert_eq!(answer, WireResponse::Count(2));
         Ok(())
     }
@@ -181,13 +180,20 @@ mod readme {
             .find(|line| line.ends_with(" take 5"))
             .expect("the closing console query");
         let codec = Codec::builder().entity::<Ticket>("tickets").build()?;
-        let command = codec.decode(input)?;
+        let command = codec.parse(input)?;
         assert_eq!(command.entity, "tickets");
         assert!(command.clauses.is_empty());
-        let rows = command
-            .query
-            .execute_async(Feed::replay(arrivals()), None, WireLimits::default())
-            .await?;
+        let request = command.query;
+        let permit = Permit::<Ticket>::unrestricted();
+        let limits = WireLimits::default();
+        let table = Feed::replay(arrivals());
+        let format = linqr_codec::WireFormat::Json;
+        let mut bytes = Vec::new();
+        let sink = &mut bytes;
+        example!(roadmap_requests);
+        assert_eq!(tool["name"], "search");
+        assert!(!bytes.is_empty());
+        let linqr_wire::WireResponse::Rows(rows) = answer else { panic!("rows") };
         assert_eq!(rows.len(), received.len());
         for (row, (id, points)) in rows.iter().zip(received) {
             assert_eq!(row.as_object().unwrap().len(), 2);
@@ -411,9 +417,9 @@ mod wiki {
         assert_eq!(points["type"], "integer");
         assert!(points["x-linqr-usages"].is_array());
         assert!(command.clauses.is_empty());
-        let all = codec.decode("tickets count")?;
+        let all = codec.parse("tickets count")?;
         assert_eq!(
-            all.query.answer_sync(&tickets, Some(&permit), limits)?,
+            tickets.ask(&answers.compile(&all.query)?)?,
             WireResponse::Count(3)
         );
         let readme = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"));
@@ -431,7 +437,7 @@ mod wiki {
         example!(wiki_watch);
         assert!(command.clauses.has_flag("watch"));
         assert_eq!(
-            command.query.answer_sync(&edited, Some(&permit), limits)?,
+            edited.ask(&question)?,
             linqr_wire::WireResponse::Count(1)
         );
         Ok(())

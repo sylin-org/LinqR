@@ -205,9 +205,9 @@ the connection an application will use.
 
 ### Binding a wire query
 
-Use `execute_*` for one-off JSON responses, or call `compile_scalar_plan` / `compile_seek_plan` once for reusable requests and run them with `compiled.bind(source)?.run()?` or `.await?` (add `.nested()` before execution for nested JSON). The binding owns both execution and presentation rules, and `.columns()` describes the visible fields.
+A console host resolves `codec.parse(text)?.entity` to the authorized source. Compile its `query` or a JSON `WireQuery` with `permit.answers(limits).compile(&request)?`. Import `linqr_wire::WirePermit`. Run `source.ask(&question)?` on a ready source or `source.ask(&question).await?` on a deferred one. Call `.nested()` on the question for nested row objects. `WireResponse::Page` preserves continuation metadata.
 
-Compilation checks names, types, and request limits. A `select` lists each field at most once (since JSON objects have unique keys), and each filter object must be either one comparison or one of `and`, `or`, and `not`. With a permit, compilation checks field permissions before reading operands so a refused field returns `WireError::AccessDenied` without revealing its type or enum variants. Binding combines the compiled permit with the source's grants, and implicit selections include only columns permitted by every grant. The `execute_*` methods check the permit and source grants together before reading operands; a standalone compiled request checks only its own permit at compile time, so columns denied solely by a source grant fail at bind time. A seek page used as a bounded input keeps its cursor-key requirements even under `.count()`, and malformed cursors fail at bind time after those checks.
+The compiling permit checks field uses before parsing operands. Supply the caller's actual authority at compilation. A source can narrow it further at execution, including uses simplified out of the plan. An omitted projection shrinks under those grants. An explicit projection must be honored in full. The guard checks effective seek keys before reporting malformed cursor errors.
 
 Implement `GuardContributor::veil` to return a formatter from scalar and context to `String` (returning `None` preserves the JSON type, and conflicting replacements across grants redact the value). Filtering or sorting on a veiled column needs an explicit grant, and `Explain` governs diagnostics separately. `Guard::new()` uses an allowlist; choose `Guard::allow_unclassified()` only when unclassified columns are public by default. `Permit::from(rule)` adds row filtering with no column rules.
 
@@ -216,9 +216,7 @@ Build dynamic predicates with `Rule::try_from_expr`. Use the builder's
 The expression arena checks operand types as well as references. Convert a capture
 refusal into a request error before executing the plan.
 
-`compile_whole_plan` returns a reusable window. Use `compiled.bind(source)?` to
-obtain an ordinary query. A compiled filter supports both `.bind(source)` and
-`.matches(row)` with the same mandatory scope and column checks.
+A trusted predicate uses `request.compile::<Ticket>()?`. For a caller, `permit.compile(&request)?.matches(&row)?` keeps the mandatory scope attached. Both reject any operation beyond a filter. A keyed inventory uses `permit.keyed(capacity).compile(&request)?` and requires every unmasked identity field. Ask for a complete snapshot or subscribe to a router. An overflow returns an error before the caller receives any rows.
 
 ## Lowering and caching
 

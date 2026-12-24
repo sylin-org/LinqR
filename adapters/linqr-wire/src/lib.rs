@@ -1,33 +1,21 @@
 //! MCP, agent, and REST dynamic JSON wire query compiler and `Permit`-filtered
 //! JSON Schema generator for LinqR.
 //!
-//! This adapter bridges untrusted JSON query payloads and LLM/REST tool schemas
-//! with LinqR's zero-trust [`Permit`] authorization and parameterized [`PredicateBuilder`]
-//! intermediate representation:
+//! Compile each request once under the caller's [`Permit`]. [`WirePermit`]
+//! supplies the same policy to tool discovery, predicate matching, bounded
+//! answers and complete keyed selections. Ask a source for the answer. Any
+//! additional source restrictions apply before I/O and to presentation.
 //!
-//! - [`entity_json_schema`] emits a JSON Schema (`draft/2020-12`) for `T`,
-//!   omitting columns denied across all usages and annotating permitted usages
-//!   with `"x-linqr-usages"`.
-//! - [`mcp_query_tool_descriptor`] emits an MCP-ready tool descriptor whose
-//!   `inputSchema` strictly constrains filterable, sortable, and projectable
-//!   columns, enum variants, and `max_take`.
-//! - [`WireQuery`] deserializes untrusted JSON queries and compiles them into
-//!   [Compiled] operations. Binding a source retains the original restriction
-//!   and checks the caller's stages against that source. JSON output applies
-//!   all bound views. Literals travel as parameters in the plan arena.
-//! - A request is bounded whatever it holds. [`WireLimits`] gives every request a row
-//!   limit. A field sorts once, a filter nests at most [`MAX_FILTER_DEPTH`] levels, and its
-//!   `in` lists hold at most [`MAX_IN_VALUES`] values together. The size of the request
-//!   body is the receiving server's to limit.
-//! - [`scalar_row_to_json`] and [`rows_to_json`] encode projected [`ScalarRow`]s
-//!   back into JSON objects, applying any [`Permit`] veil or redaction.
+//! [`WireLimits`] bounds ordinary row results. Filters are limited to
+//! [`MAX_FILTER_DEPTH`] levels and [`MAX_IN_VALUES`] list values together.
+//! The host limits request bytes and authenticates the caller.
 //!
 //! # Example
 //!
 //! ```
 //! use linqr::guard::Permit;
 //! use linqr::prelude::*;
-//! use linqr_wire::{WireLimits, WireQuery};
+//! use linqr_wire::{WirePermit, WireLimits, WireQuery, WireResponse};
 //! use serde_json::json;
 //!
 //! #[derive(Queryable)]
@@ -55,7 +43,8 @@
 //!     // The caller sees tenant 42 only, whatever the request asks for.
 //!     let permit = Permit::from(Ticket::rule(|t| t.tenant_id == 42));
 //!     let limits = WireLimits { default_take: 10, max_take: 50 };
-//!     let rows = request.execute_sync(&tickets, Some(&permit), limits)?;
+//!     let question = permit.answers(limits).compile(&request)?;
+//!     let WireResponse::Rows(rows) = tickets.ask(&question)? else { unreachable!() };
 //!
 //!     assert_eq!(rows, [json!({ "id": 42, "points": 8 }), json!({ "id": 41, "points": 3 })]);
 //!     Ok(())
@@ -67,13 +56,14 @@
 #[doc = include_str!("../README.md")]
 struct Readme;
 
-use linqr::entity::{ColType, ColumnDef, FromRow, Queryable, ScalarDomain, Schema, SymVal};
+use linqr::entity::{ColType, ColumnDef, Queryable, ScalarDomain, Schema, SymVal};
 use linqr::exec::{AllOp, ExecAsync, ExecSync, SeekOp};
 use linqr::explicit::Q;
 use linqr::guard::{
     ColumnUsage, Columns, Denied, GuardedError, IntoRestricted, OwnedRestricted, Permit,
 };
 use linqr::scoped::NarrowScope;
+use linqr::RunReport;
 use linqr::ir::{
     CmpOp, ExprNode, FieldAggregate, FieldId, Rule, Plan, PredicateBuilder, PredicateExpr,
     Projected, Real, Scalar, ScalarRow, SortDir,
@@ -125,21 +115,18 @@ impl fmt::Display for Shown<'_> {
 /// Requested delivery mode for a [`WireQuery`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WireDelivery {
-    /// Single-answer row query (`execute_*`, `compile_scalar_plan`, `compile_whole_plan`).
-    Rows,
-    /// Stateless keyset-paginated row query (`execute_seek_*`, `compile_seek_plan`).
-    SeekPage,
-    /// Unified single-answer dispatch (`answer_*`, `compile_answer`).
+    /// A reusable predicate.
+    Rule,
+    /// One bounded answer, including pages and analytics.
     Answer,
-    /// Complete keyed-row snapshot for change reconciliation (`compile_keyed_selection`).
+    /// A complete inventory.
     KeyedSnapshot,
 }
 
 impl fmt::Display for WireDelivery {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Rows => f.write_str("row"),
-            Self::SeekPage => f.write_str("seek-page"),
+            Self::Rule => f.write_str("rule"),
             Self::Answer => f.write_str("answer"),
             Self::KeyedSnapshot => f.write_str("keyed-snapshot"),
         }
@@ -178,7 +165,6 @@ pub enum WireError {
     UnsupportedOperation {
         operation: &'static str,
         delivery: WireDelivery,
-        alternative: Option<&'static str>,
     },
     /// A required identity key column was missing, undeclared, or veiled for keyed delivery.
     MissingKeyColumn {
@@ -232,17 +218,7 @@ impl fmt::Display for WireError {
             Self::UnsupportedOperation {
                 operation,
                 delivery,
-                alternative,
-            } => {
-                write!(
-                    f,
-                    "operation `{operation}` is not supported for {delivery} delivery"
-                )?;
-                if let Some(alt) = alternative {
-                    write!(f, "; use {alt}")?;
-                }
-                Ok(())
-            }
+            } => write!(f, "operation `{operation}` is not supported for {delivery} delivery"),
             Self::MissingKeyColumn { field, reason } => {
                 write!(f, "key column `{}` unavailable: {reason}", Shown(field))
             }
@@ -281,8 +257,7 @@ impl From<serde_json::Error> for WireError {
     }
 }
 
-/// Combined compilation or source-execution error returned by [`WireQuery::execute_sync`]
-/// and [`WireQuery::execute_async`].
+/// A request refusal or an error from the underlying source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WireExecError<E> {
     /// Parsing, validation, [`WireLimits`], or [`Permit`] column authorization failed before execution.
@@ -315,8 +290,7 @@ impl<E> From<WireError> for WireExecError<E> {
     }
 }
 
-/// JSON-serialized stateless keyset page returned by [`WireQuery::execute_seek_sync`]
-/// and [`WireQuery::execute_seek_async`].
+/// One stateless keyset page.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WireSeekPage {
     pub items: Vec<Value>,
@@ -372,12 +346,12 @@ pub struct WireAggregate {
     pub field: Option<String>,
 }
 
-/// Unified analytical / row JSON response returned by [`WireQuery::answer_sync`]
-/// and [`WireQuery::answer_async`].
+/// A presented answer, ready for transport.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum WireResponse {
     Rows(Vec<Value>),
+    Page(WireSeekPage),
     Count(u64),
     Exists(bool),
     Summary(Map<String, Value>),
@@ -388,18 +362,30 @@ pub enum WireResponse {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WireQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub filter: Option<WireFilter>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub order_by: Vec<WireSort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub select: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub distinct: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal: Option<WireTerminal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub summarize: Option<std::collections::BTreeMap<String, WireAggregate>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub group_by: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregates: Option<std::collections::BTreeMap<String, WireAggregate>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub skip: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub take: Option<usize>,
+    /// Request the first keyset page. A cursor implies pagination.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub page: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
 }
 
@@ -634,10 +620,8 @@ mod parse;
 mod compile;
 mod exec;
 
-pub use schema::*;
-pub use present::*;
-pub use exec::{
-    BoundKeyedSelection, BoundKeyedSelectionFuture, BoundSelection, BoundSelectionFuture, Compiled,
-    KeyedRow, KeyedRowPresenter, KeyedSelection, PreparedAnswer, Selection, Window,
-};
+pub use schema::WirePermit;
+use present::{present_row, scalar_to_json};
+pub use exec::{AuthorizedRule, Fields, KeyedRow, KeyedSelection, PreparedAnswer, Requests, SelectFields, Subscription};
 use compile::ColumnAccess;
+use schema::field_name;

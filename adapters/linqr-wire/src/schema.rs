@@ -8,9 +8,9 @@ pub(crate) fn field_name(col: &ColumnDef) -> String {
     col.path.join(".")
 }
 
-fn permitted_usages(col: &ColumnDef, access: Option<&dyn ColumnAccess>) -> Vec<&'static str> {
+fn permitted_usages(col: &ColumnDef, access: &dyn ColumnAccess) -> Vec<&'static str> {
     let mut usages = Vec::with_capacity(3);
-    let allowed = |usage| access.is_none_or(|p| p.allows(col, usage));
+    let allowed = |usage| access.allows(col, usage);
     if allowed(ColumnUsage::Filter) {
         usages.push("filter");
     }
@@ -111,17 +111,33 @@ fn column_type_schema(col: &ColumnDef, include_nullable: bool) -> Value {
     Value::Object(map)
 }
 
-/// Generates a JSON Schema (`draft/2020-12`) for entity `T`, omitting any column
-/// denied across all usages (`Filter`, `Sort`, `Project`) by `permit` and
-/// annotating allowed fields with `"x-linqr-usages"`.
-pub fn entity_json_schema<T: Queryable>(permit: Option<&Permit<T>>) -> Value {
-    entity_json_schema_inner(T::NAME, T::schema(), permit.map(|p| p.columns() as &dyn ColumnAccess))
+/// Compile and describe requests under the same authority.
+pub trait WirePermit<T: Queryable> {
+    fn schema(&self) -> Value;
+    fn compile(&self, query: &WireQuery) -> Result<AuthorizedRule<T>, WireError>;
+    fn answers(&self, limits: WireLimits) -> Requests<T, WireLimits>;
+    fn keyed(&self, capacity: usize) -> Requests<T, usize>;
+}
+
+impl<T: Queryable> WirePermit<T> for Permit<T> {
+    fn schema(&self) -> Value {
+        entity_json_schema_inner(T::NAME, T::schema(), self.columns())
+    }
+    fn compile(&self, query: &WireQuery) -> Result<AuthorizedRule<T>, WireError> {
+        AuthorizedRule::new(self.clone(), query)
+    }
+    fn answers(&self, limits: WireLimits) -> Requests<T, WireLimits> {
+        Requests { permit: self.clone(), limit: limits }
+    }
+    fn keyed(&self, capacity: usize) -> Requests<T, usize> {
+        Requests { permit: self.clone(), limit: capacity }
+    }
 }
 
 fn entity_json_schema_inner(
     entity_name: &'static str,
     schema: &'static linqr::entity::Schema,
-    access: Option<&dyn ColumnAccess>,
+    access: &dyn ColumnAccess,
 ) -> Value {
     let mut properties = Map::new();
     let mut required = Vec::new();
@@ -255,16 +271,16 @@ fn filter_branches_for_column(col: &ColumnDef, name: &str) -> Vec<Value> {
 fn projected_row_json_schema_inner(
     entity_name: &'static str,
     schema: &'static linqr::entity::Schema,
-    access: Option<&dyn ColumnAccess>,
+    access: &dyn ColumnAccess,
 ) -> Value {
     let mut properties = Map::new();
     for col in &schema.columns {
-        if access.is_some_and(|p| !p.allows(col, ColumnUsage::Project)) {
+        if !access.allows(col, ColumnUsage::Project) {
             continue;
         }
         let name = field_name(col);
         let typed = column_type_schema(col, true);
-        let is_veiled = access.is_some_and(|p| p.veils(col));
+        let is_veiled = access.veils(col);
         let field_schema = if is_veiled {
             json!({ "anyOf": [typed, { "type": "string" }] })
         } else {
@@ -281,32 +297,12 @@ fn projected_row_json_schema_inner(
     })
 }
 
-/// Emits an MCP-ready tool descriptor (`name`, `description`, `inputSchema`, `outputSchema`)
-/// for [`WireQuery`] execution over `T` under `permit`.
-///
-/// `inputSchema` models the structural request grammar and delivery-mode compatibility rules
-/// (`dependentRequired` and `allOf`); cross-field output-slot references (such as `order_by`
-/// referencing a `group_by` key, an `aggregates` alias, or a `distinct` projected column) are
-/// validated at runtime by the query compiler.
-///
-/// `outputSchema` uses a projection-aware row schema (`projected_row_json_schema_inner`) that
-/// includes only projectable columns, omits `required` so arbitrary `select` subsets validate,
-/// and permits string presentation values for veiled columns. Full entity metadata remains in
-/// `inputSchema["x-linqr-entity"]`.
-pub fn mcp_query_tool_descriptor<T: Queryable>(
-    tool_name: &str,
-    description: &str,
-    permit: Option<&Permit<T>>,
-    max_take: usize,
-) -> Value {
-    mcp_query_tool_descriptor_inner(
-        T::NAME,
-        T::schema(),
-        tool_name,
-        description,
-        permit.map(|p| p.columns() as &dyn ColumnAccess),
-        max_take,
-    )
+impl<T: Queryable> Requests<T, WireLimits> {
+    /// Describe the accepted request shapes and the presented response envelope.
+    pub fn describe_tool(&self, name: &str) -> Value {
+        describe_answers(T::NAME, T::schema(), name, &format!("Query {}", T::NAME),
+            self.permit.columns(), self.limit.max_take)
+    }
 }
 
 fn build_filter_def(filter_branches: Vec<Value>) -> Value {
@@ -365,18 +361,18 @@ fn build_select_schema(project_fields: Vec<Value>) -> Value {
     }
 }
 
-fn mcp_query_tool_descriptor_inner(
+fn describe_answers(
     entity_name: &'static str,
     schema: &'static linqr::entity::Schema,
     tool_name: &str,
     description: &str,
-    access: Option<&dyn ColumnAccess>,
+    access: &dyn ColumnAccess,
     max_take: usize,
 ) -> Value {
     let allowed = |col: &ColumnDef, usage: ColumnUsage| {
-        access.is_none_or(|p| p.allows(col, usage))
+        access.allows(col, usage)
     };
-    let veiled = |col: &ColumnDef| access.is_some_and(|p| p.veils(col));
+    let veiled = |col: &ColumnDef| access.veils(col);
 
     let mut filter_branches = Vec::new();
     let mut sort_fields = Vec::new();
@@ -517,7 +513,7 @@ fn mcp_query_tool_descriptor_inner(
     let projected_row_schema = projected_row_json_schema_inner(entity_name, schema, access);
 
     // Express runtime delivery compatibility rules in JSON Schema so structural validation agrees
-    // with `validate_answer_delivery` and `validate_seek_delivery`.
+    // with the delivery checks in `compile::validate`.
     let forbid_props = |names: &[&str]| -> Value {
         let branches: Vec<Value> = names
             .iter()
@@ -545,23 +541,27 @@ fn mcp_query_tool_descriptor_inner(
             "if": { "required": ["terminal"] },
             "then": forbid_props(&[
                 "summarize", "group_by", "aggregates", "order_by",
-                "select", "distinct", "skip", "take", "cursor"
+                "select", "distinct", "skip", "take", "page", "cursor"
             ])
         },
         {
             "if": { "required": ["summarize"] },
             "then": forbid_props(&[
                 "terminal", "group_by", "aggregates", "order_by",
-                "select", "distinct", "skip", "take", "cursor"
+                "select", "distinct", "skip", "take", "page", "cursor"
             ])
         },
         {
             "if": { "required": ["group_by"] },
-            "then": forbid_props(&["terminal", "summarize", "select", "distinct", "cursor"])
+            "then": forbid_props(&["terminal", "summarize", "select", "distinct", "page", "cursor"])
         },
         {
-            "if": { "required": ["cursor"] },
-            "then": forbid_props(&["skip", "distinct"])
+            "if": { "anyOf": [{ "required": ["cursor"] }, { "required": ["page"] }] },
+            "then": {
+                "required": ["order_by"],
+                "properties": { "order_by": { "minItems": 1 }, "take": { "minimum": 1 } },
+                "allOf": [forbid_props(&["skip", "distinct"])]
+            }
         },
         {
             "if": { "not": { "required": ["group_by"] } },
@@ -595,6 +595,7 @@ fn mcp_query_tool_descriptor_inner(
                 "aggregates": agg_map_schema,
                 "skip": { "type": "integer", "minimum": 0 },
                 "take": take_schema,
+                "page": { "const": true },
                 "cursor": { "type": "string" }
             },
             "$defs": {
@@ -612,6 +613,22 @@ fn mcp_query_tool_descriptor_inner(
                         "properties": {
                             "kind": { "const": "rows" },
                             "data": { "type": "array", "items": projected_row_schema }
+                        }
+                    },
+                    {
+                        "type": "object",
+                        "required": ["kind", "data"],
+                        "properties": {
+                            "kind": { "const": "page" },
+                            "data": {
+                                "type": "object",
+                                "required": ["items", "next_cursor", "has_more"],
+                                "properties": {
+                                    "items": { "type": "array", "items": projected_row_schema },
+                                    "next_cursor": { "type": ["string", "null"] },
+                                    "has_more": { "type": "boolean" }
+                                }
+                            }
                         }
                     },
                     {
@@ -651,53 +668,29 @@ fn mcp_query_tool_descriptor_inner(
         })
 }
 
-/// Emits an MCP-ready tool descriptor for keyed snapshot subscriptions representing the
-/// canonical keyed input surface (`filter` and `select`):
-///
-/// - When `T` has no declared keys, or any key column is denied `Project` or veiled under
-///   `permit`, keyed delivery is advertised as unavailable (`"x-linqr-keyed-available": false`,
-///   `"x-linqr-key-fields": []`, and an `inputSchema` that rejects all inputs) without disclosing
-///   hidden key names.
-/// - Otherwise, only `filter` and `select` are advertised (note: Rust `WireQuery` serde defaults
-///   still normalize explicit default values such as `"order_by": []` or `"distinct": false`
-///   identically to omission, whereas this descriptor advertises the canonical minimal subset),
-///   omitting `select` remains valid for implicit selection, and any explicit `select` requires
-///   every visible key component via JSON Schema `allOf` + `contains`.
-pub fn mcp_keyed_subscription_descriptor<T: Queryable>(
-    tool_name: &str,
-    description: &str,
-    permit: Option<&Permit<T>>,
-    max_rows: usize,
-) -> Value {
-    mcp_keyed_subscription_descriptor_inner(
-        T::NAME,
-        T::schema(),
-        tool_name,
-        description,
-        permit.map(|p| p.columns() as &dyn ColumnAccess),
-        max_rows,
-    )
+impl<T: Queryable> Requests<T, usize> {
+    /// An unavailable key yields a schema that accepts no request and names no hidden key.
+    pub fn describe_tool(&self, name: &str) -> Value {
+        describe_keyed(T::NAME, T::schema(), name, &format!("Watch {}", T::NAME),
+            self.permit.columns(), self.limit)
+    }
 }
 
-fn mcp_keyed_subscription_descriptor_inner(
+fn describe_keyed(
     entity_name: &'static str,
     schema: &'static linqr::entity::Schema,
     tool_name: &str,
     description: &str,
-    access: Option<&dyn ColumnAccess>,
+    access: &dyn ColumnAccess,
     max_rows: usize,
 ) -> Value {
     let allowed = |col: &ColumnDef, usage: ColumnUsage| {
-        access.is_none_or(|p| p.allows(col, usage))
+        access.allows(col, usage)
     };
-    let veiled = |col: &ColumnDef| access.is_some_and(|p| p.veils(col));
     let entity_schema = entity_json_schema_inner(entity_name, schema, access);
-
-    let keyed_available = !schema.key.is_empty()
-        && schema.key.iter().all(|&fid| {
-            let col = schema.col(fid);
-            allowed(col, ColumnUsage::Project) && !veiled(col)
-        });
+    let keyed_available = compile::resolve_keyed_projection(
+        schema, None, &mut compile::DemandRecorder::new(access)
+    ).is_ok();
 
     if !keyed_available {
         return json!({

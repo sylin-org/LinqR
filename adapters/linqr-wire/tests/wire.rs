@@ -2,15 +2,24 @@
 //! MCP tool descriptors, parameterized `WireQuery` compilation, `WireLimits`,
 //! cursor seek plans, and veiled `ScalarRow` JSON encoding.
 
-use linqr::guard::{GuardedError, AccessDecision, ColumnUsage, Guard, GuardContributor, Permit};
+use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Permit};
 use linqr::ir::ColumnDef;
 use linqr::prelude::*;
 use linqr_wire::{
-    entity_json_schema, mcp_query_tool_descriptor, WireError, WireExecError, WireLimits, WireQuery,
+    SelectFields, WirePermit, WireError, WireExecError, WireLimits, WireQuery,
     WireResponse, MAX_FILTER_DEPTH, MAX_IN_VALUES,
 };
 use serde_json::{json, Value};
-use std::future::Future;
+
+fn items(response: WireResponse) -> Vec<Value> {
+    let WireResponse::Rows(rows) = response else { panic!("expected rows") };
+    rows
+}
+
+fn page(response: WireResponse) -> linqr_wire::WireSeekPage {
+    let WireResponse::Page(page) = response else { panic!("expected a page") };
+    page
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Queryable)]
 enum TicketState {
@@ -70,7 +79,7 @@ fn support_permit() -> Permit<Ticket> {
 #[test]
 fn permit_filtered_json_schema_and_mcp_tool_descriptor_hide_denied_columns() {
     let permit = support_permit();
-    let schema = entity_json_schema::<Ticket>(Some(&permit));
+    let schema = permit.schema();
     let props = schema["properties"].as_object().unwrap();
 
     // `secret_token` is denied across all usages -> completely omitted from schema.
@@ -88,12 +97,7 @@ fn permit_filtered_json_schema_and_mcp_tool_descriptor_hide_denied_columns() {
     assert_eq!(props["priority"]["minimum"], json!(0));
     assert_eq!(props["priority"]["maximum"], json!(255));
 
-    let mcp = mcp_query_tool_descriptor::<Ticket>(
-        "query_tickets",
-        "Search authorized support tickets",
-        Some(&permit),
-        25,
-    );
+    let mcp = permit.answers(WireLimits { max_take: 25, ..Default::default() }).describe_tool("query_tickets");
     assert_eq!(mcp["name"], "query_tickets");
     assert_eq!(mcp["inputSchema"]["properties"]["take"]["maximum"], 25);
     let projectable = mcp["inputSchema"]["properties"]["select"]["items"]["enum"]
@@ -119,13 +123,13 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
     }))
     .unwrap();
     assert!(matches!(
-        denied_q.compile_filter::<Ticket>(Some(&permit)),
+        permit.compile(&denied_q),
         Err(WireError::AccessDenied(_))
     ));
     let tickets = Vec::<Ticket>::new();
     assert!(matches!(
-        denied_q.compile_filter::<Ticket>(None).unwrap().bind((&tickets).under(&permit)),
-        Err(WireError::AccessDenied(_))
+        tickets.under(&permit).ask(&Permit::<Ticket>::unrestricted().answers(limits).compile(&denied_q).unwrap()),
+        Err(WireExecError::Wire(WireError::AccessDenied(_)))
     ));
 
     // Out-of-range narrow integer `u8` literal (300 > 255) is refused before touching any store.
@@ -134,14 +138,14 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
     }))
     .unwrap();
     assert!(matches!(
-        out_of_range.compile_filter::<Ticket>(Some(&permit)),
+        permit.compile(&out_of_range),
         Err(WireError::ValueOutOfRange { ref field, .. }) if field == "priority"
     ));
 
     // Over-limit `take` is refused.
     let over_limit = WireQuery::from_json_str(r#"{"take": 25}"#).unwrap();
     assert!(matches!(
-        over_limit.compile_scalar_plan::<Ticket>(Some(&permit), limits),
+        permit.answers(limits).compile(&over_limit),
         Err(WireError::TakeExceedsLimit {
             requested: 25,
             max: 20
@@ -164,8 +168,7 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
     }))
     .unwrap();
 
-    let plan = query
-        .compile_scalar_plan::<Ticket>(Some(&permit), limits)
+    let plan = permit.answers(limits).compile(&query)
         .unwrap();
     // All string literals travel as bound parameters in `PlanArena`, never interpolated.
     assert!(plan.plan().arena().params().len() >= 3);
@@ -199,22 +202,16 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
         },
     ];
 
-    // Even against a raw `(&seed)` source (without manually calling `.under(&permit)`),
-    // `compile_scalar_plan` binds `permit`'s mandatory row scope ahead of stage 0!
-    let raw_rows = plan.bind(&seed).unwrap().run().unwrap();
+    let raw_rows = items(seed.ask(&plan).unwrap());
     assert_eq!(raw_rows.len(), 1);
 
-    // Atomic `execute_sync` / `execute_nested_sync` / `execute_async` enforce row scope,
-    // column guards, limits, and scalar veiling in one step — even when the Permit's
-    // mandatory row scope references a column (`secret_token`) denied to user filters!
+    // A mandatory row scope can inspect a column denied to user filters.
     let strict_permit = Permit::new(
         Ticket::rule(|t| t.tenant_id == 42 && t.secret_token == "tok-1"),
         Guard::allow_unclassified().with(SupportGuard),
         (),
     );
-    let atomic_flat = query
-        .execute_sync(&seed, Some(&strict_permit), limits)
-        .unwrap();
+    let atomic_flat = items(seed.ask(&strict_permit.answers(limits).compile(&query).unwrap()).unwrap());
     assert_eq!(
         atomic_flat,
         vec![json!({
@@ -225,9 +222,7 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
         })]
     );
 
-    let atomic_nested = query
-        .execute_nested_sync(&seed, Some(&strict_permit), limits)
-        .unwrap();
+    let atomic_nested = items(seed.ask(&strict_permit.answers(limits).compile(&query).unwrap().nested()).unwrap());
     assert_eq!(
         atomic_nested,
         vec![json!({
@@ -238,22 +233,12 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
         })]
     );
 
-    // Polling `execute_async` directly verifies async parity on the same atomic pipeline.
-    let waker = std::task::Waker::noop();
-    let mut cx = std::task::Context::from_waker(waker);
-    let mut fut = Box::pin(query.execute_async(&seed, Some(&strict_permit), limits));
-    let async_out = match fut.as_mut().poll(&mut cx) {
-        std::task::Poll::Ready(res) => res.unwrap(),
-        std::task::Poll::Pending => panic!("in-memory execute_async must resolve immediately"),
-    };
-    assert_eq!(async_out, atomic_flat);
-
-    assert!(matches!(
-        denied_q.execute_sync(&seed, Some(&strict_permit), limits),
-        Err(WireExecError::Wire(WireError::AccessDenied(_)))
-    ));
-
-    let flat_json = plan.bind(seed.under(&permit)).unwrap().run().unwrap();
+    let fields = query.select.as_ref().unwrap();
+    assert_eq!(seed.under(&strict_permit).select_fields(fields).unwrap().all().unwrap(), atomic_flat);
+    for field in ["missing", "secret_token"] {
+        assert!(seed.under(&strict_permit).select_fields(&[field.into()]).is_err());
+    }
+    let flat_json = items(seed.under(&permit).ask(&plan).unwrap());
     assert_eq!(
         flat_json,
         vec![json!({
@@ -264,7 +249,7 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
         })]
     );
 
-    let nested_json = plan.bind(seed.under(&permit)).unwrap().nested().run().unwrap()[0].clone();
+    let nested_json = items(seed.under(&permit).ask(&plan.nested()).unwrap())[0].clone();
     assert_eq!(
         nested_json,
         json!({
@@ -288,7 +273,7 @@ fn wire_query_compiles_seek_plan_and_rejects_skip_with_cursor() {
     }))
     .unwrap();
     assert!(matches!(
-        bad.compile_seek_plan::<Ticket>(Some(&permit), limits),
+        permit.answers(limits).compile(&WireQuery { page: true, ..bad.clone() }),
         Err(WireError::InvalidCursor(_))
     ));
 
@@ -298,8 +283,7 @@ fn wire_query_compiles_seek_plan_and_rejects_skip_with_cursor() {
         "take": 2
     }))
     .unwrap();
-    let question = seek_q
-        .compile_seek_plan::<Ticket>(Some(&permit), limits)
+    let question = permit.answers(limits).compile(&WireQuery { page: true, ..seek_q.clone() })
         .unwrap();
 
     assert!(matches!(
@@ -321,7 +305,7 @@ fn wire_binds_comparisons_and_membership_in_the_declared_float_domain() {
         let query = json!({"filter": {"field":field, "op":op, "value":value}});
         WireQuery::from_json_str(&query.to_string())
             .unwrap()
-            .compile_filter::<Reading>(None)
+            .compile::<Reading>()
     };
     for (field, literal) in [
         ("gain", "16777217"),
@@ -342,7 +326,7 @@ fn wire_binds_comparisons_and_membership_in_the_declared_float_domain() {
             let raw = format!(r#"{{"filter":{{"field":"{field}","op":"{op}","value":{value}}}}}"#);
             let result = WireQuery::from_json_str(&raw)
                 .unwrap()
-                .compile_filter::<Reading>(None);
+                .compile::<Reading>();
             assert!(
                 matches!(result, Err(WireError::ValueOutOfRange { .. })),
                 "{raw}"
@@ -353,7 +337,7 @@ fn wire_binds_comparisons_and_membership_in_the_declared_float_domain() {
     bind("wide", "eq", json!(9007199254740994_i64)).unwrap();
     let narrow = bind("gain", "eq", json!(0.1)).unwrap();
     let typed = Reading::rule(|r| r.gain == 0.1_f32);
-    assert_eq!(narrow.plan().params_unredacted(), typed.params_unredacted());
+    assert_eq!(narrow.params_unredacted(), typed.params_unredacted());
     let wide = bind("wide", "eq", json!(0.1)).unwrap();
     let set = bind("gain", "in", json!([0.1, 16777216])).unwrap();
     for gain in [0.1_f32, 0.1_f32.next_up(), 16_777_216.0, 16_777_218.0] {
@@ -405,40 +389,24 @@ fn authorized_wire_seek_reuses_the_window_and_omits_keys_from_items() {
         }
     }
     let denied = Permit::new(Item::rule(|_| true), Guard::allow_unclassified().with(DenyId), ());
-    assert!(matches!(
-        wire.compile_seek_plan(Some(&denied), limits).unwrap().bind(&items).unwrap().run(),
-        Err(GuardedError::Denied(d)) if d.field == "id"
-    ));
-    let first = wire
-        .execute_seek_sync(&items, Some(&permit), limits)
-        .unwrap();
+    wire.page = true;
+    let answers = permit.answers(limits);
+    let first = page(items.ask(&answers.compile(&wire).unwrap()).unwrap());
     assert_eq!(first.items, [json!({"label":"r2"}), json!({"label":"r3"})]);
     assert!(first.has_more);
-    wire.cursor = Some(first.next_cursor.unwrap());
-    let next = wire.compile_seek_plan(Some(&permit), limits).unwrap();
-    let page = next.bind(&items).unwrap().run().unwrap();
-    assert_eq!(page.items, [json!({"label":"r4"})]);
-    let mut fut = Box::pin(wire.execute_seek_async(&items, Some(&permit), limits));
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    let std::task::Poll::Ready(Ok(last)) = fut.as_mut().poll(&mut cx) else {
-        panic!("in-memory seek must complete on first poll")
-    };
+    wire.page = false;
+    wire.cursor = first.next_cursor;
+    let next = answers.compile(&wire).unwrap();
+    let last = page(items.ask(&next).unwrap());
     assert_eq!(last.items, [json!({"label":"r4"})]);
-    assert_eq!(
-        wire.execute_sync(&items, Some(&permit), limits).unwrap(),
-        last.items
-    );
-    assert!(matches!(
-        wire.compile_scalar_plan(Some(&denied), limits).unwrap().bind(&items).unwrap().run(),
-        Err(GuardedError::Denied(d)) if d.field == "id"
-    ));
     assert!(!last.has_more);
     assert!(last.next_cursor.is_none());
+    assert!(matches!(items.under(&denied).ask(&next),
+        Err(WireExecError::Wire(WireError::AccessDenied(d))) if d.field == "id"));
 }
 
 #[test]
 fn layered_permits_keep_user_fields_scopes_and_presentation_separate() {
-    use std::future::IntoFuture;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -486,71 +454,31 @@ fn layered_permits_keep_user_fields_scopes_and_presentation_separate() {
     .unwrap();
     let limits = WireLimits::default();
     let expected = vec![json!({"name":"***"})];
-    let compiled = wire.compile_scalar_plan(Some(&permit), limits).unwrap();
+    let compiled = permit.answers(limits).compile(&wire).unwrap();
     assert!(!compiled.plan().describe().contains("hidden"));
-    drop(compiled.bind(source()).unwrap().into_future());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        wire.execute_sync(source(), Some(&permit), limits).unwrap(),
-        expected
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), 2); // sort and projection
-    assert_eq!(wire.execute_sync(source(), None, limits).unwrap(), expected);
-    assert_eq!(
-        wire.execute_nested_sync(source(), None, limits).unwrap(),
-        expected
-    );
-    let page = wire
-        .execute_seek_sync(source(), Some(&permit), limits)
-        .unwrap();
-    assert_eq!(page.items, expected);
-    assert!(page.has_more);
-    let saved = wire.compile_seek_plan(Some(&permit), limits).unwrap();
-    assert_eq!(
-        saved.bind(&seed).unwrap().run().unwrap().items,
-        saved.bind(source()).unwrap().run().unwrap().items
-    );
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    let mut work = Box::pin(wire.execute_seek_async(source(), Some(&permit), limits));
-    let std::task::Poll::Ready(Ok(page)) = work.as_mut().poll(&mut cx) else {
-        panic!("expected page")
-    };
-    assert_eq!(page.items, expected);
-    let mut work = Box::pin(wire.execute_async(source(), Some(&permit), limits));
-    let std::task::Poll::Ready(Ok(rows)) = work.as_mut().poll(&mut cx) else {
-        panic!("expected rows")
-    };
-    assert_eq!(rows, expected);
-    let mut direct_bound = Box::pin(compiled.bind(source()).unwrap().into_future());
-    let std::task::Poll::Ready(Ok(direct_rows)) = direct_bound.as_mut().poll(&mut cx) else {
-        panic!("expected direct bound rows")
-    };
-    assert_eq!(direct_rows, expected);
+    assert_eq!(items(source().ask(&compiled).unwrap()), expected);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let saved = permit.answers(limits).compile(&WireQuery { page: true, ..wire.clone() }).unwrap();
+    let first = page(source().ask(&saved).unwrap());
+    assert!(first.has_more);
+    assert_eq!(first.items, expected);
+    assert_eq!(page(seed.ask(&saved).unwrap()), first);
     let implicit = WireQuery {
         select: None,
         ..wire.clone()
     };
-    assert_eq!(
-        implicit.execute_sync(source(), None, limits).unwrap(),
-        [json!({"id":2,"name":"***"})]
-    );
     let guard = Guard::allow_unclassified().with(Private(calls.clone()));
     let ctx = ();
     let borrowed = (&seed).under(&guard.on(&ctx));
     let restricted = borrowed.under(&permit);
     let first = vec![json!({"id":2,"name":"***"})];
-    assert_eq!(
-        implicit.execute_sync(&restricted, None, limits).unwrap(),
-        first
-    );
-    let selection = implicit.compile_scalar_plan::<Row>(None, limits).unwrap();
-    let page = implicit.compile_seek_plan::<Row>(None, limits).unwrap();
+    let answers = Permit::<Row>::unrestricted().answers(limits);
+    let selection = answers.compile(&implicit).unwrap();
+    let paged = answers.compile(&WireQuery { page: true, ..implicit }).unwrap();
     for binding in [source(), restricted.clone()] {
-        assert_eq!(selection.bind(&binding).unwrap().run().unwrap(), first);
-        assert_eq!(
-            page.bind(&binding).unwrap().run().unwrap(),
-            implicit.execute_seek_sync(&binding, None, limits).unwrap()
-        );
+        assert_eq!(items(binding.ask(&selection).unwrap()), first);
+        assert_eq!(page(binding.ask(&paged).unwrap()).items, first);
     }
     assert_eq!((&restricted).count().unwrap(), 2);
     assert_eq!(
@@ -561,34 +489,19 @@ fn layered_permits_keep_user_fields_scopes_and_presentation_separate() {
     calls.store(0, Ordering::SeqCst);
     let names = WireQuery::from_json_value(json!({"select":["name"]})).unwrap();
     assert_eq!(
-        names
-            .execute_sync(source(), Some(&narrowed), limits)
-            .unwrap(),
+        items(source().ask(&narrowed.answers(limits).compile(&names).unwrap()).unwrap()),
         expected
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1); // one projection
-    let filter = WireQuery::from_json_value(json!({
+    let filter = narrowed.compile(&WireQuery::from_json_value(json!({
         "filter":{"field":"id","op":"gt","value":1}
-    }))
-    .unwrap()
-    .compile_filter(Some(&narrowed))
-    .unwrap();
+    })).unwrap()).unwrap();
     for row in &seed {
         let result = filter.matches(row).unwrap();
         assert_eq!(result, row.id == 3);
-        assert_eq!(
-            result,
-            filter
-                .bind(std::slice::from_ref(row))
-                .unwrap()
-                .exists()
-                .unwrap()
-        );
     }
     let second = Permit::from(Row::rule(|r| r.hidden));
-    assert!(wire
-        .execute_sync(source(), Some(&second), limits)
-        .unwrap()
+    assert!(items(source().ask(&second.answers(limits).compile(&wire).unwrap()).unwrap())
         .is_empty());
     let wrapped = source().under(&permit);
     assert_eq!(wrapped.sum(|r| r.id).unwrap(), 5);
@@ -603,7 +516,8 @@ fn layered_permits_keep_user_fields_scopes_and_presentation_separate() {
         "select":["name"], "filter":{"field":"hidden","op":"eq","value":false}
     }))
     .unwrap();
-    assert!(forbidden.execute_sync(source(), None, limits).is_err());
+    let question = Permit::unrestricted().answers(limits).compile(&forbidden).unwrap();
+    assert!(source().ask(&question).is_err());
 }
 
 #[test]
@@ -648,43 +562,30 @@ fn borrowed_guard_masks_equal_and_unequal_numbers_on_every_wire_path() {
         WireQuery::from_json_value(json!({"order_by":[{"field":"id","dir":"asc"}]})).unwrap();
     let limits = WireLimits::default();
     let expected = vec![json!({"id":1,"amount":"0"}), json!({"id":2,"amount":"0"})];
-    assert_eq!(query.execute_sync(&source, None, limits).unwrap(), expected);
+    assert_eq!(items(source.ask(&Permit::unrestricted().answers(limits).compile(&query).unwrap()).unwrap()), expected);
     assert_eq!(
-        query.execute_nested_sync(&source, None, limits).unwrap(),
+        items(source.ask(&Permit::unrestricted().answers(limits).compile(&query).unwrap().nested()).unwrap()),
         expected
     );
     assert_eq!(
-        query
-            .execute_seek_sync(&source, None, limits)
-            .unwrap()
+        page(source.ask(&Permit::unrestricted().answers(limits).compile(&WireQuery { page: true, ..query.clone() }).unwrap()).unwrap())
             .items,
         expected
     );
-    let saved = query.compile_scalar_plan::<Account>(None, limits).unwrap();
-    assert_eq!(saved.bind(&source).unwrap().run().unwrap(), expected);
+    let saved = Permit::<Account>::unrestricted().answers(limits).compile(&query).unwrap();
+    assert_eq!(items(source.ask(&saved).unwrap()), expected);
     assert_eq!(
-        saved.bind(&rows).unwrap().run().unwrap()[0],
+        items(rows.ask(&saved).unwrap())[0],
         json!({"id":1,"amount":0,"hidden":true})
     );
     let permit = Permit::from_guard(guard.clone(), String::from("0"));
     assert_eq!(
-        query.execute_sync(&rows, Some(&permit), limits).unwrap(),
+        items(rows.ask(&permit.answers(limits).compile(&query).unwrap()).unwrap()),
         expected
     );
     let conflicting = Permit::from_guard(guard.clone(), String::from("***"));
-    let masked = query
-        .execute_sync(&source, Some(&conflicting), limits)
-        .unwrap();
+    let masked = items(source.ask(&conflicting.answers(limits).compile(&query).unwrap()).unwrap());
     assert_eq!(masked[0]["amount"], "[REDACTED]");
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    let mut pending = std::pin::pin!(query.execute_async(&source, None, limits));
-    assert!(
-        matches!(pending.as_mut().poll(&mut cx), std::task::Poll::Ready(Ok(rows)) if rows == expected)
-    );
-    let mut pending = std::pin::pin!(query.execute_seek_async(&source, None, limits));
-    assert!(
-        matches!(pending.as_mut().poll(&mut cx), std::task::Poll::Ready(Ok(page)) if page.items == expected)
-    );
 }
 
 #[test]
@@ -708,46 +609,28 @@ fn every_cursor_consumer_retains_the_implicit_key_until_binding() {
     let mut q = WireQuery::from_json_value(json!({
         "select":["points"], "order_by":[{"field":"points","dir":"asc"}], "take":1
     })).unwrap();
-    let cursor = q.execute_seek_sync(&rows, None, limits).unwrap().next_cursor.unwrap();
+    let cursor = page(rows.ask(&Permit::unrestricted().answers(limits).compile(&WireQuery { page: true, ..q.clone() }).unwrap()).unwrap()).next_cursor.unwrap();
     let bound = (&rows).under(&permit);
     q.cursor = Some(cursor.clone());
-    let mut whole_q = q.clone();
-    whole_q.select = None;
-    let whole = whole_q.compile_whole_plan::<Row>(None, limits).unwrap();
-    let saved = whole.bind(&bound).unwrap().plan();
-    assert!(matches!(saved.on(&bound).count(),
-        Err(GuardedError::Denied(d)) if d.field == "id" && d.usage == ColumnUsage::Project));
-    assert_eq!(saved.on(&rows).count().unwrap(), 1);
-
     for token in [cursor, "broken".into()] {
         q.cursor = Some(token);
         macro_rules! denied {
             ($result:expr) => {
                 match $result {
-                    Err(WireExecError::Wire(WireError::AccessDenied(d)))
-                    | Err(WireExecError::Source(GuardedError::Denied(d))) => {
+                    Err(WireExecError::Wire(WireError::AccessDenied(d))) => {
                         assert_eq!((d.field.as_str(), d.usage), ("id", ColumnUsage::Project));
                     }
                     other => panic!("expected key denial, got {other:?}"),
                 }
             };
         }
-        denied!(q.execute_sync(&rows, Some(&permit), limits));
-        denied!(q.execute_sync(&bound, None, limits));
-        denied!(q.execute_nested_sync((&rows).under(&guard.on(&())), None, limits));
-        denied!(q.execute_seek_sync(&bound, None, limits));
-        let mut whole_q = q.clone();
-        whole_q.select = None;
-        let compiled = whole_q.compile_whole_plan::<Row>(None, limits).unwrap();
-        match compiled.bind(&bound) {
-            Ok(query) => assert!(matches!(query.count(), Err(GuardedError::Denied(d)) if d.field == "id")),
-            Err(WireError::AccessDenied(d)) => assert_eq!(d.field, "id"),
-            Err(other) => panic!("expected key denial, got {other:?}"),
-        }
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        let mut fut = Box::pin(q.execute_async(&bound, None, limits));
-        let std::task::Poll::Ready(result) = fut.as_mut().poll(&mut cx) else { panic!("expected ready") };
-        denied!(result);
+        let question = permit.answers(limits).compile(&q).unwrap();
+        denied!(rows.ask(&question));
+        let open = Permit::<Row>::unrestricted().answers(limits);
+        let question = open.compile(&q).unwrap();
+        denied!(bound.ask(&question));
+        denied!(rows.under(&guard.on(&())).ask(&question.nested()));
+        denied!(bound.ask(&open.compile(&WireQuery { page: true, ..q.clone() }).unwrap()));
     }
 }
 
@@ -776,7 +659,7 @@ fn projected_values_are_veiled_without_diagnostic_access() {
     let rows = vec![Row { id: 1, points: 3 }, Row { id: 2, points: 5 }];
     let permit = Permit::from_guard(Guard::allow_unclassified().with(Rule), log.clone());
     let q = WireQuery::from_json_value(json!({"select":["id","points"]})).unwrap();
-    let result = q.execute_sync(&rows, Some(&permit), WireLimits::default()).unwrap();
+    let result = items(rows.ask(&permit.answers(WireLimits::default()).compile(&q).unwrap()).unwrap());
     assert_eq!(result, [json!({"id":"***","points":3}), json!({"id":"***","points":5})]);
     assert_eq!(*log.lock().unwrap(), [ColumnUsage::Project; 2]);
     assert_eq!(permit.present(&Row::schema().columns[1], &Scalar::I64(3)), "[REDACTED]");
@@ -802,14 +685,15 @@ fn cursor_windows_only_require_keys_and_the_final_projection() {
     let mut q = WireQuery::from_json_value(json!({
         "order_by": [{"field": "points", "dir": "asc"}], "take": 1
     })).unwrap();
-    let next = q.execute_seek_sync(&source, None, limits).unwrap().next_cursor.unwrap();
+    let next = page(source.ask(&Permit::unrestricted().answers(limits).compile(&WireQuery { page: true, ..q.clone() }).unwrap()).unwrap()).next_cursor.unwrap();
     for (cursor, expected) in [(None, 5), (Some(next), 6)] {
         q.cursor = cursor;
-        let page = q.compile_whole_plan::<Row>(None, limits).unwrap();
-        assert_eq!(page.bind(&source).unwrap().count().unwrap(), 1);
-        assert_eq!(page.bind(&source).unwrap().select(|t| t.points).all().unwrap(), [expected]);
-        assert!(matches!(page.bind(&source).unwrap().all(),
-            Err(GuardedError::Denied(d)) if d.field == "internal"));
+        q.page = true;
+        let question = Permit::<Row>::unrestricted().answers(limits).compile(&q).unwrap();
+        let got = page(source.ask(&question).unwrap());
+        assert_eq!(got.items.len(), 1);
+        assert_eq!(got.items[0]["points"], expected);
+        assert!(got.items[0].get("internal").is_none());
     }
 }
 
@@ -823,7 +707,7 @@ fn runtime_keys_form_one_order_in_caller_order() {
         ],
         "select":["id"]
     })).unwrap();
-    let selection = query.compile_scalar_plan::<Ticket>(None, WireLimits::default()).unwrap();
+    let selection = Permit::<Ticket>::unrestricted().answers(WireLimits::default()).compile(&query).unwrap();
     let plan = selection.plan();
     let sorts: Vec<_> = plan.stages().iter().filter_map(|stage| match stage {
         LogicalStage::Sort(keys) => Some(keys),
@@ -844,9 +728,9 @@ fn binary_literals_decode_complete_ascii_pairs() {
     struct Payload { bytes: Vec<u8> }
     let query = |value| WireQuery::from_json_value(json!({
         "filter": {"field": "bytes", "op": "eq", "value": value}
-    })).unwrap().compile_filter::<Payload>(None);
+    })).unwrap().compile::<Payload>();
     let rows = vec![Payload { bytes: vec![0, 255, 171] }];
-    assert!(query("0x00ffAB").unwrap().bind(&rows).unwrap().exists().unwrap());
+    assert!(query("0x00ffAB").unwrap().matches(&rows[0]).unwrap());
     for value in ["0x0", "0xGG", "0xé"] {
         assert!(matches!(query(value), Err(WireError::TypeMismatch { .. })));
     }
@@ -875,7 +759,8 @@ fn a_cursor_requires_public_keys_including_the_implicit_tie_breaker() {
         })).unwrap();
         let permit = Permit::<Item>::from_guard(guarded.clone(), ());
         let rows = Vec::<Item>::new();
-        assert!(q.execute_seek_sync(&rows, Some(&permit), WireLimits::default()).is_err());
+        let question = permit.answers(WireLimits::default()).compile(&WireQuery { page: true, ..q.clone() }).unwrap();
+        assert!(rows.ask(&question).is_err());
     }
 }
 
@@ -886,10 +771,10 @@ fn a_row_object_names_each_field_once() {
         "order_by": [{"field": "id"}], "select": ["id", "title", "id"]
     })).unwrap();
     let repeated = Some(WireError::DuplicateProjection("id".into()));
-    assert_eq!(query.compile_scalar_plan::<Ticket>(None, limits).err(), repeated);
-    assert_eq!(query.compile_seek_plan::<Ticket>(None, limits).err(), repeated);
+    assert_eq!(Permit::<Ticket>::unrestricted().answers(limits).compile(&query).err(), repeated);
+    assert_eq!(Permit::<Ticket>::unrestricted().answers(limits).compile(&WireQuery { page: true, ..query.clone() }).err(), repeated);
 
-    let tool = mcp_query_tool_descriptor::<Ticket>("tickets", "Query tickets", None, limits.max_take);
+    let tool = Permit::<Ticket>::unrestricted().answers(limits).describe_tool("tickets");
     assert_eq!(tool["inputSchema"]["properties"]["select"]["uniqueItems"], json!(true));
 }
 
@@ -912,8 +797,8 @@ fn a_filter_object_has_exactly_one_shape() {
 fn a_refused_column_reports_the_refusal_before_its_operand_is_read() {
     let permit = support_permit();
     let compile = |query: serde_json::Value, permit: Option<&Permit<Ticket>>| {
-        WireQuery::from_json_value(query).unwrap()
-            .compile_scalar_plan::<Ticket>(permit, WireLimits::default())
+        permit.cloned().unwrap_or_else(Permit::unrestricted).answers(WireLimits::default())
+            .compile(&WireQuery::from_json_value(query).unwrap())
             .err()
     };
     let wrong_type = json!({"filter": {"field": "secret_token", "op": "eq", "value": 7}});
@@ -964,22 +849,17 @@ fn a_field_sorts_once() {
         "order_by": [{"field": "id"}, {"field": "label"}, {"field": "id", "dir": "desc"}]
     })).unwrap();
     let refused = Some(WireError::DuplicateSort("id".into()));
-    assert_eq!(repeated.compile_scalar_plan::<Line>(None, limits).err(), refused);
-    assert_eq!(repeated.compile_seek_plan::<Line>(None, limits).err(), refused);
-    assert!(matches!(
-        repeated.execute_sync(&lines(3), None, limits),
-        Err(WireExecError::Wire(WireError::DuplicateSort(_)))
-    ));
-
+    assert_eq!(Permit::<Line>::unrestricted().answers(limits).compile(&repeated).err(), refused);
+    assert_eq!(Permit::<Line>::unrestricted().answers(limits).compile(&WireQuery { page: true, ..repeated.clone() }).err(), refused);
     let distinct = WireQuery::from_json_value(json!({
         "order_by": [{"field": "label", "dir": "desc"}, {"field": "id"}], "select": ["id"]
     })).unwrap();
     assert_eq!(
-        distinct.execute_sync(&lines(3), None, limits).unwrap(),
+        items(lines(3).ask(&Permit::unrestricted().answers(limits).compile(&distinct).unwrap()).unwrap()),
         [json!({"id": 3}), json!({"id": 2}), json!({"id": 1})]
     );
 
-    let tool = mcp_query_tool_descriptor::<Line>("lines", "Query lines", None, limits.max_take);
+    let tool = Permit::<Line>::unrestricted().answers(limits).describe_tool("lines");
     assert_eq!(tool["inputSchema"]["$defs"]["row_order_by"]["maxItems"], json!(2));
 }
 
@@ -993,7 +873,8 @@ fn a_filter_nests_to_a_stated_depth_and_reads_the_same_from_text_and_values() {
         json!({ "filter": filter })
     };
     let ids = |q: &WireQuery| -> Vec<Value> {
-        let rows = q.execute_sync(&lines(5), None, WireLimits::default()).unwrap();
+        let question = Permit::unrestricted().answers(WireLimits::default()).compile(q).unwrap();
+        let rows = items(lines(5).ask(&question).unwrap());
         rows.into_iter().map(|row| row["id"].clone()).collect()
     };
 
@@ -1048,24 +929,24 @@ fn the_in_lists_of_a_filter_share_one_length_limit() {
     let query = |filter: Value| WireQuery::from_json_value(json!({ "filter": filter, "take": 2 })).unwrap();
     let refused = WireError::TooManyListValues { field: "id".into(), max: MAX_IN_VALUES };
 
-    let rows = query(list(1, MAX_IN_VALUES)).execute_sync(&lines(5), None, limits).unwrap();
+    let rows = items(lines(5).ask(&Permit::unrestricted().answers(limits).compile(&query(list(1, MAX_IN_VALUES))).unwrap()).unwrap());
     assert_eq!(rows.len(), 2);
     let one_over = query(list(1, MAX_IN_VALUES + 1));
-    assert_eq!(one_over.compile_scalar_plan::<Line>(None, limits).err().as_ref(), Some(&refused));
-    assert_eq!(one_over.compile_filter::<Line>(None).err().as_ref(), Some(&refused));
+    assert_eq!(Permit::<Line>::unrestricted().answers(limits).compile(&one_over).err().as_ref(), Some(&refused));
+    assert_eq!(WireQuery { filter: one_over.filter, ..Default::default() }.compile::<Line>().err().as_ref(), Some(&refused));
 
     // A list is compared with every row, so several lists count as one total.
     let half = MAX_IN_VALUES / 2;
     let halves = query(json!({"or": [list(1, half), {"not": list(5_000, half)}]}));
-    assert_eq!(halves.execute_sync(&lines(5), None, limits).unwrap().len(), 2);
+    assert_eq!(items(lines(5).ask(&Permit::unrestricted().answers(limits).compile(&halves).unwrap()).unwrap()).len(), 2);
     let over = query(json!({"or": [list(1, half), {"not": list(5_000, half + 1)}]}));
-    assert_eq!(over.compile_scalar_plan::<Line>(None, limits).err().as_ref(), Some(&refused));
+    assert_eq!(Permit::<Line>::unrestricted().answers(limits).compile(&over).err().as_ref(), Some(&refused));
     assert_eq!(
         refused.to_string(),
         "the `in` lists of a filter hold more than 1024 values together (at `id`)"
     );
 
-    let tool = mcp_query_tool_descriptor::<Line>("lines", "Query lines", None, limits.max_take);
+    let tool = Permit::<Line>::unrestricted().answers(limits).describe_tool("lines");
     assert!(tool.to_string().contains(r#""maxItems":1024"#));
     let note = tool["inputSchema"]["$defs"]["filter"]["description"].as_str().unwrap();
     assert!(note.contains("64 levels") && note.contains("1024 values"));
@@ -1074,8 +955,9 @@ fn the_in_lists_of_a_filter_share_one_length_limit() {
 #[test]
 fn every_request_has_a_row_limit() {
     let all = lines(40);
-    let count = |request: Value, limits: WireLimits| {
-        WireQuery::from_json_value(request).unwrap().execute_sync(&all, None, limits).map(|rows| rows.len())
+    let count = |request: Value, limits: WireLimits| -> Result<usize, WireExecError<EvalError>> {
+        let q = Permit::unrestricted().answers(limits).compile(&WireQuery::from_json_value(request)?)?;
+        Ok(items(all.ask(&q)?).len())
     };
     let limits = WireLimits { default_take: 5, max_take: 20 };
     assert_eq!(count(json!({}), limits).unwrap(), 5);
@@ -1090,8 +972,9 @@ fn every_request_has_a_row_limit() {
     assert_eq!(count(json!({"skip": 30}), wide).unwrap(), 10);
 
     // A keyset page without `take` receives the same default.
-    let page = WireQuery::from_json_value(json!({"order_by": [{"field": "id"}]})).unwrap()
-        .execute_seek_sync(&all, None, limits).unwrap();
+    let request = WireQuery::from_json_value(json!({"page": true, "order_by": [{"field": "id"}]})).unwrap();
+    let question = Permit::unrestricted().answers(limits).compile(&request).unwrap();
+    let page = page(all.ask(&question).unwrap());
     assert_eq!(page.items.len(), 5);
     assert!(page.has_more);
 }
@@ -1100,7 +983,7 @@ fn every_request_has_a_row_limit() {
 fn an_error_message_escapes_and_shortens_request_text() {
     let limits = WireLimits::default();
     let refusal = |request: Value| {
-        WireQuery::from_json_value(request).unwrap().compile_scalar_plan::<Line>(None, limits).err().unwrap()
+        Permit::<Line>::unrestricted().answers(limits).compile(&WireQuery::from_json_value(request).unwrap()).err().unwrap()
     };
     // Control characters cannot start a line or drive a terminal from a log.
     let forged = "id\nINFO forged\u{1b}[31m";
@@ -1147,7 +1030,7 @@ fn analytical_wire_terminals_distinct_summarize_group_by_and_mcp_output_schema()
     }))
     .unwrap();
     assert_eq!(
-        q_sw.answer_sync(&rows, Some(&permit), limits).unwrap(),
+        rows.ask(&permit.answers(limits).compile(&q_sw).unwrap()).unwrap(),
         WireResponse::Count(1)
     );
 
@@ -1157,7 +1040,7 @@ fn analytical_wire_terminals_distinct_summarize_group_by_and_mcp_output_schema()
     }))
     .unwrap();
     assert_eq!(
-        q_ew.answer_sync(&rows, Some(&permit), limits).unwrap(),
+        rows.ask(&permit.answers(limits).compile(&q_ew).unwrap()).unwrap(),
         WireResponse::Exists(true)
     );
 
@@ -1168,7 +1051,7 @@ fn analytical_wire_terminals_distinct_summarize_group_by_and_mcp_output_schema()
     }))
     .unwrap();
     let WireResponse::Rows(mut dist_rows) =
-        q_dist.answer_sync(&rows, Some(&permit), limits).unwrap()
+        rows.ask(&permit.answers(limits).compile(&q_dist).unwrap()).unwrap()
     else {
         panic!("expected Rows");
     };
@@ -1188,7 +1071,7 @@ fn analytical_wire_terminals_distinct_summarize_group_by_and_mcp_output_schema()
     }))
     .unwrap();
     let WireResponse::Summary(summary) =
-        q_sum.answer_sync(&rows, Some(&permit), limits).unwrap()
+        rows.ask(&permit.answers(limits).compile(&q_sum).unwrap()).unwrap()
     else {
         panic!("expected Summary");
     };
@@ -1207,7 +1090,7 @@ fn analytical_wire_terminals_distinct_summarize_group_by_and_mcp_output_schema()
     }))
     .unwrap();
     let WireResponse::Groups(groups) =
-        q_grp.answer_sync(&rows, Some(&permit), limits).unwrap()
+        rows.ask(&permit.answers(limits).compile(&q_grp).unwrap()).unwrap()
     else {
         panic!("expected Groups");
     };
@@ -1225,13 +1108,13 @@ fn analytical_wire_terminals_distinct_summarize_group_by_and_mcp_output_schema()
         }))
         .unwrap();
         assert!(matches!(
-            q_denied.answer_sync(&rows, Some(&permit), limits),
-            Err(WireExecError::Wire(WireError::AccessDenied(_)))
+            permit.answers(limits).compile(&q_denied),
+            Err(WireError::AccessDenied(_))
         ));
     }
 
     // 6. MCP descriptor includes operator-discriminated filter branches and outputSchema.
-    let tool = mcp_query_tool_descriptor::<Ticket>("tickets", "Query tickets", Some(&permit), 50);
+    let tool = permit.answers(WireLimits { max_take: 50, ..Default::default() }).describe_tool("tickets");
     assert!(tool.get("outputSchema").is_some());
     assert!(tool["inputSchema"]["properties"].get("group_by").is_some());
     assert!(tool["inputSchema"]["properties"].get("summarize").is_some());
@@ -1256,7 +1139,7 @@ fn renamed_queryable_enum_flows_through_wire_schema_filters_and_output() {
         state: LinkState,
     }
 
-    let schema = entity_json_schema::<Nic>(None);
+    let schema = Permit::<Nic>::unrestricted().schema();
     assert_eq!(schema["properties"]["state"]["enum"], json!(["usb-c", "up", "down"]));
 
     let rows = vec![
@@ -1270,7 +1153,7 @@ fn renamed_queryable_enum_flows_through_wire_schema_filters_and_output() {
         "select": ["id", "state"]
     }))
     .unwrap();
-    let out = q.execute_sync(&rows, None, WireLimits::default()).unwrap();
+    let out = items(rows.ask(&Permit::unrestricted().answers(WireLimits::default()).compile(&q).unwrap()).unwrap());
     // Declaration order: UsbC (ord 0, "usb-c") before Up (ord 1, "up") — NOT alphabetical!
     assert_eq!(
         out,
@@ -1286,8 +1169,8 @@ fn renamed_queryable_enum_flows_through_wire_schema_filters_and_output() {
     }))
     .unwrap();
     assert!(matches!(
-        bad.execute_sync(&rows, None, WireLimits::default()),
-        Err(WireExecError::Wire(WireError::TypeMismatch { .. }))
+        Permit::<Nic>::unrestricted().answers(WireLimits::default()).compile(&bad),
+        Err(WireError::TypeMismatch { .. })
     ));
 }
 
@@ -1368,7 +1251,7 @@ fn veiled_columns_are_rejected_in_summarize_distinct_and_group_by_without_spurio
         "aggregates": { "n": { "op": "count" } }
     }))
     .unwrap();
-    let WireResponse::Groups(groups) = grp.answer_sync(&rows, Some(&permit), limits).unwrap() else {
+    let WireResponse::Groups(groups) = rows.ask(&permit.answers(limits).compile(&grp).unwrap()).unwrap() else {
         panic!("expected Groups");
     };
     assert_eq!(groups.len(), 2);
@@ -1387,8 +1270,8 @@ fn veiled_columns_are_rejected_in_summarize_distinct_and_group_by_without_spurio
     }))
     .unwrap();
     assert!(matches!(
-        sum_leak.answer_sync(&rows, Some(&permit), limits),
-        Err(WireExecError::Wire(WireError::AccessDenied(_)))
+        permit.answers(limits).compile(&sum_leak),
+        Err(WireError::AccessDenied(_))
     ));
 
     // 3. `distinct` on a veiled column is refused.
@@ -1398,8 +1281,8 @@ fn veiled_columns_are_rejected_in_summarize_distinct_and_group_by_without_spurio
     }))
     .unwrap();
     assert!(matches!(
-        dist_leak.execute_sync(&rows, Some(&permit), limits),
-        Err(WireExecError::Wire(WireError::AccessDenied(_)))
+        permit.answers(limits).compile(&dist_leak),
+        Err(WireError::AccessDenied(_))
     ));
 
     // 4. `distinct` honors `order_by` on selected columns and rejects unselected `order_by`.
@@ -1410,7 +1293,7 @@ fn veiled_columns_are_rejected_in_summarize_distinct_and_group_by_without_spurio
     }))
     .unwrap();
     assert_eq!(
-        dist_ordered.execute_sync(&rows, Some(&permit), limits).unwrap(),
+        items(rows.ask(&permit.answers(limits).compile(&dist_ordered).unwrap()).unwrap()),
         vec![json!({ "state": "Closed" }), json!({ "state": "Open" })]
     );
 
@@ -1421,12 +1304,12 @@ fn veiled_columns_are_rejected_in_summarize_distinct_and_group_by_without_spurio
     }))
     .unwrap();
     assert!(matches!(
-        dist_bad_sort.execute_sync(&rows, Some(&permit), limits),
-        Err(WireExecError::Wire(WireError::TypeMismatch { .. }))
+        permit.answers(limits).compile(&dist_bad_sort),
+        Err(WireError::TypeMismatch { .. })
     ));
 
     // 5. MCP descriptor omits veiled `customer_email` from `group_by` and aggregate field enums.
-    let tool = mcp_query_tool_descriptor::<Ticket>("t", "d", Some(&permit), 50);
+    let tool = permit.answers(WireLimits { max_take: 50, ..Default::default() }).describe_tool("t");
     let group_enum = tool["inputSchema"]["properties"]["group_by"]["items"]["enum"]
         .as_array()
         .unwrap();
@@ -1442,7 +1325,7 @@ fn vector_columns_schema_filter_and_presentation() {
         backup: Option<linqr::Vector<3>>,
     }
 
-    let schema = entity_json_schema::<VecRow>(None);
+    let schema = Permit::<VecRow>::unrestricted().schema();
     assert_eq!(
         schema["properties"]["embedding"],
         json!({
@@ -1485,7 +1368,7 @@ fn vector_columns_schema_filter_and_presentation() {
     }))
     .unwrap();
     assert_eq!(
-        q_eq.execute_sync(&rows, None, limits).unwrap(),
+        items(rows.ask(&Permit::unrestricted().answers(limits).compile(&q_eq).unwrap()).unwrap()),
         vec![json!({ "id": 1, "embedding": [1.0, 0.0, 0.0], "backup": null })]
     );
 
@@ -1496,7 +1379,7 @@ fn vector_columns_schema_filter_and_presentation() {
     }))
     .unwrap();
     assert_eq!(
-        q_opt.execute_sync(&rows, None, limits).unwrap(),
+        items(rows.ask(&Permit::unrestricted().answers(limits).compile(&q_opt).unwrap()).unwrap()),
         vec![json!({ "id": 2, "backup": [1.0, 0.0, 0.0] })]
     );
 
@@ -1506,8 +1389,8 @@ fn vector_columns_schema_filter_and_presentation() {
     }))
     .unwrap();
     assert!(matches!(
-        q_dim.execute_sync(&rows, None, limits),
-        Err(WireExecError::Wire(WireError::ValueOutOfRange { .. }))
+        Permit::<VecRow>::unrestricted().answers(limits).compile(&q_dim),
+        Err(WireError::ValueOutOfRange { .. })
     ));
 
     // Ordered comparison and sorting on vectors are rejected.
@@ -1516,8 +1399,8 @@ fn vector_columns_schema_filter_and_presentation() {
     }))
     .unwrap();
     assert!(matches!(
-        q_ord.execute_sync(&rows, None, limits),
-        Err(WireExecError::Wire(WireError::TypeMismatch { .. }))
+        Permit::<VecRow>::unrestricted().answers(limits).compile(&q_ord),
+        Err(WireError::TypeMismatch { .. })
     ));
 
     let q_sort = WireQuery::from_json_value(json!({
@@ -1525,14 +1408,14 @@ fn vector_columns_schema_filter_and_presentation() {
     }))
     .unwrap();
     assert!(matches!(
-        q_sort.execute_sync(&rows, None, limits),
-        Err(WireExecError::Wire(WireError::TypeMismatch { .. }))
+        Permit::<VecRow>::unrestricted().answers(limits).compile(&q_sort),
+        Err(WireError::TypeMismatch { .. })
     ));
 }
 
 #[test]
 fn m0_exhaustive_delivery_validation_never_drops_a_field() {
-    use linqr_wire::{mcp_keyed_subscription_descriptor, WireDelivery};
+    use linqr_wire::WireDelivery;
 
     #[derive(Queryable, Clone)]
     struct Item {
@@ -1555,49 +1438,9 @@ fn m0_exhaustive_delivery_validation_never_drops_a_field() {
         "terminal": "count"
     }))
     .unwrap();
-    assert!(matches!(
-        count_q.execute_sync(&rows, None, limits),
-        Err(WireExecError::Wire(WireError::UnsupportedOperation {
-            operation: "terminal",
-            delivery: WireDelivery::Rows,
-            ..
-        }))
-    ));
-    assert!(matches!(
-        count_q.compile_scalar_plan::<Item>(None, limits),
-        Err(WireError::UnsupportedOperation {
-            operation: "terminal",
-            delivery: WireDelivery::Rows,
-            ..
-        })
-    ));
-    assert!(matches!(
-        count_q.compile_whole_plan::<Item>(None, limits),
-        Err(WireError::UnsupportedOperation {
-            operation: "terminal",
-            delivery: WireDelivery::Rows,
-            ..
-        })
-    ));
-    assert!(matches!(
-        count_q.execute_seek_sync(&rows, None, limits),
-        Err(WireExecError::Wire(WireError::UnsupportedOperation {
-            operation: "terminal",
-            delivery: WireDelivery::SeekPage,
-            ..
-        }))
-    ));
-    assert!(matches!(
-        count_q.compile_keyed_selection::<Item>(None, 16),
-        Err(WireError::UnsupportedOperation {
-            operation: "terminal",
-            delivery: WireDelivery::KeyedSnapshot,
-            ..
-        })
-    ));
-    // And on `answer_sync`, the exact same request returns `WireResponse::Count(2)`.
+    // And on `ask`, the exact same request returns `WireResponse::Count(2)`.
     assert_eq!(
-        count_q.answer_sync(&rows, None, limits).unwrap(),
+        rows.ask(&Permit::unrestricted().answers(limits).compile(&count_q).unwrap()).unwrap(),
         WireResponse::Count(2)
     );
 
@@ -1615,12 +1458,12 @@ fn m0_exhaustive_delivery_validation_never_drops_a_field() {
         let q = WireQuery::from_json_value(raw.clone()).unwrap();
         assert!(
             matches!(
-                q.answer_sync(&rows, None, limits),
-                Err(WireExecError::Wire(WireError::UnsupportedOperation {
+                Permit::<Item>::unrestricted().answers(limits).compile(&q),
+                Err(WireError::UnsupportedOperation {
                     operation,
                     delivery: WireDelivery::Answer,
                     ..
-                })) if operation == *op
+                }) if operation == *op
             ),
             "expected UnsupportedOperation({op}) for count with {raw}"
         );
@@ -1635,12 +1478,12 @@ fn m0_exhaustive_delivery_validation_never_drops_a_field() {
         let q = WireQuery::from_json_value(raw.clone()).unwrap();
         assert!(
             matches!(
-                q.answer_sync(&rows, None, limits),
-                Err(WireExecError::Wire(WireError::UnsupportedOperation {
+                Permit::<Item>::unrestricted().answers(limits).compile(&q),
+                Err(WireError::UnsupportedOperation {
                     operation,
                     delivery: WireDelivery::Answer,
                     ..
-                })) if operation == *op
+                }) if operation == *op
             ),
             "expected UnsupportedOperation({op}) for group_by with {raw}"
         );
@@ -1650,20 +1493,12 @@ fn m0_exhaustive_delivery_validation_never_drops_a_field() {
     let orphan_agg =
         WireQuery::from_json_value(json!({ "aggregates": { "n": { "op": "count" } } })).unwrap();
     assert!(matches!(
-        orphan_agg.answer_sync(&rows, None, limits),
-        Err(WireExecError::Wire(WireError::UnsupportedOperation {
+        Permit::<Item>::unrestricted().answers(limits).compile(&orphan_agg),
+        Err(WireError::UnsupportedOperation {
             operation: "aggregates",
             delivery: WireDelivery::Answer,
             ..
-        }))
-    ));
-    assert!(matches!(
-        orphan_agg.execute_sync(&rows, None, limits),
-        Err(WireExecError::Wire(WireError::UnsupportedOperation {
-            operation: "aggregates",
-            delivery: WireDelivery::Rows,
-            ..
-        }))
+        })
     ));
 
     // 3. Table-driven refusal of every non-keyed field under `KeyedSnapshot`.
@@ -1676,13 +1511,17 @@ fn m0_exhaustive_delivery_validation_never_drops_a_field() {
         ("aggregates", json!({ "aggregates": { "n": { "op": "count" } } })),
         ("skip", json!({ "skip": 1 })),
         ("take", json!({ "take": 1 })),
+        ("page", json!({ "page": true })),
         ("cursor", json!({ "cursor": "abc" })),
     ];
     for (op, raw) in bad_keyed_cases {
         let q = WireQuery::from_json_value(raw.clone()).unwrap();
+        assert!(matches!(q.compile::<Item>(), Err(WireError::UnsupportedOperation {
+            operation, delivery: WireDelivery::Rule
+        }) if operation == *op));
         assert!(
             matches!(
-                q.compile_keyed_selection::<Item>(None, 16),
+                Permit::<Item>::unrestricted().keyed(16).compile(&q),
                 Err(WireError::UnsupportedOperation {
                     operation,
                     delivery: WireDelivery::KeyedSnapshot,
@@ -1694,7 +1533,7 @@ fn m0_exhaustive_delivery_validation_never_drops_a_field() {
     }
 
     // 4. Discovery agrees with keyed execution: only `filter` and `select` are advertised.
-    let desc = mcp_keyed_subscription_descriptor::<Item>("watch_items", "Watch items", None, 64);
+    let desc = Permit::<Item>::unrestricted().keyed(64).describe_tool("watch_items");
     let props = desc["inputSchema"]["properties"].as_object().unwrap();
     assert_eq!(props.len(), 2);
     assert!(props.contains_key("filter"));
@@ -1757,27 +1596,27 @@ fn m1_reusable_prepared_answer_and_keyed_selection_enforce_current_authority_and
         "summarize": { "total": { "op": "sum", "field": "points" } }
     }))
     .unwrap();
-    let prepared_sum = sum_q.compile_answer::<Ticket>(None, limits).unwrap();
+    let prepared_sum = Permit::<Ticket>::unrestricted().answers(limits).compile(&sum_q).unwrap();
     let tenant1 = Permit::from(Ticket::rule(|t| t.tenant_id == 1));
     let tenant2 = Permit::from(Ticket::rule(|t| t.tenant_id == 2));
 
     assert_eq!(
-        prepared_sum.run_sync((&snap_a).under(&tenant1)).unwrap(),
+        (&snap_a).under(&tenant1).ask(&prepared_sum).unwrap(),
         WireResponse::Summary(serde_json::from_value(json!({ "total": 21 })).unwrap())
     );
     assert_eq!(
-        prepared_sum.run_sync((&snap_a).under(&tenant2)).unwrap(),
+        (&snap_a).under(&tenant2).ask(&prepared_sum).unwrap(),
         WireResponse::Summary(serde_json::from_value(json!({ "total": 21 })).unwrap())
     );
     assert_eq!(
-        prepared_sum.run_sync((&snap_b).under(&tenant1)).unwrap(),
+        (&snap_b).under(&tenant1).ask(&prepared_sum).unwrap(),
         WireResponse::Summary(serde_json::from_value(json!({ "total": 40 })).unwrap())
     );
 
     // Newly added veil on `points` at bind/run time must refuse reuse of the compiled summary.
     let veil_points = Guard::allow_unclassified().with(VeilColumn("points"));
     assert!(matches!(
-        prepared_sum.run_sync((&snap_a).under(&veil_points.on(&()))),
+        (&snap_a).under(&veil_points.on(&())).ask(&prepared_sum),
         Err(WireExecError::Wire(WireError::AccessDenied(d))) if d.field == "points"
     ));
 
@@ -1787,10 +1626,10 @@ fn m1_reusable_prepared_answer_and_keyed_selection_enforce_current_authority_and
         "select": ["id", "points", "tenant_id"]
     }))
     .unwrap();
-    let keyed = keyed_q.compile_keyed_selection::<Ticket>(None, 2).unwrap();
+    let keyed = Permit::<Ticket>::unrestricted().keyed(2).compile(&keyed_q).unwrap();
 
     // Exact 2 rows for tenant 1 succeeds, preserving declared `HasKey` order `(tenant_id, id)`.
-    let got_a = keyed.bind((&snap_a).under(&tenant1)).unwrap().run().unwrap();
+    let got_a = (&snap_a).under(&tenant1).ask(&keyed).unwrap();
     assert_eq!(
         got_a,
         vec![
@@ -1802,7 +1641,7 @@ fn m1_reusable_prepared_answer_and_keyed_selection_enforce_current_authority_and
     // 3 matching rows in `snap_b` exceeds `max_rows = 2` -> refuses with `SnapshotCapacityExceeded`
     // instead of returning a truncated 2-row snapshot!
     assert!(matches!(
-        keyed.bind((&snap_b).under(&tenant1)).unwrap().run(),
+        (&snap_b).under(&tenant1).ask(&keyed),
         Err(WireExecError::Wire(WireError::SnapshotCapacityExceeded { max_rows: 2 }))
     ));
 
@@ -1812,20 +1651,20 @@ fn m1_reusable_prepared_answer_and_keyed_selection_enforce_current_authority_and
     }))
     .unwrap();
     assert!(matches!(
-        missing_key.compile_keyed_selection::<Ticket>(None, 16),
+        Permit::<Ticket>::unrestricted().keyed(16).compile(&missing_key),
         Err(WireError::MissingKeyColumn { ref field, .. }) if field == "tenant_id"
     ));
 
     // Revoking or veiling a key column dynamically at bind time refuses immediately.
     let deny_id = Guard::allow_unclassified().with(DenyColumn("id"));
     assert!(matches!(
-        keyed.bind((&snap_a).under(&deny_id.on(&()))),
-        Err(WireError::AccessDenied(d)) if d.field == "id"
+        (&snap_a).under(&deny_id.on(&())).ask(&keyed),
+        Err(WireExecError::Wire(WireError::AccessDenied(d))) if d.field == "id"
     ));
     let veil_id = Guard::allow_unclassified().with(VeilColumn("id"));
     assert!(matches!(
-        keyed.bind((&snap_a).under(&veil_id.on(&()))),
-        Err(WireError::MissingKeyColumn { ref field, .. }) if field == "id"
+        (&snap_a).under(&veil_id.on(&())).ask(&keyed),
+        Err(WireExecError::Wire(WireError::MissingKeyColumn { ref field, .. })) if field == "id"
     ));
 }
 
@@ -1847,18 +1686,17 @@ fn router_and_full_refresh_apply_source_scope_before_compiled_scope() {
         (&visible, &fallible, false),
         (&fallible, &visible, true),
     ] {
-        let selection = WireQuery::default()
-            .compile_keyed_selection(Some(compiled), 4)
-            .unwrap();
-        let full = selection.bind((&rows).under(source)).unwrap().run();
+        let selection = compiled.keyed(4).compile(&WireQuery::default()).unwrap();
+        let full = rows.under(source).ask(&selection);
         let mut router = Router::new();
-        let _subscription = selection.subscribe_router(&mut router, Some(source)).unwrap();
+        let subscription = selection.under(source).subscribe(&mut router).unwrap();
+        assert_eq!(subscription.present(&rows[0]).is_err(), expect_error);
         let routed = router.route(&rows[0]);
         let inserted = router.route_cdc(None, Some(&rows[0]));
         if expect_error {
             assert!(matches!(
                 full,
-                Err(WireExecError::Source(GuardedError::Source(EvalError::DivisionByZero)))
+                Err(WireExecError::Source(EvalError::DivisionByZero))
             ));
             assert!(matches!(routed, Err(EvalError::DivisionByZero)));
             assert!(matches!(inserted, Err(EvalError::DivisionByZero)));
@@ -1871,7 +1709,7 @@ fn router_and_full_refresh_apply_source_scope_before_compiled_scope() {
 }
 
 #[test]
-fn m3_1_prepared_and_direct_authorization_parity_matrix() {
+fn every_terminal_rechecks_authority_before_provider_reads() {
     use linqr::exec::SyncAdapter;
     use linqr::ir::LogicalPlan;
     use linqr::query::{Executor, Fetch, LinqSource};
@@ -2037,14 +1875,7 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
         }
     }
 
-    fn poll_ready<F: std::future::Future>(fut: F) -> F::Output {
-        let mut fut = std::pin::pin!(fut);
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        match fut.as_mut().poll(&mut cx) {
-            std::task::Poll::Ready(out) => out,
-            std::task::Poll::Pending => panic!("sync adapter future must be immediately ready"),
-        }
-    }
+    impl linqr::scoped::OneShotSource for ScopedCounting {}
 
     let seed = vec![
         Metric { id: 1, tenant: 1, grp: 10, n: 5 },
@@ -2054,97 +1885,31 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
     ];
     let limits = WireLimits::default();
 
-    // Helper comparing direct vs prepared (both sync and async) under the same source guard,
-    // asserting exact refusal field + usage AND zero provider reads on denial.
-    let assert_parity = |raw: Value,
+    // Denial at either boundary must precede the first provider read.
+    let assert_access = |raw: Value,
                          guard: Option<&Guard<()>>,
                          permit: Option<&Permit<Metric>>,
                          expect_denied: Option<(&str, ColumnUsage)>| {
         let q = WireQuery::from_json_value(raw.clone()).unwrap();
         let (src, reads) = CountingSource::new(seed.clone());
-
-        let run_direct = |is_async: bool| {
-            let s = src.clone();
-            match guard {
-                Some(g) => {
-                    if is_async {
-                        poll_ready(q.answer_async(s.under(&g.on(&())), permit, limits))
-                    } else {
-                        q.answer_sync(s.under(&g.on(&())), permit, limits)
-                    }
-                }
-                None => {
-                    if is_async {
-                        poll_ready(q.answer_async(s, permit, limits))
-                    } else {
-                        q.answer_sync(s, permit, limits)
-                    }
-                }
-            }
-        };
-
-        let direct_sync = run_direct(false);
-        let direct_async = run_direct(true);
-        let reads_after_direct = reads.load(Ordering::SeqCst);
-
-        // Compile without source guard (with only `permit`), then execute against current `source`.
-        let prepared_res = q.compile_answer::<Metric>(permit, limits);
-        match (expect_denied, prepared_res) {
-            (Some((exp_field, exp_usage)), Err(WireError::AccessDenied(d))) => {
-                // Permit-only denial happened at prepare time; direct must match identically.
-                assert_eq!((d.field.as_str(), d.usage), (exp_field, exp_usage), "raw={raw}");
-                assert_eq!(reads_after_direct, 0, "denied direct query must not read provider: {raw}");
-                for res in [direct_sync, direct_async] {
-                    assert!(
-                        matches!(res, Err(WireExecError::Wire(WireError::AccessDenied(ref dd)))
-                            if dd.field == exp_field && dd.usage == exp_usage),
-                        "direct mismatch for {raw}: {res:?}"
-                    );
-                }
-            }
-            (Some((exp_field, exp_usage)), Ok(prepared)) => {
-                assert_eq!(reads_after_direct, 0, "denied direct query must not read provider: {raw}");
-                let prep_sync = match guard {
-                    Some(g) => prepared.run_sync(src.clone().under(&g.on(&()))),
-                    None => prepared.run_sync(src.clone()),
+        let result = permit.cloned().unwrap_or_else(Permit::unrestricted)
+            .answers(limits).compile(&q).map_err(WireExecError::Wire)
+            .and_then(|question| match guard {
+                Some(g) => src.under(&g.on(&())).ask(&question),
+                None => src.ask(&question),
+            });
+        match expect_denied {
+            Some((field, usage)) => {
+                let Err(WireExecError::Wire(WireError::AccessDenied(d))) = result else {
+                    panic!("expected denial for {raw}, got {result:?}")
                 };
-                let prep_async = match guard {
-                    Some(g) => poll_ready(prepared.run_async(src.clone().under(&g.on(&())))),
-                    None => poll_ready(prepared.run_async(src.clone())),
-                };
-                assert_eq!(
-                    reads.load(Ordering::SeqCst),
-                    0,
-                    "denied prepared query must not read provider: {raw}"
-                );
-                for res in [direct_sync, direct_async, prep_sync, prep_async] {
-                    assert!(
-                        matches!(res, Err(WireExecError::Wire(WireError::AccessDenied(ref d)))
-                            if d.field == exp_field && d.usage == exp_usage),
-                        "expected AccessDenied({exp_field}, {exp_usage:?}) for {raw}, got {res:?}"
-                    );
-                }
+                assert_eq!((d.field.as_str(), d.usage), (field, usage), "{raw}");
+                assert_eq!(reads.load(Ordering::SeqCst), 0);
             }
-            (None, Ok(prepared)) => {
-                let d_sync = direct_sync.expect("direct sync allowed");
-                let d_async = direct_async.expect("direct async allowed");
-                let p_sync = match guard {
-                    Some(g) => prepared.run_sync(src.clone().under(&g.on(&()))).unwrap(),
-                    None => prepared.run_sync(src.clone()).unwrap(),
-                };
-                let p_async = match guard {
-                    Some(g) => poll_ready(prepared.run_async(src.clone().under(&g.on(&())))).unwrap(),
-                    None => poll_ready(prepared.run_async(src.clone())).unwrap(),
-                };
-                assert_eq!(d_sync, d_async, "sync vs async mismatch for {raw}");
-                assert_eq!(d_sync, p_sync, "direct vs prepared sync mismatch for {raw}");
-                assert_eq!(d_sync, p_async, "direct vs prepared async mismatch for {raw}");
-                assert_eq!(reads.load(Ordering::SeqCst), 4);
+            None => {
+                result.unwrap();
+                assert_eq!(reads.load(Ordering::SeqCst), 1);
             }
-            (expected, other) => panic!(
-                "unexpected state expected={expected:?} prep_err={:?} raw={raw}",
-                other.err()
-            ),
         }
     };
 
@@ -2180,7 +1945,7 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
         &count_filtered,
         &exists_filtered,
     ] {
-        assert_parity(raw.clone(), None, None, None);
+        assert_access(raw.clone(), None, None, None);
     }
 
     // 2. Summarize operand `n`: Filter denied, Project denied, Sort denied (allowed!), veiled
@@ -2190,16 +1955,16 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
     let veil_n = Guard::allow_unclassified().with(VeilCol("n"));
     let allow_and_veil_n = Guard::allow_unclassified().with(AllowAndVeilCol("n"));
 
-    assert_parity(sum_n.clone(), Some(&deny_filter_n), None, Some(("n", ColumnUsage::Filter)));
-    assert_parity(sum_n.clone(), Some(&deny_project_n), None, Some(("n", ColumnUsage::Project)));
-    assert_parity(sum_n.clone(), Some(&deny_sort_n), None, None); // Sort is not needed for sum(n)
-    assert_parity(sum_n.clone(), Some(&veil_n), None, Some(("n", ColumnUsage::Filter)));
-    assert_parity(sum_n.clone(), Some(&allow_and_veil_n), None, Some(("n", ColumnUsage::Project)));
+    assert_access(sum_n.clone(), Some(&deny_filter_n), None, Some(("n", ColumnUsage::Filter)));
+    assert_access(sum_n.clone(), Some(&deny_project_n), None, Some(("n", ColumnUsage::Project)));
+    assert_access(sum_n.clone(), Some(&deny_sort_n), None, None); // Sort is not needed for sum(n)
+    assert_access(sum_n.clone(), Some(&veil_n), None, Some(("n", ColumnUsage::Filter)));
+    assert_access(sum_n.clone(), Some(&allow_and_veil_n), None, Some(("n", ColumnUsage::Project)));
 
     // Fieldless count remains allowed even when `n` is denied/veiled.
-    assert_parity(count_only.clone(), Some(&deny_filter_n), None, None);
-    assert_parity(count_only.clone(), Some(&veil_n), None, None);
-    assert_parity(count_only.clone(), Some(&allow_and_veil_n), None, None);
+    assert_access(count_only.clone(), Some(&deny_filter_n), None, None);
+    assert_access(count_only.clone(), Some(&veil_n), None, None);
+    assert_access(count_only.clone(), Some(&allow_and_veil_n), None, None);
 
     // 3. Group key `grp` vs grouped aggregate operand `n`, each usage denied independently + veils
     let deny_filter_grp = Guard::allow_unclassified().with(DenyUsage("grp", ColumnUsage::Filter));
@@ -2208,45 +1973,44 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
     let veil_grp = Guard::allow_unclassified().with(VeilCol("grp"));
     let allow_and_veil_grp = Guard::allow_unclassified().with(AllowAndVeilCol("grp"));
 
-    assert_parity(group_with_agg.clone(), Some(&deny_filter_grp), None, Some(("grp", ColumnUsage::Filter)));
-    assert_parity(group_with_agg.clone(), Some(&deny_sort_grp), None, Some(("grp", ColumnUsage::Sort)));
-    assert_parity(group_with_agg.clone(), Some(&deny_project_grp), None, Some(("grp", ColumnUsage::Project)));
-    assert_parity(group_with_agg.clone(), Some(&veil_grp), None, Some(("grp", ColumnUsage::Filter)));
-    assert_parity(group_with_agg.clone(), Some(&allow_and_veil_grp), None, Some(("grp", ColumnUsage::Filter)));
+    assert_access(group_with_agg.clone(), Some(&deny_filter_grp), None, Some(("grp", ColumnUsage::Filter)));
+    assert_access(group_with_agg.clone(), Some(&deny_sort_grp), None, Some(("grp", ColumnUsage::Sort)));
+    assert_access(group_with_agg.clone(), Some(&deny_project_grp), None, Some(("grp", ColumnUsage::Project)));
+    assert_access(group_with_agg.clone(), Some(&veil_grp), None, Some(("grp", ColumnUsage::Filter)));
+    assert_access(group_with_agg.clone(), Some(&allow_and_veil_grp), None, Some(("grp", ColumnUsage::Filter)));
 
     // Grouped aggregate operand `n` (separate from key `grp`):
-    assert_parity(group_with_agg.clone(), Some(&deny_filter_n), None, Some(("n", ColumnUsage::Filter)));
-    assert_parity(group_with_agg.clone(), Some(&deny_project_n), None, Some(("n", ColumnUsage::Project)));
-    assert_parity(group_with_agg.clone(), Some(&deny_sort_n), None, None);
-    assert_parity(group_with_agg.clone(), Some(&veil_n), None, Some(("n", ColumnUsage::Filter)));
-    assert_parity(group_with_agg.clone(), Some(&allow_and_veil_n), None, Some(("n", ColumnUsage::Project)));
+    assert_access(group_with_agg.clone(), Some(&deny_filter_n), None, Some(("n", ColumnUsage::Filter)));
+    assert_access(group_with_agg.clone(), Some(&deny_project_n), None, Some(("n", ColumnUsage::Project)));
+    assert_access(group_with_agg.clone(), Some(&deny_sort_n), None, None);
+    assert_access(group_with_agg.clone(), Some(&veil_n), None, Some(("n", ColumnUsage::Filter)));
+    assert_access(group_with_agg.clone(), Some(&allow_and_veil_n), None, Some(("n", ColumnUsage::Project)));
 
     // 4. Rows, Count, Exists, and Distinct parity
-    assert_parity(distinct_explicit.clone(), Some(&deny_project_n), None, Some(("n", ColumnUsage::Project)));
-    assert_parity(distinct_explicit.clone(), Some(&veil_n), None, Some(("n", ColumnUsage::Filter)));
-    assert_parity(distinct_explicit.clone(), Some(&allow_and_veil_n), None, Some(("n", ColumnUsage::Filter)));
-    assert_parity(rows_explicit.clone(), Some(&deny_filter_grp), None, Some(("grp", ColumnUsage::Filter)));
-    assert_parity(rows_explicit.clone(), Some(&deny_sort_n), None, Some(("n", ColumnUsage::Sort)));
-    assert_parity(rows_explicit.clone(), Some(&deny_project_n), None, Some(("n", ColumnUsage::Project)));
-    assert_parity(count_filtered.clone(), Some(&deny_filter_n), None, Some(("n", ColumnUsage::Filter)));
-    assert_parity(exists_filtered.clone(), Some(&deny_filter_n), None, Some(("n", ColumnUsage::Filter)));
+    assert_access(distinct_explicit.clone(), Some(&deny_project_n), None, Some(("n", ColumnUsage::Project)));
+    assert_access(distinct_explicit.clone(), Some(&veil_n), None, Some(("n", ColumnUsage::Filter)));
+    assert_access(distinct_explicit.clone(), Some(&allow_and_veil_n), None, Some(("n", ColumnUsage::Filter)));
+    assert_access(rows_explicit.clone(), Some(&deny_filter_grp), None, Some(("grp", ColumnUsage::Filter)));
+    assert_access(rows_explicit.clone(), Some(&deny_sort_n), None, Some(("n", ColumnUsage::Sort)));
+    assert_access(rows_explicit.clone(), Some(&deny_project_n), None, Some(("n", ColumnUsage::Project)));
+    assert_access(count_filtered.clone(), Some(&deny_filter_n), None, Some(("n", ColumnUsage::Filter)));
+    assert_access(exists_filtered.clone(), Some(&deny_filter_n), None, Some(("n", ColumnUsage::Filter)));
 
     // 5. Permit-only, source-only, and combined (permit + source) restrictions
     let tenant1_permit = Permit::from(Metric::rule(|m| m.tenant == 1));
     let permit_deny_filter_n = Permit::from_guard(deny_filter_n.clone(), ());
-    assert_parity(sum_n.clone(), None, Some(&permit_deny_filter_n), Some(("n", ColumnUsage::Filter)));
-    assert_parity(group_with_agg.clone(), Some(&deny_filter_n), Some(&tenant1_permit), Some(("n", ColumnUsage::Filter)));
-    assert_parity(group_with_agg.clone(), None, Some(&tenant1_permit), None);
+    assert_access(sum_n.clone(), None, Some(&permit_deny_filter_n), Some(("n", ColumnUsage::Filter)));
+    assert_access(group_with_agg.clone(), Some(&deny_filter_n), Some(&tenant1_permit), Some(("n", ColumnUsage::Filter)));
+    assert_access(group_with_agg.clone(), None, Some(&tenant1_permit), None);
 
     // 6. Reuse ONE prepared answer across allowed -> denied -> allowed AND across changed row scopes!
-    let prepared = WireQuery::from_json_value(group_with_agg.clone())
-        .unwrap()
-        .compile_answer::<Metric>(None, limits)
+    let prepared = Permit::<Metric>::unrestricted().answers(limits).compile(&WireQuery::from_json_value(group_with_agg.clone())
+        .unwrap())
         .unwrap();
     let (src, reads) = CountingSource::new(seed.clone());
     let tenant2_permit = Permit::from(Metric::rule(|m| m.tenant == 2));
 
-    let r1 = prepared.run_sync(src.clone().under(&tenant1_permit)).unwrap();
+    let r1 = src.clone().under(&tenant1_permit).ask(&prepared).unwrap();
     assert_eq!(
         r1,
         WireResponse::Groups(vec![
@@ -2257,7 +2021,7 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
     assert_eq!(reads.load(Ordering::SeqCst), 1);
 
     // Denied source: zero provider reads.
-    let r2 = prepared.run_sync(src.clone().under(&deny_filter_n.on(&())));
+    let r2 = src.clone().under(&deny_filter_n.on(&())).ask(&prepared);
     assert!(matches!(
         r2,
         Err(WireExecError::Wire(WireError::AccessDenied(d)))
@@ -2266,7 +2030,7 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
     assert_eq!(reads.load(Ordering::SeqCst), 1);
 
     // Allowed again with a different row scope (tenant 2): reads once and obeys tenant 2 scope.
-    let r3 = prepared.run_sync(src.clone().under(&tenant2_permit)).unwrap();
+    let r3 = src.clone().under(&tenant2_permit).ask(&prepared).unwrap();
     assert_eq!(
         r3,
         WireResponse::Groups(vec![json!({ "grp": 10, "c": 1, "total": 100 })])
@@ -2278,10 +2042,9 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
     //    - `distinct: true` with `select: None` fixes its deduplication keyset at prepare time and
     //      SAFELY REFUSES if a later source denies or veils a fixed column (never succeeds unauthorized).
     let implicit_rows = WireQuery::from_json_value(json!({})).unwrap();
-    assert_parity(json!({}), Some(&deny_project_n), None, None);
-    let prep_implicit_rows = implicit_rows.compile_answer::<Metric>(None, limits).unwrap();
-    let WireResponse::Rows(narrowed) = prep_implicit_rows
-        .run_sync(src.clone().under(&deny_project_n.on(&())))
+    assert_access(json!({}), Some(&deny_project_n), None, None);
+    let prep_implicit_rows = Permit::<Metric>::unrestricted().answers(limits).compile(&implicit_rows).unwrap();
+    let WireResponse::Rows(narrowed) = src.clone().under(&deny_project_n.on(&())).ask(&prep_implicit_rows)
         .unwrap()
     else {
         panic!("expected Rows");
@@ -2289,23 +2052,21 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
     assert!(narrowed.iter().all(|row| row.get("n").is_none() && row.get("id").is_some()));
 
     let implicit_distinct = WireQuery::from_json_value(json!({ "distinct": true })).unwrap();
-    let prep_implicit_distinct = implicit_distinct.compile_answer::<Metric>(None, limits).unwrap();
+    let prep_implicit_distinct = Permit::<Metric>::unrestricted().answers(limits).compile(&implicit_distinct).unwrap();
     let before_reads = reads.load(Ordering::SeqCst);
     assert!(matches!(
-        prep_implicit_distinct.run_sync(src.clone().under(&deny_project_n.on(&()))),
+        src.clone().under(&deny_project_n.on(&())).ask(&prep_implicit_distinct),
         Err(WireExecError::Wire(WireError::AccessDenied(d)))
             if d.field == "n" && d.usage == ColumnUsage::Project
     ));
     assert!(matches!(
-        prep_implicit_distinct.run_sync(src.clone().under(&veil_n.on(&()))),
+        src.clone().under(&veil_n.on(&())).ask(&prep_implicit_distinct),
         Err(WireExecError::Wire(WireError::AccessDenied(d)))
             if d.field == "n" && d.usage == ColumnUsage::Filter
     ));
     assert_eq!(reads.load(Ordering::SeqCst), before_reads);
 
-    // 8. Simplified-away filter demands (constant-true, constant-false, nested branches) MUST
-    //    survive preparation across all 5 PreparedAnswer modes (sync + async), KeyedSelection,
-    //    compile_scalar_plan, compile_whole_plan, and compile_seek_plan, with 0 provider reads!
+    // A folded predicate still requires every original column before a read.
     let simplified_filters = [
         // `true || (n == 1)` simplifies to constant `true`.
         json!({ "or": [{ "and": [] }, { "field": "n", "op": "eq", "value": 1 }] }),
@@ -2328,73 +2089,43 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
     ];
 
     for flt in simplified_filters {
-        // All 5 PreparedAnswer modes (direct vs prepared, sync + async, 0 reads on denial, allowed control):
+        // Exercise each terminal with both a denial and an allowed control.
         for body in [
             json!({ "filter": flt, "select": ["id"] }),
             json!({ "filter": flt, "terminal": "count" }),
             json!({ "filter": flt, "terminal": "exists" }),
+            json!({ "filter": flt, "page": true, "order_by": [{"field":"id"}], "select":["id"] }),
             json!({ "filter": flt, "summarize": { "c": { "op": "count" } } }),
             json!({ "filter": flt, "group_by": ["id"], "order_by": [{ "field": "id", "dir": "asc" }] }),
         ] {
-            assert_parity(body.clone(), Some(&deny_filter_n), None, Some(("n", ColumnUsage::Filter)));
-            assert_parity(body, None, None, None);
+            assert_access(body.clone(), Some(&deny_filter_n), None, Some(("n", ColumnUsage::Filter)));
+            assert_access(body, None, None, None);
         }
 
         // KeyedSelection selecting only `id`:
         let (k_src, k_reads) = CountingSource::new(seed.clone());
         let keyed_q = WireQuery::from_json_value(json!({ "filter": flt, "select": ["id"] })).unwrap();
-        let keyed = keyed_q.compile_keyed_selection::<Metric>(None, 16).unwrap();
+        let keyed = Permit::<Metric>::unrestricted().keyed(16).compile(&keyed_q).unwrap();
         assert!(matches!(
-            keyed.bind(k_src.clone().under(&deny_filter_n.on(&()))),
-            Err(WireError::AccessDenied(d)) if d.field == "n" && d.usage == ColumnUsage::Filter
+            k_src.clone().under(&deny_filter_n.on(&())).ask(&keyed),
+            Err(WireExecError::Wire(WireError::AccessDenied(d))) if d.field == "n" && d.usage == ColumnUsage::Filter
         ));
         assert_eq!(k_reads.load(Ordering::SeqCst), 0);
-        assert!(keyed.bind(k_src.clone()).unwrap().run().is_ok());
+        assert!(k_src.clone().ask(&keyed).is_ok());
         assert_eq!(k_reads.load(Ordering::SeqCst), 1);
 
-        // Reusable compile_scalar_plan, compile_whole_plan, and compile_seek_plan:
-        let (p_src, p_reads) = CountingSource::new(seed.clone());
-        let scalar_q = WireQuery::from_json_value(json!({ "filter": flt, "select": ["id"] })).unwrap();
-        let scalar = scalar_q.compile_scalar_plan::<Metric>(None, limits).unwrap();
-        assert!(matches!(
-            scalar.bind(p_src.clone().under(&deny_filter_n.on(&()))),
-            Err(WireError::AccessDenied(d)) if d.field == "n" && d.usage == ColumnUsage::Filter
-        ));
-
-        let whole_q = WireQuery::from_json_value(json!({ "filter": flt })).unwrap();
-        let predicate = whole_q.compile_filter::<Metric>(None).unwrap();
-        assert!(matches!(
-            predicate.bind(p_src.clone().under(&deny_filter_n.on(&()))),
-            Err(WireError::AccessDenied(d)) if d.field == "n" && d.usage == ColumnUsage::Filter
-        ));
-        assert_eq!(p_reads.load(Ordering::SeqCst), 0);
-        let expected = seed.iter().any(|row| predicate.matches(row).unwrap());
-        assert_eq!(predicate.bind(&seed).unwrap().exists().unwrap(), expected);
-
-        let whole = whole_q.compile_whole_plan::<Metric>(None, limits).unwrap();
-        assert!(matches!(
-            whole.bind(p_src.clone().under(&deny_filter_n.on(&()))),
-            Err(WireError::AccessDenied(d)) if d.field == "n" && d.usage == ColumnUsage::Filter
-        ));
-
-        let seek_q = WireQuery::from_json_value(json!({
-            "filter": flt,
-            "order_by": [{ "field": "id", "dir": "asc" }],
-            "select": ["id"]
-        }))
-        .unwrap();
-        let seek = seek_q.compile_seek_plan::<Metric>(None, limits).unwrap();
-        assert!(matches!(
-            seek.bind(p_src.clone().under(&deny_filter_n.on(&()))),
-            Err(WireError::AccessDenied(d)) if d.field == "n" && d.usage == ColumnUsage::Filter
-        ));
-        assert_eq!(p_reads.load(Ordering::SeqCst), 0);
+        let predicate = WireQuery::from_json_value(json!({ "filter": flt })).unwrap();
+        assert!(matches!(permit_deny_filter_n.compile(&predicate), Err(WireError::AccessDenied(_))));
+        let expected = predicate.compile::<Metric>().unwrap();
+        let exists = WireQuery { terminal: Some(linqr_wire::WireTerminal::Exists), ..predicate };
+        assert_eq!(seed.ask(&Permit::<Metric>::unrestricted().answers(limits).compile(&exists).unwrap()).unwrap(),
+            WireResponse::Exists(seed.iter().any(|row| expected.matches(row).unwrap())));
     }
 }
 
 #[test]
-fn m3_1_whole_plan_select_key_precedence_and_schema_runtime_agreement() {
-    use linqr_wire::{mcp_keyed_subscription_descriptor, WireDelivery};
+fn rule_key_precedence_and_schema_runtime_agreement() {
+    use linqr_wire::WireDelivery;
 
     #[derive(Queryable, Clone)]
     struct OnlyId {
@@ -2602,7 +2333,7 @@ fn m3_1_whole_plan_select_key_precedence_and_schema_runtime_agreement() {
 
     let limits = WireLimits::default();
 
-    // 1. `compile_whole_plan` refuses explicit `select` (including unknown columns) rather than
+    // 1. a predicate refuses explicit `select` (including unknown columns) rather than
     //    silently dropping it!
     for raw in [
         json!({ "select": ["k1"] }),
@@ -2610,10 +2341,10 @@ fn m3_1_whole_plan_select_key_precedence_and_schema_runtime_agreement() {
     ] {
         let q = WireQuery::from_json_value(raw).unwrap();
         assert!(matches!(
-            q.compile_whole_plan::<Composite>(None, limits),
+            q.compile::<Composite>(),
             Err(WireError::UnsupportedOperation {
                 operation: "select",
-                delivery: WireDelivery::Rows,
+                delivery: WireDelivery::Rule,
                 ..
             })
         ));
@@ -2622,52 +2353,52 @@ fn m3_1_whole_plan_select_key_precedence_and_schema_runtime_agreement() {
     // 2. Key-only entity (`OnlyId`) with implicit selection and denied `Project` yields
     //    `AccessDenied("id", Project)` instead of `EmptyProjection` at both compile and bind!
     let deny_id = Guard::allow_unclassified().with(DenyProject("id"));
-    let deny_id_permit = Permit::from_guard(deny_id.clone(), ());
+    let deny_id_permit = Permit::<OnlyId>::from_guard(deny_id.clone(), ());
     let implicit_q = WireQuery::from_json_value(json!({})).unwrap();
     assert!(matches!(
-        implicit_q.compile_keyed_selection::<OnlyId>(Some(&deny_id_permit), 8),
+        deny_id_permit.keyed(8).compile(&implicit_q),
         Err(WireError::AccessDenied(d)) if d.field == "id" && d.usage == ColumnUsage::Project
     ));
-    let compiled_only_id = implicit_q.compile_keyed_selection::<OnlyId>(None, 8).unwrap();
+    let compiled_only_id = Permit::<OnlyId>::unrestricted().keyed(8).compile(&implicit_q).unwrap();
     let only_rows = vec![OnlyId { id: 1 }];
     assert!(matches!(
-        compiled_only_id.bind((&only_rows).under(&deny_id.on(&()))),
-        Err(WireError::AccessDenied(d)) if d.field == "id" && d.usage == ColumnUsage::Project
+        (&only_rows).under(&deny_id.on(&())).ask(&compiled_only_id),
+        Err(WireExecError::Wire(WireError::AccessDenied(d))) if d.field == "id" && d.usage == ColumnUsage::Project
     ));
 
     // 3. Composite key precedence: missing `k1` + denied `k2` => `AccessDenied("k2", Project)`;
     //    veiled `k1` + denied `k2` => `AccessDenied("k2", Project)` at both compile and bind!
     let deny_k2 = Guard::allow_unclassified().with(DenyProject("k2"));
-    let deny_k2_permit = Permit::from_guard(deny_k2.clone(), ());
+    let deny_k2_permit = Permit::<Composite>::from_guard(deny_k2.clone(), ());
     let veil_k1_deny_k2 = Guard::allow_unclassified()
         .with(VeilOnly("k1"))
         .with(DenyProject("k2"));
-    let veil_k1_deny_k2_permit = Permit::from_guard(veil_k1_deny_k2.clone(), ());
+    let veil_k1_deny_k2_permit = Permit::<Composite>::from_guard(veil_k1_deny_k2.clone(), ());
 
     let missing_k1 = WireQuery::from_json_value(json!({ "select": ["k2", "val"] })).unwrap();
     assert!(matches!(
-        missing_k1.compile_keyed_selection::<Composite>(Some(&deny_k2_permit), 8),
+        deny_k2_permit.keyed(8).compile(&missing_k1),
         Err(WireError::AccessDenied(d)) if d.field == "k2" && d.usage == ColumnUsage::Project
     ));
     assert!(matches!(
-        missing_k1.compile_keyed_selection::<Composite>(None, 8),
+        Permit::<Composite>::unrestricted().keyed(8).compile(&missing_k1),
         Err(WireError::MissingKeyColumn { ref field, .. }) if field == "k1"
     ));
 
     let explicit_all = WireQuery::from_json_value(json!({ "select": ["k1", "k2", "val"] })).unwrap();
     assert!(matches!(
-        explicit_all.compile_keyed_selection::<Composite>(Some(&veil_k1_deny_k2_permit), 8),
+        veil_k1_deny_k2_permit.keyed(8).compile(&explicit_all),
         Err(WireError::AccessDenied(d)) if d.field == "k2" && d.usage == ColumnUsage::Project
     ));
-    let prepared_comp = explicit_all.compile_keyed_selection::<Composite>(None, 8).unwrap();
+    let prepared_comp = Permit::<Composite>::unrestricted().keyed(8).compile(&explicit_all).unwrap();
     let comp_rows = vec![Composite { k1: 1, k2: 2, val: 3 }];
     assert!(matches!(
-        prepared_comp.bind((&comp_rows).under(&veil_k1_deny_k2.on(&()))),
-        Err(WireError::AccessDenied(d)) if d.field == "k2" && d.usage == ColumnUsage::Project
+        (&comp_rows).under(&veil_k1_deny_k2.on(&())).ask(&prepared_comp),
+        Err(WireExecError::Wire(WireError::AccessDenied(d))) if d.field == "k2" && d.usage == ColumnUsage::Project
     ));
 
     // 4. Keyed discovery refuses unusable identities without disclosing hidden key names.
-    let no_key_desc = mcp_keyed_subscription_descriptor::<NoKey>("watch_nk", "No key", None, 16);
+    let no_key_desc = Permit::<NoKey>::unrestricted().keyed(16).describe_tool("watch_nk");
     assert_eq!(no_key_desc["inputSchema"]["x-linqr-keyed-available"], json!(false));
     assert_eq!(no_key_desc["inputSchema"]["x-linqr-key-fields"], json!([]));
     assert!(!schema_accepts(&no_key_desc["inputSchema"], &no_key_desc["inputSchema"], &json!({})));
@@ -2683,13 +2414,8 @@ fn m3_1_whole_plan_select_key_precedence_and_schema_runtime_agreement() {
         }
     }
 
-    let deny_all_k2_permit = Permit::from_guard(Guard::allow_unclassified().with(DenyAll("k2")), ());
-    let hidden_key_desc = mcp_keyed_subscription_descriptor::<Composite>(
-        "watch_comp",
-        "Watch composite",
-        Some(&deny_all_k2_permit),
-        16,
-    );
+    let deny_all_k2_permit = Permit::<Composite>::from_guard(Guard::allow_unclassified().with(DenyAll("k2")), ());
+    let hidden_key_desc = deny_all_k2_permit.keyed(16).describe_tool("watch_comp");
     assert_eq!(hidden_key_desc["inputSchema"]["x-linqr-keyed-available"], json!(false));
     assert_eq!(hidden_key_desc["inputSchema"]["x-linqr-key-fields"], json!([]));
     // Hidden key `k2` must not appear anywhere in the descriptor!
@@ -2703,12 +2429,7 @@ fn m3_1_whole_plan_select_key_precedence_and_schema_runtime_agreement() {
         &json!({})
     ));
 
-    let denied_key_desc = mcp_keyed_subscription_descriptor::<Composite>(
-        "watch_comp",
-        "Watch composite",
-        Some(&deny_k2_permit),
-        16,
-    );
+    let denied_key_desc = deny_k2_permit.keyed(16).describe_tool("watch_comp");
     assert_eq!(denied_key_desc["inputSchema"]["x-linqr-keyed-available"], json!(false));
     assert_eq!(denied_key_desc["inputSchema"]["x-linqr-key-fields"], json!([]));
     assert!(!schema_accepts(
@@ -2717,13 +2438,8 @@ fn m3_1_whole_plan_select_key_precedence_and_schema_runtime_agreement() {
         &json!({})
     ));
 
-    let veil_k1_permit = Permit::from_guard(Guard::allow_unclassified().with(VeilOnly("k1")), ());
-    let veiled_key_desc = mcp_keyed_subscription_descriptor::<Composite>(
-        "watch_comp",
-        "Watch composite",
-        Some(&veil_k1_permit),
-        16,
-    );
+    let veil_k1_permit = Permit::<Composite>::from_guard(Guard::allow_unclassified().with(VeilOnly("k1")), ());
+    let veiled_key_desc = veil_k1_permit.keyed(16).describe_tool("watch_comp");
     assert_eq!(veiled_key_desc["inputSchema"]["x-linqr-keyed-available"], json!(false));
     assert_eq!(veiled_key_desc["inputSchema"]["x-linqr-key-fields"], json!([]));
     assert!(!schema_accepts(
@@ -2732,13 +2448,8 @@ fn m3_1_whole_plan_select_key_precedence_and_schema_runtime_agreement() {
         &json!({})
     ));
 
-    // 5. Usable keyed discovery agrees strictly with runtime `compile_keyed_selection`.
-    let keyed_desc = mcp_keyed_subscription_descriptor::<Composite>(
-        "watch_comp",
-        "Watch composite",
-        None,
-        16,
-    );
+    // 5. Usable keyed discovery agrees strictly with runtime keyed compilation.
+    let keyed_desc = Permit::<Composite>::unrestricted().keyed(16).describe_tool("watch_comp");
     let keyed_schema = &keyed_desc["inputSchema"];
     assert_eq!(keyed_schema["x-linqr-keyed-available"], json!(true));
     assert_eq!(keyed_schema["x-linqr-key-fields"], json!(["k1", "k2"]));
@@ -2757,7 +2468,7 @@ fn m3_1_whole_plan_select_key_precedence_and_schema_runtime_agreement() {
     for (raw, expect_ok) in keyed_cases {
         let s_ok = schema_accepts(keyed_schema, keyed_schema, raw);
         let r_ok = WireQuery::from_json_value(raw.clone())
-            .and_then(|q| q.compile_keyed_selection::<Composite>(None, 16).map(|_| ()))
+            .and_then(|q| Permit::<Composite>::unrestricted().keyed(16).compile(&q).map(|_| ()))
             .is_ok();
         assert_eq!(
             (s_ok, r_ok),
@@ -2766,16 +2477,14 @@ fn m3_1_whole_plan_select_key_precedence_and_schema_runtime_agreement() {
         );
     }
 
-    // 6. Query tool descriptor rejects analytical contradictions identically to `answer_sync`.
-    let query_desc = mcp_query_tool_descriptor::<Composite>(
-        "query_comp",
-        "Query composite",
-        None,
-        limits.max_take,
-    );
+    // 6. Query tool descriptor rejects analytical contradictions identically to `ask`.
+    let query_desc = Permit::<Composite>::unrestricted().answers(limits).describe_tool("query_comp");
     let query_schema = &query_desc["inputSchema"];
     let query_cases: &[(Value, bool)] = &[
         (json!({ "take": 0 }), true),
+        (json!({ "page": true, "order_by": [{"field": "k1"}], "take": 1 }), true),
+        (json!({ "page": true, "skip": 1 }), false),
+        (json!({ "page": true, "terminal": "count" }), false),
         (json!({ "select": ["k1"] }), true),
         (json!({ "order_by": [{ "field": "k1", "dir": "asc" }] }), true),
         (json!({ "order_by": [{ "field": "nonexistent", "dir": "asc" }] }), false),
@@ -2805,7 +2514,7 @@ fn m3_1_whole_plan_select_key_precedence_and_schema_runtime_agreement() {
     for (raw, expect_ok) in query_cases {
         let s_ok = schema_accepts(query_schema, query_schema, raw);
         let r_ok = WireQuery::from_json_value(raw.clone())
-            .and_then(|q| q.compile_answer::<Composite>(None, limits).map(|_| ()))
+            .and_then(|q| Permit::<Composite>::unrestricted().answers(limits).compile(&q).map(|_| ()))
             .is_ok();
         assert_eq!(
             (s_ok, r_ok),
@@ -2824,6 +2533,7 @@ fn m3_1_whole_plan_select_key_precedence_and_schema_runtime_agreement() {
     ];
     for req in [
         json!({}),
+        json!({ "page": true, "order_by": [{"field": "k1"}], "take": 1 }),
         json!({ "select": ["k1"] }),
         json!({ "take": 0 }),
         json!({ "terminal": "count" }),
@@ -2835,10 +2545,9 @@ fn m3_1_whole_plan_select_key_precedence_and_schema_runtime_agreement() {
             "order_by": [{ "field": "total", "dir": "desc" }]
         }),
     ] {
-        let resp = WireQuery::from_json_value(req.clone())
-            .unwrap()
-            .answer_sync(&sample_rows, None, limits)
-            .unwrap();
+        let question = Permit::unrestricted().answers(limits).compile(&WireQuery::from_json_value(req.clone())
+            .unwrap()).unwrap();
+        let resp = sample_rows.ask(&question).unwrap();
         let resp_json = serde_json::to_value(&resp).unwrap();
         assert!(
             schema_accepts(output_schema, output_schema, &resp_json),
@@ -2847,17 +2556,11 @@ fn m3_1_whole_plan_select_key_precedence_and_schema_runtime_agreement() {
     }
 
     // Veiled numeric column (`val` veiled as "***") validates against veiled `outputSchema`:
-    let veil_val_permit = Permit::from_guard(Guard::allow_unclassified().with(VeilOnly("val")), ());
-    let veiled_desc = mcp_query_tool_descriptor::<Composite>(
-        "query_veiled",
-        "Query veiled",
-        Some(&veil_val_permit),
-        limits.max_take,
-    );
-    let veiled_resp = WireQuery::from_json_value(json!({ "select": ["k1", "val"] }))
-        .unwrap()
-        .answer_sync(&sample_rows, Some(&veil_val_permit), limits)
-        .unwrap();
+    let veil_val_permit = Permit::<Composite>::from_guard(Guard::allow_unclassified().with(VeilOnly("val")), ());
+    let veiled_desc = veil_val_permit.answers(limits).describe_tool("query_veiled");
+    let question = veil_val_permit.answers(limits).compile(&WireQuery::from_json_value(json!({ "select": ["k1", "val"] }))
+        .unwrap()).unwrap();
+    let veiled_resp = sample_rows.ask(&question).unwrap();
     let veiled_json = serde_json::to_value(&veiled_resp).unwrap();
     assert!(
         schema_accepts(&veiled_desc["outputSchema"], &veiled_desc["outputSchema"], &veiled_json),
@@ -2871,28 +2574,22 @@ fn m3_1_whole_plan_select_key_precedence_and_schema_runtime_agreement() {
         letter: char,
     }
     let letters = vec![Letter { id: 1, letter: 'x' }];
-    let mask = Permit::from_guard(Guard::allow_unclassified().with(VeilOnly("letter")), ());
-    let masked = WireQuery::default().answer_sync(&letters, Some(&mask), limits).unwrap();
+    let mask = Permit::<Letter>::from_guard(Guard::allow_unclassified().with(VeilOnly("letter")), ());
+    let masked = letters.ask(&mask.answers(limits).compile(&WireQuery::default()).unwrap()).unwrap();
     let payload = serde_json::to_value(masked).unwrap();
     assert_eq!(payload["data"][0]["letter"], "***");
     for (permit, valid) in [(Some(&mask), true), (None, false)] {
-        let desc = mcp_query_tool_descriptor::<Letter>("letters", "Letters", permit, limits.max_take);
+        let desc = permit.cloned().unwrap_or_else(Permit::unrestricted).answers(limits).describe_tool("letters");
         let output = &desc["outputSchema"];
         assert_eq!(schema_accepts(output, output, &payload), valid);
     }
 
     // Narrowed grant denying Project on `k2`: implicit response omits `k2` and validates,
     // while an illegal response containing `k2` is rejected by `outputSchema`!
-    let narrowed_desc = mcp_query_tool_descriptor::<Composite>(
-        "query_narrow",
-        "Query narrowed",
-        Some(&deny_k2_permit),
-        limits.max_take,
-    );
-    let narrowed_resp = WireQuery::from_json_value(json!({}))
-        .unwrap()
-        .answer_sync(&sample_rows, Some(&deny_k2_permit), limits)
-        .unwrap();
+    let narrowed_desc = deny_k2_permit.answers(limits).describe_tool("query_narrow");
+    let question = deny_k2_permit.answers(limits).compile(&WireQuery::from_json_value(json!({}))
+        .unwrap()).unwrap();
+    let narrowed_resp = sample_rows.ask(&question).unwrap();
     let narrowed_json = serde_json::to_value(&narrowed_resp).unwrap();
     assert!(
         schema_accepts(

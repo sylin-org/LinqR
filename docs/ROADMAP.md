@@ -25,6 +25,8 @@ The records below link each milestone to its implementation or measurements.
 | M10.3 | Pairs, membership and per-parent tests from one relationship | Implemented | [Relationships](#m103--relationships), [query guide](QUERY.md#joins-and-relationships) |
 | M10.4 | Validation, audits, evidence and access through rules and questions | Implemented | [Trust](#m104--trust), [examples](SCENARIOS.md#12-validate-a-batch-and-audit-stored-rows) |
 | M10.5 | Source-directed pulls, pages, callbacks and progress | Implemented | [Execution](#m105--execution), [read examples](QUERY.md#reading-rows-and-pages) |
+| M10.6 | Ask once, follow changes or count arrivals | Implemented | [Time](#m106--time) |
+| M10.7 | Discover, compile and present permitted requests | Implemented | [Requests](#m107--requests) |
 
 <a id="m5-give-time-an-explicit-meaning"></a>
 
@@ -73,11 +75,10 @@ inserts and recovery. A hidden edit advances the revision silently. After a
 history gap the host supplies a fresh complete snapshot. One client map
 applies both batches and baselines.
 
-The host still converts presented rows into keyed pairs and chooses when to
-read a complete answer. The example's incremental source emits inserts only.
+Snapshot reads and checked inserts return the same keyed pairs. The host
+chooses when to read a complete answer. The example emits inserts only.
 Use the [mixed traces](VERIFICATION.md#mixed-subscription-traces-m62) for
-edits, exits and key changes. Before adding a convenience API, find a second
-consumer with the same conversion and authority requirements. Keep acquisition
+edits, exits and key changes. Keep acquisition
 and grant changes explicit.
 
 ## M10 — Rules, Questions and Answers
@@ -270,9 +271,44 @@ count reads and exercise cancellation. [Mixed traces](../integration/tests/keyed
 compare projected log edits and snapshots with fresh authorized reads.
 [Window tests](../integration/tests/time_window.rs) compare live ticks with replay.
 
+### M10.7 — Requests
+
+**Implemented.** Ask the source for a presented answer. The host decides what the
+caller can ask and how much they can receive. The question fixes what is returned.
+The source determines whether the call needs `.await`.
+
+<!-- example: roadmap_requests -->
+```rust
+use linqr_wire::WirePermit;
+
+let answers = permit.answers(limits);
+let tool = answers.describe_tool("search");
+let question = answers.compile(&request)?;
+let answer = table.ask(&question).await?;
+format.write(&answer, sink)?;
+```
+
+| Before | Now | Meaning |
+| --- | --- | --- |
+| `query.compile_filter::<Reading>(None)?` | `query.compile::<Reading>()?` | Trusted predicate only. Even `take: 1` is refused. |
+| `query.compile_filter(Some(&permit))?` | `permit.compile(&query)?` | A match includes the mandatory row scope. |
+| `request.answer_sync(&rows, Some(&permit), limits)?` | `let q = permit.answers(limits).compile(&request)?; rows.ask(&q)?` | The grant checks operands before execution. Additional source restrictions apply on every ask. |
+| `compile_whole_plan` or `compile_scalar_plan` for a dynamic projection | `rows.under(&permit).select_fields(&names)?.all()?` | Import `SelectFields`. Untrusted requests never produce an editable whole-row plan. |
+| `execute_seek_async` | `"page": true` on the first request, then `"cursor": "…"` | The answer keeps its items, continuation and completion flag. |
+| `compile_keyed_selection` and `mcp_keyed_subscription_descriptor` | `let watch = permit.keyed(capacity); watch.describe_tool("watch"); watch.compile(&request)?` | The same policy describes and checks complete membership. Overflow refuses the snapshot. |
+| `codec.decode(text)?.clauses.reject_unhandled(&[])?` | `let command = codec.parse(text)?;` | Dispatch by `command.entity` and compile `&command.query`. Hosts implementing extensions explicitly decode and claim their clauses. |
+| `codec.encode_rows(entity, &rows, format)?` | `format.write(&answer, sink)?` | One complete answer per JSON, NDJSON, SSE or CBOR record. Schema-specific Protobuf rows use `wire::protobuf::encode_protobuf_rows`. |
+| `selection.subscribe_router(&mut router, None)?` | `let sub = selection.subscribe(&mut router)?; sub.present(&row)?` | Check the actual row before projecting. Prepend additional source authority with `selection.under(&extra)`. |
+
+[Request tests](../adapters/linqr-wire/tests/wire.rs) count provider reads on refusal.
+[Boundary tests](../integration/tests/keyed_changes.rs) compare console, JSON, discovery,
+sync and async sources, routed inserts, overflow and cancellation. The [consumer
+example](../examples/review_queue/examples/follow.rs) uses one selection for both
+refresh and insert delivery.
+
 ### M10.0 — Consumer design
 
-The following sketches show proposed calls and return types.
+These original design sketches are acceptance cases. The milestone sections above record the final spellings and explain where the design changed.
 For code you can run today, see [Scenarios](SCENARIOS.md). The numbers
 below follow that cookbook. The [scenario index](#scenario-index) covers
 all 20 recipes plus 59 cases across the rest of the public surface.
@@ -465,11 +501,11 @@ before relying on a particular first row.
 | --- | --- | --- | --- |
 | W1 | Match trusted local input | `let rule = query.compile::<Reading>()?;` | `rule.matches(&reading)?` yields a Boolean or error. No authority argument filled with None. |
 | W2 | Match for this caller | `let rule = permit.compile(&query)?;` | Infer the entity from the grant. Validate field uses before touching a row. Never detach the scope. |
-| W3 | Read a dynamic answer | `let question = permit.answers(limits)?.compile(&request)?;` | `table.ask(&question).await?` preserves the requested fields, aggregate or page. No caller dispatch by result encoding. |
+| W3 | Read a dynamic answer | `let question = permit.answers(limits).compile(&request)?;` | `table.ask(&question).await?` preserves the requested fields, aggregate or page. No caller dispatch by result encoding. |
 | W4 | Choose columns at runtime | `table.under(&permit).select_fields(&names)?.all().await?` | Check each requested path and present only permitted output. A misspelling fails before I/O. |
 | W5 | Subscribe by identity | `let selection = watch.compile(&request)?;` | Require complete membership and an accessible unmasked key. Reject sorting, windows and overflow. No truncation. |
-| W6 | Tell an agent what it can ask | `let tool = permit.keyed(capacity)?.describe_tool("watch")?;` | Discovery and execution share the same restrictions. A hidden field is neither offered nor accepted. |
-| W7 | Read a console command | `let request = catalog.parse(text)?;` | JSON and parsed commands converge on the same question. Unknown or unconsumed host clauses fail closed. |
+| W6 | Tell an agent what it can ask | `let tool = permit.keyed(capacity).describe_tool("watch");` | Discovery and execution share the same restrictions. A hidden field is neither offered nor accepted. |
+| W7 | Read a console command | `let command = catalog.parse(text)?;` | JSON and parsed commands converge on the same question. Unknown or unconsumed host clauses fail closed. |
 | W8 | Choose an output format | `format.write(&answer, sink)?;` | One permitted answer can be encoded for different transports. Never re-read hidden fields or repeat the query. |
 | W9 | Route checked inserts | `let subscription = selection.subscribe(&mut router)?;` | Only matching, permitted inserts reach the keyed presenter. A raw routing hit alone grants no access. |
 
@@ -513,14 +549,6 @@ earns a place by being shorter alone.
 | Codec clause checks, tool descriptors and keyed compilation with repeated grants | Use the same bound contract for discovery, compilation and presentation. Remove manual restatement of the budget and unconditional “no clauses left” boilerplate. | The host still declares and handles extensions. Reject unclaimed input. Keep parsing, authorization and encoding in their adapters. |
 | Dialect-specific predicate helpers, `seam` / `seam_async` and driver glue | Let the typed builder supply the dialect. Name local movement once. Cut duplicated portable selection and decoding from adapters. | Native parameter binding, ownership of a transaction, network bounds, lifetime of a row and provider refusal are real differences. |
 
-**Proposed migration for W1.** Today [`compile_filter`](../adapters/linqr-wire/src/exec.rs)
-extracts the [filter component](../adapters/linqr-wire/src/compile.rs) of a
-request. For **W1**, replace `query.compile_filter::<Reading>(None)?` with
-`query.compile::<Reading>()?`. Send `where active = true take 1` through the
-same entry point. Reject it before matching any readings. A host that actually
-wants the first match must ask for a bounded answer (**W3**). Delete the old
-extraction entry point when this lands.
-
 **Inference decided M10.2.** The original `tickets.query(&urgent)` sketch
 required changing the closure argument bound. The [closure regression](../core/linqr/tests/ui/naive_arg_trait_loses_closure_inference.rs)
 shows why the blanket argument trait loses inference for `|t| t.open`.
@@ -548,7 +576,7 @@ boundary so both ends can move together.
 | [M10.4 · Trust](#m104--trust) · implemented | 12–15, 18, R7–R8, P1–P6 | Check required failures, warnings, witnesses, unknown proofs, hidden fields and denial before reads. Test both bridge directions independently. |
 | [M10.5 · Execution](#m105--execution) · implemented | 07, 08, 17, A13, E1–E4 | Count opens, reads, callback invocations and cancellations. Demonstrate a single consumer and no implicit drain. Distinguish an opaque page token from cursor state. |
 | [M10.6 · Time](#m106--time) · implemented | 16, 19, L1–L9 | Replay repeated arrivals, replacements with equal totals, hidden edits, deletes, gaps and recovery. Compare emitted batches and read counts with complete recomputation. |
-| M10.7 · Requests | W1–W9 | Submit the same request through console, JSON and tool discovery. Vary one forbidden clause, permission, key or limit at a time. Refuse invalid requests before reading. Detect overflow during execution without publishing partial state. |
+| [M10.7 · Requests](#m107--requests) · implemented | W1–W9 | Submit the same request through console, JSON and tool discovery. Vary one forbidden clause, permission, key or limit at a time. Refuse invalid requests before reading. Detect overflow during execution without publishing partial state. |
 | M10.8 · Providers | 14, 15, 17, D1–D10 | Compare local, SQLite, SQLx/PostgreSQL, MongoDB, JSON documents, redb, Parquet and Qdrant where supported. Test actual bindings, first errors, read counts and deliberate refusals. |
 | M10.9 · Integration | All cases, especially W5–W9 and L6–L9 | Rebuild the [review queue](../examples/review_queue/examples/follow.rs) from an empty consumer. Remove remaining duplicate names, repeated checks and row conversions. Verify cold-start setup as well as steady-state reads. |
 

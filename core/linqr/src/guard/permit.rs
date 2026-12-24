@@ -64,15 +64,11 @@ impl<'g, T: Queryable> Columns<'g, T> {
         }
     }
 
-    pub(super) fn check_access(
-        &self,
-        plan: &LogicalPlan<T>,
-        notify: bool,
-    ) -> Result<(), Denied> {
+    pub(super) fn check_access(&self, plan: &LogicalPlan<T>) -> Result<(), Denied> {
         if self.0.is_empty() {
             return Ok(());
         }
-        self.check_touches(&collect_plan_touches(plan), &BTreeSet::new(), notify)
+        self.check_touches(&collect_plan_touches(plan), &BTreeSet::new(), true)
     }
 
     /// The question's plan, and the columns its terminal writes into the answer as text.
@@ -276,7 +272,7 @@ impl<'g, T: Queryable> Grant<'g, T> {
 
     /// Inspects all explicit filter, sort, and projection references before row execution.
     pub fn check(&self, plan: &LogicalPlan<T>) -> Result<(), Denied> {
-        self.columns.check_access(plan, true)
+        self.columns.check_access(plan)
     }
 
     pub fn present(&self, column: &ColumnDef, value: &Scalar) -> String {

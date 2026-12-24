@@ -1,18 +1,19 @@
 //! Give a Rust application a text query language over its own types.
 //!
 //! A support console can accept `tickets where open = true count`.
-//! Register the ticket type once with [`Codec::builder`]. [`Codec::decode`]
-//! checks field names and literal types, then returns a [`linqr_wire::WireQuery`]
-//! and any clauses the application registered. The application supplies the
-//! caller's permissions when it runs the query.
+//! Register the ticket type once with [`Codec::builder`]. [`Codec::parse`]
+//! checks field names and literal types and rejects unhandled host clauses.
+//! Compile the resulting [`linqr_wire::WireQuery`] under the caller's permit,
+//! ask the source once and send the answer with [`WireFormat::write`].
 //!
 //! # What can a user type?
 //!
 //! The built-in clauses are `where`, `orderby`, `select`, `distinct`, `skip`,
-//! `take`, `count` and `exists`. Add a [`ClauseKind::Flag`] like `watch`,
+//! `take`, `page`, `cursor`, `count` and `exists`. Add a [`ClauseKind::Flag`] like `watch`,
 //! a [`ClauseKind::KeywordValue`], a [`ClauseKind::KeyValue`] or a
 //! [`ClauseKind::NestedQuery`]. Your application implements their meaning.
-//! Use [`ClauseBag::reject_unhandled`] to catch any it missed.
+//! Use [`Codec::decode`] to consume these extensions, then call
+//! [`ClauseBag::reject_unhandled`] before running the question.
 //!
 //! [`Codec::describe`] lists the grammar. [`Codec::encode`] formats a decoded
 //! command. Parse errors include UTF-8 byte spans and spelling suggestions.
@@ -46,7 +47,7 @@ use std::fmt;
 /// list; collisions are rejected eagerly by [`CodecBuilder::build`].
 pub const RESERVED_KEYWORDS: &[&str] = &[
     "where", "orderby", "order_by", "sortby", "sort_by", "select", "fields", "distinct", "skip",
-    "offset", "take", "limit", "top", "count", "exists", "and", "or", "not", "is", "null", "asc",
+    "offset", "take", "limit", "top", "page", "cursor", "count", "exists", "and", "or", "not", "is", "null", "asc",
     "desc",
 ];
 
@@ -868,6 +869,18 @@ impl Codec {
         parser::parse_query(self, entry, &lexed)
     }
 
+    /// Parse a relational command. Registered host extensions require an
+    /// explicit host handler and cannot silently disappear into a question.
+    pub fn parse(&self, input: &str) -> Result<DecodedQuery, CodecError> {
+        let command = self.decode(input)?;
+        command.clauses.reject_unhandled(&[]).map_err(|clause| CodecError::Syntax {
+            message: format!("unhandled host clause `{clause}`"),
+            span: Span::new(0, input.len()),
+            hint: None,
+        })?;
+        Ok(command)
+    }
+
     /// Decodes a full command string where the first token names a registered
     /// entity (or alias) and the remaining tokens are relational and host clauses.
     pub fn decode(&self, input: &str) -> Result<DecodedQuery, CodecError> {
@@ -908,73 +921,6 @@ impl Codec {
     /// canonical round-trippable text (without the leading entity name).
     pub fn encode_clauses(&self, decoded: &DecodedQuery) -> String {
         format::encode_clauses(self, decoded)
-    }
-
-    /// Encodes query result rows (such as those returned by
-    /// `linqr_wire::WireQuery::execute_sync`) into the requested [`WireFormat`].
-    ///
-    /// Supports [`WireFormat::Json`], [`WireFormat::Ndjson`],
-    /// [`WireFormat::Cbor`], [`WireFormat::CborSeq`],
-    /// [`WireFormat::Protobuf`], [`WireFormat::ProtoSchema`], and
-    /// [`WireFormat::Sse`].
-    pub fn encode_rows(
-        &self,
-        entity: &str,
-        rows: &[serde_json::Value],
-        format: WireFormat,
-    ) -> Result<Vec<u8>, CodecError> {
-        let entry = self.resolve_entity_entry(entity, Span::new(0, 0))?;
-        match format {
-            WireFormat::Json => serde_json::to_vec(rows).map_err(|e| CodecError::Syntax {
-                message: format!("failed to encode JSON rows: {e}"),
-                span: Span::new(0, 0),
-                hint: None,
-            }),
-            WireFormat::Ndjson => {
-                let mut out = Vec::new();
-                for row in rows {
-                    serde_json::to_writer(&mut out, row).map_err(|e| CodecError::Syntax {
-                        message: format!("failed to encode NDJSON row: {e}"),
-                        span: Span::new(0, 0),
-                        hint: None,
-                    })?;
-                    out.push(b'\n');
-                }
-                Ok(out)
-            }
-            WireFormat::Cbor => Ok(wire::cbor::encode_cbor_value(&serde_json::Value::Array(
-                rows.to_vec(),
-            ))),
-            WireFormat::CborSeq => {
-                let mut out = Vec::new();
-                for row in rows {
-                    out.extend_from_slice(&wire::cbor::encode_cbor_seq_item(row));
-                }
-                Ok(out)
-            }
-            WireFormat::Protobuf => wire::protobuf::encode_protobuf_rows(entry.schema, rows),
-            WireFormat::ProtoSchema => {
-                Ok(wire::protobuf::schema_to_proto3(entry.schema, None).into_bytes())
-            }
-            WireFormat::Sse => {
-                let mut out = Vec::new();
-                for row in rows {
-                    out.extend_from_slice(b"data: ");
-                    serde_json::to_writer(&mut out, row).map_err(|e| CodecError::Syntax {
-                        message: format!("failed to encode SSE row: {e}"),
-                        span: Span::new(0, 0),
-                        hint: None,
-                    })?;
-                    out.extend_from_slice(b"\n\n");
-                }
-                Ok(out)
-            }
-            WireFormat::MultipartMixedReplace => Err(CodecError::Syntax {
-                message: "multipart/x-mixed-replace requires a streaming boundary and per-part content type".into(),
-                span: Span::new(0, 0),
-                hint: Some("use Json, Ndjson, Cbor, CborSeq, Protobuf, ProtoSchema, or Sse for row batches".into()),
-            }),
-        }
     }
 
     /// Generates a `syntax = "proto3";` schema document for `entity` (canonical

@@ -20,11 +20,11 @@ mod requests;
 
 use cursors::*;
 use json::*;
-use linqr::guard::{ColumnUsage, Denied, GuardedError, Permit};
+use linqr::guard::{ColumnUsage, Denied, Permit};
 use linqr::ir::Scalar;
 use linqr::prelude::*;
 use linqr_wire::{
-    entity_json_schema, mcp_query_tool_descriptor, WireError, WireExecError, WireFilter, WireLimits,
+    WirePermit, WireError, WireExecError, WireFilter, WireLimits,
     WireOp, WireQuery, WireResponse, WireSeekPage, MAX_FILTER_DEPTH, MAX_IN_VALUES,
 };
 use model::*;
@@ -35,9 +35,7 @@ use proptest::sample::Index;
 use proptest::test_runner::TestCaseError;
 use requests::*;
 use serde_json::{json, Value};
-use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 type Checked = Result<(), TestCaseError>;
@@ -78,15 +76,6 @@ fn calm<T>(what: &str, call: impl FnOnce() -> T) -> Result<T, TestCaseError> {
     Ok(result)
 }
 
-/// A collection answers an asynchronous request on its first poll.
-fn now<F: Future>(future: F) -> F::Output {
-    let mut future = std::pin::pin!(future);
-    match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(output) => output,
-        Poll::Pending => panic!("a request over a collection was left pending"),
-    }
-}
-
 /// Why a request was not answered, whichever layer said so.
 #[derive(Clone, Debug, PartialEq)]
 enum Refusal {
@@ -106,17 +95,16 @@ fn is_plain(message: &str) -> bool {
     !message.chars().any(char::is_control) && message.chars().count() <= LONGEST_MESSAGE
 }
 
-fn settle<T, E: std::fmt::Debug + std::fmt::Display>(result: Result<T, WireExecError<GuardedError<E>>>) -> Answer<T> {
+fn settle<T, E: std::fmt::Debug + std::fmt::Display>(result: Result<T, WireExecError<E>>) -> Answer<T> {
     if let Err(error) = &result {
         let message = error.to_string();
         assert!(is_plain(&message), "{MESSAGE_IS_NOT_PLAIN}: {message:?}");
     }
     match result {
         Ok(answer) => Ok(answer),
-        Err(WireExecError::Wire(WireError::AccessDenied(denied)))
-        | Err(WireExecError::Source(GuardedError::Denied(denied))) => Err(Refusal::Denied(denied)),
+        Err(WireExecError::Wire(WireError::AccessDenied(denied))) => Err(Refusal::Denied(denied)),
         Err(WireExecError::Wire(error)) => Err(Refusal::Wire(error)),
-        Err(WireExecError::Source(GuardedError::Source(error))) => Err(Refusal::Source(format!("{error:?}"))),
+        Err(WireExecError::Source(error)) => Err(Refusal::Source(format!("{error:?}"))),
     }
 }
 
@@ -140,29 +128,21 @@ struct Stage<'a> {
     limits: WireLimits,
 }
 
-macro_rules! in_mode {
-    ($stage:expr, $mode:expr, |$source:ident, $permit:ident| $call:expr) => {{
-        let stage: &Stage<'_> = $stage;
-        match $mode {
-            Mode::Argument => {
-                let ($source, $permit) = (stage.rows, stage.argument());
-                settle($call)
-            }
-            Mode::Source => {
-                let ($source, $permit) = (stage.rows.under(&stage.permit), None);
-                settle($call)
-            }
-            Mode::Both => {
-                let ($source, $permit) = (stage.rows.under(&stage.permit), Some(&stage.permit));
-                settle($call)
-            }
-            Mode::Two => {
-                let beside = stage.beside.as_ref().expect("a second grant");
-                let ($source, $permit) = (stage.rows.under(beside), Some(&stage.permit));
-                settle($call)
-            }
-        }
-    }};
+fn items(answer: WireResponse) -> Vec<Value> {
+    match answer {
+        WireResponse::Rows(rows) => rows,
+        WireResponse::Page(page) => page.items,
+        other => panic!("expected rows, got {other:?}"),
+    }
+}
+
+fn page_data(answer: WireResponse) -> WireSeekPage {
+    let WireResponse::Page(page) = answer else { panic!("expected a page") };
+    page
+}
+
+fn predicate(query: &WireQuery) -> WireQuery {
+    WireQuery { filter: query.filter.clone(), ..Default::default() }
 }
 
 impl<'a> Stage<'a> {
@@ -177,11 +157,6 @@ impl<'a> Stage<'a> {
     /// The ways this policy's permits can be attached.
     fn modes(&self) -> &'static [Mode] {
         if self.beside.is_some() { &[Mode::Two] } else { &MODES }
-    }
-
-    /// A policy that restricts nothing is also exercised as no permit at all.
-    fn argument(&self) -> Option<&Permit<Parcel>> {
-        (!self.policy.is_open()).then_some(&self.permit)
     }
 
     /// What the policy has to refuse for a request. Wherever its permits are attached, each
@@ -200,36 +175,35 @@ impl<'a> Stage<'a> {
         Ok(())
     }
 
-    fn rows(&self, query: &WireQuery, mode: Mode) -> Answer<Vec<Value>> {
-        in_mode!(self, mode, |source, permit| query.execute_sync(source, permit, self.limits))
+    fn read(&self, query: &WireQuery, mode: Mode, nested: bool) -> Answer<WireResponse> {
+        let grant = match mode {
+            Mode::Source => Permit::unrestricted(),
+            Mode::Argument | Mode::Both | Mode::Two => self.permit.clone(),
+        };
+        settle(grant.answers(self.limits).compile(query).map_err(WireExecError::Wire).and_then(|q| {
+            let q = if nested { q.nested() } else { q };
+            match mode {
+                Mode::Argument => self.rows.ask(&q),
+                Mode::Source | Mode::Both => self.rows.under(&self.permit).ask(&q),
+                Mode::Two => self.rows.under(self.beside.as_ref().unwrap()).ask(&q),
+            }
+        }))
     }
 
-    fn rows_async(&self, query: &WireQuery, mode: Mode) -> Answer<Vec<Value>> {
-        in_mode!(self, mode, |source, permit| now(query.execute_async(source, permit, self.limits)))
+    fn rows(&self, query: &WireQuery, mode: Mode) -> Answer<Vec<Value>> {
+        self.answer(query, mode).map(items)
     }
 
     fn nested(&self, query: &WireQuery, mode: Mode) -> Answer<Vec<Value>> {
-        in_mode!(self, mode, |source, permit| query.execute_nested_sync(source, permit, self.limits))
-    }
-
-    fn nested_async(&self, query: &WireQuery, mode: Mode) -> Answer<Vec<Value>> {
-        in_mode!(self, mode, |source, permit| now(query.execute_nested_async(source, permit, self.limits)))
+        self.read(query, mode, true).map(items)
     }
 
     fn page(&self, query: &WireQuery, mode: Mode) -> Answer<WireSeekPage> {
-        in_mode!(self, mode, |source, permit| query.execute_seek_sync(source, permit, self.limits))
-    }
-
-    fn page_async(&self, query: &WireQuery, mode: Mode) -> Answer<WireSeekPage> {
-        in_mode!(self, mode, |source, permit| now(query.execute_seek_async(source, permit, self.limits)))
+        self.answer(&WireQuery { page: true, ..query.clone() }, mode).map(page_data)
     }
 
     fn answer(&self, query: &WireQuery, mode: Mode) -> Answer<WireResponse> {
-        in_mode!(self, mode, |source, permit| query.answer_sync(source, permit, self.limits))
-    }
-
-    fn answer_async(&self, query: &WireQuery, mode: Mode) -> Answer<WireResponse> {
-        in_mode!(self, mode, |source, permit| now(query.answer_async(source, permit, self.limits)))
+        self.read(query, mode, false)
     }
 }
 
@@ -368,33 +342,30 @@ fn run_everywhere(query: &WireQuery, stage: &Stage<'_>, other: &[Parcel]) -> Che
     let hidden = visible.len() < stage.rows.len();
     let (without, poisoned) = (stage.over(&visible), stage.over(&unreadable));
     for &mode in stage.modes() {
-        let rows = calm("execute_sync", || stage.rows(query, mode))?;
-        prop_assert_eq!(&rows, &calm("execute_async", || stage.rows_async(query, mode))?, "sync and async rows, {:?}", mode);
+        let rows = calm("rows", || stage.rows(query, mode))?;
         let keyset = query.cursor.is_some();
         if let Ok(out) = &rows {
             inside_limits_and_permit(query, stage, out, keyset)?;
         }
-        prop_assert_eq!(&rows, &calm("execute_sync", || elsewhere.rows(query, mode))?, "rows depend on {:?}, {:?}", stage.policy.unobservable(), mode);
+        prop_assert_eq!(&rows, &calm("rows", || elsewhere.rows(query, mode))?, "rows depend on {:?}, {:?}", stage.policy.unobservable(), mode);
         if hidden {
-            prop_assert_eq!(&rows, &calm("execute_sync", || without.rows(query, mode))?, "rows depend on a row outside the scope, {:?}", mode);
-            prop_assert_eq!(&rows, &calm("execute_sync", || poisoned.rows(query, mode))?, "rows read a row outside the scope, {:?}", mode);
+            prop_assert_eq!(&rows, &calm("rows", || without.rows(query, mode))?, "rows depend on a row outside the scope, {:?}", mode);
+            prop_assert_eq!(&rows, &calm("rows", || poisoned.rows(query, mode))?, "rows read a row outside the scope, {:?}", mode);
         }
 
-        let nested = calm("execute_nested_sync", || stage.nested(query, mode))?;
-        prop_assert_eq!(&nested, &calm("execute_nested_async", || stage.nested_async(query, mode))?, "sync and async nested rows");
+        let nested = calm("nested", || stage.nested(query, mode))?;
         prop_assert_eq!(&nested.map(|nested| nested.iter().map(flat).collect::<Vec<_>>()), &rows, "flat and nested rows, {:?}", mode);
 
-        let page = calm("execute_seek_sync", || stage.page(query, mode))?;
-        prop_assert_eq!(&page, &calm("execute_seek_async", || stage.page_async(query, mode))?, "sync and async pages, {:?}", mode);
+        let page = calm("page", || stage.page(query, mode))?;
         if let Ok(page) = &page {
             prop_assert!(row_limit(query, stage.limits) >= 1 && query.skip.is_none(), "a page of {:?}", (query.take, query.skip));
             prop_assert_eq!(page.has_more, page.next_cursor.is_some(), "a page {:?}", page);
             inside_limits_and_permit(query, stage, &page.items, true)?;
         }
-        prop_assert_eq!(&page, &calm("execute_seek_sync", || elsewhere.page(query, mode))?, "a page depends on {:?}", stage.policy.unobservable());
+        prop_assert_eq!(&page, &calm("page", || elsewhere.page(query, mode))?, "a page depends on {:?}", stage.policy.unobservable());
         if hidden {
-            prop_assert_eq!(&page, &calm("execute_seek_sync", || without.page(query, mode))?, "a page depends on a row outside the scope, {:?}", mode);
-            prop_assert_eq!(&page, &calm("execute_seek_sync", || poisoned.page(query, mode))?, "a page reads a row outside the scope, {:?}", mode);
+            prop_assert_eq!(&page, &calm("page", || without.page(query, mode))?, "a page depends on a row outside the scope, {:?}", mode);
+            prop_assert_eq!(&page, &calm("page", || poisoned.page(query, mode))?, "a page reads a row outside the scope, {:?}", mode);
         }
     }
     Ok(())
@@ -507,8 +478,7 @@ proptest! {
 proptest! {
     #![proptest_config(cases(400))]
 
-    /// A well-formed request returns the rows of the reference answer through `execute_sync`
-    /// and `execute_async`, or is refused for a reason the policy or the limits give.
+    /// A well-formed request returns the rows of the reference answer through `ask`, or is refused for a reason the policy or the limits give.
     #[test]
     fn a_well_formed_request_returns_the_reference_rows(
         (rows, other) in arb_twin_rows(),
@@ -526,7 +496,7 @@ proptest! {
         let expected = request.window(&policy, limit, &rows);
         for &mode in stage.modes() {
             let refused = stage.refusals(&request, false);
-            let answer = calm("execute_sync", || stage.rows(&query, mode))?;
+            let answer = calm("rows", || stage.rows(&query, mode))?;
             match &answer {
                 Ok(out) => {
                     prop_assert!(refused.none() && over.is_none(), "{:?} answered {}, which refuses {:?}", mode, text, refused);
@@ -536,7 +506,7 @@ proptest! {
             }
         }
         // The filter alone, as a predicate on one row inside the row scope.
-        match calm("compile_filter", || query.compile_filter(stage.argument()))? {
+        match calm("compile", || stage.permit.compile(&predicate(&query)))? {
             Ok(compiled) => {
                 let unfiltered = request.refusals(&policy.alone(), false).certain.into_iter().find(|&(_, usage)| usage == ColumnUsage::Filter);
                 prop_assert_eq!(unfiltered, None, "{} compiled", text);
@@ -656,13 +626,13 @@ proptest! {
             let (mut at, mut cursor) = (0, None::<String>);
             let served = loop {
                 let query = parsed(&request, cursor.as_deref())?;
-                match calm("execute_seek_sync", || stage.page(&query, mode))? {
+                match calm("page", || stage.page(&query, mode))? {
                     Ok(page) => {
                         prop_assert!(refused.none() && over.is_none() && limit >= 1, "{:?} paged a request that refuses {:?} with limit {}", mode, refused, limit);
                         prop_assert!(is_run(&page, &objects, at, limit), "page at {} of {:?} is {:?}, {:?}", at, objects, page, mode);
                         prop_assert_eq!(page.next_cursor.is_some(), page.has_more);
                         if cursor.is_some() {
-                            let rows = calm("execute_sync", || stage.rows(&query, mode))?;
+                            let rows = calm("rows", || stage.rows(&query, mode))?;
                             prop_assert_eq!(rows, Ok(page.items.clone()), "rows and a page after one cursor, {:?}", mode);
                         }
                         at += page.items.len();
@@ -676,7 +646,7 @@ proptest! {
                     Err(refusal) => {
                         prop_assert_eq!(at, 0, "{:?} refused a later page with {:?}", mode, refusal);
                         match &refusal {
-                            Refusal::Source(reason) if reason == "ZeroLimit" => prop_assert_eq!(limit, 0),
+                            Refusal::Wire(WireError::InvalidCursor(reason)) if reason.contains("greater than zero") => prop_assert_eq!(limit, 0),
                             other => refused_as_expected(other, &refused, over)?,
                         }
                         break false;
@@ -686,7 +656,7 @@ proptest! {
 
             // Send a cursor no source minted.
             let query = parsed(&request, Some(&forged))?;
-            let page = calm("execute_seek_sync", || stage.page(&query, mode))?;
+            let page = calm("page", || stage.page(&query, mode))?;
             match (&page, &forgery) {
                 (Ok(page), _) if !served => {
                     return Err(TestCaseError::fail(format!("{mode:?} answered {page:?} to a cursor on a request it refuses without one")));
@@ -704,7 +674,7 @@ proptest! {
                 }
                 (Err(_), _) => {}
             }
-            let rows = calm("execute_sync", || stage.rows(&query, mode))?;
+            let rows = calm("rows", || stage.rows(&query, mode))?;
             prop_assert_eq!(rows.ok(), page.ok().map(|page| page.items), "rows and a page after `{}`, {:?}", forged, mode);
         }
         run_everywhere(&parsed(&request, Some(&forged))?, &stage, &other)?;
@@ -953,20 +923,19 @@ proptest! {
             let (asked, plain) = (request(asked).text(), request(plain).text());
             let read = |text: &str| WireQuery::from_json_str(text).map_err(|error| TestCaseError::fail(format!("{text}: {error}")));
             let (asked_query, plain_query) = (read(&asked)?, read(&plain)?);
-            for mode in MODES {
-                let reply = calm("execute_sync", || stage.rows(&asked_query, mode))?;
+            for mode in [Mode::Argument, Mode::Both] {
+                let reply = calm("rows", || stage.rows(&asked_query, mode))?;
                 let Err(Refusal::Denied(denied)) = &reply else {
                     return Err(TestCaseError::fail(format!("{mode:?} replied {reply:?} to {asked}, which uses `{name}` for {usage:?}")));
                 };
                 prop_assert_eq!((denied.field.as_str(), denied.usage), (name, usage), "{}", asked);
                 prop_assert_eq!(denied.to_string(), format!("access to {name} as {usage:?} was denied"));
                 prop_assert_eq!(&reply, &stage.rows(&plain_query, mode), "{} and {} are refused differently", asked, plain);
-                prop_assert_eq!(&reply, &calm("execute_async", || stage.rows_async(&asked_query, mode))?);
-                let page = calm("execute_seek_sync", || stage.page(&asked_query, mode))?;
+                let page = calm("page", || stage.page(&asked_query, mode))?;
                 prop_assert_eq!(page.err(), reply.clone().err(), "a page of {}", asked);
             }
             if usage == ColumnUsage::Filter {
-                let compiled = asked_query.compile_filter(Some(&stage.permit)).map(|_| ());
+                let compiled = stage.permit.compile(&predicate(&asked_query)).map(|_| ());
                 prop_assert!(matches!(&compiled, Err(WireError::AccessDenied(denied)) if denied.field == name), "{} compiled to {:?}", asked, compiled);
             }
         }
@@ -990,9 +959,9 @@ proptest! {
     ) {
         let text = J::obj([("filter", leaf(col, op, Some(operand.clone())))]).text();
         let query = WireQuery::from_json_str(&text).map_err(|error| TestCaseError::fail(format!("{text}: {error}")))?;
-        match calm("compile_filter", || query.compile_filter::<Parcel>(None))? {
+        match calm("compile", || query.compile::<Parcel>())? {
             Ok(compiled) => {
-                let bound = compiled.plan().params_unredacted();
+                let bound = compiled.params_unredacted();
                 for scalar in bound {
                     prop_assert!(is_of(col, scalar), "{} bound {:?} to `{}`", text, scalar, COLS[col].name);
                 }
@@ -1072,7 +1041,7 @@ proptest! {
         let uses = |c| [("filter", ColumnUsage::Filter), ("sort", ColumnUsage::Sort), ("project", ColumnUsage::Project)]
             .into_iter().filter(|&(_, usage)| policy.allows(c, usage)).map(|(name, _)| name).collect::<Vec<_>>();
 
-        let schema = calm("entity_json_schema", || entity_json_schema::<Parcel>(Some(&permit)))?;
+        let schema = calm("schema", || permit.schema())?;
         let properties = schema["properties"].as_object().expect("properties");
         prop_assert!(properties.keys().all(|name| col_named(name).is_some()), "{:?}", properties.keys().collect::<Vec<_>>());
         for (c, col) in COLS.iter().enumerate() {
@@ -1084,7 +1053,7 @@ proptest! {
         let required: Vec<&str> = (0..COLS.len()).filter(|&c| !COLS[c].nullable && !uses(c).is_empty()).map(|c| COLS[c].name).collect();
         prop_assert_eq!(names(&schema["required"]), required);
 
-        let tool = calm("mcp_query_tool_descriptor", || mcp_query_tool_descriptor::<Parcel>("parcels", "Find parcels.", Some(&permit), max_take))?;
+        let tool = calm("describe_tool", || permit.answers(WireLimits { max_take, ..Default::default() }).describe_tool("parcels"))?;
         let input = &tool["inputSchema"];
         prop_assert_eq!(&input["x-linqr-entity"], &schema);
         prop_assert_eq!(&input["properties"]["take"]["maximum"], &json!(max_take));
@@ -1134,25 +1103,25 @@ proptest! {
             }
             for op in ops {
                 let query = read(J::obj([("filter", leaf(col, op, operand_for(COLS[col].kind, op)))]))?;
-                let compiled = query.compile_filter(Some(&permit)).map(|_| ());
+                let compiled = permit.compile(&query).map(|_| ());
                 prop_assert_eq!(compiled, Ok(()), "`{}` lists `{}`", COLS[col].name, op);
             }
         }
         for (c, col) in COLS.iter().enumerate() {
             let name = col.name;
             let denied = |usage| move |error: &WireError| matches!(error, WireError::AccessDenied(denied) if denied.field == name && denied.usage == usage);
-            let filter = read(J::obj([("filter", leaf(c, "is_null", None))]))?.compile_filter(Some(&permit)).map(|_| ());
+            let filter = permit.compile(&read(J::obj([("filter", leaf(c, "is_null", None))]))?).map(|_| ());
             prop_assert!(if policy.allows(c, ColumnUsage::Filter) { filter.is_ok() } else { filter.as_ref().is_err_and(denied(ColumnUsage::Filter)) }, "filter by `{}`: {:?}", name, filter);
-            let sort = read(J::obj([("order_by", J::Arr(vec![J::obj([("field", J::str(name))])]))]))?.compile_whole_plan(Some(&permit), limits).map(|_| ());
+            let sort = permit.answers(limits).compile(&read(J::obj([("order_by", J::Arr(vec![J::obj([("field", J::str(name))])]))]))?).map(|_| ());
             prop_assert!(if policy.allows(c, ColumnUsage::Sort) { sort.is_ok() } else { sort.as_ref().is_err_and(denied(ColumnUsage::Sort)) }, "sort by `{}`: {:?}", name, sort);
-            let select = read(J::obj([("select", J::Arr(vec![J::str(name)]))]))?.compile_scalar_plan(Some(&permit), limits).map(|_| ());
+            let select = permit.answers(limits).compile(&read(J::obj([("select", J::Arr(vec![J::str(name)]))]))?).map(|_| ());
             prop_assert!(if policy.allows(c, ColumnUsage::Project) { select.is_ok() } else { select.as_ref().is_err_and(denied(ColumnUsage::Project)) }, "select `{}`: {:?}", name, select);
         }
 
         if policy.rules.is_none() {
             // A permit that only scopes rows lists what no permit lists.
-            prop_assert_eq!(&schema, &entity_json_schema::<Parcel>(None));
-            prop_assert_eq!(&tool, &mcp_query_tool_descriptor::<Parcel>("parcels", "Find parcels.", None, max_take));
+            prop_assert_eq!(&schema, &Permit::<Parcel>::unrestricted().schema());
+            prop_assert_eq!(&tool, &Permit::<Parcel>::unrestricted().answers(WireLimits { max_take, ..Default::default() }).describe_tool("parcels"));
         }
     }
 }
@@ -1212,7 +1181,7 @@ fn ids(rows: &[Value]) -> Vec<u64> {
 }
 
 fn open_rows(query: &WireQuery, rows: &Vec<Parcel>, limits: WireLimits) -> Answer<Vec<Value>> {
-    settle(query.execute_sync(rows, None, limits))
+    Stage::new(rows, &Policy::open(), limits).rows(query, Mode::Argument)
 }
 
 #[test]
@@ -1225,7 +1194,7 @@ fn a_filter_nests_sixty_four_levels_and_no_deeper() {
             assert_eq!(filter_depth(query.filter.as_ref().unwrap()), levels);
             let expected: Vec<u64> = if negated { vec![2] } else { vec![1, 3] };
             assert_eq!(open_rows(&query, &rows, WireLimits::default()).map(|out| ids(&out)), Ok(expected.clone()), "{levels} levels of `{name}`");
-            let page = settle(query.execute_seek_sync(&rows, None, WireLimits::default())).map(|page| ids(&page.items));
+            let page = Stage::new(&rows, &Policy::open(), WireLimits::default()).page(&query, Mode::Argument).map(|page| ids(&page.items));
             assert_eq!(page, Ok(expected), "a page of {levels} levels of `{name}`");
         }
         for levels in [MAX_FILTER_DEPTH + 1, MAX_FILTER_DEPTH + 2, 100] {
@@ -1258,8 +1227,7 @@ fn a_filter_at_the_depth_limit_runs_on_a_one_megabyte_stack() {
             let query = WireQuery::from_json_value(doc).unwrap();
             let expected: Vec<u64> = if negated { vec![2] } else { vec![1, 3] };
             assert_eq!(open_rows(&query, &rows, WireLimits::default()).map(|out| ids(&out)), Ok(expected.clone()), "`{name}`");
-            let permit = Policy::open().permit();
-            let guarded = settle(query.execute_seek_sync(rows.under(&permit), Some(&permit), WireLimits::default()));
+            let guarded = Stage::new(&rows, &Policy::open(), WireLimits::default()).page(&query, Mode::Both);
             assert_eq!(guarded.map(|page| ids(&page.items)), Ok(expected), "`{name}`");
         }
     });
@@ -1341,7 +1309,7 @@ fn a_field_sorts_once_and_is_selected_once() {
         order[(i * 7) % all.len()]["dir"] = json!("desc");
         assert_eq!(run(json!({ "order_by": order.clone() })), Err(Refusal::Wire(WireError::DuplicateSort(col.name.into()))));
         let page = WireQuery::from_json_value(json!({ "order_by": order })).unwrap();
-        let page = settle(page.execute_seek_sync(&rows, None, WireLimits::default()));
+        let page = Stage::new(&rows, &Policy::open(), WireLimits::default()).page(&page, Mode::Argument);
         assert_eq!(page, Err(Refusal::Wire(WireError::DuplicateSort(col.name.into()))));
         assert_eq!(run(json!({ "select": twice })), Err(Refusal::Wire(WireError::DuplicateProjection(col.name.into()))));
     }
@@ -1411,7 +1379,7 @@ fn a_byte_literal_without_a_prefix_is_hex() {
     let rows = three_parcels();
     let bound = |literal: &str| {
         let query = WireQuery::from_json_value(json!({ "filter": { "field": "blob", "op": "eq", "value": literal } })).unwrap();
-        query.compile_filter::<Parcel>(None).map(|compiled| compiled.plan().params_unredacted().to_vec())
+        query.compile::<Parcel>().map(|compiled| compiled.params_unredacted().to_vec())
     };
     let bytes = |bytes: &[u8]| Ok(vec![Scalar::Bytes(bytes.to_vec())]);
     for (literal, expected) in [
@@ -1462,25 +1430,26 @@ fn no_filter_on_the_gem() -> Policy {
     Policy { scope: Scope::All, rules: Some(rules), strict: false, beside: None }
 }
 
-/// A grant the source carries is asked before an operand is read, as a permit passed with the
-/// request is. A request compiled without that grant has its operands read first.
+/// A request is checked against its compiling grant before parsing operands.
+/// A narrower source rechecks an already compiled request before reading.
 #[test]
-fn a_source_grant_refuses_a_field_before_its_operand_is_read() {
+fn compilation_and_execution_each_enforce_their_own_grant() {
     let (rows, policy) = (three_parcels(), no_filter_on_the_gem());
     let stage = Stage::new(&rows, &policy, WireLimits::default());
     let refused = WireQuery::from_json_str(r#"{"filter":{"field":"gem","op":"is_null"}}"#).unwrap();
     let wrong = WireQuery::from_json_str(r#"{"filter":{"field":"gem","op":"eq","value":"Granite"}}"#).unwrap();
-    for mode in MODES {
+    for mode in [Mode::Argument, Mode::Both] {
         let reply = stage.rows(&wrong, mode);
         assert!(matches!(&reply, Err(Refusal::Denied(denied)) if denied.field == "gem"), "{mode:?} replied {reply:?}");
         assert_eq!(reply, stage.rows(&refused, mode), "{mode:?}");
         assert_eq!(stage.page(&wrong, mode).err(), reply.err(), "a page, {mode:?}");
     }
     // Compiling is a step of its own and knows only the permit it is given.
-    assert!(matches!(wrong.compile_scalar_plan(Some(&stage.permit), stage.limits), Err(WireError::AccessDenied(_))));
-    assert!(matches!(wrong.compile_scalar_plan::<Parcel>(None, stage.limits), Err(WireError::TypeMismatch { .. })));
-    let unread = refused.compile_scalar_plan::<Parcel>(None, stage.limits).unwrap().bind(rows.under(&stage.permit));
-    assert!(matches!(unread, Err(WireError::AccessDenied(ref d)) if d.field == "gem" && d.usage == ColumnUsage::Filter));
+    assert!(matches!(stage.permit.answers(stage.limits).compile(&wrong), Err(WireError::AccessDenied(_))));
+    assert!(matches!(Permit::<Parcel>::unrestricted().answers(stage.limits).compile(&wrong), Err(WireError::TypeMismatch { .. })));
+    let q = Permit::<Parcel>::unrestricted().answers(stage.limits).compile(&refused).unwrap();
+    let unread = rows.under(&stage.permit).ask(&q);
+    assert!(matches!(unread, Err(WireExecError::Wire(WireError::AccessDenied(ref d))) if d.field == "gem" && d.usage == ColumnUsage::Filter));
 }
 
 /// A day or an instant a row returns is one a request can ask for, in any year. A year
@@ -1548,11 +1517,11 @@ fn the_model_names_the_schema() {
     assert_eq!(Parcel::KEY, &[linqr::ir::FieldId(ID as u16)]);
     // The limits the generators aim at are the documented ones.
     assert_eq!((MAX_FILTER_DEPTH, MAX_IN_VALUES), (64, 1_024));
-    let _ = (entity_json_schema::<Parcel>(None), mcp_query_tool_descriptor::<Parcel>("p", "d", None, 1), json!(null));
+    let _ = (Permit::<Parcel>::unrestricted().schema(), Permit::<Parcel>::unrestricted().answers(WireLimits { max_take: 1, ..Default::default() }).describe_tool("p"), json!(null));
 }
 
 // ----------------------------------------------------------------------------
-// Analytical wire surface (`answer_sync` / `answer_async`, `terminal`,
+// Analytical wire surface (`ask`, `terminal`,
 // `summarize`, `group_by`, `distinct`): exactness, veil safety, non-interference
 // ----------------------------------------------------------------------------
 
@@ -1763,17 +1732,11 @@ proptest! {
         let (without, poisoned) = (stage.over(&visible), stage.over(&unreadable));
 
         for &mode in stage.modes() {
-            let reply = calm("answer_sync", || stage.answer(&query, mode))?;
-            prop_assert_eq!(
-                &reply,
-                &calm("answer_async", || stage.answer_async(&query, mode))?,
-                "sync vs async analytical answer, {:?}",
-                mode
-            );
+            let reply = calm("ask", || stage.answer(&query, mode))?;
             // Non-interference: unobservable columns & out-of-scope rows never influence the reply.
             prop_assert_eq!(
                 &reply,
-                &calm("answer_sync", || elsewhere.answer(&query, mode))?,
+                &calm("ask", || elsewhere.answer(&query, mode))?,
                 "analytical answer depends on unobservable columns {:?}, {:?}",
                 policy.unobservable(),
                 mode
@@ -1781,13 +1744,13 @@ proptest! {
             if hidden {
                 prop_assert_eq!(
                     &reply,
-                    &calm("answer_sync", || without.answer(&query, mode))?,
+                    &calm("ask", || without.answer(&query, mode))?,
                     "analytical answer depends on out-of-scope rows, {:?}",
                     mode
                 );
                 prop_assert_eq!(
                     &reply,
-                    &calm("answer_sync", || poisoned.answer(&query, mode))?,
+                    &calm("ask", || poisoned.answer(&query, mode))?,
                     "analytical answer read out-of-scope rows, {:?}",
                     mode
                 );

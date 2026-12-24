@@ -21,7 +21,7 @@ In this example, a client requests open tickets sorted by points descending, whi
 ```rust
 use linqr::guard::Permit;
 use linqr::prelude::*;
-use linqr_wire::{WireLimits, WireQuery};
+use linqr_wire::{WirePermit, WireLimits, WireQuery, WireResponse};
 use serde_json::json;
 
 #[derive(Queryable)]
@@ -49,7 +49,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The caller sees tenant 42 only, whatever the request asks for.
     let permit = Permit::from(Ticket::rule(|t| t.tenant_id == 42));
     let limits = WireLimits { default_take: 10, max_take: 50 };
-    let rows = request.execute_sync(&tickets, Some(&permit), limits)?;
+    let question = permit.answers(limits).compile(&request)?;
+    let WireResponse::Rows(rows) = tickets.ask(&question)? else { unreachable!() };
 
     assert_eq!(rows, [json!({ "id": 42, "points": 8 }), json!({ "id": 41, "points": 3 })]);
     Ok(())
@@ -66,7 +67,7 @@ Even an unfiltered request stays restricted to tenant 42.
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Permit, Veil};
 use linqr::ir::ColumnDef;
 use linqr::prelude::*;
-use linqr_wire::{entity_json_schema, WireError, WireExecError, WireLimits, WireQuery};
+use linqr_wire::{WirePermit, WireError, WireLimits, WireQuery, WireResponse};
 use serde_json::json;
 
 #[derive(Queryable)]
@@ -107,7 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Denied columns disappear from generated JSON Schemas and MCP descriptors.
-    let schema = entity_json_schema::<Ticket>(Some(&permit));
+    let schema = permit.schema();
     assert!(schema["properties"].get("secret_token").is_none());
 
     let tickets = vec![Ticket {
@@ -123,13 +124,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "filter": { "field": "secret_token", "op": "eq", "value": "tok_live" }
     }))?;
     assert!(matches!(
-        bad.execute_sync(&tickets, Some(&permit), limits),
-        Err(WireExecError::Wire(WireError::AccessDenied(_)))
+        permit.answers(limits).compile(&bad),
+        Err(WireError::AccessDenied(_))
     ));
 
     // Veiled columns are masked in JSON output.
     let ok = WireQuery::from_json_value(json!({ "select": ["id", "customer_email"] }))?;
-    let rows = ok.execute_sync(&tickets, Some(&permit), limits)?;
+    let question = permit.answers(limits).compile(&ok)?;
+    let WireResponse::Rows(rows) = tickets.ask(&question)? else { unreachable!() };
     assert_eq!(rows, [json!({ "id": 1, "customer_email": "***@example.com" })]);
     Ok(())
 }
@@ -146,26 +148,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `select` | `["field1", "nested.field2"]` | Projected columns (each field at most once) |
 | `distinct` | `bool` | Deduplicate projected rows |
 | `skip` / `take` | `usize` | Window offset and row limit (capped by `WireLimits::max_take`) |
-| `cursor` | `string` | Opaque keyset token for `execute_seek_*` |
-| `terminal` | `"count"` \| `"exists"` | Whole-query scalar terminal (dispatched via `answer_*`) |
-| `summarize` | `{"alias": {"op": "count"\|"sum"\|"avg"\|"min"\|"max", "field": "..."}}` | Whole-query multi-measure summary (`answer_*`) |
-| `group_by` / `aggregates` | `["key"]` + `{"alias": {"op": ..., "field": ...}}` | Grouped aggregation (`answer_*`) |
+| `page` | `true` | Request the first ordered page with a positive limit |
+| `cursor` | `string` | Continue a page with its opaque token |
+| `terminal` | `"count"` \| `"exists"` | Whole-query scalar terminal |
+| `summarize` | `{"alias": {"op": "count"\|"sum"\|"avg"\|"min"\|"max", "field": "..."}}` | Whole-query multi-measure summary |
+| `group_by` / `aggregates` | `["key"]` + `{"alias": {"op": ..., "field": ...}}` | Grouped aggregation |
 
 Supported filter `op` values: `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `in`, `contains`, `starts_with`, `ends_with`, `icontains`, `istarts_with`, `iends_with`, `ieq`, `is_null`, `is_not_null`.
 
-- Use `execute_sync` / `execute_async` when the endpoint only serves row lists (`Vec<serde_json::Value>`), or `execute_seek_sync` / `execute_seek_async` for stateless keyset pages (`WireSeekPage`).
-- Use `answer_sync` / `answer_async` (or reusable `compile_answer`) when requests may return any `WireResponse` (`Rows`, `Count`, `Exists`, `Summary`, `Groups`).
-- Pair with [`linqr-codec`](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-codec/README.md) to parse console text into `WireQuery`, or to encode `WireResponse` rows into NDJSON, CBOR, or Protobuf (`WireFormat`, `encode_rows`, `proto_schema`).
+## Pick the answer the caller needs
+
+Import `linqr_wire::WirePermit`. Use the authenticated caller's permit for both discovery and compilation.
+
+| Intent | Call | Result |
+| --- | --- | --- |
+| Match a trusted predicate | `request.compile::<Ticket>()?` | A typed rule. Any non-filter operation fails. |
+| Match under a grant | `permit.compile(&request)?.matches(&ticket)?` | A Boolean after the mandatory scope and requested predicate. |
+| Answer a request | `permit.answers(limits).compile(&request)?` | Ask with `tickets.ask(&question)?` or `table.ask(&question).await?`. |
+| Choose output paths | `tickets.under(&permit).select_fields(&names)?.all()?` | Import `SelectFields` for checked paths and masked JSON. |
+| Track complete membership | `permit.keyed(capacity).compile(&request)?` | Ask for every matching key and visible row. Overflow fails the entire read. |
+
+An answer carries `kind` and `data`. The kind is `rows`, `page`, `count`, `exists`, `summary` or `groups`. A page contains `items`, `next_cursor` and `has_more`. For nested row objects, call `.nested()` on the compiled question. [`linqr-codec`](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-codec/README.md) can write the same answer to multiple sinks.
+
+A keyed request accepts only a filter and a selection containing every unmasked identity field. Use `let watch = permit.keyed(capacity);` for both `watch.describe_tool("watch")` and `watch.compile(&request)?`. For inserts, `selection.subscribe(&mut router)?` returns a subscription with `id()` and `present(&row)?`. A row outside the scope or predicate returns `None`. Apply `selection.under(&source_permit)` before registration when the source imposes more restrictions.
 
 ## Validation, limits, and encoding
 
-`WireQuery` compiles filters, sorting, projections, and windows against the entity schema and binds all values as parameters. A `Permit` controls which columns may be filtered, sorted, or returned; refused columns return `WireError::AccessDenied` without disclosing their type. The `execute_*` and `answer_*` methods check both the permit and any source grants before reading operands, and return JSON objects with veiled columns already masked.
+The compiling permit checks a field before its operand is parsed. Use the caller's actual grant here. A narrower source checks the original field uses again before reading, even when the predicate simplifies away. An omitted selection shrinks to visible fields. An explicit selection must remain available in full.
 
-Every request runs under `WireLimits`. Each field may appear at most once in `order_by`, filters nest up to 64 levels (63 levels when parsed from JSON text because of the JSON reader's own nesting limit), and `in` lists hold at most 1,024 values in total. Error messages escape control characters and truncate long snippets; enforce request body size limits and execution timeouts at your HTTP or RPC layer.
+Each bounded answer runs under `WireLimits`. Every request runs under `WireLimits`. Each field may appear at most once in `order_by`, filters nest up to 64 levels (63 levels when parsed from JSON text because of the JSON reader's own nesting limit), and `in` lists hold at most 1,024 values in total. Error messages escape control characters and truncate long snippets; enforce request body size limits and execution timeouts at your HTTP or RPC layer.
 
 Output values round-trip as valid request literals: byte strings use hex (with or without `0x`) or `base64:`-prefixed base64; dates use `YYYY-MM-DD` (signed outside 0000 to 9999, such as `-0044-03-15` or `+10000-01-01`); unit enums use their canonical `QueryableEnum::VARIANTS` names (customizable via `#[linqr(rename_all = "...")]` / `#[linqr(rename = "...")]`). For floating-point parameters, integer literals must be exactly representable at the field's width (for `f32`, `16777216` is accepted while `16777217`, `16777217.0`, and `1.6777217e7` are rejected), fractional values round at the target width, and nonzero values that underflow to zero are rejected. Veiled columns are masked in row projections and rejected in `distinct`, `group_by`, and `summarize`/`aggregates` so raw values cannot leak through grouping or reductions.
 
-`entity_json_schema` and `mcp_query_tool_descriptor` describe the permitted query surface as JSON Schema and as an MCP tool definition.
+`permit.schema()` and `permit.answers(limits).describe_tool("search")` describe the permitted query surface as JSON Schema and as an MCP tool definition.
 
 ## Documentation
 

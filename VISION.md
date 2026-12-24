@@ -74,7 +74,7 @@ A filter can select rows from a `Vec`, compile to a database predicate, test a s
 
 Whether a query comes from a console user typing text, a tool sending JSON, or Rust code building a plan directly, it runs against the entity's schema. That lets an application expose read access without writing a separate evaluator for each client.
 
-The [codec](adapters/linqr-codec/README.md) parses text into a wire request and strips off application-specific trailing clauses. The [wire adapter](adapters/linqr-wire/README.md) binds that request to typed operations and enforces the configured restrictions. The application supplies identity, sources, grants, transport, and the behavior of any custom verbs.
+The [codec](adapters/linqr-codec/README.md) parses a command into a request. Custom verbs require explicit handling by the application. The [wire adapter](adapters/linqr-wire/README.md) uses one permit and budget to describe the tool and compile the question. The source answers through `ask`, applying any further restrictions before reading. A transport receives the presented answer and can encode it again without querying the source.
 
 Adoption stays incremental: a crate that only wants a filter on a slice stops at `linqr`, and wire formats, stream feeds, or database adapters add dependencies only where they are used.
 
