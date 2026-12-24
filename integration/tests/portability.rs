@@ -83,7 +83,7 @@ fn reused_filter_snapshots_its_binding_and_observes_each_source() {
     let data = incidents();
     let saved = scored_below(40);
     for limit in [i64::MIN, 6, 95, i64::MAX, 40] {
-        let plan = scored_below(limit).into_plan();
+        let plan = scored_below(limit);
         let expected: Vec<_> = data.iter().filter(|i| i.score < limit).map(|i| i.id).collect();
         assert_eq!(ids(&four_engines(&data, &plan.order_by(|i| i.id))), expected);
         assert_eq!(saved.on(&data).count().unwrap(), 2);

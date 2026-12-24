@@ -31,7 +31,7 @@ struct Telemetry {
 
 fn build_wire_codec() -> Codec {
     Codec::builder()
-        .entity_with_aliases::<Telemetry>("telemetry", &["tel"])
+        .schema("telemetry", &["tel"], Telemetry::schema())
         .build()
         .unwrap()
 }

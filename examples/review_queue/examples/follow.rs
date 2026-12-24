@@ -4,7 +4,7 @@ use linqr::prelude::*;
 use linqr::ir::Delta;
 use linqr_codec::{CodecError, Console};
 use linqr_stream::{CompleteSnapshot, KeyedError, KeyedView};
-use linqr_wire::{AllOrError, Questions, WireError, WirePermit};
+use linqr_wire::{AllOrError, Questions, WireError};
 use serde_json::json;
 use std::collections::BTreeMap;
 

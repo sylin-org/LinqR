@@ -701,7 +701,7 @@ fn clean_projection_syntax_agrees_between_frontends() {
 }
 
 // ============================================================================
-// 7. Unified Permit<T> (S3, #[cfg(feature = "guard")])
+// 7. Unified Permit<'_, T> (S3, #[cfg(feature = "guard")])
 // ============================================================================
 
 #[cfg(feature = "guard")]

@@ -7,7 +7,7 @@ Use when an application asks several questions over the same rows. Start with `l
 | If the caller changes... | Save | Bind |
 | --- | --- | --- |
 | The answer (count, list, audit) | `Ticket::rule(...)` | `rule.on(source)` |
-| The source of an ordered or projected list | `Ticket::rule(...).into_plan()` followed by stages | `plan.on(source)` |
+| The source of an ordered or projected list | `Ticket::rule(...)` followed by stages | `plan.on(source)` |
 | The source of a total or summary | A terminal on a detached rule or plan | `source.ask(&question)` |
 
 For a one-off list, `tickets.query(|t| t.open).all()?` suffices. Save

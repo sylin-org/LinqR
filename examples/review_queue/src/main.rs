@@ -16,12 +16,12 @@ use linqr::ir::{Delta, LogicalPlan, Scalar};
 use linqr::prelude::*;
 use linqr::query::{AsyncExecutor, Executor, Fetch, LinqSource};
 use linqr::question::{Measures, Question};
-use linqr_codec::Codec;
+use linqr_codec::{Clause, Codec};
 use linqr_stream::{
     KeyedView, Follow, CompleteSnapshot, Feed, KeyedChange, KeyedError,
 };
 use linqr_wire::{
-    AllOrError, Questions, WirePermit, WireDelivery, WireError,
+    AllOrError, Questions, WireDelivery, WireError,
     WireExecError, WireLimits, WireResponse,
 };
 use serde_json::{json, Value};
@@ -383,8 +383,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let watch = tenant1_permit.answers(AllOrError { max_rows: 16 });
     let codec = Codec::builder()
         .questions("tickets", &["t"], &answers)
-        .flag("watch", &[])
-        .clause_doc("watch", "Subscribe to complete keyed snapshot changes")
+        .clause(Clause::flag("watch").doc("Subscribe to complete keyed snapshot changes"))
         .build()?;
 
     let manifest = codec.describe();
@@ -557,7 +556,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Contrast 2: Scalar `follow` driven through the EXACT SAME 4 live snapshots (including the
     // 42 -> 41 same-count replacement!). It executes 4 provider reads (1 initial + 3 signals) and
     // emits only `[2]` because the count stays 2 across the replacement and points edit.
-    let count_q = review.into_plan().count();
+    let count_q = review.count();
     let scalar_step = Arc::new(AtomicUsize::new(0));
     let scalar_provider_reads = Arc::new(AtomicUsize::new(0));
     let scalar_provider = LiveTicketProvider {

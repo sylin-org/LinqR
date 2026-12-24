@@ -89,42 +89,56 @@ pub enum ClauseKind {
     /// Keyword followed by one value token (e.g. `as multipart/x-mixed-replace`,
     /// `every .5s`, or inline `as=image/png`).
     KeywordValue,
-    /// Key-value pair (`key=value`, e.g. `width=256`, `compression=auto`;
-    /// optionally also `key value` when `allow_space_sep` is enabled).
+    /// A strict `key=value` pair, such as `width=256`.
     KeyValue,
     /// Target entity plus a recursively decoded nested query
     /// (e.g. `having dependencies where target=RpcSs`).
     NestedQuery,
 }
 
-/// Declarative specification of a host extension clause registered at boot.
+/// The host declares a clause once. [`Codec::describe`] exports that same declaration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClauseSpec {
+pub struct Clause {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
     pub kind: ClauseKind,
-    #[serde(default)]
     pub repeatable: bool,
-    #[serde(default)]
-    pub allow_space_sep: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_hint: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_values: Vec<String>,
 }
 
-impl ClauseSpec {
-    /// Creates a new clause specification with sensible defaults for `kind`.
-    pub fn new(name: impl Into<String>, kind: ClauseKind) -> Self {
+impl Clause {
+    /// A switch such as `watch`.
+    pub fn flag(name: impl Into<String>) -> Self {
+        Self::new(name, ClauseKind::Flag)
+    }
+
+    /// Accept `as json` or `as=json` and write `as json`.
+    pub fn keyword(name: impl Into<String>) -> Self {
+        Self::new(name, ClauseKind::KeywordValue)
+    }
+
+    /// Require the equals sign, as in `width=256`.
+    pub fn key_value(name: impl Into<String>) -> Self {
+        Self::new(name, ClauseKind::KeyValue)
+    }
+
+    /// A target entity and a nested query. Repeatable by default.
+    pub fn nested(name: impl Into<String>) -> Self {
+        Self::new(name, ClauseKind::NestedQuery)
+    }
+
+    fn new(name: impl Into<String>, kind: ClauseKind) -> Self {
         Self {
             name: name.into(),
             aliases: Vec::new(),
             kind,
             repeatable: matches!(kind, ClauseKind::NestedQuery),
-            allow_space_sep: matches!(kind, ClauseKind::KeywordValue),
             doc: None,
             value_hint: None,
             allowed_values: Vec::new(),
@@ -132,7 +146,7 @@ impl ClauseSpec {
     }
 
     /// Adds aliases for this clause.
-    pub fn with_aliases(mut self, aliases: &[&str]) -> Self {
+    pub fn aliases(mut self, aliases: &[&str]) -> Self {
         self.aliases = aliases.iter().map(|s| (*s).to_owned()).collect();
         self
     }
@@ -143,28 +157,21 @@ impl ClauseSpec {
         self
     }
 
-    /// Controls whether a [`ClauseKind::KeyValue`] clause also accepts `key value`
-    /// whitespace separation in addition to `key=value`.
-    pub fn allow_space_sep(mut self, allow: bool) -> Self {
-        self.allow_space_sep = allow;
-        self
-    }
-
     /// Sets human-readable documentation exported by [`Codec::describe`].
-    pub fn with_doc(mut self, doc: impl Into<String>) -> Self {
+    pub fn doc(mut self, doc: impl Into<String>) -> Self {
         self.doc = Some(doc.into());
         self
     }
 
     /// Sets a short value hint (e.g. `"duration"`, `"mime"`, `"pixels"`).
-    pub fn with_value_hint(mut self, hint: impl Into<String>) -> Self {
+    pub fn hint(mut self, hint: impl Into<String>) -> Self {
         self.value_hint = Some(hint.into());
         self
     }
 
     /// Restricts accepted clause values to an explicit allowlist (matched
     /// case-insensitively and canonicalized to the declared spelling).
-    pub fn with_allowed_values(mut self, values: &[&str]) -> Self {
+    pub fn values(mut self, values: &[&str]) -> Self {
         self.allowed_values = values.iter().map(|s| (*s).to_owned()).collect();
         self
     }
@@ -193,8 +200,6 @@ pub enum CodecBuildError {
         name: String,
         reason: &'static str,
     },
-    /// A metadata chainer (such as `.clause_doc`) referenced an unregistered clause.
-    UnknownClauseRef { clause: String },
 }
 
 impl fmt::Display for CodecBuildError {
@@ -223,10 +228,6 @@ impl fmt::Display for CodecBuildError {
             Self::InvalidName { kind, name, reason } => {
                 write!(f, "invalid {kind} name `{name}`: {reason}")
             }
-            Self::UnknownClauseRef { clause } => write!(
-                f,
-                "cannot attach metadata to unregistered host clause `{clause}`"
-            ),
         }
     }
 }
@@ -528,23 +529,6 @@ pub struct EntityDescriptor {
     pub columns: Vec<ColumnDescriptor>,
 }
 
-/// Self-describing host clause entry inside [`CodecDescriptor`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClauseDescriptor {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub aliases: Vec<String>,
-    pub kind: ClauseKind,
-    pub repeatable: bool,
-    pub allow_space_sep: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub doc: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value_hint: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allowed_values: Vec<String>,
-}
-
 /// Serializable manifest describing the entire loaded query dialect.
 ///
 /// Exported by [`Codec::describe`] for CLI `--help`, Web UI autocomplete, and
@@ -552,7 +536,7 @@ pub struct ClauseDescriptor {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodecDescriptor {
     pub entities: Vec<EntityDescriptor>,
-    pub clauses: Vec<ClauseDescriptor>,
+    pub clauses: Vec<Clause>,
     pub relational_keywords: Vec<String>,
 }
 
@@ -595,45 +579,17 @@ impl EntityEntry {
     }
 }
 
-enum ClauseMetaPatch {
-    Doc(String),
-    ValueHint(String),
-    AllowedValues(Vec<String>),
-    Repeatable(bool),
-    AllowSpaceSep(bool),
-}
-
 /// Boot-time builder for an immutable [`Codec`].
 #[derive(Default)]
 pub struct CodecBuilder {
     entities: Vec<EntityEntry>,
-    clauses: Vec<ClauseSpec>,
-    patches: Vec<(String, ClauseMetaPatch)>,
+    clauses: Vec<Clause>,
 }
 
 impl CodecBuilder {
-    /// Creates an empty [`CodecBuilder`].
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Registers a `#[derive(Queryable)]` entity under `name`.
-    pub fn entity<T: Queryable>(self, name: &str) -> Self {
-        self.schema(name, T::schema())
-    }
-
-    /// Registers a `#[derive(Queryable)]` entity under `name` with optional `aliases`.
-    pub fn entity_with_aliases<T: Queryable>(self, name: &str, aliases: &[&str]) -> Self {
-        self.schema_with_aliases(name, aliases, T::schema())
-    }
-
-    /// Registers an entity schema dynamically under `name`.
-    pub fn schema(self, name: &str, schema: &'static Schema) -> Self {
-        self.schema_with_aliases(name, &[], schema)
-    }
-
-    /// Registers an entity schema dynamically under `name` with optional `aliases`.
-    pub fn schema_with_aliases(
+    /// Register a full schema for a trusted dialect. Use [`Self::questions`]
+    /// when the names or field uses depend on the caller.
+    pub fn schema(
         self,
         name: &str,
         aliases: &[&str],
@@ -672,153 +628,18 @@ impl CodecBuilder {
         self
     }
 
-    /// Registers a boolean [`ClauseKind::Flag`] host clause.
-    pub fn flag(mut self, name: &str, aliases: &[&str]) -> Self {
-        self.clauses
-            .push(ClauseSpec::new(name, ClauseKind::Flag).with_aliases(aliases));
-        self
-    }
-
-    /// Registers a [`ClauseKind::KeywordValue`] host clause (`keyword value` or `keyword=value`).
-    pub fn keyword(mut self, name: &str, aliases: &[&str]) -> Self {
-        self.clauses
-            .push(ClauseSpec::new(name, ClauseKind::KeywordValue).with_aliases(aliases));
-        self
-    }
-
-    /// Registers a [`ClauseKind::KeyValue`] host clause (`key=value`).
-    pub fn kv(mut self, name: &str, aliases: &[&str]) -> Self {
-        self.clauses
-            .push(ClauseSpec::new(name, ClauseKind::KeyValue).with_aliases(aliases));
-        self
-    }
-
-    /// Registers a [`ClauseKind::NestedQuery`] host clause (`keyword <target> <nested query>`).
-    pub fn nested_query(mut self, name: &str, aliases: &[&str]) -> Self {
-        self.clauses
-            .push(ClauseSpec::new(name, ClauseKind::NestedQuery).with_aliases(aliases));
-        self
-    }
-
-    /// Registers a full [`ClauseSpec`] directly.
-    pub fn clause(mut self, spec: ClauseSpec) -> Self {
+    /// Registers a full [`Clause`] directly.
+    pub fn clause(mut self, spec: Clause) -> Self {
         self.clauses.push(spec);
-        self
-    }
-
-    /// Attaches documentation text to a registered clause.
-    pub fn clause_doc(mut self, name: &str, doc: &str) -> Self {
-        self.patches
-            .push((name.to_owned(), ClauseMetaPatch::Doc(doc.to_owned())));
-        self
-    }
-
-    /// Attaches a value hint (e.g. `"duration"`, `"mime"`) to a registered clause.
-    pub fn clause_value_hint(mut self, name: &str, hint: &str) -> Self {
-        self.patches
-            .push((name.to_owned(), ClauseMetaPatch::ValueHint(hint.to_owned())));
-        self
-    }
-
-    /// Restricts a registered clause to an allowlist of values (case-insensitive).
-    pub fn clause_values(mut self, name: &str, values: &[&str]) -> Self {
-        self.patches.push((
-            name.to_owned(),
-            ClauseMetaPatch::AllowedValues(values.iter().map(|s| (*s).to_owned()).collect()),
-        ));
-        self
-    }
-
-    /// Configures whether a registered clause may appear multiple times in one query.
-    pub fn clause_repeatable(mut self, name: &str, repeatable: bool) -> Self {
-        self.patches
-            .push((name.to_owned(), ClauseMetaPatch::Repeatable(repeatable)));
-        self
-    }
-
-    /// Configures whether a registered `KeyValue` clause also accepts `key value` syntax.
-    pub fn clause_allow_space_sep(mut self, name: &str, allow: bool) -> Self {
-        self.patches
-            .push((name.to_owned(), ClauseMetaPatch::AllowSpaceSep(allow)));
         self
     }
 
     /// Validates all registered entities and clauses and freezes an immutable,
     /// O(1)-indexed [`Codec`].
     pub fn build(self) -> Result<Codec, CodecBuildError> {
-        let entities = self.entities;
-        let mut entity_index: HashMap<String, usize> = HashMap::new();
-
-        for (idx, pending) in entities.iter().enumerate() {
-            validate_token_name("entity", &pending.name)?;
-
-            let mut all_tokens = Vec::with_capacity(1 + pending.aliases.len());
-            all_tokens.push(pending.name.as_str());
-            for alias in &pending.aliases {
-                validate_token_name("entity alias", alias)?;
-                all_tokens.push(alias.as_str());
-            }
-
-            for raw_tok in all_tokens {
-                let key = raw_tok.to_ascii_lowercase();
-                if let Some(&existing_idx) = entity_index.get(&key) {
-                    return Err(CodecBuildError::DuplicateEntity {
-                        token: raw_tok.to_owned(),
-                        existing: entities[existing_idx].name.clone(),
-                        new: pending.name.clone(),
-                    });
-                }
-                entity_index.insert(key, idx);
-            }
-        }
-
-        // 2. Validate and index clauses.
-        let mut clauses = self.clauses;
-        let mut clause_index: HashMap<String, usize> = HashMap::new();
-
-        for (idx, spec) in clauses.iter().enumerate() {
-            validate_token_name("clause", &spec.name)?;
-            let mut tokens = Vec::with_capacity(1 + spec.aliases.len());
-            tokens.push(spec.name.as_str());
-            for alias in &spec.aliases {
-                validate_token_name("clause alias", alias)?;
-                tokens.push(alias.as_str());
-            }
-
-            for raw_tok in tokens {
-                if is_reserved_keyword(raw_tok) {
-                    return Err(CodecBuildError::ReservedKeywordCollision {
-                        clause: spec.name.clone(),
-                        token: raw_tok.to_owned(),
-                    });
-                }
-                let key = raw_tok.to_ascii_lowercase();
-                if let Some(&existing_idx) = clause_index.get(&key) {
-                    return Err(CodecBuildError::DuplicateClause {
-                        token: raw_tok.to_owned(),
-                        existing: clauses[existing_idx].name.clone(),
-                        new: spec.name.clone(),
-                    });
-                }
-                clause_index.insert(key, idx);
-            }
-        }
-
-        // 3. Apply metadata patches.
-        for (target, patch) in self.patches {
-            let key = target.to_ascii_lowercase();
-            let Some(&idx) = clause_index.get(&key) else {
-                return Err(CodecBuildError::UnknownClauseRef { clause: target });
-            };
-            let spec = &mut clauses[idx];
-            match patch {
-                ClauseMetaPatch::Doc(doc) => spec.doc = Some(doc),
-                ClauseMetaPatch::ValueHint(hint) => spec.value_hint = Some(hint),
-                ClauseMetaPatch::AllowedValues(vals) => spec.allowed_values = vals,
-                ClauseMetaPatch::Repeatable(rep) => spec.repeatable = rep,
-                ClauseMetaPatch::AllowSpaceSep(allow) => spec.allow_space_sep = allow,
-            }
-        }
+        let Self { entities, clauses } = self;
+        let entity_index = index_names(&entities, |e| (&e.name, &e.aliases), false)?;
+        let clause_index = index_names(&clauses, |c| (&c.name, &c.aliases), true)?;
 
         Ok(Codec {
             entities,
@@ -827,6 +648,40 @@ impl CodecBuilder {
             clause_index,
         })
     }
+}
+
+fn index_names<T>(
+    entries: &[T],
+    names: impl Fn(&T) -> (&str, &[String]),
+    clause: bool,
+) -> Result<HashMap<String, usize>, CodecBuildError> {
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let (kind, alias) = if clause { ("clause", "clause alias") } else { ("entity", "entity alias") };
+    for (i, entry) in entries.iter().enumerate() {
+        let (name, aliases) = names(entry);
+        validate_token_name(kind, name)?;
+        for token in aliases {
+            validate_token_name(alias, token)?;
+        }
+        for token in std::iter::once(name).chain(aliases.iter().map(String::as_str)) {
+            if clause && is_reserved_keyword(token) {
+                return Err(CodecBuildError::ReservedKeywordCollision {
+                    clause: name.to_owned(), token: token.to_owned(),
+                });
+            }
+            if let Some(prev) = index.insert(token.to_ascii_lowercase(), i) {
+                let token = token.to_owned();
+                let existing = names(&entries[prev]).0.to_owned();
+                let new = name.to_owned();
+                return Err(if clause {
+                    CodecBuildError::DuplicateClause { token, existing, new }
+                } else {
+                    CodecBuildError::DuplicateEntity { token, existing, new }
+                });
+            }
+        }
+    }
+    Ok(index)
 }
 
 fn validate_token_name(kind: &'static str, name: &str) -> Result<(), CodecBuildError> {
@@ -886,7 +741,7 @@ impl<'a, Q: Questions> Console<'a, Q> {
 pub struct Codec {
     pub(crate) entities: Vec<EntityEntry>,
     pub(crate) entity_index: HashMap<String, usize>,
-    pub(crate) clauses: Vec<ClauseSpec>,
+    pub(crate) clauses: Vec<Clause>,
     pub(crate) clause_index: HashMap<String, usize>,
 }
 
@@ -902,7 +757,7 @@ impl fmt::Debug for Codec {
 impl Codec {
     /// Starts a new [`CodecBuilder`].
     pub fn builder() -> CodecBuilder {
-        CodecBuilder::new()
+        CodecBuilder::default()
     }
 
     /// Decodes a query string targeting a known `entity` name or alias.
@@ -1038,24 +893,9 @@ impl Codec {
             })
             .collect();
 
-        let clauses = self
-            .clauses
-            .iter()
-            .map(|c| ClauseDescriptor {
-                name: c.name.clone(),
-                aliases: c.aliases.clone(),
-                kind: c.kind,
-                repeatable: c.repeatable,
-                allow_space_sep: c.allow_space_sep,
-                doc: c.doc.clone(),
-                value_hint: c.value_hint.clone(),
-                allowed_values: c.allowed_values.clone(),
-            })
-            .collect();
-
         CodecDescriptor {
             entities,
-            clauses,
+            clauses: self.clauses.clone(),
             relational_keywords: RESERVED_KEYWORDS
                 .iter()
                 .filter(|kw| self.entities.is_empty() || self.entities.iter().any(|e| e.offers(kw)))
@@ -1116,7 +956,7 @@ impl Codec {
         })
     }
 
-    pub(crate) fn lookup_clause(&self, name: &str) -> Option<&ClauseSpec> {
+    pub(crate) fn lookup_clause(&self, name: &str) -> Option<&Clause> {
         self.clause_index
             .get(&name.to_ascii_lowercase())
             .map(|&idx| &self.clauses[idx])

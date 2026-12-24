@@ -310,7 +310,7 @@ impl<T: Queryable> Router<T> {
     #[cfg(feature = "guard")]
     pub fn subscribe_permitted(
         &mut self,
-        permit: &crate::guard::Grant<'_, T>,
+        permit: &crate::guard::Permit<'_, T>,
         filter: &Rule<T>,
     ) -> Result<SubId, crate::guard::GuardedError<EvalError>> {
         permit.check(filter.exists().plan())?;

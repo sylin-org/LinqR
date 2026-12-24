@@ -118,12 +118,12 @@ impl<P: InputPlan, T: Queryable, O, M> MultiPlan<P, Plan<T, O, M>> {
         self.map(|p| p.order_by(f))
     }
 
-    pub fn skip(&self, n: usize) -> MultiPlan<P, Plan<T, O, M::Staged>>
+    pub fn skip(&self, n: impl Into<Option<usize>>) -> MultiPlan<P, Plan<T, O, M::Staged>>
     where M: StagedMode {
         self.map(|p| p.skip(n))
     }
 
-    pub fn take(&self, n: usize) -> MultiPlan<P, Plan<T, O, M::Staged>>
+    pub fn take(&self, n: impl Into<Option<usize>>) -> MultiPlan<P, Plan<T, O, M::Staged>>
     where M: StagedMode {
         self.map(|p| p.take(n))
     }

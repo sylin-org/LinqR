@@ -23,7 +23,7 @@ Copy the [first program](Run-the-example.md) into `src/main.rs`, keeping the pre
 <!-- example: wiki_codec -->
 ```rust
 use linqr_codec::Console;
-use linqr_wire::{Questions, WirePermit, WireLimits, WireResponse};
+use linqr_wire::{Questions, WireLimits, WireResponse};
 
 let permit = Permit::from(Ticket::rule(|t| t.open));
 let limits = WireLimits { default_take: 10, max_take: 50 };
@@ -60,7 +60,7 @@ let schema = &tool["inputSchema"]["x-linqr-entity"];
 println!("{}", schema["properties"]["points"]);
 ```
 
-The schema reports `points` as an integer along with its allowed operations. Call `console.describe()` for CLI help. When an agent sends a JSON value, `answers.json(value)?` returns a question you can pass to the same `tickets.ask(&question)?`. Use `console.parse_tokens(&args)?` for a shell argument vector.
+The schema reports `points` as an integer along with its allowed operations. Call `console.describe()` for CLI help. For JSON text (`&str`) or a `serde_json::Value`, `answers.json(input)?` returns a question you can pass to the same `tickets.ask(&question)?`. Use `console.parse_tokens(&args)?` for a shell argument vector.
 
 ## Adding a custom verb
 
@@ -72,13 +72,16 @@ Here `watch` tells the CLI to print the current answer and keep printing after e
 
 <!-- example: wiki_cli -->
 ```rust
-use linqr_codec::Codec;
-use linqr_wire::{Questions, WirePermit, WireLimits};
+use linqr_codec::{Clause, Codec};
+use linqr_wire::{Questions, WireLimits};
 
 let permit = Permit::from(Ticket::rule(|t| t.open));
 let limits = WireLimits { default_take: 10, max_take: 50 };
 let answers = permit.answers(limits);
-let codec = Codec::builder().questions("tickets", &[], &answers).flag("watch", &[]).build()?;
+let codec = Codec::builder()
+    .questions("tickets", &[], &answers)
+    .clause(Clause::flag("watch").doc("Refresh until stopped"))
+    .build()?;
 let input = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
 ```
 

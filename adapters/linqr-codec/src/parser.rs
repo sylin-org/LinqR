@@ -3,7 +3,7 @@
 
 use crate::tokenizer::Token;
 use crate::{
-    ClauseBag, ClauseKind, ClauseSpec, Codec, CodecError, ColumnEntry, DecodedQuery, EntityEntry,
+    ClauseBag, ClauseKind, Clause, Codec, CodecError, ColumnEntry, DecodedQuery, EntityEntry,
     NestedClause, RESERVED_KEYWORDS, Span, closest_match,
 };
 use linqr::entity::{ColType, ScalarDomain};
@@ -159,7 +159,7 @@ impl<'a> Parser<'a> {
                     continue;
                 }
 
-                // Try host clause by keyword (`Flag`, `KeywordValue`, `KeyValue` with space sep, `NestedQuery`).
+                // Try host clause by keyword (`Flag`, `KeywordValue`, `KeyValue`, `NestedQuery`).
                 if let Some(spec) = self.codec.lookup_clause(&tok.text) {
                     let kw = self.next().unwrap();
                     match spec.kind {
@@ -191,32 +191,11 @@ impl<'a> Parser<'a> {
                             )?;
                         }
                         ClauseKind::KeyValue => {
-                            if !spec.allow_space_sep {
-                                return Err(CodecError::Syntax {
-                                    message: format!(
-                                        "clause `{}` requires `key=value` syntax",
-                                        spec.name
-                                    ),
-                                    span: kw.span,
-                                    hint: Some(format!("write `{}=<value>`", spec.name)),
-                                });
-                            }
-                            let Some(val_tok) = self.next() else {
-                                return Err(CodecError::Syntax {
-                                    message: format!("expected a value after `{}`", spec.name),
-                                    span: kw.span,
-                                    hint: spec
-                                        .value_hint
-                                        .as_ref()
-                                        .map(|h| format!("expected <{h}>")),
-                                });
-                            };
-                            self.record_value_clause(
-                                spec,
-                                &val_tok.text,
-                                val_tok.span,
-                                &mut clauses,
-                            )?;
+                            return Err(CodecError::Syntax {
+                                message: format!("clause `{}` requires `key=value` syntax", spec.name),
+                                span: kw.span,
+                                hint: Some(format!("write `{}=<value>`", spec.name)),
+                            });
                         }
                         ClauseKind::NestedQuery => {
                             if !spec.repeatable && clauses.nested.contains_key(&spec.name) {
@@ -251,7 +230,7 @@ impl<'a> Parser<'a> {
 
     fn record_value_clause(
         &self,
-        spec: &ClauseSpec,
+        spec: &Clause,
         raw_val: &str,
         span: Span,
         clauses: &mut ClauseBag,
@@ -293,7 +272,7 @@ impl<'a> Parser<'a> {
 
     fn parse_nested_clause(
         &mut self,
-        spec: &ClauseSpec,
+        spec: &Clause,
         kw_span: Span,
     ) -> Result<NestedClause, CodecError> {
         let Some(next_tok) = self.peek() else {
@@ -506,7 +485,7 @@ impl<'a> Parser<'a> {
             return true;
         }
         if let Some(spec) = self.codec.lookup_clause(&tok.text) {
-            if spec.kind == ClauseKind::KeyValue && !spec.allow_space_sep {
+            if spec.kind == ClauseKind::KeyValue {
                 return self.entity.lookup_column(&tok.text).is_none();
             }
             return true;

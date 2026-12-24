@@ -246,9 +246,9 @@ mod exec;
 #[cfg(test)]
 mod tests;
 
-pub use permit::{Columns, Grant, Permit};
+pub use permit::{Columns, Permit};
 use restricted::AsRestricted;
 pub use restricted::{
-    Checked, GuardedFamily, IntoRestricted, OwnedRestricted, Restricted,
+    Checked, GuardedFamily, OwnedRestricted, Restricted,
 };
 pub use exec::{GuardedCursor, GuardedOpenFuture};

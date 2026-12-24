@@ -29,7 +29,7 @@ This example decodes a text query for open tickets worth at least 8 points and e
 ```rust
 use linqr::prelude::*;
 use linqr_codec::Console;
-use linqr_wire::{Questions, WirePermit, WireLimits, WireResponse};
+use linqr_wire::{Questions, WireLimits, WireResponse};
 use serde_json::json;
 
 #[derive(Queryable)]
@@ -84,7 +84,14 @@ For aliases, multiple entities or custom clauses, register
 parses to a command for host dispatch. `parse` refuses extensions. Use
 `decode` and `command.clauses.reject_unhandled(&handled)?` when implementing
 extensions. Compile the decoded request with `answers.compile(&command.query)?`.
-Raw `entity` and `schema` registration exposes all declared fields.
+Reserve `.schema("tickets", &[], Ticket::schema())` for a trusted dialect.
+It exposes all declared fields.
+
+Declare each host clause once. The parser and `codec.describe()` share
+its aliases, allowed values and help text. `Clause::key_value("width")`
+requires `width=256`. `Clause::keyword("mode")` accepts `mode gray` or
+`mode=gray` and formats both as `mode gray`. Use `Clause::flag("watch")`
+for a switch and `Clause::nested("having")` for a nested query.
 
 If the host already knows the entity, use `parse_for` or
 `parse_tokens_for`. The cache offers `parse_hot` for a known entity and
@@ -109,16 +116,15 @@ Change the cache epoch and rebuild the field list when authority changes.
 
 ```rust
 use linqr::prelude::*;
-use linqr_codec::{Codec, HotCodecCache};
+use linqr_codec::{Clause, Codec, HotCodecCache};
 
 #[derive(Queryable)]
 struct Ticket { id: i64, open: bool }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let codec = Codec::builder()
-        .entity_with_aliases::<Ticket>("tickets", &["queue"])
-        .keyword("as", &[])
-        .clause_values("as", &["json", "table"])
+        .schema("tickets", &["queue"], Ticket::schema())
+        .clause(Clause::keyword("as").values(&["json", "table"]))
         .build()?;
     let cache = HotCodecCache::new(codec, 64);
     let request = cache.decode_command_hot("queue where open = true count as table", 1)?;

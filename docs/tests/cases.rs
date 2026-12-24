@@ -191,7 +191,7 @@ mod readme {
             .lines()
             .find(|line| line.ends_with(" take 5"))
             .expect("the closing console query");
-        let codec = Codec::builder().entity::<Ticket>("tickets").build()?;
+        let codec = Codec::builder().schema("tickets", &[], Ticket::schema()).build()?;
         let command = codec.parse(input)?;
         assert_eq!(command.entity, "tickets");
         assert!(command.clauses.is_empty());
@@ -1271,15 +1271,15 @@ fn observatory() -> anyhow::Result<()> {
     assert_eq!(shorter, Some(Delta::Exited(single[0].clone())));
 
     let limits = WireLimits { default_take: 1, max_take: 1 };
-    let request = r#"{"filter":{"field":"seconds","op":"ge","value":60},"terminal":"count"}"#.parse()?;
+    let request = r#"{"filter":{"field":"seconds","op":"ge","value":60},"terminal":"count"}"#;
     example!(exposure_search);
     assert_eq!(tool["name"], "search");
     assert_eq!(answer, WireResponse::Count(2));
     assert!(matches!(
-        answers.json(r#"{"take":2}"#.parse()?),
+        answers.json(r#"{"take":2}"#),
         Err(WireError::TakeExceedsLimit { requested: 2, max: 1 })
     ));
-    let first = answers.json(r#"{"order_by":[{"field":"id"}],"select":["id"]}"#.parse()?)?;
+    let first = answers.json(r#"{"order_by":[{"field":"id"}],"select":["id"]}"#)?;
     let WireResponse::Rows(rows) = frames.ask(&first)? else { panic!("expected rows") };
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["id"], 3);

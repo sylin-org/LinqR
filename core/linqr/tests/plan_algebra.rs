@@ -53,10 +53,27 @@ fn the_complement_includes_null_and_respects_set_algebra() {
         Rule::try_from(both.take(1)),
         Err(PlanAlgebraError::ExpectedFilterOnly)
     ));
-    let query = both.on(&rows).skip_opt(None).take_opt(Some(1))
+    let query = both.on(&rows).skip(None).take(Some(1))
         .when(false, |_| false)
         .when_some(None::<i64>, |r, n| r.value == Some(n));
     assert_eq!(query.count().unwrap(), 1);
+}
+
+#[test]
+fn optional_windows_omit_absent_stages_and_keep_zero() {
+    let rows = vec![
+        Row { value: Some(2), open: true },
+        Row { value: Some(5), open: true },
+    ];
+    let open = Row::rule(|r| r.open);
+    let unbounded = open.skip(None).take(None);
+    assert_eq!(unbounded.stages().len(), open.stages().len());
+    assert_eq!(rows.ask(&unbounded.count()).unwrap(), 2);
+    assert_eq!(rows.take(Some(0)).count().unwrap(), 0);
+    let values = open.select(|r| r.value);
+    let page = values.skip(Some(1)).take(Some(1)).all();
+    assert_eq!(rows.ask(&page).unwrap(), [Some(5)]);
+    assert_eq!(rows.ask(&page).unwrap(), rows.ask(&values.skip(1).take(1).all()).unwrap());
 }
 
 #[derive(Queryable)]

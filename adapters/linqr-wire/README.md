@@ -21,7 +21,7 @@ In this example, a client requests open tickets sorted by points descending, whi
 ```rust
 use linqr::guard::Permit;
 use linqr::prelude::*;
-use linqr_wire::{Questions, WirePermit, WireLimits, WireResponse};
+use linqr_wire::{Questions, WireLimits, WireResponse};
 use serde_json::json;
 
 #[derive(Queryable)]
@@ -67,7 +67,7 @@ Even an unfiltered request stays restricted to tenant 42.
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Permit, Veil};
 use linqr::ir::ColumnDef;
 use linqr::prelude::*;
-use linqr_wire::{AllOrError, Questions, WirePermit, WireError, WireLimits, WireQuery, WireResponse};
+use linqr_wire::{AllOrError, Questions, WireError, WireLimits, WireQuery, WireResponse};
 use serde_json::json;
 
 #[derive(Queryable)]
@@ -120,7 +120,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let limits = WireLimits::default();
 
     // Touching a denied column fails with AccessDenied before reading operands.
-    let bad = WireQuery::from_json_value(json!({
+    let bad = WireQuery::try_from(json!({
         "filter": { "field": "secret_token", "op": "eq", "value": "tok_live" }
     }))?;
     assert!(matches!(
@@ -129,7 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     // Veiled columns are masked in JSON output.
-    let ok = WireQuery::from_json_value(json!({ "select": ["id", "customer_email"] }))?;
+    let ok = WireQuery::try_from(json!({ "select": ["id", "customer_email"] }))?;
     let question = permit.answers(limits).compile(&ok)?;
     let WireResponse::Rows(rows) = tickets.ask(&question)? else { unreachable!() };
     assert_eq!(rows, [json!({ "id": 1, "customer_email": "***@example.com" })]);
@@ -176,7 +176,7 @@ Supported filter `op` values: `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `in`, `contain
 
 ## Pick the answer the caller needs
 
-Import `linqr_wire::{AllOrError, Questions, WirePermit}`. Use `.json(value)?` for a JSON value or `.compile(&request)?` for a decoded `WireQuery`. Both paths check the same field uses, shape and budget.
+Import `linqr_wire::{AllOrError, Questions}`. Use `.json(input)?` for JSON text (`&str`) or a `serde_json::Value` or `.compile(&request)?` for a decoded `WireQuery`. Both paths check the same field uses, shape and budget.
 
 | Intent | Call | Result |
 | --- | --- | --- |

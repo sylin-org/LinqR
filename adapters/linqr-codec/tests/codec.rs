@@ -1,10 +1,10 @@
 use linqr::guard::Permit;
 use linqr::prelude::*;
 use linqr_codec::{
-    ClauseKind, ClauseSpec, Codec, CodecBuildError, CodecError, HotCodecCache, RESERVED_KEYWORDS,
+    Clause, ClauseKind, Codec, CodecBuildError, CodecError, HotCodecCache, RESERVED_KEYWORDS,
     Span,
 };
-use linqr_wire::{AllOrError, Questions, WirePermit, WireFilter, WireLimits, WireOp, WireSort, WireSortDir, WireTerminal};
+use linqr_wire::{AllOrError, Questions, WireFilter, WireLimits, WireOp, WireSort, WireSortDir, WireTerminal};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -44,30 +44,23 @@ struct Frame {
 
 fn build_test_codec() -> Codec {
     Codec::builder()
-        .entity_with_aliases::<Service>("services", &["svc", "service"])
-        .entity_with_aliases::<Dependency>("dependencies", &["deps"])
-        .entity_with_aliases::<Frame>("frames", &["screen"])
-        .flag("details", &["--details"])
-        .flag("changes_only", &["--changes-only"])
-        .keyword("every", &[])
-        .clause_doc("every", "Polling cadence")
-        .clause_value_hint("every", "duration")
-        .keyword("as", &["--format"])
-        .clause_doc("as", "Output format or MIME type")
-        .clause_values(
-            "as",
-            &["json", "table", "image/png", "multipart/x-mixed-replace"],
-        )
-        .kv("width", &[])
-        .kv("compression", &["comp"])
-        .clause_values("compression", &["auto", "none", "zstd"])
+        .schema("services", &["svc", "service"], Service::schema())
+        .schema("dependencies", &["deps"], Dependency::schema())
+        .schema("frames", &["screen"], Frame::schema())
+        .clause(Clause::flag("details").aliases(&["--details"]))
+        .clause(Clause::flag("changes_only").aliases(&["--changes-only"]))
+        .clause(Clause::keyword("every").doc("Polling cadence").hint("duration"))
         .clause(
-            ClauseSpec::new("mode", ClauseKind::KeyValue)
-                .allow_space_sep(true)
-                .with_allowed_values(&["color", "gray"]),
+            Clause::keyword("as")
+                .aliases(&["--format"])
+                .doc("Output format or MIME type")
+                .values(&["json", "table", "image/png", "multipart/x-mixed-replace"]),
         )
-        .clause(ClauseSpec::new("tag", ClauseKind::KeyValue).repeatable(true))
-        .nested_query("having", &[])
+        .clause(Clause::key_value("width"))
+        .clause(Clause::key_value("compression").aliases(&["comp"]).values(&["auto", "none", "zstd"]))
+        .clause(Clause::keyword("mode").values(&["color", "gray"]))
+        .clause(Clause::key_value("tag").repeatable(true))
+        .clause(Clause::nested("having"))
         .build()
         .expect("valid dialect codec")
 }
@@ -80,8 +73,8 @@ fn build_test_codec() -> Codec {
 fn rejects_reserved_keyword_collisions_at_boot() {
     for reserved in ["where", "SELECT", "order_by", "and", "null", "desc"] {
         let err = Codec::builder()
-            .entity::<Service>("services")
-            .flag(reserved, &[])
+            .schema("services", &[], Service::schema())
+            .clause(Clause::flag(reserved))
             .build()
             .unwrap_err();
         assert!(
@@ -92,8 +85,8 @@ fn rejects_reserved_keyword_collisions_at_boot() {
 
     // Alias collision with reserved keyword also rejected.
     let err = Codec::builder()
-        .entity::<Service>("services")
-        .keyword("fmt", &["select"])
+        .schema("services", &[], Service::schema())
+        .clause(Clause::keyword("fmt").aliases(&["select"]))
         .build()
         .unwrap_err();
     assert!(matches!(
@@ -105,29 +98,19 @@ fn rejects_reserved_keyword_collisions_at_boot() {
 #[test]
 fn rejects_duplicate_clauses_aliases_and_entities_at_boot() {
     let dup_clause = Codec::builder()
-        .entity::<Service>("services")
-        .flag("details", &["--d"])
-        .keyword("other", &["--D"])
+        .schema("services", &[], Service::schema())
+        .clause(Clause::flag("details").aliases(&["--d"]))
+        .clause(Clause::keyword("other").aliases(&["--D"]))
         .build()
         .unwrap_err();
     assert!(matches!(dup_clause, CodecBuildError::DuplicateClause { .. }));
 
     let dup_entity = Codec::builder()
-        .entity_with_aliases::<Service>("services", &["svc"])
-        .entity::<Dependency>("SVC")
+        .schema("services", &["svc"], Service::schema())
+        .schema("SVC", &[], Dependency::schema())
         .build()
         .unwrap_err();
     assert!(matches!(dup_entity, CodecBuildError::DuplicateEntity { .. }));
-
-    let unknown_ref = Codec::builder()
-        .entity::<Service>("services")
-        .clause_doc("ghost", "does not exist")
-        .build()
-        .unwrap_err();
-    assert!(matches!(
-        unknown_ref,
-        CodecBuildError::UnknownClauseRef { ref clause } if clause == "ghost"
-    ));
 }
 
 // ============================================================================
@@ -397,7 +380,7 @@ fn parses_all_four_host_clause_kinds_in_any_order() {
     let d = codec.decode_for("frames", q).unwrap();
     assert_eq!(d.clauses.value("width"), Some("256"));
     assert_eq!(d.clauses.value("compression"), Some("auto")); // canonicalized!
-    assert_eq!(d.clauses.value("mode"), Some("gray")); // space-sep KeyValue!
+    assert_eq!(d.clauses.value("mode"), Some("gray"));
     assert_eq!(d.clauses.value("every"), Some(".5s"));
     assert_eq!(d.clauses.value("as"), Some("multipart/x-mixed-replace"));
     assert!(d.clauses.has_flag("details"));
@@ -596,7 +579,7 @@ fn hot_codec_cache_hits_misses_epoch_invalidation_and_bounded_eviction() {
 fn handles_edge_cases_and_key_value_syntax_enforcement() {
     let codec = build_test_codec();
 
-    // `width` has `allow_space_sep = false`, so bare `width 256` fails with helpful syntax hint.
+    // Strict key-value clauses require an equals sign.
     let err = codec.decode_for("frames", "width 256").unwrap_err();
     assert!(matches!(err, CodecError::Syntax { .. }));
 
@@ -662,6 +645,16 @@ fn describe_exports_complete_serializable_manifest() {
     let json = serde_json::to_string(&desc).unwrap();
     let parsed: linqr_codec::CodecDescriptor = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed, desc);
+
+    let rebuilt = parsed.clauses.into_iter()
+        .fold(Codec::builder().schema("frames", &[], Frame::schema()), |b, c| b.clause(c))
+        .build().unwrap();
+    assert_eq!(rebuilt.describe().clauses, desc.clauses);
+    let command = "frames --format json mode=gray tag=a tag=b width=256";
+    let decoded = rebuilt.decode(command).unwrap();
+    assert_eq!(rebuilt.encode(&decoded), codec.encode(&codec.decode(command).unwrap()));
+    assert!(rebuilt.decode("frames --format invalid").is_err());
+    assert!(rebuilt.decode("frames width 256").is_err());
 }
 
 #[test]
@@ -776,7 +769,7 @@ fn restricted_fields_are_absent_from_discovery_lookup_hints_and_suggestions() {
 
 #[test]
 fn relational_parsing_checks_host_clauses_in_text_and_tokens() {
-    let codec = Codec::builder().entity::<Service>("svc").flag("details", &[]).build().unwrap();
+    let codec = Codec::builder().schema("svc", &[], Service::schema()).clause(Clause::flag("details")).build().unwrap();
     let argv = ["svc", "select", "id", "details"].map(String::from);
     assert!(codec.parse_for("svc", "select id").is_ok());
     assert!(codec.parse_for("svc", "details").is_err());
@@ -792,7 +785,7 @@ fn relational_parsing_checks_host_clauses_in_text_and_tokens() {
 
 #[test]
 fn rejected_host_clauses_do_not_evict_or_count_as_relational_hits() {
-    let codec = Codec::builder().entity::<Service>("svc").flag("details", &[]).build().unwrap();
+    let codec = Codec::builder().schema("svc", &[], Service::schema()).clause(Clause::flag("details")).build().unwrap();
     let hot = HotCodecCache::new(codec, 1);
     let valid = hot.parse_command_hot("svc select id", 1).unwrap();
     for result in [hot.parse_hot("svc", "details", 1), hot.parse_command_hot("svc details", 1)] {

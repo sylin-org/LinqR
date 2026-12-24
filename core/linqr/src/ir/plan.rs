@@ -500,14 +500,10 @@ impl<T: Queryable> Rule<T> {
             Snapshot::Built(data) => data.stages.is_empty() && data.arena.capture_error().is_none(),
         }
     }
-    /// Widens this pure predicate into a general stage-capable `Plan<T>`.
-    pub fn into_plan(self) -> Plan<T> {
-        Plan::from_logical(self.logical)
-    }
 }
 impl<T: Queryable> From<Rule<T>> for Plan<T> {
     fn from(filter: Rule<T>) -> Self {
-        filter.into_plan()
+        Self::from_logical(filter.logical)
     }
 }
 /// Read-only query instructions passed to evaluators and compilers.

@@ -113,7 +113,7 @@ pub mod prelude {
     pub use crate::explicit::{Ex, Pred, Q};
     pub use crate::group::{GroupBy, Groups};
     #[cfg(feature = "guard")]
-    pub use crate::guard::{Grant, Guard, Permit};
+    pub use crate::guard::{Guard, Permit};
     pub use crate::inspect::ExplainSource;
     pub use crate::ir::{
         CaptureError, Delta, EvalError, Rule, OrderState, Plan, Predicate, Projected, Scalar,

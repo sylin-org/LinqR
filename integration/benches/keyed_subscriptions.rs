@@ -43,7 +43,7 @@ use linqr_stream::{
     CompleteSnapshot, KeyedEdit, KeyedView, KeyedChange, Changes,
     KeyedError,
 };
-use linqr_wire::{AllOrError, Questions, WirePermit, KeyedRow, KeyedSelection, WireQuery};
+use linqr_wire::{AllOrError, Questions, KeyedRow, KeyedSelection, WireQuery};
 use serde_json::{Value, json};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -737,7 +737,7 @@ fn make_wire_query_for(min_points: i64, select_assignee: bool) -> WireQuery {
     .expect("valid WireQuery")
 }
 
-fn make_permit_for(tenant: u32, veil_assignee: bool) -> Permit<Ticket> {
+fn make_permit_for(tenant: u32, veil_assignee: bool) -> Permit<'static, Ticket> {
     let guard = Guard::allow_unclassified().with(TicketGuard { veil_assignee });
     Permit::new(Ticket::rule(move |t| t.tenant == tenant), guard, ())
 }
@@ -749,7 +749,7 @@ fn make_wire_query(sub_idx: usize, grant_mode: GrantMode) -> WireQuery {
     )
 }
 
-fn make_permit(sub_idx: usize, grant_mode: GrantMode) -> Permit<Ticket> {
+fn make_permit(sub_idx: usize, grant_mode: GrantMode) -> Permit<'static, Ticket> {
     make_permit_for(
         sub_tenant(sub_idx, grant_mode),
         sub_selects_veiled_assignee(sub_idx, grant_mode),

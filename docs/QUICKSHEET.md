@@ -46,7 +46,7 @@ In the remaining tables, `open` stands for `tickets.query(|t| t.open)` and each 
 | `unless` | Exclude rows that satisfy a predicate. | `open.unless(\|t\| t.points == 0)` |
 | `when` / `when_some` | Conditionally add a filter when a flag is true or an `Option` is `Some`. | `tickets.when_some(min, \|t, m\| t.points >= m)` |
 | `order_by` | Stable sort (`asc()` default, `desc()` per key; a second `.order_by` becomes primary, so pass a tuple `(a, b)` for primary-then-secondary). | `open.order_by(\|t\| (t.points.desc(), t.id))` |
-| `skip` / `take` / `skip_opt` / `take_opt` | Apply offset and limit windows in stage order. | `open.skip(10).take(5)` |
+| `skip` / `take` | Accept a count or `Option<usize>` in stage order. `None` adds no window. `take(0)` selects no rows. | `open.skip(10).take(5)` |
 | `select` | Project a field, tuple, computed value, or `#[derive(Projection)]` struct. | `open.select(\|t\| (t.id, t.points))` |
 | `select_fields` | Import `linqr_wire::SelectFields` to present permitted paths as JSON. A trusted plan takes `&[FieldId]` for `ScalarRow` output. | `table.under(&permit).select_fields(&["id", "title"])?.all()?` |
 | `distinct` | Deduplicate rows or projected values. | `open.select(\|t\| t.owner).distinct()` |
@@ -121,7 +121,7 @@ Put `where` before `select`.
 ```rust
 use linqr::prelude::*;
 use linqr_codec::Console;
-use linqr_wire::{Questions, WirePermit};
+use linqr_wire::Questions;
 
 let answers = permit.answers(limits);
 let tool = answers.describe_tool("search");
@@ -130,14 +130,13 @@ let question = console.parse("tickets where open=true select id")?;
 let answer = tickets.ask(&question)?;
 ```
 
-`WirePermit` supplies `answers`. Keep `Questions` in scope for
-`describe_tool`, `json` and `compile`.
+Import `linqr_wire::Questions` once for `answers`, `describe_tool`, `json` and `compile`.
 
 | Input | Expression | Result |
 | --- | --- | --- |
 | Help | `console.describe()` or `tool` | CLI fields and keywords or a tool schema |
 | Command | `console.parse(text)?` or `console.parse_tokens(&args)?` | Checked question |
-| JSON value | `answers.json(value)?` | Same question type |
+| JSON text (`&str`) or `Value` | `answers.json(input)?` | Same question type |
 | Decoded request | `answers.compile(&request)?` | Same compiler after host dispatch |
 | Presentation | `format.write(&answer, sink)?;` | One presented answer per record |
 

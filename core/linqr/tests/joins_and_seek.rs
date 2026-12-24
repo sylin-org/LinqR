@@ -596,6 +596,8 @@ fn related_queries_keep_their_inputs_across_filters_and_terminals() {
     let empty = orders.with(items.on(&lines).query(|l| l.qty > 1).query(|l| l.qty < 2)).plan();
     assert!(!sources.ask(&empty.exists()).unwrap());
     assert_eq!(sources.ask(&chosen.count()).unwrap(), 2);
+    assert_eq!(sources.ask(&chosen.skip(None).take(Some(1)).count()).unwrap(), 1);
+    assert_eq!(sources.ask(&chosen.skip(Some(1)).take(None).count()).unwrap(), 1);
     let page = chosen.query(|o| o.id == 10).order_by(|o| o.tenant).skip(1).take(1);
     assert_eq!(sources.ask(&page.select(|o| o.tenant).first()).unwrap(), Some(2));
     assert_eq!(sources.ask(&chosen.sum(|o| o.id)).unwrap(), 20);

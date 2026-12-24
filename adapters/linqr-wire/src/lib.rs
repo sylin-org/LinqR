@@ -1,7 +1,7 @@
 //! MCP, agent, and REST dynamic JSON wire query compiler and `Permit`-filtered
 //! JSON Schema generator for LinqR.
 //!
-//! Compile each request once under the caller's [`Permit`]. [`WirePermit`]
+//! Compile each request once under the caller's [`Permit`]. [`Questions`]
 //! supplies the same policy to tool discovery, predicate matching, bounded
 //! answers and complete keyed selections. Ask a source for the answer. Any
 //! additional source restrictions apply before I/O and to presentation.
@@ -15,7 +15,7 @@
 //! ```
 //! use linqr::guard::Permit;
 //! use linqr::prelude::*;
-//! use linqr_wire::{Questions, WirePermit, WireLimits, WireResponse};
+//! use linqr_wire::{Questions, WireLimits, WireResponse};
 //! use serde_json::json;
 //!
 //! #[derive(Queryable)]
@@ -60,10 +60,10 @@ use linqr::entity::{ColType, ColumnDef, Queryable, ScalarDomain, Schema, SymVal}
 use linqr::exec::{AllOp, ExecAsync, ExecSync, SeekOp};
 use linqr::explicit::Q;
 use linqr::guard::{
-    ColumnUsage, Columns, Denied, GuardedError, IntoRestricted, OwnedRestricted, Permit,
+    ColumnUsage, Columns, Denied, GuardedError, OwnedRestricted, Permit,
 };
 use linqr::scoped::NarrowScope;
-use linqr::RunReport;
+use linqr::{RunReport, Under};
 use linqr::ir::{
     CmpOp, ExprNode, FieldAggregate, FieldId, Rule, Plan, PredicateBuilder, PredicateExpr,
     Projected, Real, Scalar, ScalarRow, SortDir,
@@ -399,15 +399,17 @@ pub struct WireQuery {
     pub cursor: Option<String>,
 }
 
-impl WireQuery {
-    /// Parses a [`WireQuery`] from a raw JSON string.
-    pub fn from_json_str(raw: &str) -> Result<Self, WireError> {
-        serde_json::from_str(raw).map_err(WireError::from)
+impl TryFrom<&str> for WireQuery {
+    type Error = WireError;
+    fn try_from(raw: &str) -> Result<Self, WireError> {
+        Ok(serde_json::from_str(raw)?)
     }
+}
 
-    /// Parses a [`WireQuery`] from a [`serde_json::Value`].
-    pub fn from_json_value(value: Value) -> Result<Self, WireError> {
-        serde_json::from_value(value).map_err(WireError::from)
+impl TryFrom<Value> for WireQuery {
+    type Error = WireError;
+    fn try_from(value: Value) -> Result<Self, WireError> {
+        Ok(serde_json::from_value(value)?)
     }
 }
 
@@ -630,7 +632,7 @@ mod parse;
 mod compile;
 mod exec;
 
-pub use schema::{OfferedField, WirePermit};
+pub use schema::OfferedField;
 use present::{present_row, scalar_to_json};
 pub use exec::{AuthorizedRule, Fields, KeyedRow, KeyedSelection, PreparedAnswer, Questions, Requests, SelectFields};
 use compile::ColumnAccess;

@@ -35,6 +35,7 @@ The records below link each milestone to its implementation or measurements.
 | M11.3 | Compare visible answers across direct edits, routed edits and complete reads | Implemented | [Time](#m113--time), [follow a queue](../examples/review_queue/examples/follow.rs) |
 | M11.4 | Describe, parse and present the same permitted questions | Implemented | [External questions](#m114--external-questions), [console](wiki/Build-a-query-language.md) |
 | M11.5 | Predict answers and write questions in an unfamiliar domain | Agent pass complete | [Independent use](#m115--independent-use), [observatory exercise](SCENARIOS.md#can-you-predict-the-observatorys-answers) |
+| M11.6 | Remove duplicate ways to express limits, authority, JSON input and console clauses | Implemented | [Ablation](#m116--ablation), [quicksheet](QUICKSHEET.md) |
 
 <a id="m5-give-time-an-explicit-meaning"></a>
 
@@ -287,7 +288,7 @@ The source determines whether the call needs `.await`.
 
 <!-- example: roadmap_requests -->
 ```rust
-use linqr_wire::{Questions, WirePermit};
+use linqr_wire::Questions;
 
 let answers = permit.answers(limits);
 let tool = answers.describe_tool("search");
@@ -931,10 +932,10 @@ parse cannot confer access.
 
 | Before | Now |
 | --- | --- |
-| `use linqr_wire::WirePermit;` for compilation | Import `linqr_wire::{Questions, WirePermit}`. `Questions` owns compilation, JSON input and tool descriptions. |
+| `use linqr_wire::WirePermit;` for compilation | Import `linqr_wire::Questions`. `Questions` owns compilation, JSON input and tool descriptions. |
 | Register an entity, repeat the allowed column uses in `build_allowed`, check its name and compile the decoded query | `Console::new("tickets", &answers)?.parse(input)?`. Keep the console for repeated input. `CodecError::Refused` preserves the wire error. |
 | `answers.compile(&WireQuery::from_json_value(value)?)?` | `answers.json(value)?`. Use `compile` for an already decoded request. |
-| A custom dialect with `build_allowed` | `Codec::builder().questions("tickets", &["t"], &answers).flag("watch", &[]).build()?`. Decode, claim the extension and compile under the chosen authority. |
+| A custom dialect with `build_allowed` | `Codec::builder().questions("tickets", &["t"], &answers).clause(Clause::flag("watch")).build()?`. Decode, claim the extension and compile under the chosen authority. |
 | All registered keywords and column names in help | `console.describe()` lists relevant keywords and each column’s `usages`. A restricted catalog with a non-projectable field withholds the full schema. |
 
 ### M11.5 — Independent use
@@ -997,12 +998,44 @@ generated tool schema also explains the failure.
 | `Requests<T, usize>` | `Requests<T, AllOrError>`. A bare integer is refused at compile time. |
 | `permit.answers(Default::default())` | `permit.answers(WireLimits::default())` selects ordinary bounded reads explicitly. |
 
-### Next experiment
+### M11.6 — Ablation
 
-**M11.6 · Ablation.** Remove competing paths that failed to earn their
-place, including helpers hidden in adapters, macros and examples. Recheck
-the smallest complete programs. Stabilization follows demonstrated clarity
-across consumers.
+A caller should choose what the answer means. The representation of an
+input rarely deserves another verb. Repeat the
+[observatory exercise](SCENARIOS.md#can-you-predict-the-observatorys-answers)
+with the limit taken from an optional command-line argument, or the
+request taken directly from a JSON body. Neither change needs a new
+question or a new import.
+
+| Caller decision | What carries it |
+| --- | --- |
+| How many rows? | `skip(offset).take(limit)` accepts integers and optional integers. `None` adds no logical stage. `Some(0)` is a real bound. The staged type still prevents a window from becoming a permission rule. |
+| Which rows and columns? | `Permit` carries the scope and column decisions. A borrowed context stays borrowed. A stored permit owns its context. Reviewed questions and wire requests use the same `source.under(&permit)` as a direct read. A narrower source still wins. |
+| Which answer may the caller request? | Import `linqr_wire::Questions` once. The permit chooses the budget. A prepared family can describe and check requests but cannot replace its budget. `answers.json(input)?` accepts `&str` or `serde_json::Value`. |
+| What belongs to the host language? | Attach syntax, aliases, help and validation to one `Clause`. The same declaration can be serialized for discovery and reused to build the parser. The host still handles its extensions explicitly. |
+
+**What disappeared.** The adapter no longer needs a second trait for
+restricting a source. The console no longer queues edits to look up by
+name, copies each clause into a different descriptor type or supports two
+ways to declare a space-separated value. Host and entity aliases share
+one validation pass over each namespace.
+
+| Earlier spelling | Current spelling |
+| --- | --- |
+| `skip_opt(n)`, `take_opt(n)` | `skip(n)`, `take(n)`, also on joined inputs |
+| `rule.into_plan().count()` | `rule.count()`. At a typed conversion boundary use `Plan::from(rule)` or `Rule::try_from(plan)?` for a whole-row plan. |
+| `Grant<'a, T>` and the stored alias `Permit<T>` | `Permit<'a, T>`. Use `Permit<'static, T>` for a stored field. Local calls usually infer both. |
+| `WirePermit` plus `Questions`, separate JSON constructors | `Questions`. To keep a decoded request use `WireQuery::try_from(input)?` and `answers.compile(&request)?`. |
+| `CodecBuilder::new()` and named clause edits | `Codec::builder().clause(Clause::flag("watch").doc("Refresh until stopped"))`. Import `linqr_codec::{Clause, Codec}`. |
+| `ClauseSpec`, `ClauseDescriptor` and `allow_space_sep` | `Clause::key_value("width")` requires `width=256`. `Clause::keyword("mode")` accepts `mode=gray` and `mode gray` and formats both as `mode gray`. Use `Clause::nested` for a nested query. |
+| Raw entity registration with or without aliases | Prefer `.questions("tickets", &[], &answers)`. Reserve `.schema("tickets", &[], Ticket::schema())` for trusted full-schema use. |
+
+**Where deletion cost more.** In a Rust inference probe, implementing the
+same `Under` trait for closures and rule references made
+`rows.under(|t| t.open)` fail with E0282. Keep the direct closure bound
+on `scoped` and use `under` for a rule or permit. Likewise `rule.test()`
+lends a predicate to a closure position. Keep `AllOrError { max_rows }`
+explicit because truncation changes the meaning of an exit.
 
 ## Path to 1.0.0
 

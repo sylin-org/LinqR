@@ -513,7 +513,7 @@ The permit allows West only. The key is `id`.
 <!-- example: exposure_console -->
 ```rust
 use linqr_codec::Console;
-use linqr_wire::{AllOrError, Questions, WireLimits, WirePermit};
+use linqr_wire::{AllOrError, Questions, WireLimits};
 
 let permit = Permit::from(west.clone());
 let watch = permit.answers(AllOrError { max_rows: 1 });
@@ -526,7 +526,7 @@ What succeeds? What fails, and when? Separately, compare frame 7 at 60 seconds
 with the same frame at 61, then compare 60 with 59. What would `q.change` report?
 
 Now give an agent a tool named `search` for bounded reads. Given the same
-`permit`, `limits: WireLimits` and an untrusted JSON value `request`,
+`permit`, `limits: WireLimits` and untrusted JSON text `request: &str`,
 describe the tool, check the request and obtain the answer. The agent asks
 for a count of long exposures. Both the default and maximum row limits are one.
 

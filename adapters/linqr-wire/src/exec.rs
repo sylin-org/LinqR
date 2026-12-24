@@ -1,7 +1,6 @@
 use super::compile::*;
 use super::*;
 
-type Checked<'g, S> = OwnedRestricted<'g, <S as IntoRestricted>::Base>;
 type RowOp = AllOp<ScalarRow, Projected>;
 type PageOp = SeekOp<ScalarRow>;
 use linqr::exec::{Answer, AnswerOf};
@@ -21,6 +20,24 @@ pub trait Questions {
     type Question;
     const DELIVERY: WireDelivery;
 
+    /// All uses allowed by the permit, before choosing an answer shape.
+    fn schema(&self) -> Value
+    where
+        Self: std::borrow::Borrow<Permit<'static, Self::Entity>>,
+    {
+        let fields = schema::fields(Self::Entity::schema(), self.borrow().columns(), None);
+        schema::entity_schema(Self::Entity::NAME, fields)
+    }
+
+    /// Only a permit chooses a budget. A prepared family cannot replace it.
+    fn answers<L>(&self, limit: L) -> Requests<Self::Entity, L>
+    where
+        Self: std::borrow::Borrow<Permit<'static, Self::Entity>>,
+        Requests<Self::Entity, L>: Questions<Entity = Self::Entity>,
+    {
+        Requests { permit: self.borrow().clone(), limit }
+    }
+
     /// Fields usable in at least one supported position. Compilation checks
     /// the actual position, shape and current grant on every request.
     fn fields(&self) -> impl Iterator<Item = OfferedField>;
@@ -28,9 +45,9 @@ pub trait Questions {
     /// Compile an already decoded request, including one from a host dialect.
     fn compile(&self, request: &WireQuery) -> Result<Self::Question, WireError>;
 
-    /// Decode a JSON value and apply the same checks as [`Self::compile`].
-    fn json(&self, input: Value) -> Result<Self::Question, WireError> {
-        self.compile(&WireQuery::from_json_value(input)?)
+    /// Check JSON text or a decoded JSON value under the same permit.
+    fn json(&self, input: impl TryInto<WireQuery, Error = WireError>) -> Result<Self::Question, WireError> {
+        self.compile(&input.try_into()?)
     }
 
     /// Describe this question family using the host's tool name.
@@ -47,18 +64,27 @@ pub trait Questions {
 }
 
 /// The same authority and budget drive discovery and compilation.
+/// Only the original permit can choose a different budget.
+///
+/// ```compile_fail
+/// use linqr::prelude::*;
+/// use linqr_wire::{AllOrError, Questions, Requests, WireLimits};
+/// fn replace<T: Queryable>(bounded: &Requests<T, WireLimits>) {
+///     bounded.answers(AllOrError { max_rows: 100 });
+/// }
+/// ```
 pub struct Requests<T: Queryable, L> {
-    pub(crate) permit: Permit<T>,
-    pub(crate) limit: L,
+    permit: Permit<'static, T>,
+    limit: L,
 }
 
 /// An untrusted predicate cannot be separated from its mandatory scope.
 pub struct AuthorizedRule<T: Queryable> {
-    permit: Permit<T>,
+    permit: Permit<'static, T>,
     filter: Rule<T>,
 }
 
-impl<T: Queryable> Questions for Permit<T> {
+impl<T: Queryable> Questions for Permit<'static, T> {
     type Entity = T;
     type Question = AuthorizedRule<T>;
     const DELIVERY: WireDelivery = WireDelivery::Rule;
@@ -137,7 +163,7 @@ impl Projection {
     }
 
     fn snapshot<T: Queryable>(&self, filter: &Rule<T>, limit: AllOrError) -> Result<Question<T, RowOp>, WireError> {
-        Ok(self.project(filter.clone().into_plan())?.take(limit.max_rows.saturating_add(1)).all())
+        Ok(self.project(filter.clone().into())?.take(limit.max_rows.saturating_add(1)).all())
     }
 
     fn keyed(&self, row: &ScalarRow, veil: &dyn ScalarPresenter) -> KeyedRow {
@@ -158,7 +184,7 @@ fn encode<T: Queryable>(
 
 /// One question with a runtime answer shape.
 pub struct PreparedAnswer<T: Queryable> {
-    permit: Permit<T>,
+    permit: Permit<'static, T>,
     demands: Vec<WireColumnDemand>,
     intent: Intent<T>,
 }
@@ -171,7 +197,7 @@ struct RowInput<T: Queryable> {
 
 impl<T: Queryable> RowInput<T> {
     fn project(&self, fields: &Projection) -> Result<Question<T, RowOp>, WireError> {
-        Ok(fields.project(self.base.clone())?.skip_opt(self.skip).take(self.take).all())
+        Ok(fields.project(self.base.clone())?.skip(self.skip).take(self.take).all())
     }
 }
 
@@ -201,7 +227,7 @@ impl<T: Queryable> Questions for Requests<T, WireLimits> {
     fn compile(&self, request: &WireQuery) -> Result<PreparedAnswer<T>, WireError> {
         validate(request, Self::DELIVERY)?;
         let mut rec = DemandRecorder::new(self.permit.columns());
-        let plan = compile_user_filter::<T>(request, &mut rec)?.into_plan();
+        let plan = Plan::from(compile_user_filter::<T>(request, &mut rec)?);
         let schema = T::schema();
         let intent = if let Some(terminal) = request.terminal {
             match terminal {
@@ -220,7 +246,7 @@ impl<T: Queryable> Questions for Requests<T, WireLimits> {
             Intent::Groups(
                 plan.group_by_fields(&ids, &aggs, &order)
                     .map_err(|e| WireError::QueryComplexity(e.to_string()))?
-                    .skip_opt(request.skip)
+                    .skip(request.skip)
                     .take(take)
                     .all(),
                 names,
@@ -230,7 +256,7 @@ impl<T: Queryable> Questions for Requests<T, WireLimits> {
             let rows = plan
                 .group_by_fields(&ids, &[], &order)
                 .map_err(|e| WireError::QueryComplexity(e.to_string()))?
-                .skip_opt(request.skip)
+                .skip(request.skip)
                 .take(take);
             // Changing a distinct tuple would change membership. Keep its full demands.
             Intent::Rows(rows.all(), Projection { ids, columns, keys: Vec::new(), implicit: false, nested: false }, None)
@@ -351,7 +377,7 @@ impl<T: Queryable> KeyedSelection<T> {
     }
 
     /// Seal the source grant before using the same selection for snapshots and edits.
-    pub fn under(mut self, source: &Permit<T>) -> Result<Self, WireError> {
+    pub fn under(mut self, source: &Permit<'static, T>) -> Result<Self, WireError> {
         self.rule.permit = source.and(&self.rule.permit);
         if let Some(fields) = self.narrow(self.rule.permit.columns())? {
             self.question = fields.snapshot(&self.rule.filter, self.limit)?;
@@ -442,7 +468,7 @@ pub enum Reply<'g, T: Queryable, C, X, A, R, P> {
 
 macro_rules! dispatch {
     ($this:ident, $source:ident, $exec:ident) => {{
-        let source: Checked<'g, S> = $source.into_restricted(&$this.permit);
+        let source = $source.under(&$this.permit).into_owned();
         let narrowed = $this.narrow(source.columns())?;
         Ok(match narrowed.as_ref().unwrap_or(&$this.intent) {
             Intent::Count(q) => Reply::Count(q.clone().$exec(source, ())),
@@ -538,17 +564,19 @@ where
     }
 }
 
-type Deferred<'g, T, S, K> = <Question<T, K> as ExecAsync<Checked<'g, S>>>::Fut;
+type Deferred<'g, T, B, K> = <Question<T, K> as ExecAsync<OwnedRestricted<'g, B>>>::Fut;
 
-impl<'g, T: Queryable, S: IntoRestricted<Entity = T> + 'g, E: fmt::Display> ExecSync<S>
+impl<'g, T: Queryable, S, B, E: fmt::Display> ExecSync<S>
     for &'g PreparedAnswer<T>
 where
-    Question<T, RowCount>: ExecSync<Checked<'g, S>, Output = usize, Error = GuardedError<E>>,
-    Question<T, Exists>: ExecSync<Checked<'g, S>, Output = bool, Error = GuardedError<E>>,
-    Question<T, Measures<ScalarRow>>: ExecSync<Checked<'g, S>, Output = ScalarRow, Error = GuardedError<E>>,
-    Question<T, RowOp>: ExecSync<Checked<'g, S>, Output = Vec<ScalarRow>, Error = GuardedError<E>>,
+    S: Under<&'g Permit<'g, T>, Output = Restricted<'g, B>> + 'g,
+    B: NarrowScope<Entity = T> + 'g,
+    Question<T, RowCount>: ExecSync<OwnedRestricted<'g, B>, Output = usize, Error = GuardedError<E>>,
+    Question<T, Exists>: ExecSync<OwnedRestricted<'g, B>, Output = bool, Error = GuardedError<E>>,
+    Question<T, Measures<ScalarRow>>: ExecSync<OwnedRestricted<'g, B>, Output = ScalarRow, Error = GuardedError<E>>,
+    Question<T, RowOp>: ExecSync<OwnedRestricted<'g, B>, Output = Vec<ScalarRow>, Error = GuardedError<E>>,
     Question<T, PageOp>:
-        ExecSync<Checked<'g, S>, Output = SeekPage<ScalarRow>, Error = GuardedError<SeekError<E>>>,
+        ExecSync<OwnedRestricted<'g, B>, Output = SeekPage<ScalarRow>, Error = GuardedError<SeekError<E>>>,
 {
     type Item = ();
     type Output = WireResponse;
@@ -560,15 +588,17 @@ where
     }
 }
 
-impl<'g, T: Queryable, S: IntoRestricted<Entity = T> + 'g, E: fmt::Display> ExecAsync<S>
+impl<'g, T: Queryable, S, B, E: fmt::Display> ExecAsync<S>
     for &'g PreparedAnswer<T>
 where
-    Question<T, RowCount>: ExecAsync<Checked<'g, S>, Output = usize, Error = GuardedError<E>>,
-    Question<T, Exists>: ExecAsync<Checked<'g, S>, Output = bool, Error = GuardedError<E>>,
-    Question<T, Measures<ScalarRow>>: ExecAsync<Checked<'g, S>, Output = ScalarRow, Error = GuardedError<E>>,
-    Question<T, RowOp>: ExecAsync<Checked<'g, S>, Output = Vec<ScalarRow>, Error = GuardedError<E>>,
+    S: Under<&'g Permit<'g, T>, Output = Restricted<'g, B>> + 'g,
+    B: NarrowScope<Entity = T> + 'g,
+    Question<T, RowCount>: ExecAsync<OwnedRestricted<'g, B>, Output = usize, Error = GuardedError<E>>,
+    Question<T, Exists>: ExecAsync<OwnedRestricted<'g, B>, Output = bool, Error = GuardedError<E>>,
+    Question<T, Measures<ScalarRow>>: ExecAsync<OwnedRestricted<'g, B>, Output = ScalarRow, Error = GuardedError<E>>,
+    Question<T, RowOp>: ExecAsync<OwnedRestricted<'g, B>, Output = Vec<ScalarRow>, Error = GuardedError<E>>,
     Question<T, PageOp>:
-        ExecAsync<Checked<'g, S>, Output = SeekPage<ScalarRow>, Error = GuardedError<SeekError<E>>>,
+        ExecAsync<OwnedRestricted<'g, B>, Output = SeekPage<ScalarRow>, Error = GuardedError<SeekError<E>>>,
 {
     type Item = ();
     type Output = WireResponse;
@@ -578,11 +608,11 @@ where
         Reply<
             'g,
             T,
-            Deferred<'g, T, S, RowCount>,
-            Deferred<'g, T, S, Exists>,
-            Deferred<'g, T, S, Measures<ScalarRow>>,
-            Deferred<'g, T, S, RowOp>,
-            Deferred<'g, T, S, PageOp>,
+            Deferred<'g, T, B, RowCount>,
+            Deferred<'g, T, B, Exists>,
+            Deferred<'g, T, B, Measures<ScalarRow>>,
+            Deferred<'g, T, B, RowOp>,
+            Deferred<'g, T, B, PageOp>,
         >,
     >;
 
@@ -662,7 +692,7 @@ impl<T: Queryable> KeyedSelection<T> {
 }
 
 macro_rules! row_read {
-    ($input:ty, $scope:ident, $checked:ty, $request:ty, $kind:ty, $item:ty, |$this:ident, $source:ident| $prepare:block) => {
+    ($input:ty, [$($source_bound:tt)*], $request:ty, $kind:ty, $item:ty, |$this:ident, $source:ident| $prepare:block) => {
         impl<'g, T: Queryable, F, E> Future for Pending<ProjectedRows<'g, T, F, $kind>>
         where
             F: Future<Output = Raw<Vec<ScalarRow>, E>> + Unpin,
@@ -683,33 +713,33 @@ macro_rules! row_read {
             }
         }
 
-        impl<'g, T: Queryable, S: $scope<Entity = T> + 'g, E: fmt::Display> ExecSync<$input> for $request
+        impl<'g, T: Queryable, B: NarrowScope<Entity = T> + 'g, E: fmt::Display, $($source_bound)*> ExecSync<$input> for $request
         where
-            Question<T, RowOp>: ExecSync<$checked, Output = Vec<ScalarRow>, Error = GuardedError<E>>,
+            Question<T, RowOp>: ExecSync<OwnedRestricted<'g, B>, Output = Vec<ScalarRow>, Error = GuardedError<E>>,
         {
             type Item = ();
             type Output = Vec<$item>;
             type Error = WireExecError<E>;
             fn exec_sync(self, source: $input, _: ()) -> Delivered<Vec<$item>, E> {
                 let ($this, $source) = (self, source);
-                let (source, (question, fields, kind)): ($checked, _) = $prepare;
+                let (source, (question, fields, kind)): (OwnedRestricted<'g, B>, _) = $prepare;
                 let presenter = source.columns().clone();
                 ProjectedRows { rows: question.exec_sync(source, ()), presenter, fields, kind }.finish()
             }
         }
 
-        impl<'g, T: Queryable, S: $scope<Entity = T> + 'g, E: fmt::Display> ExecAsync<$input> for $request
+        impl<'g, T: Queryable, B: NarrowScope<Entity = T> + 'g, E: fmt::Display, $($source_bound)*> ExecAsync<$input> for $request
         where
-            Question<T, RowOp>: ExecAsync<$checked, Output = Vec<ScalarRow>, Error = GuardedError<E>>,
+            Question<T, RowOp>: ExecAsync<OwnedRestricted<'g, B>, Output = Vec<ScalarRow>, Error = GuardedError<E>>,
         {
             type Item = ();
             type Output = Vec<$item>;
             type Error = WireExecError<E>;
-            type Fut = Pending<ProjectedRows<'g, T, <Question<T, RowOp> as ExecAsync<$checked>>::Fut, $kind>>;
+            type Fut = Pending<ProjectedRows<'g, T, <Question<T, RowOp> as ExecAsync<OwnedRestricted<'g, B>>>::Fut, $kind>>;
             fn exec_async(self, source: $input, _: ()) -> Self::Fut {
                 Pending((|| {
                     let ($this, $source) = (self, source);
-                    let (source, (question, fields, kind)): ($checked, _) = $prepare;
+                    let (source, (question, fields, kind)): (OwnedRestricted<'g, B>, _) = $prepare;
                     let presenter = source.columns().clone();
                     Ok(ProjectedRows { rows: question.exec_async(source, ()), presenter, fields, kind })
                 })())
@@ -720,22 +750,20 @@ macro_rules! row_read {
 
 row_read!(
     S,
-    IntoRestricted,
-    Checked<'g, S>,
+    [S: Under<&'g Permit<'g, T>, Output = Restricted<'g, B>> + 'g],
     &'g KeyedSelection<T>,
     AllOrError,
     KeyedRow,
     |selection, source| {
-        let source = source.into_restricted(&selection.rule.permit);
+        let source = source.under(&selection.rule.permit).into_owned();
         let read = selection.read(source.columns())?;
         (source, read)
     }
 );
 
 row_read!(
-    OwnedRestricted<'g, S>,
-    NarrowScope,
-    OwnedRestricted<'g, S>,
+    OwnedRestricted<'g, B>,
+    [],
     Projection,
     (),
     Value,

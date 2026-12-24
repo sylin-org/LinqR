@@ -474,7 +474,7 @@ impl Policy {
     }
 
     /// The permit of this grant alone.
-    pub fn permit(&self) -> Permit<Parcel> {
+    pub fn permit(&self) -> Permit<'static, Parcel> {
         match &self.rules {
             None => Permit::from(self.scope.filter()),
             Some(rules) => {

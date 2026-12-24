@@ -47,11 +47,14 @@ or complete membership requirements. The [text catalog](../adapters/linqr-codec/
 indexes those fields for parsing, help and spelling suggestions. The tool
 descriptor uses the same fields for the input grammar and projected rows.
 `permit.schema()` describes the general grant, which may allow more uses
-than a particular tool.
+than a particular tool. Only the permit chooses the budget. Prepared
+requests retain it through execution. Both typed and wire questions apply
+their permit through `under`, preserving restrictions on the actual source.
 
 A bound `Console` checks the entity and passes decoded input to the same
-compiler as `questions.json(value)?`. Custom host clauses require explicit
-handling. `HotCodecCache` stores decoded commands by entity, input and
+compiler as `questions.json(input)?` for JSON text or a decoded value.
+A host `Clause` carries syntax and help through registration, parsing and
+discovery. Custom clauses require explicit handling. `HotCodecCache` stores decoded commands by entity, input and
 epoch. Rebuild indexes and change the cache epoch when grants change.
 A cached command still requires compilation. Presentation applies the
 effective source grant, including veils, before the host selects a format.
@@ -112,7 +115,7 @@ show how source costs affect that choice.
 
 ### Crate boundaries
 
-The core crate (`linqr`) owns the query language, observable semantics, collection execution, `Rows` / `Monitor`, `#[rules]` / `Policy<T>`, `Guard` / `Permit<T>`, `verify`, and `Router<T>`. The store tier (`linqr-store`) lowers plans and join DAGs into value-free templates, provides the shared `Db<D>` / `Dataset<D, T>` driver shells, compiles SQL (`feature = "sql"`, including `pgvector` and `IndexDialect::advise_indexes`), document pipelines (`feature = "doc"`), columnar projection and row-group pruning plans (`feature = "columnar"`), key-value access plans with order-preserving key encoding (`feature = "kv"`), and vector search pre-filter / Top-K plans (`feature = "vector"`), and pairs with `linqr-conformance`. Adapters connect concrete engines, live streams, filesystems, policy languages, and wire boundaries. See [ADR 0013](adr/0013-an-agnostic-core.md) and [ADR 0043](adr/0043-minimalist-ddd-topology-and-unified-execution.md).
+The core crate (`linqr`) owns the query language, observable semantics, collection execution, `Rows` / `Monitor`, `#[rules]` / `Policy<T>`, `Guard` / `Permit<'_, T>`, `verify`, and `Router<T>`. The store tier (`linqr-store`) lowers plans and join DAGs into value-free templates, provides the shared `Db<D>` / `Dataset<D, T>` driver shells, compiles SQL (`feature = "sql"`, including `pgvector` and `IndexDialect::advise_indexes`), document pipelines (`feature = "doc"`), columnar projection and row-group pruning plans (`feature = "columnar"`), key-value access plans with order-preserving key encoding (`feature = "kv"`), and vector search pre-filter / Top-K plans (`feature = "vector"`), and pairs with `linqr-conformance`. Adapters connect concrete engines, live streams, filesystems, policy languages, and wire boundaries. See [ADR 0013](adr/0013-an-agnostic-core.md) and [ADR 0043](adr/0043-minimalist-ddd-topology-and-unified-execution.md).
 
 ## Workspace
 
@@ -122,7 +125,7 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | Path | Tier | Contents |
 | --- | --- | --- |
 | `core/linqr-macros` | core | `#[derive(Queryable)]` (>128-column direct proxy fields, `Option<Nested>`, unit enums with optional `rename_all`/`rename`), `#[derive(Projection)]` (value constructors without `*Proj` leak), `q!` (single- and multi-row), `#[rules]` (`#[must]` / `#[should]`), `#[guard(..)]` |
-| `core/linqr` | core | entity contract, capture, logical plans (`ScalarRow`, backward column pruning), `Rows` / `Pages` / `Monitor`, `seek_after`, composite & `left_join`, `Rel<A, B>`, in-memory execution, `policy`, `guard` (`Permit<T>`), `verify`, `router` (`Router<T>`) |
+| `core/linqr` | core | entity contract, capture, logical plans (`ScalarRow`, backward column pruning), `Rows` / `Pages` / `Monitor`, `seek_after`, composite & `left_join`, `Rel<A, B>`, in-memory execution, `policy`, `guard` (`Permit<'_, T>`), `verify`, `router` (`Router<T>`) |
 | `core/linqr-fixture` | core | sample entities for workspace tests |
 | `storage/linqr-store` | storage | value-free `PhysicalTemplate`, `lower_to_physical`, `lower_join_to_physical`, `ArtifactCache`, `StorageError`, universal `Db<'a, D>` / `Dataset<'a, D, T>`, `sql` compiler (`pgvector` + `IndexDialect::advise_indexes`), `doc` pipeline compiler, `columnar` projection/row-group pruning compiler, `kv` order-preserving key-access compiler, `vector` pre-filter/Top-K search compiler, fused reference evaluators |
 | `storage/linqr-store-macros` | storage | `#[relational(..)]` table and column naming attribute |
@@ -138,7 +141,7 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | `adapters/linqr-fs` | filesystem source | `Entries` directory traversal and `notify`-backed `.changes()` live membership feed |
 | `adapters/linqr-garde` | bridge | `validate_garde(&Policy<T>)` mapping structural `&ColumnDef` clause metadata onto `garde` field paths |
 | `adapters/linqr-cedar` | bridge | structured Cedar `when` emission and partial-evaluation `Rule<T>` lifting |
-| `adapters/linqr-wire` | boundary | `WirePermit`, request validation, JSON Schema and MCP discovery, `PreparedAnswer` and complete `KeyedSelection` questions, checked insert presentation |
+| `adapters/linqr-wire` | boundary | `Questions`, request validation, JSON Schema and MCP discovery, `PreparedAnswer` and complete `KeyedSelection` questions, checked insert presentation |
 | `adapters/linqr-codec` | boundary | `Codec`, `DecodedQuery`, host clauses (`ClauseBag::reject_unhandled`), canonical formatting, grammar descriptions, `HotCodecCache` and complete answer writers |
 | `integration` | all | cross-adapter tests, 20,000-case live-database multi-oracle property tests, and benchmarks |
 | `integration/live` | test | Private MongoDB and PostgreSQL connections and reusable fixtures for tests and benchmarks |
@@ -156,7 +159,7 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | `exec`, `rows`, `monitor` | source-directed terminal answers, pull-based `Rows` / `Pages`, `Monitor` / `Observe` / `RunFacts` / `Progress` / `RunReport` |
 | `group`, `join`, `seam` | `GroupBy` (`group_by`), `Summary` measures for `summarize`, server-pushed `GroupSpec`, `Rel<A, B>`, `join` and `left_join` for pairs, `with` and `without` for parent rows, bounded cross-source joins with `locally((left, right), max_rows)` |
 | `collections` | 64-row bitmask scans, prefix first-hit seeking, associative `i128`/`u128` `.sum()`, zero-copy borrows and `retain_matching` |
-| `policy`, `guard`, `verify`, `router` | `#[rules]` / `Policy<T>` (`audit`, `Policy::only`, `passing`, `failing`), `Guard` / `Permit<T>`, interval & string/enum/field-chain `verify` (`Witness::materialize`, `audit_rules`), sub-linear `Router<T>` standing-query & CDC router |
+| `policy`, `guard`, `verify`, `router` | `#[rules]` / `Policy<T>` (`audit`, `Policy::only`, `passing`, `failing`), `Guard` / `Permit<'_, T>`, interval & string/enum/field-chain `verify` (`Witness::materialize`, `audit_rules`), sub-linear `Router<T>` standing-query & CDC router |
 
 ## 1. Entities, proxies and column types
 

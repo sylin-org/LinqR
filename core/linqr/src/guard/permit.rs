@@ -1,7 +1,7 @@
 use super::*;
 
 // ============================================================================
-// Boundary capability `Permit<T>` & single-source `Restricted<'g, S>` gate
+// Boundary capability `Permit<'g, T>` & single-source `Restricted<'g, S>` gate
 // ============================================================================
 
 pub(super) trait ColumnRule: Send + Sync {
@@ -171,18 +171,15 @@ impl<T: Queryable> ScalarPresenter for ProjectedColumns<'_, '_, T> {
     }
 }
 
-/// A grant independent of the caller's lifetime, suitable for a stored boundary.
-pub type Permit<T> = Grant<'static, T>;
-
 /// Row and column access. A context may be borrowed for a request or owned
 /// for a stored permit. Narrowing preserves the identity of each restriction.
-pub struct Grant<'g, T: Queryable> {
+pub struct Permit<'g, T: Queryable> {
     pub(super) parts: Vec<Arc<Rule<T>>>,
     pub(super) scope: Rule<T>,
     pub(super) columns: Columns<'g, T>,
 }
 
-impl<T: Queryable> Clone for Grant<'_, T> {
+impl<T: Queryable> Clone for Permit<'_, T> {
     fn clone(&self) -> Self {
         Self {
             parts: self.parts.clone(),
@@ -192,7 +189,7 @@ impl<T: Queryable> Clone for Grant<'_, T> {
     }
 }
 
-impl<T: Queryable> ScalarPresenter for Grant<'_, T> {
+impl<T: Queryable> ScalarPresenter for Permit<'_, T> {
     fn replacement(&self, column: Option<&ColumnDef>, value: &Scalar) -> Option<String> {
         self.columns.replacement(column, value)
     }
@@ -200,14 +197,14 @@ impl<T: Queryable> ScalarPresenter for Grant<'_, T> {
 
 impl<Ctx: Sync> Guard<Ctx> {
     /// Bind the guard to a borrowed request context.
-    pub fn on<'g, T: Queryable>(&self, context: &'g Ctx) -> Grant<'g, T> {
-        let mut grant = Grant::unrestricted();
+    pub fn on<'g, T: Queryable>(&self, context: &'g Ctx) -> Permit<'g, T> {
+        let mut grant = Permit::unrestricted();
         grant.columns.0.push(Arc::new(StoredGuard { guard: self.clone(), context }));
         grant
     }
 }
 
-impl<T: Queryable> From<Rule<T>> for Grant<'_, T> {
+impl<T: Queryable> From<Rule<T>> for Permit<'_, T> {
     fn from(rule: Rule<T>) -> Self {
         let mut grant = Self::unrestricted();
         if !rule.is_identity() {
@@ -218,7 +215,7 @@ impl<T: Queryable> From<Rule<T>> for Grant<'_, T> {
     }
 }
 
-impl<'g, T: Queryable> Grant<'g, T> {
+impl<'g, T: Queryable> Permit<'g, T> {
     pub fn unrestricted() -> Self {
         Self {
             parts: Vec::new(),

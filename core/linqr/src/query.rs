@@ -331,20 +331,14 @@ impl<T: Queryable, Out, M: StagedMode> Plan<T, Out, M> {
         Plan::from_logical(self.logical)
     }
 
-    pub fn skip(&self, n: usize) -> Plan<T, Out, M::Staged> {
-        self.skip_opt(Some(n))
+    /// Skip this many rows. An absent count leaves the plan unchanged.
+    pub fn skip(&self, n: impl Into<Option<usize>>) -> Plan<T, Out, M::Staged> {
+        self.clone().window(n.into().map(LogicalStage::Skip))
     }
 
-    pub fn take(&self, n: usize) -> Plan<T, Out, M::Staged> {
-        self.take_opt(Some(n))
-    }
-
-    pub fn take_opt(&self, count: Option<usize>) -> Plan<T, Out, M::Staged> {
-        self.clone().window(count.map(LogicalStage::Take))
-    }
-
-    pub fn skip_opt(&self, count: Option<usize>) -> Plan<T, Out, M::Staged> {
-        self.clone().window(count.map(LogicalStage::Skip))
+    /// Limit the result. `None` leaves the plan unchanged. Zero selects no rows.
+    pub fn take(&self, n: impl Into<Option<usize>>) -> Plan<T, Out, M::Staged> {
+        self.clone().window(n.into().map(LogicalStage::Take))
     }
 }
 
@@ -610,10 +604,6 @@ impl<T: Queryable> TryFrom<LogicalPlan<T>> for Rule<T> {
 }
 
 impl<T: Queryable> Rule<T> {
-    /// Converts any whole-row plan (`WholeRow` or `Predicate`) into a `Rule<T>` if it has only filter stages.
-    pub fn try_from_plan<M: WholeRowMode>(plan: Plan<T, T, M>) -> Result<Self, PlanAlgebraError> {
-        Self::try_from(plan.logical)
-    }
     /// Build a predicate over this schema. Handles cannot be transferred between builds.
     ///
     /// ```compile_fail,E0521
@@ -912,32 +902,18 @@ impl<S: LinqSource, Out, M, I: QueryInput<S>> Query<S, Out, M, I> {
         }
     }
 
-    pub fn skip(self, n: usize) -> Query<S, Out, M::Staged, I>
+    pub fn skip(self, n: impl Into<Option<usize>>) -> Query<S, Out, M::Staged, I>
     where
         M: StagedMode,
     {
-        self.skip_opt(Some(n))
+        Query::from_input(self.source, self.plan.window(n.into().map(LogicalStage::Skip)))
     }
 
-    pub fn take(self, n: usize) -> Query<S, Out, M::Staged, I>
+    pub fn take(self, n: impl Into<Option<usize>>) -> Query<S, Out, M::Staged, I>
     where
         M: StagedMode,
     {
-        self.take_opt(Some(n))
-    }
-
-    pub fn take_opt(self, count: Option<usize>) -> Query<S, Out, M::Staged, I>
-    where
-        M: StagedMode,
-    {
-        Query::from_input(self.source, self.plan.window(count.map(LogicalStage::Take)))
-    }
-
-    pub fn skip_opt(self, count: Option<usize>) -> Query<S, Out, M::Staged, I>
-    where
-        M: StagedMode,
-    {
-        Query::from_input(self.source, self.plan.window(count.map(LogicalStage::Skip)))
+        Query::from_input(self.source, self.plan.window(n.into().map(LogicalStage::Take)))
     }
 }
 
@@ -1037,11 +1013,11 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new().distinct())
     }
 
-    fn take(self, n: usize) -> Query<Self, Self::Entity> {
+    fn take(self, n: impl Into<Option<usize>>) -> Query<Self, Self::Entity> {
         Query::start(self, Plan::new().take(n))
     }
 
-    fn skip(self, n: usize) -> Query<Self, Self::Entity> {
+    fn skip(self, n: impl Into<Option<usize>>) -> Query<Self, Self::Entity> {
         Query::start(self, Plan::new().skip(n))
     }
 

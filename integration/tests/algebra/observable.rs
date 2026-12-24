@@ -503,7 +503,7 @@ fn proptest_observable_compositions_match_rust() {
                 }
             }
             12 => {
-                let q = range(lo, hi).into_plan().sum(|l| l.units);
+                let q = range(lo, hi).sum(|l| l.units);
                 let expected = population.map(|l| l.units).sum::<i64>();
                 assert_eq!(lines.ask(&q).unwrap(), expected);
                 assert_eq!(js.ask(&q).unwrap(), expected);

@@ -4,8 +4,9 @@ Use when a CLI, API, or agent needs to query domain rows. Start from the vocabul
 
 For one entity, use `let answers = permit.answers(limits);` and
 `let console = linqr_codec::Console::new("services", &answers)?;`.
-`console.parse(command)?` and `answers.json(value)?` return questions ready for
-`source.ask(&question)`. Use `answers.describe_tool("search")` for JSON input
+Import `linqr_wire::Questions`. `console.parse(command)?` and
+`answers.json(input)?` return questions ready for `source.ask(&question)`.
+Pass JSON text (`&str`) or an existing `serde_json::Value`. Use `answers.describe_tool("search")` for JSON input
 and `console.describe()` for text help. Rebuild the console when grants change.
 
 ## Let an operator watch running services
@@ -18,8 +19,8 @@ The host chooses the authorized machine from the authenticated session.
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Permit, Veil};
 use linqr::ir::ColumnDef;
 use linqr::prelude::*;
-use linqr_codec::Codec;
-use linqr_wire::{Questions, WirePermit, WireLimits, WireResponse};
+use linqr_codec::{Clause, Codec};
+use linqr_wire::{Questions, WireLimits, WireResponse};
 
 #[derive(Queryable)]
 struct Service { id: u64, host: u64, running: bool, secret: String, owner_email: String }
@@ -54,7 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let answers = permit.answers(limits);
     let codec = Codec::builder()
         .questions("services", &["svc"], &answers)
-        .flag("watch", &[])
+        .clause(Clause::flag("watch"))
         .build()?;
     let command = codec.decode("svc where running = true count watch")?;
     assert_eq!(command.entity, "services");

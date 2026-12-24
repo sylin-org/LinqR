@@ -699,7 +699,7 @@ fn watch_deltas<T: Send + 'static, M: linqr::ir::WholeRowMode + Send + 'static>(
 ) -> Input<T> {
     Input::new(Box::new(move |tx, wake, signals| {
         plan.validate().map_err(FeedError::Evaluation)?;
-        let filter = Rule::try_from_plan(plan).map_err(|_| {
+        let filter = Rule::try_from(linqr::ir::LogicalPlan::from(plan)).map_err(|_| {
             error(
                 ErrorKind::InvalidInput,
                 "changes requires a filter-only selection; put event windows after changes()",

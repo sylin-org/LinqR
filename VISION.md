@@ -80,7 +80,7 @@ Adoption stays incremental: a crate that only wants a filter on a slice stops at
 
 ## Core, store, and adapters
 
-`linqr` owns query composition, expression semantics, domain policies, column and row guards (`Permit<T>`), formal filter verification, standing-query routing (`Router<T>`), terminal execution, pull cursors (`Rows`), execution observation (`Monitor`), and in-memory evaluation.
+`linqr` owns query composition, expression semantics, domain policies, column and row guards (`Permit<'_, T>`), formal filter verification, standing-query routing (`Router<T>`), terminal execution, pull cursors (`Rows`), execution observation (`Monitor`), and in-memory evaluation.
 
 `linqr-store` lowers a logical plan or multi-relation join DAG into a value-free `PhysicalTemplate` and separates the bound values for each run. Relational adapters share `linqr_store::sql` (including index DDL advice) and document adapters share `linqr_store::doc`, with no runtime dependencies outside the workspace. A driver can execute a whole query in its database or supply native candidates through `InputDriver`. A candidate can lend its fields to the shared evaluator while its own read guard, batch or JSON point stays alive. Stream sources talk to `linqr` directly.
 

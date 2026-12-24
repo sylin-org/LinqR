@@ -690,7 +690,7 @@
         let high = Ctx { allow_budget: true, ..Ctx::default() };
         let low = Ctx::default();
         let eu = Permit::from(Order::rule(|o| o.region == "EU"));
-        let grant = guard.on(&high).and(&eu);
+        let grant: Permit<'_, Order> = guard.on(&high).and(&eu);
         let query = Order::rule(|o| o.customer_note != "private").count();
         assert!(matches!(query.under(&grant), Err(Denied { usage: ColumnUsage::Filter, .. })));
         let prices = Order::rule(|o| o.region != "private").take(1).select(|o| o.budget).all();
@@ -710,6 +710,8 @@
         let restricted = orders.under(&guard.on(&high)).under(&grant);
         assert_eq!(restricted.ask(&checked).unwrap(), [orders[1].budget]);
         assert_eq!(high.order_audits.load(Ordering::SeqCst), 1);
+        let owned = orders.clone().into_source().under(&eu);
+        assert_eq!(owned.ask(&checked).unwrap(), [orders[1].budget]);
         let us = orders.under(&Order::rule(|o| o.region == "NA"));
         assert!(us.ask(&checked).unwrap().is_empty());
         let db = AsyncMockSource::new(orders.clone(), calls.clone());

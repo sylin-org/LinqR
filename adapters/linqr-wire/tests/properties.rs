@@ -24,7 +24,7 @@ use linqr::guard::{ColumnUsage, Denied, Permit};
 use linqr::ir::Scalar;
 use linqr::prelude::*;
 use linqr_wire::{
-    Questions, WirePermit, WireError, WireExecError, WireFilter, WireLimits,
+    Questions, WireError, WireExecError, WireFilter, WireLimits,
     WireOp, WireQuery, WireResponse, WireSeekPage, MAX_FILTER_DEPTH, MAX_IN_VALUES,
 };
 use model::*;
@@ -123,8 +123,8 @@ const MODES: [Mode; 3] = [Mode::Argument, Mode::Source, Mode::Both];
 struct Stage<'a> {
     rows: &'a Vec<Parcel>,
     policy: &'a Policy,
-    permit: Permit<Parcel>,
-    beside: Option<Permit<Parcel>>,
+    permit: Permit<'static, Parcel>,
+    beside: Option<Permit<'static, Parcel>>,
     limits: WireLimits,
 }
 
@@ -410,9 +410,9 @@ fn without_signed_zero(query: &WireQuery) -> WireQuery {
 /// same request: equal but for the sign of an integer zero, and answered alike. `text_refuses`
 /// says the JSON reader refuses this text and still reads its value.
 fn read(text: &str, text_refuses: bool, stage: &Stage<'_>) -> Result<[Option<WireQuery>; 2], TestCaseError> {
-    let from_text = calm("from_json_str", || WireQuery::from_json_str(text))?;
+    let from_text = calm("try_from(&str)", || WireQuery::try_from(text))?;
     let from_value = match serde_json::from_str::<Value>(text) {
-        Ok(value) => Some(calm("from_json_value", || WireQuery::from_json_value(value))?),
+        Ok(value) => Some(calm("try_from(Value)", || WireQuery::try_from(value))?),
         Err(_) => None,
     };
     for error in [from_text.as_ref().err(), from_value.as_ref().and_then(|read| read.as_ref().err())].into_iter().flatten() {
@@ -568,7 +568,7 @@ fn is_run(page: &WireSeekPage, expected: &[Value], start: usize, limit: usize) -
 
 fn parsed(request: &MRequest, cursor: Option<&str>) -> Result<WireQuery, TestCaseError> {
     let text = request.json(cursor).text();
-    WireQuery::from_json_str(&text).map_err(|error| TestCaseError::fail(format!("{text} was not read: {error}")))
+    WireQuery::try_from(text.as_str()).map_err(|error| TestCaseError::fail(format!("{text} was not read: {error}")))
 }
 
 /// A cursor a client could send back: key values of the right types that no row need hold, a
@@ -921,7 +921,7 @@ proptest! {
                 _ => (J::Arr(vec![J::str(name)]), J::Arr(vec![J::str(name)])),
             };
             let (asked, plain) = (request(asked).text(), request(plain).text());
-            let read = |text: &str| WireQuery::from_json_str(text).map_err(|error| TestCaseError::fail(format!("{text}: {error}")));
+            let read = |text: &str| WireQuery::try_from(text).map_err(|error| TestCaseError::fail(format!("{text}: {error}")));
             let (asked_query, plain_query) = (read(&asked)?, read(&plain)?);
             for mode in [Mode::Argument, Mode::Both] {
                 let reply = calm("rows", || stage.rows(&asked_query, mode))?;
@@ -958,7 +958,7 @@ proptest! {
         ],
     ) {
         let text = J::obj([("filter", leaf(col, op, Some(operand.clone())))]).text();
-        let query = WireQuery::from_json_str(&text).map_err(|error| TestCaseError::fail(format!("{text}: {error}")))?;
+        let query = WireQuery::try_from(text.as_str()).map_err(|error| TestCaseError::fail(format!("{text}: {error}")))?;
         match calm("compile", || query.compile::<Parcel>())? {
             Ok(compiled) => {
                 let bound = compiled.params_unredacted();
@@ -1094,7 +1094,7 @@ proptest! {
 
         // A request can do what is listed and nothing else.
         let limits = WireLimits::default();
-        let read = |doc: J| WireQuery::from_json_str(&doc.text()).map_err(|error| TestCaseError::fail(format!("{}: {error}", doc.text())));
+        let read = |doc: J| WireQuery::try_from(doc.text().as_str()).map_err(|error| TestCaseError::fail(format!("{}: {error}", doc.text())));
         for branch in &branches {
             let col = col_named(branch["properties"]["field"]["const"].as_str().unwrap()).unwrap();
             let mut ops = names(&branch["properties"]["op"]["enum"]);
@@ -1190,7 +1190,7 @@ fn a_filter_nests_sixty_four_levels_and_no_deeper() {
     for (name, wrap) in WRAPS {
         for levels in [1, 2, 3, 63, MAX_FILTER_DEPTH] {
             let (doc, negated) = nested(levels, wrap);
-            let query = WireQuery::from_json_value(doc).unwrap_or_else(|error| panic!("{levels} levels of `{name}`: {error}"));
+            let query = WireQuery::try_from(doc).unwrap_or_else(|error| panic!("{levels} levels of `{name}`: {error}"));
             assert_eq!(filter_depth(query.filter.as_ref().unwrap()), levels);
             let expected: Vec<u64> = if negated { vec![2] } else { vec![1, 3] };
             assert_eq!(open_rows(&query, &rows, WireLimits::default()).map(|out| ids(&out)), Ok(expected.clone()), "{levels} levels of `{name}`");
@@ -1200,7 +1200,7 @@ fn a_filter_nests_sixty_four_levels_and_no_deeper() {
         for levels in [MAX_FILTER_DEPTH + 1, MAX_FILTER_DEPTH + 2, 100] {
             let (doc, _) = nested(levels, wrap);
             let text = serde_json::to_string(&doc).unwrap();
-            for read in [WireQuery::from_json_value(doc), WireQuery::from_json_str(&text)] {
+            for read in [WireQuery::try_from(doc), WireQuery::try_from(text.as_str())] {
                 assert!(matches!(read, Err(WireError::Json(_))), "{levels} levels of `{name}` read as {read:?}");
             }
         }
@@ -1210,11 +1210,11 @@ fn a_filter_nests_sixty_four_levels_and_no_deeper() {
     for (name, wrap, levels) in [("not", WRAPS[0].1, MAX_FILTER_DEPTH), ("mixed", WRAPS[3].1, MAX_FILTER_DEPTH), ("and", WRAPS[1].1, 63), ("or", WRAPS[2].1, 63)] {
         let (doc, _) = nested(levels, wrap);
         let text = serde_json::to_string(&doc).unwrap();
-        assert_eq!(WireQuery::from_json_str(&text), WireQuery::from_json_value(doc), "{levels} levels of `{name}`");
+        assert_eq!(WireQuery::try_from(text.as_str()), WireQuery::try_from(doc), "{levels} levels of `{name}`");
     }
     for (name, wrap) in [("and", WRAPS[1].1), ("or", WRAPS[2].1)] {
         let text = serde_json::to_string(&nested(MAX_FILTER_DEPTH, wrap).0).unwrap();
-        assert!(matches!(WireQuery::from_json_str(&text), Err(WireError::Json(_))), "64 levels of `{name}` as text");
+        assert!(matches!(WireQuery::try_from(text.as_str()), Err(WireError::Json(_))), "64 levels of `{name}` as text");
     }
 }
 
@@ -1224,7 +1224,7 @@ fn a_filter_at_the_depth_limit_runs_on_a_one_megabyte_stack() {
         let rows = three_parcels();
         for (name, wrap) in WRAPS {
             let (doc, negated) = nested(MAX_FILTER_DEPTH, wrap);
-            let query = WireQuery::from_json_value(doc).unwrap();
+            let query = WireQuery::try_from(doc).unwrap();
             let expected: Vec<u64> = if negated { vec![2] } else { vec![1, 3] };
             assert_eq!(open_rows(&query, &rows, WireLimits::default()).map(|out| ids(&out)), Ok(expected.clone()), "`{name}`");
             let guarded = Stage::new(&rows, &Policy::open(), WireLimits::default()).page(&query, Mode::Both);
@@ -1241,7 +1241,7 @@ fn the_lists_of_a_filter_hold_1024_values_together() {
     let run = |filter: Value| {
         let doc = json!({ "filter": filter, "select": ["id"] });
         let text = serde_json::to_string(&doc).unwrap();
-        let (by_value, by_text) = (WireQuery::from_json_value(doc).unwrap(), WireQuery::from_json_str(&text).unwrap());
+        let (by_value, by_text) = (WireQuery::try_from(doc).unwrap(), WireQuery::try_from(text.as_str()).unwrap());
         assert_eq!(by_value, by_text);
         open_rows(&by_value, &rows, WireLimits::default()).map(|out| ids(&out))
     };
@@ -1268,7 +1268,7 @@ fn a_request_returns_no_more_rows_than_its_limits_allow() {
         parcel.id = id;
         parcel
     }).collect();
-    let run = |doc: Value, limits: WireLimits| open_rows(&WireQuery::from_json_value(doc).unwrap(), &rows, limits).map(|out| out.len());
+    let run = |doc: Value, limits: WireLimits| open_rows(&WireQuery::try_from(doc).unwrap(), &rows, limits).map(|out| out.len());
     let limits = WireLimits { default_take: 3, max_take: 5 };
     let over = |requested: usize, max: usize| Err(Refusal::Wire(WireError::TakeExceedsLimit { requested, max }));
     assert_eq!(run(json!({}), limits), Ok(3));
@@ -1285,7 +1285,7 @@ fn a_request_returns_no_more_rows_than_its_limits_allow() {
     for count in ["18446744073709551616", "-1", "1.5", "\"1\"", "null", "[1]", "1e400"] {
         for key in ["take", "skip"] {
             let text = format!(r#"{{"{key}":{count}}}"#);
-            match WireQuery::from_json_str(&text) {
+            match WireQuery::try_from(text.as_str()) {
                 Err(WireError::Json(_)) => {}
                 Ok(query) if count == "null" => assert_eq!((query.take, query.skip), (None, None)),
                 other => panic!("{text} read as {other:?}"),
@@ -1299,7 +1299,7 @@ fn a_field_sorts_once_and_is_selected_once() {
     let rows = three_parcels();
     let keys = |names: &[&str]| names.iter().map(|name| json!({ "field": name })).collect::<Vec<_>>();
     let all: Vec<&str> = COLS.iter().map(|col| col.name).collect();
-    let run = |doc: Value| open_rows(&WireQuery::from_json_value(doc).unwrap(), &rows, WireLimits::default()).map(|out| out.len());
+    let run = |doc: Value| open_rows(&WireQuery::try_from(doc).unwrap(), &rows, WireLimits::default()).map(|out| out.len());
     assert_eq!(run(json!({ "order_by": keys(&all) })), Ok(3));
     assert_eq!(run(json!({ "select": all })), Ok(3));
     for (i, col) in COLS.iter().enumerate() {
@@ -1308,7 +1308,7 @@ fn a_field_sorts_once_and_is_selected_once() {
         let mut order = keys(&twice);
         order[(i * 7) % all.len()]["dir"] = json!("desc");
         assert_eq!(run(json!({ "order_by": order.clone() })), Err(Refusal::Wire(WireError::DuplicateSort(col.name.into()))));
-        let page = WireQuery::from_json_value(json!({ "order_by": order })).unwrap();
+        let page = WireQuery::try_from(json!({ "order_by": order })).unwrap();
         let page = Stage::new(&rows, &Policy::open(), WireLimits::default()).page(&page, Mode::Argument);
         assert_eq!(page, Err(Refusal::Wire(WireError::DuplicateSort(col.name.into()))));
         assert_eq!(run(json!({ "select": twice })), Err(Refusal::Wire(WireError::DuplicateProjection(col.name.into()))));
@@ -1339,8 +1339,8 @@ fn a_negative_zero_is_zero_on_every_numeric_column() {
         for zero in ["-0", "0"] {
             for op in [format!(r#""eq","value":{zero}"#), format!(r#""in","value":[{zero}]"#)] {
                 let text = format!(r#"{{"filter":{{"field":"{field}","op":{op}}},"select":["uid"]}}"#);
-                let by_text = WireQuery::from_json_str(&text).unwrap();
-                let by_value = WireQuery::from_json_value(serde_json::from_str(&text).unwrap()).unwrap();
+                let by_text = WireQuery::try_from(text.as_str()).unwrap();
+                let by_value = WireQuery::try_from(serde_json::from_str::<Value>(&text).unwrap()).unwrap();
                 for query in [by_text, by_value] {
                     let found = open_rows(&query, &rows, WireLimits::default());
                     assert_eq!(found, Ok(vec![json!({ "uid": "00000000-0000-0000-0000-000000000001" })]), "{text}");
@@ -1356,7 +1356,7 @@ fn a_negative_zero_is_zero_on_every_numeric_column() {
 fn a_string_that_is_no_decimal_is_a_type_mismatch_whatever_it_says() {
     let rows = three_parcels();
     let run = |literal: &str| {
-        let query = WireQuery::from_json_value(json!({ "filter": { "field": "price", "op": "eq", "value": literal } })).unwrap();
+        let query = WireQuery::try_from(json!({ "filter": { "field": "price", "op": "eq", "value": literal } })).unwrap();
         open_rows(&query, &rows, WireLimits::default()).map(|out| out.len())
     };
     for literal in ["range", "scale", "strange", "out of range", "scaled", "1 scale", "e", "1e", "--1", "1.2.3", "", "junk"] {
@@ -1378,7 +1378,7 @@ fn a_string_that_is_no_decimal_is_a_type_mismatch_whatever_it_says() {
 fn a_byte_literal_without_a_prefix_is_hex() {
     let rows = three_parcels();
     let bound = |literal: &str| {
-        let query = WireQuery::from_json_value(json!({ "filter": { "field": "blob", "op": "eq", "value": literal } })).unwrap();
+        let query = WireQuery::try_from(json!({ "filter": { "field": "blob", "op": "eq", "value": literal } })).unwrap();
         query.compile::<Parcel>().map(|compiled| compiled.params_unredacted().to_vec())
     };
     let bytes = |bytes: &[u8]| Ok(vec![Scalar::Bytes(bytes.to_vec())]);
@@ -1397,7 +1397,7 @@ fn a_byte_literal_without_a_prefix_is_hex() {
         assert!(matches!(bound(literal), Err(WireError::TypeMismatch { .. })), "`{literal}` is {:?}", bound(literal));
     }
     // A returned value is a literal for the same bytes.
-    let returned = open_rows(&WireQuery::from_json_str(r#"{"select":["blob"],"take":1}"#).unwrap(), &rows, WireLimits::default()).unwrap();
+    let returned = open_rows(&WireQuery::try_from(r#"{"select":["blob"],"take":1}"#).unwrap(), &rows, WireLimits::default()).unwrap();
     assert_eq!(bound(returned[0]["blob"].as_str().unwrap()), bytes(&rows[0].blob));
 }
 
@@ -1414,7 +1414,7 @@ fn no_filter_on_the_key() -> Policy {
 fn a_page_that_was_served_can_be_followed() {
     let (rows, policy) = (three_parcels(), no_filter_on_the_key());
     let stage = Stage::new(&rows, &policy, WireLimits::default());
-    let first = WireQuery::from_json_str(r#"{"order_by":[{"field":"id"}],"select":["id"],"take":2}"#).unwrap();
+    let first = WireQuery::try_from(r#"{"order_by":[{"field":"id"}],"select":["id"],"take":2}"#).unwrap();
     for mode in MODES {
         let page = stage.page(&first, mode).expect("the first page");
         assert_eq!((ids(&page.items), page.has_more), (vec![1, 2], true));
@@ -1436,8 +1436,8 @@ fn no_filter_on_the_gem() -> Policy {
 fn compilation_and_execution_each_enforce_their_own_grant() {
     let (rows, policy) = (three_parcels(), no_filter_on_the_gem());
     let stage = Stage::new(&rows, &policy, WireLimits::default());
-    let refused = WireQuery::from_json_str(r#"{"filter":{"field":"gem","op":"is_null"}}"#).unwrap();
-    let wrong = WireQuery::from_json_str(r#"{"filter":{"field":"gem","op":"eq","value":"Granite"}}"#).unwrap();
+    let refused = WireQuery::try_from(r#"{"filter":{"field":"gem","op":"is_null"}}"#).unwrap();
+    let wrong = WireQuery::try_from(r#"{"filter":{"field":"gem","op":"eq","value":"Granite"}}"#).unwrap();
     for mode in [Mode::Argument, Mode::Both] {
         let reply = stage.rows(&wrong, mode);
         assert!(matches!(&reply, Err(Refusal::Denied(denied)) if denied.field == "gem"), "{mode:?} replied {reply:?}");
@@ -1457,7 +1457,7 @@ fn compilation_and_execution_each_enforce_their_own_grant() {
 #[test]
 fn a_day_that_was_returned_can_be_asked_for() {
     let limits = WireLimits::default();
-    let first = WireQuery::from_json_str(r#"{"filter":{"field":"id","op":"eq","value":1},"select":["day","seen"]}"#).unwrap();
+    let first = WireQuery::try_from(r#"{"filter":{"field":"id","op":"eq","value":1},"select":["day","seen"]}"#).unwrap();
     for (year, day, seen) in [
         (-1, "-0001-01-01", "-0001-01-01T00:00:00.000000Z"),
         (0, "0000-01-01", "0000-01-01T00:00:00.000000Z"),
@@ -1470,13 +1470,13 @@ fn a_day_that_was_returned_can_be_asked_for() {
         let returned = open_rows(&first, &rows, limits).expect("the row");
         assert_eq!(returned, [json!({ "day": day, "seen": seen })]);
         for field in ["day", "seen"] {
-            let asked = WireQuery::from_json_value(json!({ "filter": { "field": field, "op": "eq", "value": returned[0][field] }, "select": ["id"] })).unwrap();
+            let asked = WireQuery::try_from(json!({ "filter": { "field": field, "op": "eq", "value": returned[0][field] }, "select": ["id"] })).unwrap();
             assert_eq!(open_rows(&asked, &rows, limits).map(|out| ids(&out)), Ok(vec![1]), "`{field}` was returned as {}", returned[0][field]);
         }
     }
     // A year too large for any day is out of range, and a year of three digits is no date.
     let ask = |day: &str| {
-        let query = WireQuery::from_json_value(json!({ "filter": { "field": "day", "op": "eq", "value": day } })).unwrap();
+        let query = WireQuery::try_from(json!({ "filter": { "field": "day", "op": "eq", "value": day } })).unwrap();
         open_rows(&query, &three_parcels(), limits)
     };
     assert!(matches!(ask("99999999999-01-01"), Err(Refusal::Wire(WireError::ValueOutOfRange { .. }))));
@@ -1701,7 +1701,7 @@ fn analytical_to_wire(spec: &AnalyticalSpec) -> WireQuery {
             map.insert("summarize".into(), json!({ "n": { "op": "count" } }));
         }
     }
-    WireQuery::from_json_value(Value::Object(map)).expect("analytical spec builds valid WireQuery")
+    WireQuery::try_from(Value::Object(map)).expect("analytical spec builds valid WireQuery")
 }
 
 proptest! {

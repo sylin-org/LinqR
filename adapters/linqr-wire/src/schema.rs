@@ -138,29 +138,7 @@ fn column_type_schema(col: &ColumnDef, include_nullable: bool) -> Value {
     Value::Object(map)
 }
 
-/// Compile and describe requests under the same authority.
-pub trait WirePermit<T: Queryable> {
-    fn schema(&self) -> Value;
-    /// Choose bounded reads with [`WireLimits`] or complete keyed snapshots
-    /// with [`AllOrError`]. Both retain this permit through execution.
-    fn answers<L>(&self, limit: L) -> Requests<T, L>
-    where
-        Requests<T, L>: Questions<Entity = T>;
-}
-
-impl<T: Queryable> WirePermit<T> for Permit<T> {
-    fn schema(&self) -> Value {
-        entity_schema(T::NAME, fields(T::schema(), self.columns(), None))
-    }
-    fn answers<L>(&self, limit: L) -> Requests<T, L>
-    where
-        Requests<T, L>: Questions<Entity = T>,
-    {
-        Requests { permit: self.clone(), limit }
-    }
-}
-
-fn entity_schema(entity_name: &str, fields: impl IntoIterator<Item = OfferedField>) -> Value {
+pub(crate) fn entity_schema(entity_name: &str, fields: impl IntoIterator<Item = OfferedField>) -> Value {
     let mut properties = Map::new();
     let mut required = Vec::new();
     for field in fields {

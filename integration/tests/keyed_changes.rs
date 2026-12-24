@@ -7,14 +7,14 @@ use linqr::prelude::*;
 use linqr::query::{AsyncExecutor, Executor, Fetch, LinqSource};
 use linqr::question::{Measures, Question};
 use linqr::router::Router;
-use linqr_codec::{Codec, CodecError, Console};
+use linqr_codec::{Clause, Codec, CodecError, Console};
 use linqr_sqlite::Sqlite;
 use linqr_stream::{
     CompleteSnapshot, Follow, KeyedChange, KeyedError, KeyedView,
 };
 use linqr_wire::{
     AllOrError, WireDelivery, WireError, WireExecError, WireLimits, WireQuery,
-    Questions, WirePermit,
+    Questions,
 };
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -132,6 +132,11 @@ fn one_grant_describes_and_checks_each_delivery_without_exposing_other_uses() {
         "select":["id","assignee"]})).unwrap();
     let result = rows.ask(&select).unwrap();
     assert_eq!(result, rows.ask(&json).unwrap());
+    let raw = watch.json(r#"{"filter":{"field":"open","op":"eq","value":true},"select":["id","assignee"]}"#).unwrap();
+    assert_eq!(result, rows.ask(&raw).unwrap());
+    for malformed in ["{", r#"{"take":1,"take":2}"#] {
+        assert!(matches!(answers.json(malformed), Err(WireError::Json(_))));
+    }
     assert_eq!(result[0].1, json!({"id":1,"assignee":"redacted"}));
     assert_eq!(select.change(None, Some(&rows[1])).unwrap(), Some(Delta::Entered(result[0].clone())));
     let narrow = Permit::from_guard(Guard::allow_unclassified().with(DenyColumn("id")), ());
@@ -146,7 +151,9 @@ fn one_grant_describes_and_checks_each_delivery_without_exposing_other_uses() {
         ("tickets count take 1", json!({"terminal":"count","take":1})),
         ("tickets select open", json!({"select":["open"]})),
     ] {
+        let raw = value.to_string();
         let failure = answers.json(value).err().unwrap();
+        assert_eq!(answers.json(raw.as_str()).err().as_ref(), Some(&failure));
         assert_eq!(search.parse(text).err(), Some(CodecError::Refused(failure)));
     }
     let err = queue.parse("tickets select point").err().unwrap();
@@ -243,8 +250,7 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
     let answers = tenant1_permit.answers(WireLimits { default_take: 1, max_take: 4 });
     let codec = Codec::builder()
         .questions("tickets", &["t"], &answers)
-        .flag("watch", &[])
-        .clause_doc("watch", "Enable live keyed watch")
+        .clause(Clause::flag("watch").doc("Enable live keyed watch"))
         .build().unwrap();
     let tool = answers.describe_tool("tickets");
     assert_eq!(tool["inputSchema"]["properties"]["take"]["maximum"], 4);
@@ -320,7 +326,7 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
     assert!(decoded.clauses.has_flag("watch"));
     assert!(decoded.clauses.reject_unhandled(&["watch"]).is_ok());
     // 4. JSON `WireQuery`
-    let json_query = WireQuery::from_json_value(json!({
+    let json_query = WireQuery::try_from(json!({
         "filter": {
             "and": [
                 { "field": "open", "op": "eq", "value": true },
@@ -411,7 +417,7 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
             .all()
             .is_err()
     );
-    let secret_wire = WireQuery::from_json_value(json!({
+    let secret_wire = WireQuery::try_from(json!({
         "select": ["id", "secret_note"]
     }))
     .unwrap();
@@ -494,7 +500,7 @@ async fn revocation_mid_subscription_and_zero_reads_on_refused_queries() {
     let revoked = Arc::new(AtomicBool::new(false));
 
     // Compile the `KeyedSelection` ONCE.
-    let wire_q = WireQuery::from_json_value(json!({
+    let wire_q = WireQuery::try_from(json!({
         "filter": {
             "and": [
                 { "field": "open", "op": "eq", "value": true },
@@ -619,7 +625,7 @@ fn mutation_checks_catch_dropped_operator_false_exit_and_hidden_leak() {
     ];
 
     // 1. Dropped operator mutation check: `count` + `take` MUST refuse, never silently return 3.
-    let bad_count = WireQuery::from_json_value(json!({
+    let bad_count = WireQuery::try_from(json!({
         "terminal": "count",
         "take": 1
     }))
@@ -636,7 +642,7 @@ fn mutation_checks_catch_dropped_operator_false_exit_and_hidden_leak() {
     // 2. False-deletion after cap overflow check: `KeyedSelection` with `max_rows = 2` on 3 rows
     //    MUST fail with `SnapshotCapacityExceeded` rather than truncating to 2 rows (which would
     //    have caused `Changes` to emit a false `Delta::Exited` for ticket 3!).
-    let keyed = Permit::<Ticket>::unrestricted().answers(AllOrError { max_rows: 2 }).compile(&WireQuery::from_json_value(json!({ "select": ["id", "points"] }))
+    let keyed = Permit::<Ticket>::unrestricted().answers(AllOrError { max_rows: 2 }).compile(&WireQuery::try_from(json!({ "select": ["id", "points"] }))
         .unwrap())
         .unwrap();
     assert!(matches!(
@@ -649,7 +655,7 @@ fn mutation_checks_catch_dropped_operator_false_exit_and_hidden_leak() {
     // 3. Hidden-field change check: mutating `assignee` (not in `select`) produces zero deltas.
     let mut rows_hidden_change = rows.clone();
     rows_hidden_change[0].assignee = "changed-hidden-owner".into();
-    let keyed_big = Permit::<Ticket>::unrestricted().answers(AllOrError { max_rows: 8 }).compile(&WireQuery::from_json_value(json!({ "select": ["id", "points"] }))
+    let keyed_big = Permit::<Ticket>::unrestricted().answers(AllOrError { max_rows: 8 }).compile(&WireQuery::try_from(json!({ "select": ["id", "points"] }))
         .unwrap())
         .unwrap();
     let snap1: Vec<(Vec<Scalar>, Value)> = (&rows).ask(&keyed_big)
@@ -910,7 +916,7 @@ async fn deterministic_revocation_races_mid_pending_read_and_in_hand_delivery() 
         }
     }
 
-    let wire_q = WireQuery::from_json_value(json!({
+    let wire_q = WireQuery::try_from(json!({
         "filter": { "field": "open", "op": "eq", "value": true },
         "select": ["id", "points"]
     }))
@@ -1432,7 +1438,7 @@ fn the_same_routed_edit_can_be_visible_to_only_one_listener() {
     let scope = Ticket::rule(|t| t.tenant_id == 1);
     let clear: Permit<Ticket> = scope.clone().into();
     let masked = Permit::new(scope, Guard::allow_unclassified().with(DenySecretVeilAssignee), ());
-    let query = WireQuery::from_json_value(json!({"select":["id", "assignee"]})).unwrap();
+    let query = WireQuery::try_from(json!({"select":["id", "assignee"]})).unwrap();
     let before = Ticket {
         id: 41,
         tenant_id: 1,

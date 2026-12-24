@@ -35,7 +35,7 @@ Jump straight to: [Architecture](docs/ARCHITECTURE.md) · [Providers & conforman
 | Append-only arrival streams & running counts | `Feed::new`, `.rows()`, `.running().ask(&q)` | `linqr-stream` |
 | Signal-driven refresh & keyed snapshot diffs | `follow(signals)`, `changes(capacity)?`, `KeyedView::follow` | `linqr-stream` |
 | Ordered change data capture (CDC) | [`view.advance(revision, edits)?`](docs/wiki/Watch-a-queue.md#following-a-versioned-change-log) | `linqr-stream`, optionally `linqr` with `router` for many listeners |
-| Guarded JSON / MCP / operator text consoles | `WirePermit`, `Questions`, `Console` | `linqr-wire`, `linqr-codec` |
+| Guarded JSON / MCP / operator text consoles | `Questions`, `Console` | `linqr-wire`, `linqr-codec` |
 
 ---
 
@@ -309,7 +309,7 @@ Bind a [console](docs/wiki/Build-a-query-language.md) to the questions this call
 <!-- example: readme_console -->
 ```rust
 use linqr_codec::Console;
-use linqr_wire::{Questions, WireLimits, WirePermit};
+use linqr_wire::{Questions, WireLimits};
 
 let answers = permit.answers(WireLimits::default());
 let tool = answers.describe_tool("search_tickets");
@@ -324,7 +324,7 @@ snapshot, use `permit.answers(linqr_wire::AllOrError { max_rows: 100 })`.
 If 101 rows qualify, `ask` fails without returning a partial result.
 [Try both cases](docs/SCENARIOS.md#can-you-predict-the-observatorys-answers).
 
-A filter can nest up to 64 levels and contain up to 1,024 values across all `in` lists. For a JSON value, use `answers.json(value)?`. Both paths return the same type of question. For multiple entities use `Codec::builder().questions("tickets", &[], &answers)` and dispatch by `command.entity`.
+A filter can nest up to 64 levels and contain up to 1,024 values across all `in` lists. Pass JSON text (`&str`) or a `serde_json::Value` directly to `answers.json(input)?`. It returns the same question type as `console.parse(input)?`. For multiple entities use `Codec::builder().questions("tickets", &[], &answers)` and dispatch by `command.entity`.
 
 `parse` rejects unhandled host clauses. Applications implementing custom verbs use `decode` and explicitly check the clauses they handle, such as `watch` for a live count.
 
