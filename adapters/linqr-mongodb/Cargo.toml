@@ -20,6 +20,7 @@ workspace = true
 linqr.workspace = true
 linqr-store = { workspace = true, default-features = false, features = ["doc"] }
 mongodb.workspace = true
+futures-core = "0.3"
 tokio.workspace = true
 
 [dev-dependencies]

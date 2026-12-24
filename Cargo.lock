@@ -2009,6 +2009,7 @@ name = "linqr-mongodb"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "futures-core",
  "linqr",
  "linqr-conformance",
  "linqr-fixture",

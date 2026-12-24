@@ -254,39 +254,27 @@ pub struct MongoCursor {
 impl AsyncCursor for MongoCursor {
     type Item = Vec<Scalar>;
     type Error = StorageError;
-    type NextFuture<'c>
-        = BoxFuture<'c, Result<Option<Vec<Scalar>>, StorageError>>
-    where
-        Self: 'c;
 
     fn output_total(&self) -> Option<u64> {
         self.total
     }
 
-    fn next_item(&mut self) -> Self::NextFuture<'_> {
-        Box::pin(async move {
-            if let Some(first) = self.peeked.take() {
-                return Ok(Some(first));
-            }
-            if self.exhausted {
-                return Ok(None);
-            }
-            match self.cursor.advance().await.map_err(mongo_error)? {
-                false => {
-                    self.exhausted = true;
-                    Ok(None)
-                }
-                true => {
-                    let doc = self.cursor.deserialize_current().map_err(mongo_error)?;
-                    if self.counted {
-                        let (_, inner) = extract_counted_doc(&doc)?;
-                        Ok(Some(decode_row_doc(self.schema, &self.art, inner)?))
-                    } else {
-                        Ok(Some(decode_row_doc(self.schema, &self.art, &doc)?))
-                    }
-                }
-            }
-        })
+    fn poll_next_item(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<Option<Self::Item>, Self::Error>> {
+        use futures_core::Stream;
+        use std::task::{Poll, ready};
+        if let Some(first) = self.peeked.take() {
+            return Poll::Ready(Ok(Some(first)));
+        }
+        if self.exhausted {
+            return Poll::Ready(Ok(None));
+        }
+        let Some(row) = ready!(std::pin::Pin::new(&mut self.cursor).poll_next(cx)) else {
+            self.exhausted = true;
+            return Poll::Ready(Ok(None));
+        };
+        let doc = row.map_err(mongo_error)?;
+        let inner = if self.counted { extract_counted_doc(&doc)?.1 } else { &doc };
+        Poll::Ready(decode_row_doc(self.schema, &self.art, inner).map(Some))
     }
 }
 

@@ -267,4 +267,4 @@ use restricted::AsRestricted;
 pub use restricted::{
     Checked, GuardedFamily, IntoRestricted, OwnedRestricted, Restricted,
 };
-pub use exec::{GuardedCursor, GuardedNextFuture, GuardedOpenFuture};
+pub use exec::{GuardedCursor, GuardedOpenFuture};

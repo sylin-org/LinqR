@@ -9,7 +9,7 @@ use crate::monitor::{ActiveRun, Observe, Progress, RunFacts, RunReport};
 use crate::query::LinqSource;
 use std::collections::VecDeque;
 use std::fmt;
-use std::future::{ready, Future, Ready};
+use std::future::Future;
 use std::marker::PhantomData;
 use std::mem;
 use std::ops::AsyncFnMut;
@@ -67,11 +67,6 @@ pub trait SyncCursor {
 pub trait AsyncCursor {
     type Item;
     type Error: fmt::Display;
-    /// A movable wait handle. The cursor retains any pending work between waits.
-    type NextFuture<'c>: Future<Output = Result<Option<Self::Item>, Self::Error>> + Unpin
-    where
-        Self: 'c;
-
     /// Returns an exact output total learned after opening, if known.
     fn output_total(&self) -> Option<u64> {
         None
@@ -82,10 +77,16 @@ pub trait AsyncCursor {
         0
     }
 
-    /// Returns a future resolving to the next item, or `Ok(None)` when exhausted.
-    /// Pending work belongs to the cursor. Dropping a pending future must
-    /// preserve the next result, including any error, for a subsequent wait.
-    fn next_item(&mut self) -> Self::NextFuture<'_>;
+    /// Poll the next row. Keep pending work and the registered waker in the
+    /// cursor. Cancelling a wait must preserve the next result, including errors.
+    fn poll_next_item(
+        &mut self, cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<Option<Self::Item>, Self::Error>>;
+
+    /// Wait for one row, or `None` on clean exhaustion.
+    fn next_item(&mut self) -> impl Future<Output = Result<Option<Self::Item>, Self::Error>> + Unpin {
+        std::future::poll_fn(|cx| self.poll_next_item(cx))
+    }
 }
 
 /// Adapts any [`SyncCursor`] into both a [`SyncCursor`] and an immediately-ready [`AsyncCursor`].
@@ -111,10 +112,6 @@ impl<C: SyncCursor> SyncCursor for ReadyCursor<C> {
 impl<C: SyncCursor> AsyncCursor for ReadyCursor<C> {
     type Item = C::Item;
     type Error = C::Error;
-    type NextFuture<'c>
-        = Ready<Result<Option<Self::Item>, Self::Error>>
-    where
-        Self: 'c;
 
     fn output_total(&self) -> Option<u64> {
         self.0.output_total()
@@ -124,8 +121,8 @@ impl<C: SyncCursor> AsyncCursor for ReadyCursor<C> {
         self.0.take_seen_input()
     }
 
-    fn next_item(&mut self) -> Self::NextFuture<'_> {
-        ready(self.0.next_item())
+    fn poll_next_item(&mut self, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<Option<Self::Item>, Self::Error>> {
+        std::task::Poll::Ready(self.0.next_item())
     }
 }
 
@@ -215,16 +212,10 @@ use crate::monitor::Reporting;
 use crate::query::Query;
 use std::num::NonZeroUsize;
 
-enum State<'a, S, O, M, D>
-where
-    S: RowSource<O, M> + 'a,
-    O: 'a,
-    M: 'a,
-    D: Observe<S::Item>,
-{
+enum State<S: RowSource<O, M>, O, M, D: Observe<S::Item>, F, C> {
     New(S, Plan<S::Entity, O, M>, D, RunFacts, bool),
-    Opening(S::OpenFuture<'a>, ActiveRun<S::Item, D>),
-    Active(S::Cursor<'a>, ActiveRun<S::Item, D>),
+    Opening(F, ActiveRun<S::Item, D>),
+    Active(C, ActiveRun<S::Item, D>),
     Finished(RunReport),
     Failed(Progress),
 }
@@ -232,15 +223,15 @@ where
 /// A single, lazy traversal. The source determines whether a read needs an await.
 /// Dropping a wait preserves the open, the cursor and any undelivered rows.
 /// Dropping the traversal cancels a started, unfinished run.
-pub struct Rows<'a, S, O = <S as LinqSource>::Entity, M = WholeRow, D = (), Step = (),
-    Timing = <<S as LinqSource>::Family as RowFamily>::Timing>
-where
-    S: RowSource<O, M> + 'a,
-    O: 'a,
-    M: 'a,
-    D: Observe<S::Item>,
-{
-    state: State<'a, S, O, M, D>,
+pub type Rows<'a, S, O = <S as LinqSource>::Entity, M = WholeRow, D = (), Step = (),
+    Timing = <<S as LinqSource>::Family as RowFamily>::Timing> =
+    Traversal<S, O, M, D, Step, Timing, <S as RowSource<O, M>>::OpenFuture<'a>, <S as RowSource<O, M>>::Cursor<'a>>;
+
+// Resolve the provider's associated cursor and opening future once. Auto
+// traits then depend on the concrete state carried across each suspension.
+#[doc(hidden)]
+pub struct Traversal<S: RowSource<O, M>, O, M, D: Observe<S::Item>, Step, Timing, F, C> {
+    state: State<S, O, M, D, F, C>,
     buffer: VecDeque<S::Item>,
     step: Step,
     timing: PhantomData<fn() -> Timing>,
@@ -264,7 +255,12 @@ where
             timing: PhantomData,
         }
     }
+}
 
+impl<S: RowSource<O, M>, O, M, D: Observe<S::Item>, Step, Timing, F, C>
+    Traversal<S, O, M, D, Step, Timing, F, C>
+where C: AsyncCursor<Item = S::Item, Error = S::Error>
+{
     /// Only delivered rows count toward the output position.
     pub fn progress(&self) -> Progress {
         match &self.state {
@@ -291,7 +287,7 @@ where
         matches!(self.state, State::Failed(_))
     }
 
-    fn take_state(&mut self) -> State<'a, S, O, M, D> {
+    fn take_state(&mut self) -> State<S, O, M, D, F, C> {
         let progress = self.progress();
         mem::replace(&mut self.state, State::Failed(progress))
     }
@@ -299,7 +295,7 @@ where
     fn opened(
         &mut self,
         mut run: ActiveRun<S::Item, D>,
-        result: Result<(RunFacts, S::Cursor<'a>), S::Error>,
+        result: Result<(RunFacts, C), S::Error>,
     ) -> Result<(), S::Error> {
         match result {
             Ok((facts, cursor)) => {
@@ -364,9 +360,11 @@ where
     }
 }
 
-impl<'a, S, O: 'a, M: 'a, D, Step> Rows<'a, S, O, M, D, Step, AsyncAdapter>
+impl<'a, S, O: 'a, M: 'a, D, Step, F, C> Traversal<S, O, M, D, Step, AsyncAdapter, F, C>
 where
-    S: RowSource<O, M> + 'a,
+    S: RowSource<O, M, Cursor<'a> = C, OpenFuture<'a> = F> + 'a,
+    C: AsyncCursor<Item = S::Item, Error = S::Error>,
+    F: Future<Output = Result<(RunFacts, C), S::Error>> + Unpin,
     D: Observe<S::Item>,
 {
     async fn read_one(&mut self) -> Result<Option<S::Item>, S::Error> {
@@ -382,7 +380,7 @@ where
         }
         match &mut self.state {
             State::Active(cursor, _) => {
-                let step = cursor.next_item().await;
+                let step = std::future::poll_fn(|cx| cursor.poll_next_item(cx)).await;
                 self.read(step)
             }
             State::Finished(_) => Ok(None),
@@ -391,9 +389,11 @@ where
     }
 }
 
-impl<'a, S, O: 'a, M: 'a, D, Step> Rows<'a, S, O, M, D, Step, SyncAdapter>
+impl<'a, S, O: 'a, M: 'a, D, Step, F, C> Traversal<S, O, M, D, Step, SyncAdapter, F, C>
 where
-    S: SyncRowSource<O, M> + 'a,
+    S: SyncRowSource<O, M, Cursor<'a> = C, OpenFuture<'a> = F> + 'a,
+    C: AsyncCursor<Item = S::Item, Error = S::Error>,
+    F: Future<Output = Result<(RunFacts, C), S::Error>> + Unpin,
     D: Observe<S::Item>,
 {
     fn read_one(&mut self) -> Result<Option<S::Item>, S::Error> {
@@ -504,9 +504,11 @@ impl<E: crate::entity::Queryable, S: RowSource<E, WholeRow, Entity = E, Family: 
 // The open and read endpoints differ. Delivery, cancellation and batching do not.
 macro_rules! traversal {
     ($timing:ty, $source:ident, $each:ident, $callback:ident, [$($async:tt)*], [$($wait:tt)*]) => {
-        impl<'a, S, O: 'a, M: 'a, D> Rows<'a, S, O, M, D, (), $timing>
+        impl<'a, S, O: 'a, M: 'a, D, F, C> Traversal<S, O, M, D, (), $timing, F, C>
         where
-            S: $source<O, M> + 'a,
+            S: $source<O, M, Cursor<'a> = C, OpenFuture<'a> = F> + 'a,
+            C: AsyncCursor<Item = S::Item, Error = S::Error>,
+            F: Future<Output = Result<(RunFacts, C), S::Error>> + Unpin,
             D: Observe<S::Item>,
         {
             /// Deliver a single row, or None on clean exhaustion.
@@ -531,9 +533,11 @@ macro_rules! traversal {
 
         }
 
-        impl<'a, S, O: 'a, M: 'a, D, Step> Rows<'a, S, O, M, D, Step, $timing>
+        impl<'a, S, O: 'a, M: 'a, D, Step, F, C> Traversal<S, O, M, D, Step, $timing, F, C>
         where
-            S: $source<O, M> + 'a,
+            S: $source<O, M, Cursor<'a> = C, OpenFuture<'a> = F> + 'a,
+            C: AsyncCursor<Item = S::Item, Error = S::Error>,
+            F: Future<Output = Result<(RunFacts, C), S::Error>> + Unpin,
             D: Observe<S::Item>,
         {
             $($async)* fn pull_batch(&mut self, size: NonZeroUsize) -> Result<Option<Vec<S::Item>>, PageError<S::Error>> {
@@ -550,9 +554,11 @@ macro_rules! traversal {
             }
         }
 
-        impl<'a, S, O: 'a, M: 'a, D> Rows<'a, S, O, M, D, NonZeroUsize, $timing>
+        impl<'a, S, O: 'a, M: 'a, D, F, C> Traversal<S, O, M, D, NonZeroUsize, $timing, F, C>
         where
-            S: $source<O, M> + 'a,
+            S: $source<O, M, Cursor<'a> = C, OpenFuture<'a> = F> + 'a,
+            C: AsyncCursor<Item = S::Item, Error = S::Error>,
+            F: Future<Output = Result<(RunFacts, C), S::Error>> + Unpin,
             D: Observe<S::Item>,
         {
             /// Read one page without looking ahead into the next.
@@ -630,6 +636,7 @@ mod tests {
     use crate::monitor::Monitor;
     use crate::Queryable;
     use std::collections::VecDeque;
+    use std::future::{ready, Ready};
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll, Waker};
@@ -682,30 +689,14 @@ mod tests {
     impl AsyncCursor for MockCursor {
         type Item = ItemRow;
         type Error = MockError;
-        type NextFuture<'c>
-            = MockNext<'c>
-        where
-            Self: 'c;
 
-        fn next_item(&mut self) -> Self::NextFuture<'_> {
-            MockNext { cursor: self }
-        }
-    }
-
-    struct MockNext<'c> {
-        cursor: &'c mut MockCursor,
-    }
-
-    impl Future for MockNext<'_> {
-        type Output = Result<Option<ItemRow>, MockError>;
-
-        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
-            match self.cursor.steps.front() {
-                Some(Step::PendingThenItem(_)) if !self.cursor.seen_pending => {
-                    self.cursor.seen_pending = true;
+        fn poll_next_item(&mut self, _: &mut Context<'_>) -> Poll<Result<Option<ItemRow>, MockError>> {
+            match self.steps.front() {
+                Some(Step::PendingThenItem(_)) if !self.seen_pending => {
+                    self.seen_pending = true;
                     Poll::Pending
                 }
-                _ => Poll::Ready(match self.cursor.steps.pop_front() {
+                _ => Poll::Ready(match self.steps.pop_front() {
                     Some(Step::Item(row)) | Some(Step::PendingThenItem(row)) => Ok(Some(row)),
                     Some(Step::Err(err)) => Err(err),
                     None => Ok(None),

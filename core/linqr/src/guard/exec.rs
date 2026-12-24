@@ -70,31 +70,11 @@ where
 }
 
 #[doc(hidden)]
-pub struct GuardedNextFuture<Fut>(Fut);
-
-impl<Fut, Item, Err> Future for GuardedNextFuture<Fut>
-where
-    Fut: Future<Output = Result<Option<Item>, Err>> + Unpin,
-{
-    type Output = Result<Option<Item>, GuardedError<Err>>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.get_mut().0)
-            .poll(cx)
-            .map_err(GuardedError::Source)
-    }
-}
-
-#[doc(hidden)]
 pub struct GuardedCursor<C>(C);
 
 impl<C: AsyncCursor> AsyncCursor for GuardedCursor<C> {
     type Item = C::Item;
     type Error = GuardedError<C::Error>;
-    type NextFuture<'c>
-        = GuardedNextFuture<C::NextFuture<'c>>
-    where
-        Self: 'c;
 
     fn output_total(&self) -> Option<u64> {
         self.0.output_total()
@@ -104,8 +84,8 @@ impl<C: AsyncCursor> AsyncCursor for GuardedCursor<C> {
         self.0.take_seen_input()
     }
 
-    fn next_item(&mut self) -> Self::NextFuture<'_> {
-        GuardedNextFuture(self.0.next_item())
+    fn poll_next_item(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Self::Item>, Self::Error>> {
+        self.0.poll_next_item(cx).map_err(GuardedError::Source)
     }
 }
 

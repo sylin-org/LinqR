@@ -269,30 +269,6 @@ pub struct DecodedCursor<C, Out> {
     _out: PhantomData<fn() -> Out>,
 }
 
-/// Future returned by [`DecodedCursor::next_item`].
-#[doc(hidden)]
-pub struct DecodeNextFuture<Fut, Out> {
-    fut: Fut,
-    _out: PhantomData<fn() -> Out>,
-}
-
-impl<Fut, Out> Future for DecodeNextFuture<Fut, Out>
-where
-    Fut: Future<Output = Result<Option<Vec<Scalar>>, StorageError>> + Unpin,
-    Out: FromRow,
-{
-    type Output = Result<Option<Out>, StorageError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match Pin::new(&mut self.get_mut().fut).poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(Some(row))) => Poll::Ready(decode_row::<Out>(row).map(Some)),
-            Poll::Ready(Ok(None)) => Poll::Ready(Ok(None)),
-            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-        }
-    }
-}
-
 impl<C, Out> AsyncCursor for DecodedCursor<C, Out>
 where
     C: AsyncCursor<Item = Vec<Scalar>, Error = StorageError>,
@@ -300,10 +276,6 @@ where
 {
     type Item = Out;
     type Error = StorageError;
-    type NextFuture<'c>
-        = DecodeNextFuture<C::NextFuture<'c>, Out>
-    where
-        Self: 'c;
 
     fn output_total(&self) -> Option<u64> {
         self.inner.output_total()
@@ -313,11 +285,8 @@ where
         self.inner.take_seen_input()
     }
 
-    fn next_item(&mut self) -> Self::NextFuture<'_> {
-        DecodeNextFuture {
-            fut: self.inner.next_item(),
-            _out: PhantomData,
-        }
+    fn poll_next_item(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Self::Item>, Self::Error>> {
+        self.inner.poll_next_item(cx).map(|row| row?.map(decode_row::<Out>).transpose())
     }
 }
 
@@ -1391,13 +1360,9 @@ mod tests {
     impl AsyncCursor for MockAsyncCursor {
         type Item = Vec<Scalar>;
         type Error = StorageError;
-        type NextFuture<'c>
-            = Ready<Result<Option<Self::Item>, Self::Error>>
-        where
-            Self: 'c;
 
-        fn next_item(&mut self) -> Self::NextFuture<'_> {
-            ready(Ok(self.rows.pop_front()))
+        fn poll_next_item(&mut self, _: &mut Context<'_>) -> Poll<Result<Option<Self::Item>, Self::Error>> {
+            Poll::Ready(Ok(self.rows.pop_front()))
         }
     }
 

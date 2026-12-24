@@ -296,28 +296,6 @@ impl Drop for SqliteCursor {
     }
 }
 
-pub struct SqliteNextFuture<'c>(&'c mut SqliteCursor);
-
-impl Future for SqliteNextFuture<'_> {
-    type Output = Result<Option<Vec<Scalar>>, StorageError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let cursor = &mut *self.get_mut().0;
-        if cursor.batch.needs_refill() {
-            if cursor.refill.is_none() {
-                let key = cursor.key();
-                cursor.refill = Some(cursor.driver.submit(move |session, reply| {
-                    reply.complete(session.step(&key));
-                })?);
-            }
-            let batch = std::task::ready!(Pin::new(cursor.refill.as_mut().unwrap()).poll(cx));
-            cursor.refill = None;
-            cursor.batch = batch?;
-        }
-        Poll::Ready(cursor.batch.next())
-    }
-}
-
 impl SyncCursor for SqliteCursor {
     type Item = Vec<Scalar>;
     type Error = StorageError;
@@ -340,16 +318,23 @@ impl SyncCursor for SqliteCursor {
 impl AsyncCursor for SqliteCursor {
     type Item = Vec<Scalar>;
     type Error = StorageError;
-    type NextFuture<'c>
-        = SqliteNextFuture<'c>
-    where
-        Self: 'c;
 
     fn output_total(&self) -> Option<u64> {
         self.total
     }
-    fn next_item(&mut self) -> Self::NextFuture<'_> {
-        SqliteNextFuture(self)
+    fn poll_next_item(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Self::Item>, Self::Error>> {
+        if self.batch.needs_refill() {
+            if self.refill.is_none() {
+                let key = self.key();
+                self.refill = Some(self.driver.submit(move |session, reply| {
+                    reply.complete(session.step(&key));
+                })?);
+            }
+            let batch = std::task::ready!(Pin::new(self.refill.as_mut().unwrap()).poll(cx));
+            self.refill = None;
+            self.batch = batch?;
+        }
+        Poll::Ready(self.batch.next())
     }
 }
 

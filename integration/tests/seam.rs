@@ -740,3 +740,42 @@ fn local_limits_apply_before_expansion_and_cannot_be_relaxed_by_rebinding() -> a
     assert_eq!(a.join(b.on(|x, y| *x == *y)).count()?, 9);
     Ok(())
 }
+
+#[tokio::test]
+async fn bounded_local_terminals_and_send_cursors_share_a_tight_budget() -> anyhow::Result<()> {
+    fn assert_send<T: Send>(_: &T) {}
+    tokio::spawn(async {
+        let db = Sqlite::in_memory()?;
+        let worker = db.create_table::<Tier>()?;
+        db.insert(&[Tier { id: 1, label: "one".into(), discount_pct: 1 }])?;
+        let direct = db.blocking().table::<Tier>();
+        let ids = vec![1_u64; 20];
+        // One left row and its single match. A second pull would exceed the budget.
+        {
+            let (left, right) = locally((&ids, &direct), 2);
+            let sync = || (&left).join((&right).on(|l, r| *l == r.id)).select(|l, _| *l);
+            assert_eq!(sync().first()?, Some(1));
+            assert_eq!(sync().take(1).all()?, [1]);
+            assert!(sync().exists()?);
+            assert!(sync().at_least(1)?);
+            assert!(sync().take(0).all()?.is_empty());
+        }
+
+        let (left, right) = locally((&ids, &worker), 2);
+        let selected = || (&left).join((&right).on(|l, r| *l == r.id)).select(|l, _| *l);
+        assert_eq!(selected().first().await?, Some(1));
+        assert_eq!(selected().take(1).all().await?, [1]);
+        assert!(selected().exists().await?);
+        assert!(selected().at_least(1).await?);
+        assert!(selected().take(0).all().await?.is_empty());
+        assert!(matches!(selected().order_by(|n| *n).first().await, Err(SeamError::RowLimit { limit: 2 })));
+        assert!(matches!(selected().all().await, Err(SeamError::RowLimit { limit: 2 })));
+        let mut rows = selected().take(1).rows();
+        assert_send(&rows);
+        assert_eq!(rows.next().await?, Some(1));
+        let mut pages = selected().take(1).pages(1)?;
+        assert_send(&pages);
+        assert_eq!(pages.next().await?, Some(vec![1]));
+        anyhow::Ok(())
+    }).await?
+}

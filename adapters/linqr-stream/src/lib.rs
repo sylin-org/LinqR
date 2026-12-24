@@ -534,40 +534,20 @@ where
     }
 }
 
-#[doc(hidden)]
-pub struct NextFeedItem<'a, S: RowStream, Out, M>(&'a mut FeedCursor<S, Out, M>)
-where
-    S::Item: Queryable;
-
-impl<S: RowStream, Out: FromRow, M> Future for NextFeedItem<'_, S, Out, M>
-where
-    S::Item: Queryable,
-{
-    type Output = Result<Option<Out>, FeedError>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut budget = ROWS_PER_POLL;
-        self.0.poll_item(cx, &mut budget)
-    }
-}
-
 impl<S: RowStream, Out: FromRow, M> AsyncCursor for FeedCursor<S, Out, M>
 where
     S::Item: Queryable,
 {
     type Item = Out;
     type Error = FeedError;
-    type NextFuture<'c>
-        = NextFeedItem<'c, S, Out, M>
-    where
-        Self: 'c;
 
     fn take_seen_input(&mut self) -> u64 {
         std::mem::take(&mut self.seen_delta)
     }
 
-    fn next_item(&mut self) -> Self::NextFuture<'_> {
-        NextFeedItem(self)
+    fn poll_next_item(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Self::Item>, Self::Error>> {
+        let mut budget = ROWS_PER_POLL;
+        self.poll_item(cx, &mut budget)
     }
 }
 
@@ -812,13 +792,9 @@ pub struct RefusedFeedCursor<Out>(PhantomData<fn() -> Out>);
 impl<Out> AsyncCursor for RefusedFeedCursor<Out> {
     type Item = Out;
     type Error = FeedError;
-    type NextFuture<'c>
-        = FeedErrFuture<Option<Out>>
-    where
-        Self: 'c;
 
-    fn next_item(&mut self) -> Self::NextFuture<'_> {
-        FeedErrFuture::new(FeedError::UnsupportedJoin)
+    fn poll_next_item(&mut self, _: &mut Context<'_>) -> Poll<Result<Option<Self::Item>, Self::Error>> {
+        Poll::Ready(Err(FeedError::UnsupportedJoin))
     }
 }
 

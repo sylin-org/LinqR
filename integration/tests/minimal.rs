@@ -8,8 +8,7 @@ use linqr_live::mongo as live;
 use linqr_mongodb::{Mongo};
 use linqr_sqlite::Sqlite;
 use std::convert::Infallible;
-use std::future::{Future, Ready};
-use std::pin::Pin;
+use std::future::Ready;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -205,25 +204,15 @@ async fn interrupted_pull_preserves_buffer_and_drop_releases_the_cursor() {
         dropped: Arc<AtomicBool>,
     }
 
-    struct MaybePending(Option<u64>);
-
-    impl Future for MaybePending {
-        type Output = Result<Option<u64>, Infallible>;
-        fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
-            match self.0.take() {
-                Some(v) => Poll::Ready(Ok(Some(v))),
-                None => Poll::Pending,
-            }
-        }
-    }
-
     impl AsyncCursor for HangingCursor {
         type Item = u64;
         type Error = Infallible;
-        type NextFuture<'c> = MaybePending;
 
-        fn next_item(&mut self) -> Self::NextFuture<'_> {
-            MaybePending(self.first.take())
+        fn poll_next_item(&mut self, _: &mut Context<'_>) -> Poll<Result<Option<Self::Item>, Self::Error>> {
+            match self.first.take() {
+                Some(v) => Poll::Ready(Ok(Some(v))),
+                None => Poll::Pending,
+            }
         }
     }
 

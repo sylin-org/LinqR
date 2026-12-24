@@ -15,7 +15,7 @@
 pub mod prepared;
 
 use crate::entity::{ColumnType, FromRow, Queryable};
-use crate::ir::{eval_expr, EvalError, LogicalPlan, LogicalStage, OrderState, Plan, Projected, Scalar};
+use crate::ir::{ScalarRow, eval_expr, EvalError, LogicalPlan, LogicalStage, OrderState, Plan, Projected, Scalar};
 use crate::monitor::{unmonitored_report, ActiveRun, Observe, RunFacts, RunReport};
 use crate::query::{Collect, Executor, Fetch, IntoFilter, LinqSource};
 use crate::question::{Measures, Question};
@@ -137,10 +137,17 @@ fn visit_until<I>(items: impl IntoIterator<Item=I>, mut visit: impl FnMut(I) -> 
 }
 
 macro_rules! borrowed_source {
-    ($(impl[$($g:tt)*] $src:ty, $order:ident, |$s:ident| $items:expr $(, rows = $slice:expr)?;)+) => {$(
+    ($(impl[$($g:tt)*] $src:ty $(where $key:ident)?, $order:ident, |$s:ident| $items:expr $(, rows = $slice:expr)?;)+) => {$(
         impl<'a, T: Queryable, $($g)*> LinqSource for &'a $src {
             type Entity = T;
             type Family = crate::exec::InMemory;
+        }
+        impl<'a, T: Queryable + Sync, $($g)*> SendPages for &'a $src
+        where $src: Sync, $($key: Sync)? {
+            fn pages_for_join<'p>(self, plan: LogicalPlan<T>) -> Result<SendPull<'p>, EvalError>
+            where Self: 'p {
+                send_pages(self, plan, |$s| $items)
+            }
         }
         impl<'a, T: Queryable, $($g)*> crate::scoped::BaseMemSource for &'a $src {}
         impl<'a, T: Queryable, $($g)*> MemSource for &'a $src {
@@ -177,8 +184,8 @@ borrowed_source! {
     impl[] VecDeque<T>, TotalOrder, |s| s.iter();
     impl[] BTreeSet<T>, TotalOrder, |s| s.iter();
     impl[H] HashSet<T, H>, UnorderedBag, |s| s.iter();
-    impl[K] BTreeMap<K, T>, TotalOrder, |s| s.values();
-    impl[K, H] HashMap<K, T, H>, UnorderedBag, |s| s.values();
+    impl[K] BTreeMap<K, T> where K, TotalOrder, |s| s.values();
+    impl[K, H] HashMap<K, T, H> where K, UnorderedBag, |s| s.values();
 }
 
 /// A vector can hold either declared rows or references to them. Both expose the same entity.
@@ -795,34 +802,23 @@ impl<Item> SyncCursor for MemRowCursor<'_, Item> {
     }
 }
 
-fn open_mem_streaming_cursor<'a, S: MemSource + 'a, Out: 'a>(
-    source: S,
-    plan: LogicalPlan<S::Entity>,
-    facts: RunFacts,
-    mut map: impl FnMut(S::Item, &LogicalPlan<S::Entity>) -> Result<Out, EvalError> + 'a,
-) -> Result<(RunFacts, MemRowCursor<'a, Out>), EvalError> {
-    let (input, mut position, seen_delta, direct_source, single_row) =
-        prepared::prepare_paging_observed(source, &plan)?;
-    if position.done {
-        return Ok((
-            facts,
-            MemRowCursor {
-                output_total: facts.output_total,
-                seen_delta,
-                pull: MemPull::Empty,
-            },
-        ));
-    }
-    let mut iter = input.page_items()?;
+fn scan_pages<T: Queryable, I: MemItem<T>, Out>(
+    mut iter: impl Iterator<Item = I>,
+    mut position: prepared::ScanPosition,
+    plan: LogicalPlan<T>,
+    single_row: bool,
+    direct_source: bool,
+    mut map: impl FnMut(I, &LogicalPlan<T>) -> Result<Out, EvalError>,
+) -> impl FnMut(&mut u64) -> Result<Option<Out>, EvalError> {
     let mut block = Vec::new();
     let mut pending = VecDeque::new();
-    let pull = MemPull::Stream(Box::new(move |seen| loop {
+    move |seen| loop {
         if let Some(item) = pending.pop_front() {
             return map(item, &plan).map(Some);
         }
         let Some(mask) = position.next_block(
             &plan,
-            &mut *iter,
+            &mut iter,
             &mut block,
             single_row,
             if direct_source { Some(&mut *seen) } else { None },
@@ -834,7 +830,80 @@ fn open_mem_streaming_cursor<'a, S: MemSource + 'a, Out: 'a>(
                 pending.push_back(item);
             }
         }
-    }));
+    }
+}
+
+// A mixed local join may change threads between pulls. Preserve the concrete
+// iterator's Send proof until after building the same scan as a local cursor.
+pub(crate) type SendPull<'a> =
+    Box<dyn FnMut(&mut u64) -> Result<Option<ScalarRow>, EvalError> + Send + 'a>;
+
+pub(crate) trait SendPages: MemSource {
+    fn pages_for_join<'a>(self, plan: LogicalPlan<Self::Entity>) -> Result<SendPull<'a>, EvalError>
+    where Self: 'a;
+}
+
+fn send_pages<'a, S, I>(
+    source: S,
+    plan: LogicalPlan<S::Entity>,
+    items: impl FnOnce(S) -> I,
+) -> Result<SendPull<'a>, EvalError>
+where
+    S: MemSource + 'a,
+    S::Item: Send + 'a,
+    I: Iterator<Item = S::Item> + Send + 'a,
+{
+    source.validate_input()?;
+    plan.validate()?;
+    let (input, position, _, direct, single) = prepared::prepare_paging_observed(source, &plan)?;
+    let iter: Box<dyn Iterator<Item = S::Item> + Send + 'a> = match input {
+        prepared::Input::Source(s) => Box::new(items(s)),
+        prepared::Input::Buffered(v) => Box::new(v.into_iter()),
+    };
+    let mut values = Vec::new();
+    Ok(Box::new(scan_pages(iter, position, plan, single, direct, move |item, plan| {
+        project_item(item, plan, &mut values)
+    })))
+}
+
+impl<'r, E: VecElement + Sync> SendPages for &'r Vec<E>
+where E::Borrowed<'r>: Send {
+    fn pages_for_join<'a>(self, plan: LogicalPlan<Self::Entity>) -> Result<SendPull<'a>, EvalError>
+    where Self: 'a {
+        send_pages(self, plan, |s| s.iter().map(|item| item.row()))
+    }
+}
+
+impl<S: SendPages + Clone> SendPages for &crate::scoped::Scoped<S> {
+    fn pages_for_join<'a>(self, plan: LogicalPlan<Self::Entity>) -> Result<SendPull<'a>, EvalError>
+    where Self: 'a {
+        let (source, scope) = self.clone().into_scoped_parts();
+        source.pages_for_join(crate::scoped::prepend_scope_logical(&scope, &plan))
+    }
+}
+
+fn open_mem_streaming_cursor<'a, S: MemSource + 'a, Out: 'a>(
+    source: S,
+    plan: LogicalPlan<S::Entity>,
+    facts: RunFacts,
+    map: impl FnMut(S::Item, &LogicalPlan<S::Entity>) -> Result<Out, EvalError> + 'a,
+) -> Result<(RunFacts, MemRowCursor<'a, Out>), EvalError> {
+    let (input, position, seen_delta, direct_source, single_row) =
+        prepared::prepare_paging_observed(source, &plan)?;
+    if position.done {
+        return Ok((
+            facts,
+            MemRowCursor {
+                output_total: facts.output_total,
+                seen_delta,
+                pull: MemPull::Empty,
+            },
+        ));
+    }
+    let pull = MemPull::Stream(Box::new(scan_pages(
+        input.page_items()?, position, plan, single_row, direct_source, map,
+    )));
+
     Ok((
         facts,
         MemRowCursor {

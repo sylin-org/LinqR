@@ -57,12 +57,16 @@ Forward the total request in `open_rows(plan, with_total)` or its synchronous
 counterpart. Only pay for a count if asked. A source can always publish an
 exact total that it already knows. An unknown total stays `None`.
 
-Return movable future handles (`Future + Unpin`) from `AsyncExecutor`,
-`RowSource::open_rows` and `AsyncCursor::next_item`. A ready result can use
-`std::future::Ready` inline. If the computation needs a stable address, return
-a pinned handle such as `Pin<Box<F>>`. The driver's existing `BoxFuture`
-already qualifies. A cursor can return a small wait handle borrowing `&mut self`
-so each pull costs no new allocation. Rows, errors and observers can be `!Unpin`.
+Return movable future handles (`Future + Unpin`) from `AsyncExecutor` and
+`RowSource::open_rows`. A ready result can use `std::future::Ready` inline.
+If the computation needs a stable address, return a pinned handle such as
+`Pin<Box<F>>`. The driver's existing `BoxFuture` already qualifies.
+
+Implement `AsyncCursor::poll_next_item`. Retain pending work on the cursor
+and arrange a wake before returning `Pending`. The provided `next_item()`
+wait borrows the cursor without allocating. This lets a movable cursor
+travel with its task between threads, including across a local join.
+Rows, errors and observers can be `!Unpin`.
 
 Keep cursor state independent of the worker handling a particular request.
 Test a reader paused at a batch boundary while a second query runs on the

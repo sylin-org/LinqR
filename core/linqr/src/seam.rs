@@ -42,7 +42,6 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::{ready, Future, Ready};
 use std::marker::PhantomData;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -98,8 +97,6 @@ impl From<DecodeError> for SeamError {
 /// One disjoint key-pushdown batch of conjunctive `col IN (...)` filters for a right branch.
 type PushdownBatch = Vec<(FieldId, Vec<Scalar>)>;
 
-type LocalBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
-
 // ============================================================================
 // Synchronous inputs
 // ============================================================================
@@ -111,9 +108,14 @@ type LocalBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 pub struct Budget {
     limit: usize,
     remaining: Arc<std::sync::atomic::AtomicUsize>,
+    batch: usize,
 }
 
 impl Budget {
+    fn pull_size(&self) -> usize {
+        self.probe().min(self.batch)
+    }
+
     fn probe(&self) -> usize {
         self.remaining.load(std::sync::atomic::Ordering::Relaxed).saturating_add(1)
     }
@@ -149,27 +151,42 @@ type SyncChunkPull<'a> = Box<dyn FnMut() -> Result<Option<Vec<ScalarRow>>, SeamE
 type SyncStreamFn<'a> =
     Arc<dyn Fn(&[FieldId], Budget) -> Result<SyncChunkPull<'a>, SeamError> + 'a>;
 
+#[doc(hidden)]
+pub trait LocalTiming {
+    type Fetch<'a>: Clone;
+    type Stream<'a>: Clone;
+}
+
+impl LocalTiming for SyncAdapter {
+    type Fetch<'a> = SyncLeafFn<'a>;
+    type Stream<'a> = SyncStreamFn<'a>;
+}
+
+impl LocalTiming for AsyncAdapter {
+    type Fetch<'a> = AsyncLeafFn<'a>;
+    type Stream<'a> = AsyncStreamFn<'a>;
+}
+
 /// The two kinds of leaf differ only in the timing of their native calls.
 #[doc(hidden)]
-pub struct LocalBackend<F, S, Timing> {
+pub struct LocalBackend<'a, Timing: LocalTiming> {
     width: usize,
     limit: usize,
     has_skip_or_take: bool,
-    fetch: F,
-    stream: S,
-    timing: PhantomData<Timing>,
+    fetch: Timing::Fetch<'a>,
+    stream: Timing::Stream<'a>,
 }
 
-impl<F: Clone, S: Clone, Timing> Clone for LocalBackend<F, S, Timing> {
+impl<Timing: LocalTiming> Clone for LocalBackend<'_, Timing> {
     fn clone(&self) -> Self {
         Self { width: self.width, limit: self.limit, has_skip_or_take: self.has_skip_or_take,
-            fetch: self.fetch.clone(), stream: self.stream.clone(), timing: PhantomData }
+            fetch: self.fetch.clone(), stream: self.stream.clone() }
     }
 }
 
-type SeamSyncBackend<'a> = LocalBackend<SyncLeafFn<'a>, SyncStreamFn<'a>, SyncAdapter>;
+type SeamSyncBackend<'a> = LocalBackend<'a, SyncAdapter>;
 
-impl<F, S, Timing> JoinBackend for LocalBackend<F, S, Timing> {
+impl<Timing: LocalTiming> JoinBackend for LocalBackend<'_, Timing> {
     type Family = Timing;
     type Source<Shape: Queryable> = JoinedSource<Self, Shape>;
 
@@ -238,20 +255,20 @@ type AsyncLeafFn<'a> = Arc<
 >;
 
 #[doc(hidden)]
-pub trait AsyncChunkStream {
+pub trait AsyncChunkStream: Send {
     fn next_chunk<'c>(
         &'c mut self,
-    ) -> LocalBoxFuture<'c, Result<Option<Vec<ScalarRow>>, SeamError>>;
+    ) -> BoxFuture<'c, Result<Option<Vec<ScalarRow>>, SeamError>>;
 }
 
 type AsyncStreamFn<'a> = Arc<
-    dyn Fn(Vec<FieldId>, Budget) -> LocalBoxFuture<'a, Result<Box<dyn AsyncChunkStream + 'a>, SeamError>>
+    dyn Fn(Vec<FieldId>, Budget) -> BoxFuture<'a, Result<Box<dyn AsyncChunkStream + 'a>, SeamError>>
         + Send
         + Sync
         + 'a,
 >;
 
-type SeamAsyncBackend<'a> = LocalBackend<AsyncLeafFn<'a>, AsyncStreamFn<'a>, AsyncAdapter>;
+type SeamAsyncBackend<'a> = LocalBackend<'a, AsyncAdapter>;
 
 /// An asynchronous input returned by [`locally`].
 pub struct AsyncSeam<'a, T: Queryable> {
@@ -425,16 +442,81 @@ fn branch_error<E: std::error::Error + Send + Sync + 'static>(error: crate::Page
     }
 }
 
-impl<'a, S> AsyncChunkStream for (BranchRows<'a, S, AsyncAdapter>, Budget)
+// Erase only after opening. The wait handle borrows the concrete cursor,
+// independently of the lifetime of the source that opened it.
+trait OpenBranch<'a, S: LinqSource> {
+    fn open(source: S, projected: Plan<S::Entity, ScalarRow, Projected>, budget: Budget)
+        -> BoxFuture<'a, Result<Box<dyn AsyncChunkStream + 'a>, SeamError>>;
+}
+
+struct CursorChunks<C>(C, Budget);
+
+impl<C> AsyncChunkStream for CursorChunks<C>
 where
-    S: RowSource<ScalarRow, Projected, Item = ScalarRow> + 'a,
-    S::Error: std::error::Error + Send + Sync + 'static,
+    C: AsyncCursor<Item = ScalarRow> + Send,
+    C::Error: std::error::Error + Send + Sync + 'static,
 {
-    fn next_chunk<'c>(&'c mut self) -> LocalBoxFuture<'c, Result<Option<Vec<ScalarRow>>, SeamError>> {
+    fn next_chunk<'c>(&'c mut self) -> BoxFuture<'c, Result<Option<Vec<ScalarRow>>, SeamError>> {
         Box::pin(async move {
-            let rows = self.0.pull(self.1.probe().min(SEAM_IN_BATCH)).await.map_err(branch_error)?;
-            self.1.chunk(rows)
+            let mut rows = Vec::new();
+            for _ in 0..self.1.pull_size() {
+                let Some(row) = std::future::poll_fn(|cx| self.0.poll_next_item(cx)).await.map_err(|e| SeamError::Branch(Box::new(e)))?
+                    else { break };
+                rows.push(row);
+            }
+            self.1.chunk((!rows.is_empty()).then_some(rows))
         })
+    }
+}
+
+async fn open_chunks<'a, C>(
+    opening: impl Future<Output = Result<(RunFacts, C), C::Error>>, budget: Budget,
+) -> Result<Box<dyn AsyncChunkStream + 'a>, SeamError>
+where
+    C: AsyncCursor<Item = ScalarRow> + Send + 'a,
+    C::Error: std::error::Error + Send + Sync + 'static,
+{
+    let (_, cursor) = opening.await.map_err(|e| SeamError::Branch(Box::new(e)))?;
+    Ok(Box::new(CursorChunks(cursor, budget)))
+}
+
+macro_rules! cursor_branch {
+    ($family:ty) => {
+        impl<'a, S> OpenBranch<'a, S> for $family
+        where
+            S: RowSource<ScalarRow, Projected, Item = ScalarRow> + 'a,
+            S::Error: std::error::Error + Send + Sync + 'static,
+            S::Cursor<'a>: Send,
+            S::OpenFuture<'a>: Send,
+        {
+            fn open(source: S, projected: Plan<S::Entity, ScalarRow, Projected>, budget: Budget)
+                -> BoxFuture<'a, Result<Box<dyn AsyncChunkStream + 'a>, SeamError>>
+            {
+                let opening: S::OpenFuture<'a> = source.open_rows(projected, false);
+                Box::pin(open_chunks(opening, budget))
+            }
+        }
+    }
+}
+cursor_branch!(SyncAdapter);
+cursor_branch!(AsyncAdapter);
+
+impl<'a, S: crate::collections::SendPages + 'a> OpenBranch<'a, S> for crate::exec::InMemory {
+    fn open(source: S, projected: Plan<S::Entity, ScalarRow, Projected>, budget: Budget)
+        -> BoxFuture<'a, Result<Box<dyn AsyncChunkStream + 'a>, SeamError>>
+    {
+        Box::pin(ready(source.pages_for_join(projected.into()).map(|pull| {
+            Box::new(CursorChunks(ReadyCursor(pull), budget)) as Box<dyn AsyncChunkStream + 'a>
+        }).map_err(SeamError::Eval)))
+    }
+}
+
+impl SyncCursor for crate::collections::SendPull<'_> {
+    type Item = ScalarRow;
+    type Error = EvalError;
+
+    fn next_item(&mut self) -> Result<Option<ScalarRow>, EvalError> {
+        self(&mut 0)
     }
 }
 
@@ -445,7 +527,7 @@ struct VecChunkStream {
 impl AsyncChunkStream for VecChunkStream {
     fn next_chunk<'c>(
         &'c mut self,
-    ) -> LocalBoxFuture<'c, Result<Option<Vec<ScalarRow>>, SeamError>> {
+    ) -> BoxFuture<'c, Result<Option<Vec<ScalarRow>>, SeamError>> {
         if self.rows.is_empty() {
             return Box::pin(ready(Ok(None)));
         }
@@ -508,13 +590,13 @@ where
         let projected = select_branch_fields(budget.bounded(stream_plan.clone()), needed)?;
         let mut rows = BranchRows::<S, SyncAdapter>::start(stream_source.clone(), projected, (), false, ());
         Ok(Box::new(move || {
-            let chunk = rows.pull(budget.probe().min(SEAM_IN_BATCH)).map_err(branch_error)?;
+            let chunk = rows.pull(budget.pull_size()).map_err(branch_error)?;
             budget.chunk(chunk)
         }))
     });
 
     SeamSyncBackend {
-        limit, timing: PhantomData,
+        limit,
         width: S::Entity::LEAVES,
         has_skip_or_take,
         fetch,
@@ -530,6 +612,7 @@ fn async_branch<'a, S>(
 ) -> SeamAsyncBackend<'a>
 where
     S: RowSource<ScalarRow, Projected, Item = ScalarRow> + Clone + Send + Sync + 'a,
+    S::Family: OpenBranch<'a, S>,
     S::Error: std::error::Error + Send + Sync + 'static,
 {
     let has_skip_or_take = plan.has_window();
@@ -543,12 +626,12 @@ where
                 Box::new(VecChunkStream { rows: grouped(needed, None, budget).await?.into() })
             } else {
                 let projected = select_branch_fields(budget.bounded(plan), &needed)?;
-                Box::new((BranchRows::<S, AsyncAdapter>::start(source, projected, (), false, ()), budget))
+                S::Family::open(source, projected, budget).await?
             };
             Ok(stream)
         })
     });
-    SeamAsyncBackend { limit, timing: PhantomData, width: S::Entity::LEAVES, has_skip_or_take, fetch, stream }
+    SeamAsyncBackend { limit, width: S::Entity::LEAVES, has_skip_or_take, fetch, stream }
 }
 
 fn build_async_leaf<'a, S>(source: S, base_plan: LogicalPlan<S::Entity>, limit: usize) -> SeamAsyncBackend<'a>
@@ -560,6 +643,7 @@ where
         + Sync
         + 'a,
     <S as AsyncExecutor>::Error: std::error::Error + Send + Sync + 'static,
+    S::Family: OpenBranch<'a, S>,
     S::FetchFuture<ScalarRow>: Send,
 {
     let fetch_source = source.clone();
@@ -603,6 +687,7 @@ where
         + Sync
         + 'a,
     <S as Executor>::Error: std::error::Error + Send + Sync + 'static,
+    S::Family: OpenBranch<'a, S>,
 {
     let fetch_source = source.clone();
     let fetch_plan = base_plan.clone();
@@ -634,6 +719,7 @@ where
         + Sync
         + 'a,
     <S as AsyncExecutor>::Error: std::error::Error + Send + Sync + 'static,
+    S::Family: OpenBranch<'a, S>,
     S::FetchFuture<ScalarRow>: Send,
 {
     fn into_async_seam_leaf(self, base_plan: LogicalPlan<Self::Entity>, limit: usize) -> SeamAsyncBackend<'a> {
@@ -650,6 +736,7 @@ where
         + Sync
         + 'a,
     <S as Executor>::Error: std::error::Error + Send + Sync + 'static,
+    S::Family: OpenBranch<'a, S>,
 {
     fn into_async_seam_leaf(self, base_plan: LogicalPlan<Self::Entity>, limit: usize) -> SeamAsyncBackend<'a> {
         build_async_leaf_from_sync(self, base_plan, limit)
@@ -788,7 +875,7 @@ fn branch_slots_and_the_last_match_reuse_owned_values() {
     let left = shrink_expanded_row(expanded, &fields).into_vec();
     assert_eq!(left.as_ptr(), buffer);
     let step = JoinStep {
-        budget: Budget { limit: 1, remaining: Arc::new(1.into()) },
+        budget: Budget { limit: 1, batch: 1, remaining: Arc::new(1.into()) },
         fields: vec![FieldId(0)],
         test: JoinTest::Keys(vec![(FieldId(0), FieldId(0))]),
         width: 1,
@@ -864,13 +951,13 @@ struct Demand {
     budget: Budget,
 }
 
-fn join_fields<F, S, M, T: Queryable>(
-    tree: &JoinTree<LocalBackend<F, S, M>>,
+fn join_fields<M: LocalTiming, T: Queryable>(
+    tree: &JoinTree<LocalBackend<'_, M>>,
     plan: &LogicalPlan<T>,
     whole: bool,
 ) -> Demand {
     // Recombining handles from different tuples cannot relax either limit.
-    fn limit<F, S, M>(tree: &JoinTree<LocalBackend<F, S, M>>) -> usize {
+    fn limit<M: LocalTiming>(tree: &JoinTree<LocalBackend<'_, M>>) -> usize {
         match tree {
             JoinTree::Invalid(_) => 0,
             JoinTree::Source(leaf) => leaf.limit,
@@ -887,7 +974,12 @@ fn join_fields<F, S, M, T: Queryable>(
     tree.visit_fields(&mut |id| {
         fields.insert(id);
     });
-    Demand { fields, budget: Budget { limit, remaining: Arc::new(limit.into()) } }
+    // Cap the left pull, never the source. Rejected rows can require more pulls.
+    let batch = plan.stages().iter().filter_map(|stage| match stage {
+        LogicalStage::Take(n) => Some(*n),
+        _ => None,
+    }).chain(plan.count_limit()).min().unwrap_or(SEAM_IN_BATCH).clamp(1, SEAM_IN_BATCH);
+    Demand { fields, budget: Budget { limit, batch, remaining: Arc::new(limit.into()) } }
 }
 
 fn branch_fields(fields: &BTreeSet<FieldId>, offset: usize, width: usize) -> Vec<FieldId> {
@@ -1248,7 +1340,7 @@ where
 
                 SeamSyncBackend {
                     width: S::Entity::LEAVES,
-                    limit, timing: PhantomData,
+                    limit,
                     has_skip_or_take,
                     fetch,
                     stream,
@@ -1274,7 +1366,7 @@ struct SemiAsyncChunkStream<'a, T: Queryable> {
 impl<'a, T: Queryable + 'a> AsyncChunkStream for SemiAsyncChunkStream<'a, T> {
     fn next_chunk<'c>(
         &'c mut self,
-    ) -> LocalBoxFuture<'c, Result<Option<Vec<ScalarRow>>, SeamError>> {
+    ) -> BoxFuture<'c, Result<Option<Vec<ScalarRow>>, SeamError>> {
         if self.selection.exhausted() {
             return Box::pin(ready(Ok(None)));
         }
@@ -1416,7 +1508,7 @@ where
 
                 SeamAsyncBackend {
                     width: S::Entity::LEAVES,
-                    limit, timing: PhantomData,
+                    limit,
                     has_skip_or_take,
                     fetch,
                     stream,
@@ -1593,10 +1685,10 @@ fn open_tree_stream_sync<'a>(
     }
 }
 
-trait AsyncExpandedChunkStream {
+trait AsyncExpandedChunkStream: Send {
     fn next_expanded<'c>(
         &'c mut self,
-    ) -> LocalBoxFuture<'c, Result<Option<Vec<Vec<Scalar>>>, SeamError>>;
+    ) -> BoxFuture<'c, Result<Option<Vec<Vec<Scalar>>>, SeamError>>;
 }
 
 struct LeafExpandedAsyncStream<'a> {
@@ -1608,7 +1700,7 @@ struct LeafExpandedAsyncStream<'a> {
 impl<'a> AsyncExpandedChunkStream for LeafExpandedAsyncStream<'a> {
     fn next_expanded<'c>(
         &'c mut self,
-    ) -> LocalBoxFuture<'c, Result<Option<Vec<Vec<Scalar>>>, SeamError>> {
+    ) -> BoxFuture<'c, Result<Option<Vec<Vec<Scalar>>>, SeamError>> {
         Box::pin(async move {
             let Some(chunk) = self.inner.next_chunk().await? else {
                 return Ok(None);
@@ -1626,7 +1718,7 @@ struct FilterExpandedAsyncStream<'a> {
 impl<'a> AsyncExpandedChunkStream for FilterExpandedAsyncStream<'a> {
     fn next_expanded<'c>(
         &'c mut self,
-    ) -> LocalBoxFuture<'c, Result<Option<Vec<Vec<Scalar>>>, SeamError>> {
+    ) -> BoxFuture<'c, Result<Option<Vec<Vec<Scalar>>>, SeamError>> {
         Box::pin(async move {
             loop {
                 let Some(chunk) = self.inner.next_expanded().await? else {
@@ -1652,7 +1744,7 @@ struct JoinExpandedAsyncStream<'a> {
 impl<'a> AsyncExpandedChunkStream for JoinExpandedAsyncStream<'a> {
     fn next_expanded<'c>(
         &'c mut self,
-    ) -> LocalBoxFuture<'c, Result<Option<Vec<Vec<Scalar>>>, SeamError>> {
+    ) -> BoxFuture<'c, Result<Option<Vec<Vec<Scalar>>>, SeamError>> {
         Box::pin(async move {
             loop {
                 let Some(left_chunk) = self.left.next_expanded().await? else {
@@ -1681,7 +1773,7 @@ impl<'a> AsyncExpandedChunkStream for JoinExpandedAsyncStream<'a> {
 fn open_tree_stream_async<'a, 'b: 'a>(
     tree: JoinTree<SeamAsyncBackend<'b>>,
     root_needed: &'a Demand,
-) -> LocalBoxFuture<'a, Result<Box<dyn AsyncExpandedChunkStream + 'b>, SeamError>> {
+) -> BoxFuture<'a, Result<Box<dyn AsyncExpandedChunkStream + 'b>, SeamError>> {
     Box::pin(async move {
         let is_left_join = matches!(tree, JoinTree::Left { .. });
         match tree {
@@ -1806,9 +1898,15 @@ fn count_joined<T: Queryable>(
     rows: Vec<Vec<Scalar>>,
 ) -> Result<usize, SeamError> {
     let (generation, selected) = eval_scalar_stages(plan, rows, Fetch::All)?;
+    checked_count(plan, generation, &selected)
+}
+
+fn checked_count<T: Queryable>(
+    plan: &LogicalPlan<T>, generation: Option<u16>, selected: &[Vec<Scalar>],
+) -> Result<usize, SeamError> {
     let checks: Vec<_> = plan.projection_checks().collect();
     if !checks.is_empty() {
-        for row in &selected {
+        for row in selected {
             for &id in &checks {
                 scalar_value(plan.arena(), generation, row, id)?;
             }
@@ -1991,7 +2089,7 @@ enum AsyncSeamInner<'a, Shape: Queryable, Out> {
     },
     Idle(Box<AsyncSeamStreamDriver<'a, Shape, Out>>),
     Refilling(
-        LocalBoxFuture<
+        BoxFuture<
             'a,
             (
                 Box<AsyncSeamStreamDriver<'a, Shape, Out>>,
@@ -2009,18 +2107,23 @@ pub struct AsyncSeamCursor<'a, Shape: Queryable, Out> {
     seen_delta: u64,
 }
 
-#[doc(hidden)]
-pub struct AsyncSeamNextFuture<'c, 'a, Shape: Queryable, Out>(
-    &'c mut AsyncSeamCursor<'a, Shape, Out>,
-);
+impl<'a, Shape: Queryable + 'a, Out: FromRow + Send + 'a> AsyncCursor for AsyncSeamCursor<'a, Shape, Out> {
+    type Item = Out;
+    type Error = SeamError;
 
-impl<'c, 'a, Shape: Queryable + 'a, Out: FromRow + 'a> Future
-    for AsyncSeamNextFuture<'c, 'a, Shape, Out>
-{
-    type Output = Result<Option<Out>, SeamError>;
+    fn output_total(&self) -> Option<u64> {
+        match &self.inner {
+            AsyncSeamInner::Materialized { output_total, .. } => Some(*output_total),
+            _ => None,
+        }
+    }
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let cursor = &mut *self.0;
+    fn take_seen_input(&mut self) -> u64 {
+        std::mem::take(&mut self.seen_delta)
+    }
+
+    fn poll_next_item(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Self::Item>, Self::Error>> {
+        let cursor = self;
         loop {
             match std::mem::replace(&mut cursor.inner, AsyncSeamInner::Closed) {
                 AsyncSeamInner::Closed => return Poll::Ready(Ok(None)),
@@ -2045,7 +2148,7 @@ impl<'c, 'a, Shape: Queryable + 'a, Out: FromRow + 'a> Future
                     if driver.selection.exhausted() {
                         return Poll::Ready(Ok(None));
                     }
-                    let fut: LocalBoxFuture<'a, _> = Box::pin(async move {
+                    let fut: BoxFuture<'a, _> = Box::pin(async move {
                         let mut seen = 0u64;
                         loop {
                             if driver.selection.exhausted() {
@@ -2092,34 +2195,10 @@ impl<'c, 'a, Shape: Queryable + 'a, Out: FromRow + 'a> Future
     }
 }
 
-impl<'a, Shape: Queryable + 'a, Out: FromRow + 'a> AsyncCursor for AsyncSeamCursor<'a, Shape, Out> {
-    type Item = Out;
-    type Error = SeamError;
-    type NextFuture<'c>
-        = AsyncSeamNextFuture<'c, 'a, Shape, Out>
-    where
-        Self: 'c;
-
-    fn output_total(&self) -> Option<u64> {
-        match &self.inner {
-            AsyncSeamInner::Materialized { output_total, .. } => Some(*output_total),
-            _ => None,
-        }
-    }
-
-    fn take_seen_input(&mut self) -> u64 {
-        std::mem::take(&mut self.seen_delta)
-    }
-
-    fn next_item(&mut self) -> Self::NextFuture<'_> {
-        AsyncSeamNextFuture(self)
-    }
-}
-
-fn open_async_seam_cursor<'b, 'a, Shape: Queryable + 'a, Out: FromRow + 'a>(
+fn open_async_seam_cursor<'b, 'a, Shape: Queryable + 'a, Out: FromRow + Send + 'a>(
     tree: JoinTree<SeamAsyncBackend<'b>>,
     plan: LogicalPlan<Shape>,
-) -> LocalBoxFuture<'a, Result<(RunFacts, AsyncSeamCursor<'a, Shape, Out>), SeamError>>
+) -> BoxFuture<'a, Result<(RunFacts, AsyncSeamCursor<'a, Shape, Out>), SeamError>>
 where
     'b: 'a,
 {
@@ -2179,6 +2258,31 @@ where
 // Executor, AsyncExecutor, RowSource & SyncRowSource implementations
 // ============================================================================
 
+fn bounded_fetch<T: Queryable>(plan: &LogicalPlan<T>, fetch: Fetch) -> Option<LogicalPlan<T>> {
+    if plan.stages().iter().any(LogicalStage::is_barrier) {
+        return None;
+    }
+    match fetch {
+        Fetch::First => {
+            let mut effective = plan.clone();
+            crate::collections::limit_to_first(&mut effective);
+            Some(effective)
+        }
+        Fetch::All => plan.stages().iter().any(|s| matches!(s, LogicalStage::Take(_)))
+            .then(|| plan.clone()),
+    }
+}
+
+fn bounded_count<T: Queryable>(plan: &LogicalPlan<T>) -> Option<RowSelection<ExprId>> {
+    let limit = plan.count_limit()?;
+    if plan.stages().iter().any(LogicalStage::is_barrier) {
+        return None;
+    }
+    let mut selection = RowSelection::for_stages(plan.stages());
+    selection.take(limit);
+    Some(selection)
+}
+
 impl<'a, Shape: Queryable> Executor for JoinedSource<SeamSyncBackend<'a>, Shape> {
     type Error = SeamError;
 
@@ -2187,18 +2291,7 @@ impl<'a, Shape: Queryable> Executor for JoinedSource<SeamSyncBackend<'a>, Shape>
         plan: &LogicalPlan<Shape>,
         fetch: Fetch,
     ) -> Result<Vec<Out>, Self::Error> {
-        // Stream a bounded result when no sort or group needs the complete input.
-        if !plan.stages().iter().any(LogicalStage::is_barrier)
-            && (fetch == Fetch::First
-                || plan
-                    .stages()
-                    .iter()
-                    .any(|s| matches!(s, LogicalStage::Take(_))))
-        {
-            let mut effective = plan.clone();
-            if fetch == Fetch::First {
-                effective.data_mut().stages.push(LogicalStage::Take(1));
-            }
+        if let Some(effective) = bounded_fetch(plan, fetch) {
             let (_, mut cursor) = open_sync_seam_cursor::<Shape, Out>(self.tree(), effective)?;
             let mut out = Vec::new();
             while let Some(item) = SyncCursor::next_item(&mut cursor)? {
@@ -2213,7 +2306,19 @@ impl<'a, Shape: Queryable> Executor for JoinedSource<SeamSyncBackend<'a>, Shape>
     }
 
     fn exec_count(&self, plan: &LogicalPlan<Shape>) -> Result<usize, Self::Error> {
+        plan.validate()?;
         let needed = join_fields(self.tree(), plan, false);
+        if let Some(mut selection) = bounded_count(plan) {
+            if selection.exhausted() { return Ok(0); }
+            let mut stream = open_tree_stream_sync(self.tree(), &needed)?;
+            let mut count = 0;
+            while !selection.exhausted() {
+                let Some(chunk) = stream()? else { break };
+                let rows = selection.apply_joined(plan, chunk)?;
+                count += checked_count(plan, None, &rows)?;
+            }
+            return Ok(count);
+        }
         let rows = eval_tree_sync(self.tree(), &needed)?;
         count_joined(plan, rows)
     }
@@ -2297,6 +2402,14 @@ impl<'a, Shape: Queryable> AsyncExecutor for JoinedSource<SeamAsyncBackend<'a>, 
         fetch: Fetch,
     ) -> Self::FetchFuture<Out> {
         Box::pin(async move {
+            if let Some(effective) = bounded_fetch(&plan, fetch) {
+                let (_, mut cursor) = open_async_seam_cursor::<Shape, Out>(self.into_tree(), effective).await?;
+                let mut out = Vec::new();
+                while let Some(item) = cursor.next_item().await? {
+                    out.push(item);
+                }
+                return Ok(out);
+            }
             let needed = join_fields(self.tree(), &plan, true);
             let rows = eval_tree_async_checked(self.into_tree(), &needed).await?;
             let (active_gen, final_rows) = eval_scalar_stages(&plan, rows, fetch)?;
@@ -2306,7 +2419,19 @@ impl<'a, Shape: Queryable> AsyncExecutor for JoinedSource<SeamAsyncBackend<'a>, 
 
     fn count_async(self, plan: LogicalPlan<Shape>) -> Self::CountFuture {
         Box::pin(async move {
+            plan.validate()?;
             let needed = join_fields(self.tree(), &plan, false);
+            if let Some(mut selection) = bounded_count(&plan) {
+                if selection.exhausted() { return Ok(0); }
+                let mut stream = open_tree_stream_async(self.into_tree(), &needed).await?;
+                let mut count = 0;
+                while !selection.exhausted() {
+                    let Some(chunk) = stream.next_expanded().await? else { break };
+                    let rows = selection.apply_joined(&plan, chunk)?;
+                    count += checked_count(&plan, None, &rows)?;
+                }
+                return Ok(count);
+            }
             let rows = eval_tree_async_checked(self.into_tree(), &needed).await?;
             count_joined(&plan, rows)
         })
@@ -2390,8 +2515,8 @@ impl<'a, T: Queryable + 'a> AsyncExecutor for &AsyncSeam<'a, T> {
 // Once a relationship is bound, a single branch and a multi-way join
 // have the same tree cursor. Borrowed inputs keep their own handle.
 macro_rules! local_rows {
-    ($source:ty, $cursor:ty, $future:ty, |$this:ident, $plan:ident| $open:expr) => {
-        impl<'b, T: Queryable, Out: FromRow, Mode> RowSource<Out, Mode> for $source {
+    ($source:ty, [$($bound:tt)*], $cursor:ty, $future:ty, |$this:ident, $plan:ident| $open:expr) => {
+        impl<'b, T: Queryable, Out: FromRow $($bound)*, Mode> RowSource<Out, Mode> for $source {
             type Item = Out;
             type Error = SeamError;
             type Cursor<'a> = $cursor where Self: 'a, Out: 'a, Mode: 'a;
@@ -2408,7 +2533,7 @@ macro_rules! local_rows {
 
 macro_rules! direct_rows {
     ($source:ty, |$this:ident| $tree:expr) => {
-        local_rows!($source, ReadyCursor<SyncSeamCursor<'a, T, Out>>,
+        local_rows!($source, [], ReadyCursor<SyncSeamCursor<'a, T, Out>>,
             Ready<Result<(RunFacts, Self::Cursor<'a>), SeamError>>,
             |source, plan| ready(source.open_rows_sync(plan, false)));
 
@@ -2430,8 +2555,8 @@ macro_rules! direct_rows {
 
 macro_rules! deferred_rows {
     ($source:ty, |$this:ident| $tree:expr) => {
-        local_rows!($source, AsyncSeamCursor<'a, T, Out>,
-            LocalBoxFuture<'a, Result<(RunFacts, Self::Cursor<'a>), SeamError>>,
+        local_rows!($source, [+ Send], AsyncSeamCursor<'a, T, Out>,
+            BoxFuture<'a, Result<(RunFacts, Self::Cursor<'a>), SeamError>>,
             |$this, plan| open_async_seam_cursor($tree, plan.into()));
     };
 }

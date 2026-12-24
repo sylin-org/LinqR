@@ -5,8 +5,7 @@ use linqr_jsondoc::JsonDoc;
 use linqr_sqlite::Sqlite;
 use linqr_stream::{Changes, Feed, Follow, KeyedChange, Track};
 use std::convert::Infallible;
-use std::future::{Future, Ready};
-use std::pin::Pin;
+use std::future::Ready;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -579,27 +578,18 @@ fn direct_pairs_match_rust_across_integer_extremes_and_borrowed_blocks() -> anyh
 
 #[tokio::test]
 async fn a_cursor_can_learn_its_total_during_a_run() {
-    struct StepFuture(Option<i64>);
-    impl Future for StepFuture {
-        type Output = Result<Option<i64>, Infallible>;
-        fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
-            Poll::Ready(Ok(self.0.take()))
-        }
-    }
-
     struct LateTotalCursor(u64);
     impl AsyncCursor for LateTotalCursor {
         type Item = i64;
         type Error = Infallible;
-        type NextFuture<'c> = StepFuture;
 
         fn output_total(&self) -> Option<u64> {
             (self.0 >= 2).then_some(4)
         }
 
-        fn next_item(&mut self) -> Self::NextFuture<'_> {
+        fn poll_next_item(&mut self, _: &mut Context<'_>) -> Poll<Result<Option<Self::Item>, Self::Error>> {
             self.0 += 1;
-            StepFuture((self.0 <= 4).then_some(self.0 as i64))
+            Poll::Ready(Ok((self.0 <= 4).then_some(self.0 as i64)))
         }
     }
 
