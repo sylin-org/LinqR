@@ -18,11 +18,53 @@ use fixture::{
     WorkItem, WorkMeta,
 };
 use linqr_store::*;
-use linqr::q;
+use linqr::{q, Under};
 use linqr::{Date, Decimal, LinqSource, Timestamp, Uuid, Vector};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
+
+// A single scenario runs on both timing families. Only the calls into the
+// provider differ. In particular, do not reseed between drop and the next read.
+macro_rules! store_contract {
+    ($source:expr $(, $wait:ident)?) => {{
+        let source = $source;
+        let plan = Product::plan().order_by(|p| p.id).skip(1).take(3);
+        let expected = (plan.on(&source).all()$(.$wait)?)?;
+        if expected.len() != 3 {
+            return Err(StorageError::engine("cursor fixture returned the wrong window"));
+        }
+        {
+            let mut abandoned = plan.on(&source).rows();
+            if abandoned.next()$(.$wait)?.map_err(StorageError::engine)?.as_ref() != expected.as_slice().first() {
+                return Err(StorageError::engine("cursor first item disagrees with all()"));
+            }
+        }
+        for exact in [false, true] {
+            let query = plan.on(&source);
+            let mut rows = if exact { query.with_total().rows() } else { query.rows() };
+            let mut actual = Vec::new();
+            while let Some(row) = rows.next()$(.$wait)?.map_err(StorageError::engine)? {
+                actual.push(row);
+            }
+            if actual != expected {
+                return Err(StorageError::engine("cursor items or order disagree with all() after drop"));
+            }
+            if (exact || rows.total().is_some()) && rows.total() != Some(expected.len() as u64) {
+                return Err(StorageError::engine("cursor total disagrees with the output window"));
+            }
+        }
+        let private = Product::rule(|p| p.tenant_id == PRIVATE_TENANT);
+        let scoped = (&source).under(&private);
+        let report = (scoped.query(|p| p.available).explain()$(.$wait)?)?;
+        Ok(Some(report))
+    }};
+}
+
+const PRIVATE_TENANT: u64 = 812_375_409;
+
+mod async_fixture;
+pub use async_fixture::{certify_async, AsyncStoreFixture};
 
 #[cfg(feature = "proptest")]
 mod arbitrary;
@@ -195,17 +237,35 @@ impl TckReport {
 
 /// An entity the kit can seed any driver with. Rows are compared by their column values, so the
 /// entity needs no `Eq` or `Ord`; `Debug` is for reports.
-pub trait TckEntity: Queryable + std::fmt::Debug {}
-impl<T: Queryable + std::fmt::Debug> TckEntity for T {}
+pub trait TckEntity: Queryable + Send + std::fmt::Debug {}
+impl<T: Queryable + Send + std::fmt::Debug> TckEntity for T {}
 
 /// Abstract driver under test by `linqr-conformance`.
 pub trait ConformanceTarget {
     const NAME: &'static str;
+    /// Signed-only stores must report an out-of-range value, never truncate it.
+    const SIGNED_STORAGE: bool = false;
+    /// Store fixtures check cursor behavior and return a scoped explanation.
+    /// A physical evaluator without a dataset has no public cursor or explain API.
+    fn store_contract(&self) -> Result<Option<ExecutionPlan>, StorageError> {
+        Ok(None)
+    }
+
     /// Label to use in the report for this driver instance.
     fn name(&self) -> &'static str {
         Self::NAME
     }
-    fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, StorageError>;
+    fn execute_rows<T: TckEntity>(&self, seed: &[T], plan: &Plan<T>) -> Result<Vec<T>, StorageError> {
+        let (tpl, params) = lower_to_physical(None, plan, Fetch::All).unwrap();
+        self.execute_template_rows(seed, &tpl, &params)
+    }
+
+    /// Executes deliberately altered physical inputs that cannot be represented by a plan.
+    fn execute_template_rows<T: TckEntity>(
+        &self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar],
+    ) -> Result<Vec<T>, StorageError> {
+        decode_rows(self.execute_projected(seed, tpl, params)?)
+    }
     fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError>;
     fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, StorageError>;
     fn execute_aggregate<T: TckEntity>(&self, _: &[T], _: &PhysicalTemplate, _: &[Scalar]) -> Result<Vec<Scalar>, StorageError> {
@@ -233,11 +293,13 @@ pub trait ConformanceTarget {
 /// slots must stay independent even when both sides use the same schema.
 pub trait StoreFixture {
     const NAME: &'static str;
+    /// Signed-only stores must report an out-of-range value, never truncate it.
+    const SIGNED_STORAGE: bool = false;
     fn seed<T: TckEntity>(
         &self,
         slot: usize,
         rows: &[T],
-    ) -> Result<Dataset<'_, impl SyncDriver, T>, StorageError>;
+    ) -> Result<Dataset<'_, impl SyncDriver<Explanation = Result<ExecutionPlan, StorageError>>, T>, StorageError>;
 }
 
 fn request<'a>(tpl: &PhysicalTemplate, params: &[Scalar], relations: &'a [String]) -> PhysicalRequest<'a> {
@@ -251,9 +313,16 @@ fn request<'a>(tpl: &PhysicalTemplate, params: &[Scalar], relations: &'a [String
 
 impl<F: StoreFixture> ConformanceTarget for F {
     const NAME: &'static str = F::NAME;
+    const SIGNED_STORAGE: bool = F::SIGNED_STORAGE;
 
-    fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, StorageError> {
-        decode_rows(self.execute_projected(seed, tpl, params)?)
+    fn store_contract(&self) -> Result<Option<ExecutionPlan>, StorageError> {
+        let rows = tck_seed_dataset();
+        store_contract!(self.seed(0, &rows)?)
+    }
+
+    fn execute_rows<T: TckEntity>(&self, seed: &[T], plan: &Plan<T>) -> Result<Vec<T>, StorageError> {
+        let source = self.seed(0, seed)?;
+        plan.on(&source).all()
     }
 
     fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError> {
@@ -299,7 +368,7 @@ pub struct RejectAllDriver;
 impl ConformanceTarget for RejectAllDriver {
     const NAME: &'static str = "Mutant::RejectAllDriver";
 
-    fn execute_rows<T: TckEntity>(&self, _: &[T], _: &PhysicalTemplate, _: &[Scalar]) -> Result<Vec<T>, StorageError> {
+    fn execute_rows<T: TckEntity>(&self, _: &[T], _: &Plan<T>) -> Result<Vec<T>, StorageError> {
         Err(StorageError::unsupported("this mutant refuses everything"))
     }
     fn execute_count<T: TckEntity>(&self, _: &[T], _: &PhysicalTemplate, _: &[Scalar]) -> Result<usize, StorageError> {
@@ -420,18 +489,20 @@ impl<'a, D> RecordingDriver<'a, D> {
 
 impl<D: ConformanceTarget> ConformanceTarget for RecordingDriver<'_, D> {
     const NAME: &'static str = D::NAME;
+    const SIGNED_STORAGE: bool = D::SIGNED_STORAGE;
 
     fn name(&self) -> &'static str {
         self.driver.name()
     }
 
-    fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, StorageError> {
-        let res = self.driver.execute_rows(seed, tpl, params);
+    fn execute_rows<T: TckEntity>(&self, seed: &[T], plan: &Plan<T>) -> Result<Vec<T>, StorageError> {
+        let res = self.driver.execute_rows(seed, plan);
+        let (tpl, params) = lower_to_physical(None, plan, Fetch::All).unwrap();
         let rec = match &res {
             Ok(rows) => Ok(rows.iter().map(|r| r.leaf_scalars()).collect()),
             Err(e) => Err(RecordedError::from_storage(e)),
         };
-        self.cache.borrow_mut().insert(CallKey::single(CallKind::Rows, seed, tpl, params), RecordedResult::Rows(rec));
+        self.cache.borrow_mut().insert(CallKey::single(CallKind::Rows, seed, &tpl, &params), RecordedResult::Rows(rec));
         res
     }
 
@@ -558,33 +629,31 @@ fn swap_length_units(t: &mut PhysicalTemplate) {
 
 impl<D: ConformanceTarget> ConformanceTarget for Mutated<'_, D> {
     const NAME: &'static str = "Mutant";
+    const SIGNED_STORAGE: bool = D::SIGNED_STORAGE;
 
     fn name(&self) -> &'static str {
         self.name
     }
 
-    fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, StorageError> {
-        let mutated = self.mutate(tpl);
-        match self.corrupt(seed, params) {
-            Some((seed, params)) => self.driver.execute_rows(&seed, &mutated, &params),
-            None => {
-                if mutated == *tpl {
-                    if let Some(RecordedResult::Rows(rec)) = self.honest.get(&CallKey::single(CallKind::Rows, seed, tpl, params)) {
-                        return match rec {
-                            Ok(rows) => rows
-                                .iter()
-                                .map(|scalars| {
-                                    T::try_from_row(&mut scalars.iter().cloned())
-                                        .map_err(|e| StorageError::engine(e.to_string()))
-                                })
-                                .collect(),
-                            Err(e) => Err(e.to_storage()),
-                        };
-                    }
-                }
-                self.driver.execute_rows(seed, &mutated, params)
-            }
+    fn execute_rows<T: TckEntity>(&self, seed: &[T], plan: &Plan<T>) -> Result<Vec<T>, StorageError> {
+        let (tpl, params) = lower_to_physical(None, plan, Fetch::All).unwrap();
+        let mutated = self.mutate(&tpl);
+        // Only sabotaged inputs need physical dispatch. Honest observations
+        // come from the public typed terminal, including native row decoders.
+        if let Some((seed, params)) = self.corrupt(seed, &params) {
+            return self.driver.execute_template_rows(&seed, &mutated, &params);
         }
+        if mutated == tpl {
+            let key = CallKey::single(CallKind::Rows, seed, &tpl, &params);
+            if let Some(RecordedResult::Rows(rec)) = self.honest.get(&key) {
+                return match rec {
+                    Ok(rows) => decode_rows(rows.clone()),
+                    Err(e) => Err(e.to_storage()),
+                };
+            }
+            return self.driver.execute_rows(seed, plan);
+        }
+        self.driver.execute_template_rows(seed, &mutated, &params)
     }
 
     fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError> {
@@ -1414,8 +1483,7 @@ fn check_rows<D: ConformanceTarget, T: TckEntity>(
 ) {
     let expected = eval_unfused_rows(None, &plan, seed).expect("reference oracle succeeded");
     let order_state = plan.order_state(OrderState::UnorderedBag);
-    let (tpl, params) = lower_to_physical(None, &plan, Fetch::All).unwrap();
-    outcomes.push(match driver.execute_rows(seed, &tpl, &params) {
+    outcomes.push(match driver.execute_rows(seed, &plan) {
         Ok(actual) if rows_match_by_order_state(&relation_rows(&expected), &relation_rows(&actual), order_state) => TckOutcome::Verified(cap),
         Ok(actual) => TckOutcome::Failed {
             case_name,
@@ -2052,12 +2120,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         nul_seed[0].name = "a\0b".to_owned();
         let plan = Product::plan().query(|p| p.name.chars().count() == 3usize);
         let expected = eval_unfused_rows(None, &plan, &nul_seed).unwrap();
-        let (tpl, params) = lower_to_physical(
-            None,
-            &plan,
-            Fetch::All,
-        ).unwrap();
-        match driver.execute_rows(&nul_seed, &tpl, &params) {
+        match driver.execute_rows(&nul_seed, &plan) {
             Ok(actual) => {
                 if rows_match_by_order_state(&relation_rows(&expected), &relation_rows(&actual), OrderState::UnorderedBag) {
                     outcomes.push(TckOutcome::Verified(CapabilityTag::NulInText));
@@ -2118,6 +2181,23 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     );
 
     // 14. IntegerWidths: the limits of each width survive the round trip and compare as numbers.
+    // Values on both sides of the signed boundary must remain distinct.
+    for value in [(i64::MAX as u64) + 1, u64::MAX] {
+        let mut wide = seed[..3].to_vec();
+        wide[0].tenant_id = value;
+        wide[2].tenant_id = i64::MAX as u64;
+        let plan = Product::plan().query(|p| p.tenant_id == value);
+        let cap = CapabilityTag::IntegerWidths;
+        outcomes.push(match driver.execute_rows(&wide, &plan) {
+            Ok(rows) if !D::SIGNED_STORAGE && rows == wide[..1] => TckOutcome::Verified(cap),
+            Err(StorageError::Value(_)) if D::SIGNED_STORAGE => TckOutcome::Verified(cap),
+            actual => TckOutcome::Failed {
+                case_name: "unsigned_above_i64_max",
+                capability: cap,
+                reason: format!("filter {value}, signed storage {}: got {actual:?}", D::SIGNED_STORAGE),
+            },
+        });
+    }
     let readings = tck_readings();
     check_rows(driver, &mut outcomes, &readings,
         "integer_widths_signed_filter_and_sort",
@@ -2193,8 +2273,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     {
         let refused = |case_name: &'static str, seed: &[Measurement], plan: Plan<Measurement>| {
             assert_eq!(eval_unfused_rows(None, &plan, seed).err(), Some(EvalError::NonFiniteFloat), "the reference refuses {case_name}");
-            let (tpl, params) = lower_to_physical(None, &plan, Fetch::All).unwrap();
-            match driver.execute_rows(seed, &tpl, &params) {
+            match driver.execute_rows(seed, &plan) {
                 Err(StorageError::Value(_)) => TckOutcome::Verified(CapabilityTag::NonFiniteFloatGuard),
                 Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::NonFiniteFloatGuard),
                 Ok(_) => TckOutcome::Failed {

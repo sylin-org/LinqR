@@ -4,7 +4,6 @@
 //! Without a reachable server, normal `cargo test` skips cleanly; run with
 //! `--include-ignored` to enforce live certification.
 
-mod support;
 
 use linqr::prelude::*;
 use linqr::Vector;
@@ -18,7 +17,6 @@ use sqlx::PgPool;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use support::{Load, Target};
 
 const PGVECTOR_URI_ENV: &str = "LINQR_TEST_PGVECTOR_URI";
 
@@ -96,15 +94,20 @@ impl<'a> PgVectorFixture<'a> {
     }
 }
 
-impl Load for PgVectorFixture<'_> {
+impl AsyncStoreFixture for PgVectorFixture<'_> {
     type Driver = PostgresDriver<'static>;
     const NAME: &'static str = "linqr-sqlx (PostgreSQL + pgvector)";
+    const SIGNED_STORAGE: bool = true;
 
-    fn load<T: TckEntity>(
+    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        self.rt.block_on(future)
+    }
+
+    fn seed<T: TckEntity>(
         &self,
         slot: usize,
         seed: &[T],
-    ) -> Result<(Self::Driver, String), StorageError> {
+    ) -> Result<linqr_store::Dataset<'static, Self::Driver, T>, StorageError> {
         let key = (slot, T::schema().entity);
         let name = if let Some(existing) = self.tables.borrow().get(&key) {
             let name = existing.clone();
@@ -124,7 +127,7 @@ impl Load for PgVectorFixture<'_> {
             created
         };
         self.rt.block_on(self.db.insert_named::<T>(&name, seed))?;
-        Ok((self.db.driver().clone(), name))
+        Ok(self.db.dataset_named(name))
     }
 }
 
@@ -155,7 +158,7 @@ fn pgvector_is_certified_across_vector_distance_and_every_mutant_is_caught() {
         .build()
         .unwrap();
     let fixture = PgVectorFixture::connect(&rt, &uri).unwrap();
-    let report = certify(&Target { rt: &rt, fixture }).unwrap_or_else(|why| panic!("{why}"));
+    let report = certify_async(&fixture).unwrap_or_else(|why| panic!("{why}"));
     let expected: Vec<CapabilityTag> = CapabilityTag::ALL
         .iter()
         .copied()

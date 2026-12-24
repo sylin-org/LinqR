@@ -1,34 +1,38 @@
 //! SQLite through SQLx on a separate, unmodified reader connection.
-mod support;
 
-use linqr_conformance::{certify, CapabilityTag, TckEntity};
+use linqr_conformance::{certify_async, AsyncStoreFixture, CapabilityTag, TckEntity};
 use linqr_sqlite::{Sqlite, SqliteDriver};
 use linqr_sqlx::{Db, SqlxSqlite, SqlxSqliteDriver, StorageError};
 use std::cell::RefCell;
 use std::collections::HashSet;
-use support::{Load, Target};
 
-struct Headless {
+struct Headless<'a> {
+    rt: &'a tokio::runtime::Runtime,
     writer: Db<'static, SqliteDriver>,
     reader: Db<'static, SqlxSqliteDriver<'static>>,
     tables: RefCell<HashSet<String>>,
 }
 
-impl Load for Headless {
+impl AsyncStoreFixture for Headless<'_> {
     type Driver = SqlxSqliteDriver<'static>;
     const NAME: &'static str = "linqr-sqlx (SQLite)";
+    const SIGNED_STORAGE: bool = true;
 
-    fn load<T: TckEntity>(
+    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        self.rt.block_on(future)
+    }
+
+    fn seed<T: TckEntity>(
         &self,
         slot: usize,
         seed: &[T],
-    ) -> Result<(Self::Driver, String), StorageError> {
+    ) -> Result<linqr_store::Dataset<'static, Self::Driver, T>, StorageError> {
         let name = format!("{}_{}", T::schema().entity, slot);
         if self.tables.borrow_mut().insert(name.clone()) {
             self.writer.create_table_named::<T>(&name)?;
         }
         self.writer.replace_rows_named(&name, seed)?;
-        Ok((self.reader.driver().clone(), name))
+        Ok(self.reader.dataset_named(name))
     }
 }
 
@@ -50,11 +54,12 @@ fn sqlx_sqlite_certifies_the_headless_subset() -> anyhow::Result<()> {
             .await
     })?;
     let fixture = Headless {
+        rt: &rt,
         writer,
         reader: SqlxSqlite::from_pool(pool),
         tables: RefCell::default(),
     };
-    let report = certify(&Target { rt: &rt, fixture }).unwrap_or_else(|e| panic!("{e}"));
+    let report = certify_async(&fixture).unwrap_or_else(|e| panic!("{e}"));
     assert!(report.is_compliant(), "{:?}", report.outcomes);
     use CapabilityTag::*;
     let expected = CapabilityTag::ALL

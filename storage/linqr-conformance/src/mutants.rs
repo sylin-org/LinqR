@@ -20,6 +20,10 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
             report.driver_name, report.missing_mandatory, report.outcomes
         ));
     }
+    if let Some(plan) = driver.store_contract().map_err(|e| format!("{} store contract: {e}", driver.name()))? {
+        check_scope(&plan).map_err(|why| format!("{}: {why}", driver.name()))?;
+        catch_leaking_explain(plan)?;
+    }
     let honest = recorder.into_cache();
 
     let judged = |mutant: Mutated<'_, D>, sabotaged: &[CapabilityTag], exact: bool| -> Result<(), String> {
@@ -259,4 +263,40 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
     caught_corrupting("Mutant::NulTruncatingDriver", truncate_text_at_nul, &[NulInText])?;
     caught_corrupting("Mutant::NonFiniteCoercingDriver", coerce_non_finite_floats, &[NonFiniteFloatGuard])?;
     Ok(report)
+}
+
+fn check_scope(plan: &ExecutionPlan) -> Result<(), &'static str> {
+    let literal = PRIVATE_TENANT.to_string();
+    for step in &plan.steps {
+        let text = step.operation.to_ascii_lowercase();
+        if text.contains(&literal) || text.contains("tenant_id")
+            || text.split_whitespace().any(|word| matches!(word, "where" | "select" | "having"))
+        {
+            return Err("scoped explain disclosed a predicate or raw statement");
+        }
+    }
+    Ok(())
+}
+
+// Sabotage a real report after execution. Test each leak independently so
+// a check for one token cannot conceal a missing check for the others.
+fn catch_leaking_explain(mut plan: ExecutionPlan) -> Result<(), String> {
+    for leaked in [PRIVATE_TENANT.to_string(), "tenant_id".into(), "WHERE hidden = ?".into()] {
+        plan.steps.push(PlanStep::new(leaked, StepKind::Other));
+        if check_scope(&plan).is_ok() {
+            return Err("Mutant::LeakingExplain was not caught".into());
+        }
+        plan.steps.pop();
+    }
+    Ok(())
+}
+
+#[test]
+fn detects_scoped_explain_mutants() {
+    let plan = ExecutionPlan {
+        engine: "test", logical: String::new(), cache_hit: false,
+        steps: vec![PlanStep::new("Scan", StepKind::Scan)],
+    };
+    check_scope(&plan).unwrap();
+    catch_leaking_explain(plan).unwrap();
 }

@@ -214,12 +214,15 @@ impl SqliteTarget {
 
 impl StoreFixture for SqliteTarget {
     const NAME: &'static str = "linqr-sqlite";
+    const SIGNED_STORAGE: bool = true;
 
     fn seed<T: TckEntity>(
         &self,
         slot: usize,
         seed: &[T],
-    ) -> Result<linqr_store::Dataset<'_, impl SyncDriver, T>, StorageError> {
+    ) -> Result<linqr_store::Dataset<'_, impl SyncDriver<
+        Explanation = Result<linqr_store::ExecutionPlan, StorageError>,
+    >, T>, StorageError> {
         let name = format!("_tck_{slot}_{}", T::schema().entity.to_lowercase());
         {
             let mut created = self.created.lock().unwrap();

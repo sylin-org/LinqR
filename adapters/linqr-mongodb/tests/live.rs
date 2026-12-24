@@ -23,10 +23,13 @@ struct MongoTarget {
 
 impl StoreFixture for MongoTarget {
     const NAME: &'static str = "linqr-mongodb";
+    const SIGNED_STORAGE: bool = true;
 
     fn seed<T: TckEntity>(
         &self, slot: usize, rows: &[T],
-    ) -> Result<linqr_store::Dataset<'_, impl SyncDriver, T>, StorageError> {
+    ) -> Result<linqr_store::Dataset<'_, impl SyncDriver<
+        Explanation = Result<linqr_store::ExecutionPlan, StorageError>,
+    >, T>, StorageError> {
         if slot == 0 { self.left.load(rows) } else { self.right.load(rows) }
     }
 }
@@ -53,7 +56,41 @@ fn mongodb_is_certified_across_its_supported_capabilities_and_every_mutant_is_ca
         left: Fixture::new(&db),
         right: Fixture::new(&db),
     };
-    let report = certify(&target).unwrap_or_else(|why| panic!("{why}"));
+    assert_capabilities(certify(&target).unwrap_or_else(|why| panic!("{why}")));
+
+    // Reuse the scratch collection names and their drop guards. Seeding
+    // and querying both go through the native asynchronous client.
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let db = rt.block_on(Mongo::connect(&discover_uri().unwrap(), raw_db.name())).unwrap();
+    let fixture = AsyncMongo { rt, db, names: [target.left.name(), target.right.name()] };
+    assert_capabilities(certify_async(&fixture).unwrap_or_else(|why| panic!("{why}")));
+}
+
+struct AsyncMongo<'a> {
+    rt: tokio::runtime::Runtime,
+    db: Db<'static, MongoDriver<'static>>,
+    names: [&'a str; 2],
+}
+
+impl AsyncStoreFixture for AsyncMongo<'_> {
+    const NAME: &'static str = "linqr-mongodb (async)";
+    const SIGNED_STORAGE: bool = true;
+    type Driver = MongoDriver<'static>;
+
+    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        self.rt.block_on(future)
+    }
+
+    fn seed<T: TckEntity>(
+        &self, slot: usize, rows: &[T],
+    ) -> Result<Dataset<'static, Self::Driver, T>, StorageError> {
+        let name = self.names[slot];
+        self.block_on(self.db.replace_ordered_named(name, rows))?;
+        Ok(self.db.collection_named(name))
+    }
+}
+
+fn assert_capabilities(report: TckReport) {
     // MongoDB intentionally refuses:
     // - TextPattern (wildcard predicate)
     // - BytesOrder (BSON binary orders by length before byte content)

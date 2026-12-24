@@ -85,7 +85,9 @@ impl StoreFixture for QdrantFixture {
 
     fn seed<T: TckEntity>(
         &self, slot: usize, rows: &[T],
-    ) -> Result<linqr_store::Dataset<'_, impl SyncDriver, T>, StorageError> {
+    ) -> Result<linqr_store::Dataset<'_, impl SyncDriver<
+        Explanation = Result<linqr_store::ExecutionPlan, StorageError>,
+    >, T>, StorageError> {
         Ok(self.db.dataset_named(self.load(slot, rows)?))
     }
 }

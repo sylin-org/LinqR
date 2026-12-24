@@ -30,7 +30,9 @@ impl StoreFixture for RedbTarget {
         &self,
         slot: usize,
         seed: &[T],
-    ) -> Result<linqr_store::Dataset<'_, impl SyncDriver, T>, StorageError> {
+    ) -> Result<linqr_store::Dataset<'_, impl SyncDriver<
+        Explanation = Result<linqr_store::ExecutionPlan, StorageError>,
+    >, T>, StorageError> {
         let name = format!("tck_{}_{slot}", bucket_name(T::schema()));
         self.db.replace_named(&name, seed)?;
         self.created.lock().unwrap().insert(name.clone());

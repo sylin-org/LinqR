@@ -11,8 +11,6 @@ use linqr::prelude::*;
 use linqr::Decimal;
 use linqr_conformance::fixture::*;
 use linqr_conformance::*;
-mod support;
-use support::Target;
 use linqr_live::postgres::{discover_uri, Fixture, URI_ENV};
 use linqr_sqlx::{ Postgres, SqlxRefusal, StorageError};
 use std::future::IntoFuture;
@@ -41,6 +39,27 @@ fn a_postgresql_server_is_reachable() {
         .unwrap_or_else(|why| panic!("PostgreSQL is unusable: {why}"));
 }
 
+struct Target<'a> {
+    rt: &'a tokio::runtime::Runtime,
+    fixture: Fixture<'a>,
+}
+
+impl AsyncStoreFixture for Target<'_> {
+    type Driver = linqr_sqlx::PostgresDriver<'static>;
+    const NAME: &'static str = "linqr-sqlx (postgres)";
+    const SIGNED_STORAGE: bool = true;
+
+    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        self.rt.block_on(future)
+    }
+
+    fn seed<T: TckEntity>(
+        &self, slot: usize, rows: &[T],
+    ) -> Result<linqr_store::Dataset<'static, Self::Driver, T>, StorageError> {
+        self.fixture.load(slot, rows)
+    }
+}
+
 #[test]
 fn postgres_is_certified_across_its_supported_capabilities_and_every_mutant_is_caught() {
     let Some(uri) = discover_uri() else {
@@ -54,7 +73,7 @@ fn postgres_is_certified_across_its_supported_capabilities_and_every_mutant_is_c
         rt: &rt,
         fixture: Fixture::connect(&rt, &uri).unwrap(),
     };
-    let report = certify(&target).unwrap_or_else(|why| panic!("{why}"));
+    let report = certify_async(&target).unwrap_or_else(|why| panic!("{why}"));
     let expected: Vec<CapabilityTag> = CapabilityTag::ALL
         .iter()
         .copied()

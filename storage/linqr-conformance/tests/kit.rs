@@ -112,28 +112,11 @@ fn restore_output_enums(rows: Vec<Vec<Scalar>>, schema: &'static linqr::entity::
 impl ConformanceTarget for ReferenceDriver {
     const NAME: &'static str = "ReferenceDriver";
 
-    fn execute_rows<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
+    fn execute_template_rows<T: TckEntity>(
+        &self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar],
     ) -> Result<Vec<T>, StorageError> {
-        validate_seed(seed)?;
-        validate_params(params)?;
-        let rows = rebind_rows_to_template_enums(relation_rows(seed), &tpl.nodes);
-        let rebound_params = rebind_params_to_template_enums(params, &tpl.nodes);
-        let mut row_tpl = tpl.clone();
-        row_tpl.demand = match &tpl.demand {
-            TerminalDemand::First(_) => TerminalDemand::First(ProjectionShape::AllEntityColumns),
-            _ => TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-        };
-        let out = eval_fused_multi_projected(&row_tpl, &rebound_params, &[rows])
-            .map_err(map_eval_err)?;
-        let restored = restore_output_enums(out, T::schema());
-        restored
-            .into_iter()
-            .map(|r| T::try_from_row(&mut r.into_iter()).map_err(StorageError::engine))
-            .collect()
+        let rows = self.execute_projected(seed, tpl, params)?;
+        decode_rows(restore_output_enums(rows, T::schema()))
     }
 
     fn execute_count<T: TckEntity>(

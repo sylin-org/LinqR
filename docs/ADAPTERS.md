@@ -2,7 +2,7 @@
 
 A database adapter connects LinqR's logical query plans to a storage engine. For a call like `table.query(|t| t.open).count().await?`, `linqr` captures the filter and count from the `Queryable` entity, `linqr-store` lowers the plan into a value-free template, and the adapter sends a native request and decodes the database's response.
 
-`linqr` defines the semantics of every operator, and `linqr-store` provides lowering plus the shared `Db<'a, D>` and `Dataset<'a, D, T>` (`Table` / `Collection`) handles. Each adapter owns its connection, storage names, value conversions, native commands, and driver errors. If an engine cannot preserve an operation's semantics, return a [typed refusal](#choose-the-error-at-the-boundary). A minimal implementation certifies once it passes the [six baseline capabilities](#mandatory-certification-baseline).
+`linqr` defines the semantics of every operator, and `linqr-store` provides lowering plus the shared `Db<'a, D>` and `Dataset<'a, D, T>` (`Table` / `Collection`) handles. Each adapter owns its connection, storage names, value conversions, native commands, and driver errors. If an engine cannot preserve an operation's semantics, return a [typed refusal](#choose-the-error-at-the-boundary). Start with the [six baseline capabilities and store checks](#mandatory-certification-baseline).
 
 ## Choose the owner before writing code
 
@@ -45,7 +45,7 @@ Report unsupported shapes before execution when the limitation is known during c
 | Driver implementation | Implement `DriverBase` (`default_relation_name`, `same_database`, `explain_request`, `explain_error`) plus [`InputDriver`](#supplying-native-rows) for shared execution, or `SyncDriver` (`query_rows_sync`, `query_count_sync`, `query_exists_sync`, `open_cursor_sync`) or `AsyncDriver`, then wrap it in `linqr_store::Db::new(driver)`. A borrowed `Dataset<D, T>` automatically implements `LinqSource`, `Executor` / `AsyncExecutor`, `JoinSource`, `RowSource`, and `ExplainSource`. | [Store driver shell](../storage/linqr-store/src/driver.rs) |
 | Compiler | Implement `PlanCompiler::compile(&PhysicalTemplate) -> Result<Self::Artifact, Self::Error>`. | [Store contract](../storage/linqr-store/src/lib.rs) |
 | Database boundary | Bind this invocation's values and relation names, execute the native command, and decode its result into canonical `Scalar`s. | [SQLite driver](../adapters/linqr-sqlite/src/lib.rs) · [MongoDB driver](../adapters/linqr-mongodb/src/driver.rs) |
-| Tests | Implement `StoreFixture::seed` for a synchronous store or `ConformanceTarget` for a custom runner. Reuse one real relation per schema and input slot. Call `linqr_conformance::certify(&fixture)`. | [SQLite target](../adapters/linqr-sqlite/tests/provider.rs) · [PostgreSQL live target](../adapters/linqr-sqlx/tests/live_pg.rs) · [MongoDB live target](../adapters/linqr-mongodb/tests/live.rs) |
+| Tests | Use `StoreFixture` with `certify(&fixture)` or `AsyncStoreFixture` with `certify_async(&fixture)`. Reuse one real relation per schema and input slot. The async fixture supplies `block_on`, so call the suite outside its runtime. | [SQLite target](../adapters/linqr-sqlite/tests/provider.rs) · [PostgreSQL live target](../adapters/linqr-sqlx/tests/live_pg.rs) · [MongoDB live target](../adapters/linqr-mongodb/tests/live.rs) |
 
 Out-of-tree adapters: `linqr-conformance` is not published to crates.io (`publish = false`). For an external adapter crate, either pin `linqr`, `linqr-store`, and `linqr-conformance` together from the same Git tag/revision of `sylin-org/LinqR` (so Cargo resolves a single `linqr` crate), or keep a small workspace test harness targeting the matching checkout.
 
@@ -300,7 +300,13 @@ and `.pages(n)` work automatically with `Monitor` hooks (`on_start`, `on_item`, 
 | `WindowedExists` | Skip beyond the last match. The underlying collection has rows and the result is false. |
 
 Certification requires every baseline tag to verify and every executed case to avoid failure across
-all 43 capabilities. The kit also runs 28 deliberately altered drivers to check
+all capabilities. Store fixtures run typed queries through `all()`, then check
+the order and contents of `rows()` and `with_total().rows()` after cancelling an
+earlier read. A counted cursor must report the window length. The suite checks
+each scoped `explain()` step and injects deliberate leaks to verify the check.
+Set `SIGNED_STORAGE = true` when the engine must return `StorageError::Value`
+for unsigned integers above `i64::MAX`. Other stores must filter and return
+those values exactly. The kit also runs deliberately altered drivers to check
 that it detects incorrect results. `WindowTakeOffset` checks pagination.
 `CheckedProjection` also requires the provider to evaluate fallible output only for
 selected rows. Certify each execution mode on its own connection. The

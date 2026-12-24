@@ -20,7 +20,9 @@ impl StoreFixture for JsonDocTarget {
 
     fn seed<T: TckEntity>(
         &self, slot: usize, rows: &[T],
-    ) -> Result<linqr_store::Dataset<'_, impl SyncDriver, T>, StorageError> {
+    ) -> Result<linqr_store::Dataset<'_, impl SyncDriver<
+        Explanation = Result<linqr_store::ExecutionPlan, StorageError>,
+    >, T>, StorageError> {
         let name = format!("r{slot}");
         self.0.replace_named(&name, rows)?;
         Ok(self.0.dataset_named(name))
