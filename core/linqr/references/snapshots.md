@@ -82,7 +82,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 When you need both low-space alerts and unmount detection, keep every authorized mount in the snapshot (including healthy ones) along with the fields needed by the [low-space rule](platform.md). On `Delta::Modified`, classify the before and after rows and alert on `Some(Delta::Entered(_))`; a recovery is another modification, while `Delta::Exited` represents disappearance from the inventory. Filtering out healthy mounts beforehand would conflate recovery with unmounting.
 
 - Filter each complete sample to the authorized set. For wire requests,
-  `permit.keyed(capacity)` requires every key column in an explicit `select`.
+  `permit.answers(AllOrError { max_rows })` requires every key column in an explicit `select`.
+  Import `linqr_wire::AllOrError`. Exceeding this budget makes `ask` fail with `SnapshotCapacityExceeded`.
   Missing or masked keys cause `WireError::MissingKeyColumn`. The compiler
   never adds an omitted key. Avoid timestamps in the compared value unless
   each tick is meant to count as a change.

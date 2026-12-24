@@ -24,7 +24,7 @@ owns its question, including any cursor keys and deferred seek errors.
 verbs use `decode` and `ClauseBag::reject_unhandled` for the clauses they
 actually handle. The host maps the canonical entity to a source.
 
-`permit.answers(limits)` and `permit.keyed(capacity)` each supply `describe_tool`
+`permit.answers(limits)` and `permit.answers(AllOrError { max_rows })` each supply `describe_tool`
 and `compile`. Discovery advertises projectable columns and allowed operations.
 An unavailable key produces a rejecting schema without naming hidden keys.
 The compiler checks cross-field references such as aggregate aliases and

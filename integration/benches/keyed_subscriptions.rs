@@ -43,7 +43,7 @@ use linqr_stream::{
     CompleteSnapshot, KeyedEdit, KeyedView, KeyedChange, Changes,
     KeyedError,
 };
-use linqr_wire::{Questions, WirePermit, KeyedRow, KeyedSelection, WireQuery};
+use linqr_wire::{AllOrError, Questions, WirePermit, KeyedRow, KeyedSelection, WireQuery};
 use serde_json::{Value, json};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1070,7 +1070,7 @@ fn run_sqlite_full_refresh_once(
         let wq = make_wire_query(i, GrantMode::Identical);
         let permit = make_permit(i, GrantMode::Identical);
         let compiled: Arc<KeyedSelection<Ticket>> = Arc::new(
-            permit.keyed(max_rows).compile(&wq)
+            permit.answers(AllOrError { max_rows }).compile(&wq)
                 .expect("compile keyed selection"),
         );
         preparations += 1;
@@ -1356,7 +1356,7 @@ fn run_wire_refresh_once(
         let wq = make_wire_query(i, grant_mode);
         let permit = make_permit(i, grant_mode);
         let compiled: Arc<KeyedSelection<Ticket>> = Arc::new(
-            permit.keyed(max_rows).compile(&wq)
+            permit.answers(AllOrError { max_rows }).compile(&wq)
                 .expect("compile keyed selection"),
         );
         preparations += 1;
@@ -1540,7 +1540,7 @@ fn run_sqlite_shared_sample_once(
         let wq = make_wire_query(i, GrantMode::Identical);
         let permit = make_permit(i, GrantMode::Identical);
         let compiled: Arc<KeyedSelection<Ticket>> = Arc::new(
-            permit.keyed(max_rows).compile(&wq)
+            permit.answers(AllOrError { max_rows }).compile(&wq)
                 .expect("compile keyed selection"),
         );
         preparations += 1;
@@ -1769,7 +1769,7 @@ fn run_wire_cdc_once(case: SubscriptionCase, image: BeforeImage, measure_memory:
     let compile = |i| {
         let permit = make_permit(i, case.grant_mode);
         let request = make_wire_query(i, case.grant_mode);
-        permit.keyed(case.rows).compile(&request).unwrap()
+        permit.answers(AllOrError { max_rows: case.rows }).compile(&request).unwrap()
     };
     run_cdc_once(
         case,
@@ -1967,7 +1967,7 @@ fn run_slow_reader_once(
         let wq = make_wire_query(i, GrantMode::Identical);
         let permit = make_permit(i, GrantMode::Identical);
         let compiled: Arc<KeyedSelection<Ticket>> = Arc::new(
-            permit.keyed(max_rows).compile(&wq)
+            permit.answers(AllOrError { max_rows }).compile(&wq)
                 .expect("compile keyed selection"),
         );
         preparations += 1;
@@ -2094,7 +2094,7 @@ fn run_slow_reader_once(
 
     let expected_wq = make_wire_query(0, GrantMode::Identical);
     let expected_permit = make_permit(0, GrantMode::Identical);
-    let expected_sel = expected_permit.keyed(max_rows).compile(&expected_wq)
+    let expected_sel = expected_permit.answers(AllOrError { max_rows }).compile(&expected_wq)
         .unwrap();
     let expected_rows = driver.rows().ask(&expected_sel).unwrap();
     let expected_map: BTreeMap<_, _> = expected_rows
@@ -2339,7 +2339,7 @@ fn run_steady_validation() {
         for (i, &prof) in profiles.iter().enumerate() {
             let wq = make_wire_query_for(prof.min_points, prof.select_assignee);
             let permit = make_permit_for(prof.tenant, prof.veil_assignee);
-            let sel = Arc::new(permit.keyed(rows).compile(&wq).unwrap());
+            let sel = Arc::new(permit.answers(AllOrError { max_rows: rows }).compile(&wq).unwrap());
             let sid = sel.subscribe(&mut router).unwrap();
             sub_index.insert(sid, i);
             selections.push(Arc::clone(&sel));

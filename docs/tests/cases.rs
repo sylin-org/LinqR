@@ -117,6 +117,20 @@ mod readme {
     }
 
     #[test]
+    fn quick_console() -> anyhow::Result<()> {
+        let tickets = backlog();
+        let permit = Permit::from(Ticket::rule(|t| t.points >= 10));
+        let limits = linqr_wire::WireLimits::default();
+        example!(quick_console);
+        assert_eq!(tool["name"], "search");
+        let linqr_wire::WireResponse::Rows(rows) = answer else { panic!("expected rows") };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], 43);
+        assert!(console.parse("select id where open=true").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn alert_fires_while_the_feed_is_still_open() -> anyhow::Result<()> {
         use futures_util::{FutureExt, StreamExt, stream};
         use linqr_stream::Feed;
@@ -1225,4 +1239,49 @@ mod diagnostics {
         assert_eq!(available.len(), 2);
         Ok(())
     }
+}
+
+#[test]
+fn observatory() -> anyhow::Result<()> {
+    use linqr::ir::Delta;
+    use linqr_wire::{WireError, WireExecError, WireResponse};
+
+    example!(observatory);
+    example!(exposure_pick);
+    assert_eq!(result, [3]);
+    assert_eq!(frames.ask(&pick)?, [9]);
+    example!(exposure_totals);
+    assert_eq!((overall, western), ((3, 210), (2, 120)));
+    let none = Frame::rule(|f| f.site == 3);
+    assert!(frames.under(&none).ask(&pick)?.is_empty());
+    assert_eq!(frames.under(&none).ask(&totals)?, (0, 0));
+    example!(exposure_console);
+    assert!(matches!(
+        visible,
+        Err(WireExecError::Wire(WireError::SnapshotCapacityExceeded { max_rows: 1 }))
+    ));
+    // Exactly one West match and one longer East exposure. The permit
+    // travels with the question even when the source has no restrictions.
+    let single = frames[..2].ask(&q)?;
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].1["id"], 7);
+    assert!(frames[..1].ask(&q)?.is_empty());
+    example!(exposure_edit);
+    assert_eq!(longer, None);
+    assert_eq!(shorter, Some(Delta::Exited(single[0].clone())));
+
+    let limits = WireLimits { default_take: 1, max_take: 1 };
+    let request = r#"{"filter":{"field":"seconds","op":"ge","value":60},"terminal":"count"}"#.parse()?;
+    example!(exposure_search);
+    assert_eq!(tool["name"], "search");
+    assert_eq!(answer, WireResponse::Count(2));
+    assert!(matches!(
+        answers.json(r#"{"take":2}"#.parse()?),
+        Err(WireError::TakeExceedsLimit { requested: 2, max: 1 })
+    ));
+    let first = answers.json(r#"{"order_by":[{"field":"id"}],"select":["id"]}"#.parse()?)?;
+    let WireResponse::Rows(rows) = frames.ask(&first)? else { panic!("expected rows") };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], 3);
+    Ok(())
 }

@@ -13,8 +13,9 @@ use std::{
 };
 
 /// A family of questions available to a caller. A permit accepts predicates,
-/// `permit.answers(limits)` accepts bounded requests and `permit.keyed(n)`
-/// accepts complete selections. Text adapters use the same allowed fields.
+/// `permit.answers(limits)` accepts bounded requests and
+/// `permit.answers(AllOrError { max_rows })` requires complete selections.
+/// Text adapters use the same allowed fields.
 pub trait Questions {
     type Entity: Queryable;
     type Question;
@@ -37,7 +38,7 @@ pub trait Questions {
         let verb = match Self::DELIVERY {
             WireDelivery::Rule => "Match",
             WireDelivery::Answer => "Query",
-            WireDelivery::KeyedSnapshot => "Watch",
+            WireDelivery::KeyedSnapshot => "Read a complete snapshot of",
         };
         self.describe_tool_with(name, &format!("{verb} {}", Self::Entity::NAME))
     }
@@ -135,8 +136,8 @@ impl Projection {
         plan.select_fields(&self.ids).map_err(|_| WireError::EmptyProjection)
     }
 
-    fn snapshot<T: Queryable>(&self, filter: &Rule<T>, capacity: usize) -> Result<Question<T, RowOp>, WireError> {
-        Ok(self.project(filter.clone().into_plan())?.take(capacity.saturating_add(1)).all())
+    fn snapshot<T: Queryable>(&self, filter: &Rule<T>, limit: AllOrError) -> Result<Question<T, RowOp>, WireError> {
+        Ok(self.project(filter.clone().into_plan())?.take(limit.max_rows.saturating_add(1)).all())
     }
 
     fn keyed(&self, row: &ScalarRow, veil: &dyn ScalarPresenter) -> KeyedRow {
@@ -304,10 +305,10 @@ pub struct KeyedSelection<T: Queryable> {
     demands: Vec<WireColumnDemand>,
     fields: Projection,
     question: Question<T, RowOp>,
-    max_rows: usize,
+    limit: AllOrError,
 }
 
-impl<T: Queryable> Questions for Requests<T, usize> {
+impl<T: Queryable> Questions for Requests<T, AllOrError> {
     type Entity = T;
     type Question = KeyedSelection<T>;
     const DELIVERY: WireDelivery = WireDelivery::KeyedSnapshot;
@@ -331,7 +332,7 @@ impl<T: Queryable> Questions for Requests<T, usize> {
             demands: rec.finish(),
             fields,
             question,
-            max_rows: self.limit,
+            limit: self.limit,
         })
     }
 }
@@ -341,7 +342,7 @@ impl<T: Queryable> KeyedSelection<T> {
         self.question.plan()
     }
     pub fn max_rows(&self) -> usize {
-        self.max_rows
+        self.limit.max_rows
     }
 
     pub fn nested(mut self) -> Self {
@@ -353,7 +354,7 @@ impl<T: Queryable> KeyedSelection<T> {
     pub fn under(mut self, source: &Permit<T>) -> Result<Self, WireError> {
         self.rule.permit = source.and(&self.rule.permit);
         if let Some(fields) = self.narrow(self.rule.permit.columns())? {
-            self.question = fields.snapshot(&self.rule.filter, self.max_rows)?;
+            self.question = fields.snapshot(&self.rule.filter, self.limit)?;
             self.fields = fields;
         }
         Ok(self)
@@ -631,12 +632,10 @@ pub struct ProjectedRows<'g, T: Queryable, F, K> {
     kind: K,
 }
 
-type Snapshot = usize;
-
-impl<T: Queryable, E> ProjectedRows<'_, T, Raw<Vec<ScalarRow>, E>, Snapshot> {
+impl<T: Queryable, E> ProjectedRows<'_, T, Raw<Vec<ScalarRow>, E>, AllOrError> {
     fn finish(self) -> Delivered<Vec<KeyedRow>, E> {
         let (rows, report) = self.rows.map_err(failure)?;
-        let max_rows = self.kind;
+        let AllOrError { max_rows } = self.kind;
         if rows.len() > max_rows {
             return Err(WireError::SnapshotCapacityExceeded { max_rows }.into());
         }
@@ -653,12 +652,12 @@ impl<T: Queryable, E> ProjectedRows<'_, T, Raw<Vec<ScalarRow>, E>, ()> {
 }
 
 impl<T: Queryable> KeyedSelection<T> {
-    fn read(&self, access: &Columns<'_, T>) -> Result<(Question<T, RowOp>, Projection, Snapshot), WireError> {
+    fn read(&self, access: &Columns<'_, T>) -> Result<(Question<T, RowOp>, Projection, AllOrError), WireError> {
         let Some(fields) = self.narrow(access)? else {
-            return Ok((self.question.clone(), self.fields.clone(), self.max_rows));
+            return Ok((self.question.clone(), self.fields.clone(), self.limit));
         };
-        let q = fields.snapshot(&self.rule.filter, self.max_rows)?;
-        Ok((q, fields, self.max_rows))
+        let q = fields.snapshot(&self.rule.filter, self.limit)?;
+        Ok((q, fields, self.limit))
     }
 }
 
@@ -724,7 +723,7 @@ row_read!(
     IntoRestricted,
     Checked<'g, S>,
     &'g KeyedSelection<T>,
-    Snapshot,
+    AllOrError,
     KeyedRow,
     |selection, source| {
         let source = source.into_restricted(&selection.rule.permit);

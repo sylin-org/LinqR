@@ -165,7 +165,7 @@ fn replay(case: Case, policy: Policy, pass: Pass) -> Cost {
     for i in 0..case.subs {
         let p = case.profile(i);
         let permit = make_permit_for(p.tenant, p.veil_assignee);
-        let selection = permit.keyed(case.rows).compile(&make_wire_query_for(p.min_points, p.select_assignee))
+        let selection = permit.answers(AllOrError { max_rows: case.rows }).compile(&make_wire_query_for(p.min_points, p.select_assignee))
             .unwrap();
         if log {
             let id = selection.subscribe(&mut router).unwrap();

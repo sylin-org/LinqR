@@ -4,7 +4,7 @@ use linqr::prelude::*;
 use linqr::ir::Delta;
 use linqr_codec::{CodecError, Console};
 use linqr_stream::{CompleteSnapshot, KeyedError, KeyedView};
-use linqr_wire::{Questions, WireError, WirePermit};
+use linqr_wire::{AllOrError, Questions, WireError, WirePermit};
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Guard::allow_unclassified(),
         (),
     );
-    let watch = permit.keyed(2);
+    let watch = permit.answers(AllOrError { max_rows: 2 });
     let tickets = Console::new("tickets", &watch)?;
     let tool = watch.describe_tool_with("watch", "Follow tickets awaiting review");
     let fields = &tool["inputSchema"]["properties"]["select"]["items"]["enum"];

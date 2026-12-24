@@ -34,6 +34,7 @@ The records below link each milestone to its implementation or measurements.
 | M11.2 | Reuse named rules for selection, evidence and verification under sealed grants | Implemented | [Rules and authority](#m112--rules-and-authority) |
 | M11.3 | Compare visible answers across direct edits, routed edits and complete reads | Implemented | [Time](#m113--time), [follow a queue](../examples/review_queue/examples/follow.rs) |
 | M11.4 | Describe, parse and present the same permitted questions | Implemented | [External questions](#m114--external-questions), [console](wiki/Build-a-query-language.md) |
+| M11.5 | Predict answers and write questions in an unfamiliar domain | Agent pass complete | [Independent use](#m115--independent-use), [observatory exercise](SCENARIOS.md#can-you-predict-the-observatorys-answers) |
 
 <a id="m5-give-time-an-explicit-meaning"></a>
 
@@ -302,7 +303,7 @@ format.write(&answer, sink)?;
 | `request.answer_sync(&rows, Some(&permit), limits)?` | `let q = permit.answers(limits).compile(&request)?; rows.ask(&q)?` | The grant checks operands before execution. Additional source restrictions apply on every ask. |
 | `compile_whole_plan` or `compile_scalar_plan` for a dynamic projection | `rows.under(&permit).select_fields(&names)?.all()?` | Import `SelectFields`. Untrusted requests never produce an editable whole-row plan. |
 | `execute_seek_async` | `"page": true` on the first request, then `"cursor": "…"` | The answer keeps its items, continuation and completion flag. |
-| `compile_keyed_selection` and `mcp_keyed_subscription_descriptor` | `let watch = permit.keyed(capacity); watch.describe_tool("watch"); watch.compile(&request)?` | The same policy describes and checks complete membership. Overflow refuses the snapshot. |
+| `compile_keyed_selection` and `mcp_keyed_subscription_descriptor` | `let watch = permit.answers(AllOrError { max_rows }); watch.describe_tool("watch"); watch.compile(&request)?` | The same policy describes and checks complete membership. Overflow refuses the snapshot. |
 | `codec.decode(text)?.clauses.reject_unhandled(&[])?` | `let command = codec.parse(text)?;` | Dispatch by `command.entity` and compile `&command.query`. Hosts implementing extensions explicitly decode and claim their clauses. |
 | `codec.encode_rows(entity, &rows, format)?` | `format.write(&answer, sink)?` | One complete answer per JSON, NDJSON, SSE or CBOR record. Schema-specific Protobuf rows use `wire::protobuf::encode_protobuf_rows`. |
 | `selection.subscribe_router(&mut router, None)?` | `let id = selection.subscribe(&mut router)?; selection.present(&row)?` | Check the actual row before projecting. Prepend additional source authority with `selection.under(&extra)?`. |
@@ -360,7 +361,7 @@ and capacity across the initial answer, updates and recovery.
 | --- | --- | --- |
 | Offer only visible fields | `Codec::builder().questions("tickets", &[], &answers).build()?` | Parser errors, suggestions and help expose the same fields. Rebuild when permissions change. |
 | Accept a relational question | `codec.parse_for("tickets", text)?` or `cache.parse_hot("tickets", text, epoch)?` | Reject host clauses even after a permissive cache hit. Use `decode` for host extensions. |
-| Describe an authorized watch | `let watch = permit.keyed(capacity);` then `watch.describe_tool_with(name, description)` | The tool and `watch.compile(&request.query)?` use the same budget and grants. Explicit selections include every key. |
+| Describe an authorized watch | `let watch = permit.answers(AllOrError { max_rows });` then `watch.describe_tool_with(name, description)` | The tool and `watch.compile(&request.query)?` use the same budget and grants. Explicit selections include every key. |
 | Present one subscriber’s edit | `selection.change(before, after)?` | A hidden edit produces no visible delta. A gap requires a fresh complete snapshot. |
 
 See the [command example](../examples/review_queue/src/main.rs) for host clauses
@@ -417,7 +418,7 @@ Neither spelling can silently discard a clause.
 ### One subscription from discovery to recovery
 
 ```text
-let watch = permit.keyed(capacity);
+let watch = permit.answers(AllOrError { max_rows });
 let tool = watch.describe_tool("watch");
 let console = Console::new("tickets", &watch)?;
 let queue = console.parse(text)?;
@@ -565,7 +566,7 @@ before relying on a particular first row.
 | W3 | Read a dynamic answer | `let question = permit.answers(limits).compile(&request)?;` | `table.ask(&question).await?` preserves the requested fields, aggregate or page. No caller dispatch by result encoding. |
 | W4 | Choose columns at runtime | `table.under(&permit).select_fields(&names)?.all().await?` | Check each requested path and present only permitted output. A misspelling fails before I/O. |
 | W5 | Subscribe by identity | `let selection = watch.compile(&request)?;` | Require complete membership and an accessible unmasked key. Reject sorting, windows and overflow. No truncation. |
-| W6 | Tell an agent what it can ask | `let tool = permit.keyed(capacity).describe_tool("watch");` | Discovery and execution share the same restrictions. A hidden field is neither offered nor accepted. |
+| W6 | Tell an agent what it can ask | `let tool = permit.answers(AllOrError { max_rows }).describe_tool("watch");` | Discovery and execution share the same restrictions. A hidden field is neither offered nor accepted. |
 | W7 | Read a console command | `let question = console.parse(text)?;` | JSON and parsed commands converge on the same question. Unknown or unconsumed host clauses fail closed. |
 | W8 | Choose an output format | `format.write(&answer, sink)?;` | One permitted answer can be encoded for different transports. Never re-read hidden fields or repeat the query. |
 | W9 | Route checked inserts | `let id = selection.subscribe(&mut router)?;` | Only matching, permitted inserts reach the keyed presenter. A raw routing hit alone grants no access. |
@@ -646,7 +647,7 @@ inputs, hiding the answer column. Ask what qualifies, what comes back, when
 work happens, which authority applies and what can fail. Then give them only
 the task and ask them to write the call. If either needs to know an internal
 type, guesses a different answer or finds a second equivalent path, revisit
-the design. The reading exercise remains to be run.
+the design. [M11.5](#m115--independent-use) records the agent pass.
 
 For the implementation review, show the removed public entry points and
 internal branches beside the surviving code. Compare compile diagnostics,
@@ -936,15 +937,72 @@ parse cannot confer access.
 | A custom dialect with `build_allowed` | `Codec::builder().questions("tickets", &["t"], &answers).flag("watch", &[]).build()?`. Decode, claim the extension and compile under the chosen authority. |
 | All registered keywords and column names in help | `console.describe()` lists relevant keywords and each column’s `usages`. A restricted catalog with a non-projectable field withholds the full schema. |
 
-### Next experiments
+### M11.5 — Independent use
 
-| Milestone | Question to settle |
+**Agent exercise.** At M11.4 (`010fbf8`), three independent Codex sessions
+read the same four [observatory frames](SCENARIOS.md#can-you-predict-the-observatorys-answers)
+without a repository or documentation lookup. Each predicted a result,
+then wrote a new question. A second task tested a permitted console and
+JSON tool. Only after recording both attempts could each reader consult
+the [quicksheet](QUICKSHEET.md). The runs share a model. They test
+repeatability on these prompts. Human usability remains unmeasured.
+
+| Task | First prediction or draft | What resolved it |
+| --- | --- | --- |
+| Pick the longest West exposure | All three chose ID 3 and an empty vector when nothing qualified. They expected `ask` to read the source. Two were unsure whether `under` filtered eagerly. | The mandatory scope applies before ranking. `all` chooses the result shape. `ask` reads the vector. |
+| Count and sum together | All three wrote `long.aggregate(…)` with the right tuple and measures. | All found `summarize` under terminals. The checked answers are `(3, 210)` overall and `(2, 120)` at West. |
+| Read `permit.keyed(1)` | Readers considered a key value, key width, truncation and capacity. None confidently predicted the point of failure. | All inferred overflow at `ask` after lookup, but the guide left that timing implicit. They correctly distinguished a filter-only edit from an exit. |
+| Offer a bounded JSON tool | Two invented `Tool::new` and one guessed `permit.tool`. | All three found `answers.describe_tool` and `answers.json`. The same prepared question works on the plain vector. |
+
+The guessed method and constructor names failed Rust compilation.
+The corrected calls run in the [guide tests](tests/cases.rs), including
+an empty selection, the tie, a longer exposure outside the grant, one allowed
+row, overflow, edits and a request refused before reading.
+
+**Countercheck.** A separate Claude run found `summarize` unaided but
+read `keyed(1)` as a key value and questioned whether the permit survived.
+In separate prompts, `CompleteByKey { max_rows: 1 }` still suggested
+truncation. `complete_within(1)` and `all_or_error(1)` left the unit
+unclear or missed the failure. With `AllOrError { max_rows: 1 }` the
+reader predicted an error at `ask`. An additional run reproduced that
+prediction but remained unsure about authority. A reference-only attempt
+also guessed SQL clause order. After adding a full command and its
+authority to the quicksheet, a fresh run got the grammar, grant and
+overflow right. Its snippets omitted the `Questions` import and passed
+bare references to `change`. Both failed compilation. The sheet now
+names the trait and shows the optional sides of an edit.
+
+**Transfer check.** A fresh Claude session saw just the revised external
+questions section and a parcel task, without the observatory example.
+The draft compiled and ran against `(id, depot, grams)` inputs
+`(1, 8, 900), (2, 4, 600), (3, 4, 700)`. A depot 4 grant returned IDs
+2 and 3. A complete selection of IDs weighing at least 500 grams exceeded
+a one-row budget. Changing parcel 2 from 600 to 800 grams produced no
+visible edit. All three outcomes agreed with the predictions. The draft
+redeclared the two supplied versions and expressed uncertainty about
+whether `answers` consumed the permit. It borrows the permit. These are
+qualitative observations.
+
+**What changed.** Keep `summarize` as the single multi-measure terminal.
+Index it under aggregates. Keep tool discovery and JSON checking on the
+same questions. A second tool builder would duplicate authority and limits.
+Remove the separate keyed constructor and the unlabelled integer that
+represented a complete snapshot. One `answers` method accepts either
+budget. The same `AllOrError` value reaches the overflow check. The
+generated tool schema also explains the failure.
+
+| Before | Now |
 | --- | --- |
-| M11.5 · Independent use | Give a human and an agent the [reading exercise](#delivery-order) and an unfamiliar domain. Record wrong predictions and what they had to look up. |
-| M11.6 · Ablation | Remove every competing path that failed to earn its place, including helpers hidden in adapters, macros and examples. Recheck the smallest complete programs. |
+| `permit.keyed(n)` | Import `linqr_wire::AllOrError` and use `permit.answers(AllOrError { max_rows: n })`. Every key must be visible and selected. Overflow still fails the entire read. |
+| `Requests<T, usize>` | `Requests<T, AllOrError>`. A bare integer is refused at compile time. |
+| `permit.answers(Default::default())` | `permit.answers(WireLimits::default())` selects ordinary bounded reads explicitly. |
 
-These are experiments, open to reordering or deletion. The reading exercise
-remains open. Stabilization follows demonstrated clarity across consumers.
+### Next experiment
+
+**M11.6 · Ablation.** Remove competing paths that failed to earn their
+place, including helpers hidden in adapters, macros and examples. Recheck
+the smallest complete programs. Stabilization follows demonstrated clarity
+across consumers.
 
 ## Path to 1.0.0
 

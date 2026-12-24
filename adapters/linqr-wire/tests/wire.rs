@@ -6,7 +6,7 @@ use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Permit}
 use linqr::ir::ColumnDef;
 use linqr::prelude::*;
 use linqr_wire::{
-    SelectFields, Questions, WirePermit, WireError, WireExecError, WireLimits, WireQuery,
+    AllOrError, SelectFields, Questions, WirePermit, WireError, WireExecError, WireLimits, WireQuery,
     WireResponse, MAX_FILTER_DEPTH, MAX_IN_VALUES,
 };
 use serde_json::{json, Value};
@@ -1544,7 +1544,7 @@ fn m0_exhaustive_delivery_validation_never_drops_a_field() {
         }) if operation == *op));
         assert!(
             matches!(
-                Permit::<Item>::unrestricted().keyed(16).compile(&q),
+                Permit::<Item>::unrestricted().answers(AllOrError { max_rows: 16 }).compile(&q),
                 Err(WireError::UnsupportedOperation {
                     operation,
                     delivery: WireDelivery::KeyedSnapshot,
@@ -1556,13 +1556,15 @@ fn m0_exhaustive_delivery_validation_never_drops_a_field() {
     }
 
     // 4. Discovery agrees with keyed execution: only `filter` and `select` are advertised.
-    let desc = Permit::<Item>::unrestricted().keyed(64).describe_tool("watch_items");
+    let desc = Permit::<Item>::unrestricted().answers(AllOrError { max_rows: 64 }).describe_tool("watch_items");
     let props = desc["inputSchema"]["properties"].as_object().unwrap();
     assert_eq!(props.len(), 2);
     assert!(props.contains_key("filter"));
     assert!(props.contains_key("select"));
     assert_eq!(desc["inputSchema"]["x-linqr-key-fields"], json!(["id"]));
     assert_eq!(desc["inputSchema"]["x-linqr-max-rows"], json!(64));
+    assert!(desc["inputSchema"]["description"].as_str().unwrap()
+        .contains("If more than 64 match, the entire read fails."));
 }
 
 #[test]
@@ -1649,7 +1651,7 @@ fn m1_reusable_prepared_answer_and_keyed_selection_enforce_current_authority_and
         "select": ["id", "points", "tenant_id"]
     }))
     .unwrap();
-    let keyed = Permit::<Ticket>::unrestricted().keyed(2).compile(&keyed_q).unwrap();
+    let keyed = Permit::<Ticket>::unrestricted().answers(AllOrError { max_rows: 2 }).compile(&keyed_q).unwrap();
 
     // Exact 2 rows for tenant 1 succeeds, preserving declared `HasKey` order `(tenant_id, id)`.
     let got_a = (&snap_a).under(&tenant1).ask(&keyed).unwrap();
@@ -1674,7 +1676,7 @@ fn m1_reusable_prepared_answer_and_keyed_selection_enforce_current_authority_and
     }))
     .unwrap();
     assert!(matches!(
-        Permit::<Ticket>::unrestricted().keyed(16).compile(&missing_key),
+        Permit::<Ticket>::unrestricted().answers(AllOrError { max_rows: 16 }).compile(&missing_key),
         Err(WireError::MissingKeyColumn { ref field, .. }) if field == "tenant_id"
     ));
 
@@ -1685,7 +1687,7 @@ fn m1_reusable_prepared_answer_and_keyed_selection_enforce_current_authority_and
         Guard::allow_unclassified().with(DenyColumn("open")).with(VeilColumn("assignee")),
         (),
     );
-    let all = Permit::<Ticket>::unrestricted().keyed(4).compile(&WireQuery::default()).unwrap();
+    let all = Permit::<Ticket>::unrestricted().answers(AllOrError { max_rows: 4 }).compile(&WireQuery::default()).unwrap();
     let expected = snap_a.under(&narrower).ask(&all).unwrap();
     let queue = all.under(&narrower).unwrap();
     assert_eq!(snap_a.ask(&queue).unwrap(), expected);
@@ -1735,7 +1737,7 @@ fn router_and_full_refresh_apply_source_scope_before_compiled_scope() {
         (&visible, &fallible, false),
         (&fallible, &visible, true),
     ] {
-        let selection = compiled.keyed(4).compile(&WireQuery::default()).unwrap();
+        let selection = compiled.answers(AllOrError { max_rows: 4 }).compile(&WireQuery::default()).unwrap();
         let full = rows.under(source).ask(&selection);
         let mut router = Router::new();
         let selection = selection.under(source).unwrap();
@@ -2156,7 +2158,7 @@ fn every_terminal_rechecks_authority_before_provider_reads() {
         // KeyedSelection selecting only `id`:
         let (k_src, k_reads) = CountingSource::new(seed.clone());
         let keyed_q = WireQuery::from_json_value(json!({ "filter": flt, "select": ["id"] })).unwrap();
-        let keyed = Permit::<Metric>::unrestricted().keyed(16).compile(&keyed_q).unwrap();
+        let keyed = Permit::<Metric>::unrestricted().answers(AllOrError { max_rows: 16 }).compile(&keyed_q).unwrap();
         assert!(matches!(
             k_src.clone().under(&deny_filter_n.on(&())).ask(&keyed),
             Err(WireExecError::Wire(WireError::AccessDenied(d))) if d.field == "n" && d.usage == ColumnUsage::Filter
@@ -2407,10 +2409,10 @@ fn rule_key_precedence_and_schema_runtime_agreement() {
     let deny_id_permit = Permit::<OnlyId>::from_guard(deny_id.clone(), ());
     let implicit_q = WireQuery::from_json_value(json!({})).unwrap();
     assert!(matches!(
-        deny_id_permit.keyed(8).compile(&implicit_q),
+        deny_id_permit.answers(AllOrError { max_rows: 8 }).compile(&implicit_q),
         Err(WireError::AccessDenied(d)) if d.field == "id" && d.usage == ColumnUsage::Project
     ));
-    let compiled_only_id = Permit::<OnlyId>::unrestricted().keyed(8).compile(&implicit_q).unwrap();
+    let compiled_only_id = Permit::<OnlyId>::unrestricted().answers(AllOrError { max_rows: 8 }).compile(&implicit_q).unwrap();
     let only_rows = vec![OnlyId { id: 1 }];
     assert!(matches!(
         (&only_rows).under(&deny_id.on(&())).ask(&compiled_only_id),
@@ -2428,20 +2430,20 @@ fn rule_key_precedence_and_schema_runtime_agreement() {
 
     let missing_k1 = WireQuery::from_json_value(json!({ "select": ["k2", "val"] })).unwrap();
     assert!(matches!(
-        deny_k2_permit.keyed(8).compile(&missing_k1),
+        deny_k2_permit.answers(AllOrError { max_rows: 8 }).compile(&missing_k1),
         Err(WireError::AccessDenied(d)) if d.field == "k2" && d.usage == ColumnUsage::Project
     ));
     assert!(matches!(
-        Permit::<Composite>::unrestricted().keyed(8).compile(&missing_k1),
+        Permit::<Composite>::unrestricted().answers(AllOrError { max_rows: 8 }).compile(&missing_k1),
         Err(WireError::MissingKeyColumn { ref field, .. }) if field == "k1"
     ));
 
     let explicit_all = WireQuery::from_json_value(json!({ "select": ["k1", "k2", "val"] })).unwrap();
     assert!(matches!(
-        veil_k1_deny_k2_permit.keyed(8).compile(&explicit_all),
+        veil_k1_deny_k2_permit.answers(AllOrError { max_rows: 8 }).compile(&explicit_all),
         Err(WireError::AccessDenied(d)) if d.field == "k2" && d.usage == ColumnUsage::Project
     ));
-    let prepared_comp = Permit::<Composite>::unrestricted().keyed(8).compile(&explicit_all).unwrap();
+    let prepared_comp = Permit::<Composite>::unrestricted().answers(AllOrError { max_rows: 8 }).compile(&explicit_all).unwrap();
     let comp_rows = vec![Composite { k1: 1, k2: 2, val: 3 }];
     assert!(matches!(
         (&comp_rows).under(&veil_k1_deny_k2.on(&())).ask(&prepared_comp),
@@ -2449,7 +2451,7 @@ fn rule_key_precedence_and_schema_runtime_agreement() {
     ));
 
     // 4. Keyed discovery refuses unusable identities without disclosing hidden key names.
-    let no_key_desc = Permit::<NoKey>::unrestricted().keyed(16).describe_tool("watch_nk");
+    let no_key_desc = Permit::<NoKey>::unrestricted().answers(AllOrError { max_rows: 16 }).describe_tool("watch_nk");
     assert_eq!(no_key_desc["inputSchema"]["x-linqr-keyed-available"], json!(false));
     assert_eq!(no_key_desc["inputSchema"]["x-linqr-key-fields"], json!([]));
     assert!(!schema_accepts(&no_key_desc["inputSchema"], &no_key_desc["inputSchema"], &json!({})));
@@ -2466,7 +2468,7 @@ fn rule_key_precedence_and_schema_runtime_agreement() {
     }
 
     let deny_all_k2_permit = Permit::<Composite>::from_guard(Guard::allow_unclassified().with(DenyAll("k2")), ());
-    let hidden_key_desc = deny_all_k2_permit.keyed(16).describe_tool("watch_comp");
+    let hidden_key_desc = deny_all_k2_permit.answers(AllOrError { max_rows: 16 }).describe_tool("watch_comp");
     assert_eq!(hidden_key_desc["inputSchema"]["x-linqr-keyed-available"], json!(false));
     assert_eq!(hidden_key_desc["inputSchema"]["x-linqr-key-fields"], json!([]));
     // Hidden key `k2` must not appear anywhere in the descriptor!
@@ -2480,7 +2482,7 @@ fn rule_key_precedence_and_schema_runtime_agreement() {
         &json!({})
     ));
 
-    let denied_key_desc = deny_k2_permit.keyed(16).describe_tool("watch_comp");
+    let denied_key_desc = deny_k2_permit.answers(AllOrError { max_rows: 16 }).describe_tool("watch_comp");
     assert_eq!(denied_key_desc["inputSchema"]["x-linqr-keyed-available"], json!(false));
     assert_eq!(denied_key_desc["inputSchema"]["x-linqr-key-fields"], json!([]));
     assert!(!schema_accepts(
@@ -2490,7 +2492,7 @@ fn rule_key_precedence_and_schema_runtime_agreement() {
     ));
 
     let veil_k1_permit = Permit::<Composite>::from_guard(Guard::allow_unclassified().with(VeilOnly("k1")), ());
-    let veiled_key_desc = veil_k1_permit.keyed(16).describe_tool("watch_comp");
+    let veiled_key_desc = veil_k1_permit.answers(AllOrError { max_rows: 16 }).describe_tool("watch_comp");
     assert_eq!(veiled_key_desc["inputSchema"]["x-linqr-keyed-available"], json!(false));
     assert_eq!(veiled_key_desc["inputSchema"]["x-linqr-key-fields"], json!([]));
     assert!(!schema_accepts(
@@ -2500,7 +2502,7 @@ fn rule_key_precedence_and_schema_runtime_agreement() {
     ));
 
     // 5. Usable keyed discovery agrees strictly with runtime keyed compilation.
-    let keyed_desc = Permit::<Composite>::unrestricted().keyed(16).describe_tool("watch_comp");
+    let keyed_desc = Permit::<Composite>::unrestricted().answers(AllOrError { max_rows: 16 }).describe_tool("watch_comp");
     let keyed_schema = &keyed_desc["inputSchema"];
     assert_eq!(keyed_schema["x-linqr-keyed-available"], json!(true));
     assert_eq!(keyed_schema["x-linqr-key-fields"], json!(["k1", "k2"]));
@@ -2519,7 +2521,7 @@ fn rule_key_precedence_and_schema_runtime_agreement() {
     for (raw, expect_ok) in keyed_cases {
         let s_ok = schema_accepts(keyed_schema, keyed_schema, raw);
         let r_ok = WireQuery::from_json_value(raw.clone())
-            .and_then(|q| Permit::<Composite>::unrestricted().keyed(16).compile(&q).map(|_| ()))
+            .and_then(|q| Permit::<Composite>::unrestricted().answers(AllOrError { max_rows: 16 }).compile(&q).map(|_| ()))
             .is_ok();
         assert_eq!(
             (s_ok, r_ok),
@@ -2732,7 +2734,7 @@ fn invalid_pages_are_refused_at_compile_time() {
 fn host_descriptions_only_change_the_mcp_description() {
     let permit = Permit::<Ticket>::unrestricted();
     let rows = permit.answers(WireLimits::default());
-    let changes = permit.keyed(16);
+    let changes = permit.answers(AllOrError { max_rows: 16 });
     for (mut default, custom) in [
         (rows.describe_tool("query"), rows.describe_tool_with("query", "Review incidents")),
         (changes.describe_tool("watch"), changes.describe_tool_with("watch", "Review incidents")),
@@ -2755,7 +2757,7 @@ fn selection_changes_compare_only_the_authorized_presentation() {
     }
     let permit: Permit<Row> = Row::rule(|r| r.tenant == 1).into();
     let query = WireQuery::from_json_value(json!({"select":["id", "label"]})).unwrap();
-    let watch = permit.keyed(4).compile(&query).unwrap();
+    let watch = permit.answers(AllOrError { max_rows: 4 }).compile(&query).unwrap();
     let row = |tenant, label: &str, private| Row { id: 1, tenant, label: label.into(), private };
     let hidden = row(2, "b", 0.0);
     let a = row(1, "a", 0.0);
@@ -2768,7 +2770,7 @@ fn selection_changes_compare_only_the_authorized_presentation() {
     let unseen = row(1, "a", f64::NAN);
     assert!(change(&a, &unseen).is_none());
     let all = WireQuery::from_json_value(json!({"select":["id", "label", "private"]})).unwrap();
-    let detailed = permit.keyed(4).compile(&all).unwrap();
+    let detailed = permit.answers(AllOrError { max_rows: 4 }).compile(&all).unwrap();
     assert!(detailed.change(Some(&a), Some(&unseen)).is_err());
     #[cfg(feature = "router")]
     {

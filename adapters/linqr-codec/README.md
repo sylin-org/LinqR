@@ -12,7 +12,7 @@ cargo add linqr linqr-codec linqr-wire
 
 Minimum supported Rust version: `1.89` (no async runtime required).
 
-Bind `Console::new("tickets", &answers)?` once per audience. Its `parse` and `parse_tokens` return questions ready for `source.ask`. A permit alone accepts predicates. Use `permit.answers(limits)` for bounded reads or `permit.keyed(capacity)` for complete keyed selections.
+Bind `Console::new("tickets", &answers)?` once per audience. Its `parse` and `parse_tokens` return questions ready for `source.ask`. A permit alone accepts predicates. Use `permit.answers(limits)` for bounded reads or `permit.answers(AllOrError { max_rows })` for complete keyed selections. Import `linqr_wire::AllOrError` for the latter. If too many rows match, `ask` fails without delivering a partial snapshot.
 
 [Build a console from scratch](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Build-a-query-language.md) · [Choose compatible crates](https://github.com/sylin-org/LinqR/blob/main/docs/COMPATIBILITY.md#choose-dependencies)
 

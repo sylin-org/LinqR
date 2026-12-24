@@ -1,5 +1,7 @@
 # LinqR by example
 
+Try the [observatory exercise](#can-you-predict-the-observatorys-answers) to test your intuition.
+
 Each recipe below stands on its own. For a step-by-step introduction, see the [ticket tour](wiki/Home.md); for operator signatures, see the [cheat sheet](QUICKSHEET.md).
 
 - Basics and queues: [Any open?](#1-is-any-ticket-open) · [Open points](#2-how-many-points-are-open) · [First page](#3-which-tickets-go-on-the-first-page) · [Reuse a rule](#4-does-this-rule-apply-to-another-queue) · [Group by owner](#5-how-is-open-work-split-between-owners) · [Count + sum](#9-count-the-backlog-and-its-points-in-one-result) · [Named calculation](#11-give-a-calculation-a-name)
@@ -466,3 +468,113 @@ let packed = orders.with(lines.on(&items)).with(lines.on(&items).every(|i| i.rea
 Only shipped items contribute to `large`. Exactly 30 fails the strict threshold.
 An order with no items has a sum of zero and satisfies `every` because no item
 fails the rule. `packed` also requires at least one item.
+
+## Can you predict the observatory's answers?
+
+Read the calls first. Try writing the two missing questions before opening
+the answers. [The quicksheet](QUICKSHEET.md) is the only reference you need.
+
+<!-- example: observatory -->
+```rust
+use linqr::prelude::*;
+
+#[derive(Queryable)]
+struct Frame {
+    id: i64,
+    site: i64,
+    seconds: i64,
+}
+
+let frames: Vec<Frame> = [(9, 2, 90), (7, 1, 60), (3, 1, 60), (5, 1, 20)]
+    .into_iter()
+    .map(|(id, site, seconds)| Frame { id, site, seconds })
+    .collect();
+let west = Frame::rule(|f| f.site == 1);
+```
+
+### 1. Pick an exposure
+
+<!-- example: exposure_pick -->
+```rust
+let long = Frame::rule(|f| f.seconds >= 60);
+let pick = long.order_by(|f| (f.seconds.desc(), f.id))
+    .take(1).select(|f| f.id).all();
+let result = frames.under(&west).ask(&pick)?;
+```
+
+Which IDs come back? When are frames read? What if no West exposure qualifies?
+Now write **one question** for both the count and total duration of long
+exposures. Ask it across all sites, then at West.
+
+### 2. Accept an operator command
+
+The permit allows West only. The key is `id`.
+
+<!-- example: exposure_console -->
+```rust
+use linqr_codec::Console;
+use linqr_wire::{AllOrError, Questions, WireLimits, WirePermit};
+
+let permit = Permit::from(west.clone());
+let watch = permit.answers(AllOrError { max_rows: 1 });
+let console = Console::new("frames", &watch)?;
+let q = console.parse("frames where seconds >= 60 select id")?;
+let visible = frames.ask(&q);
+```
+
+What succeeds? What fails, and when? Separately, compare frame 7 at 60 seconds
+with the same frame at 61, then compare 60 with 59. What would `q.change` report?
+
+Now give an agent a tool named `search` for bounded reads. Given the same
+`permit`, `limits: WireLimits` and an untrusted JSON value `request`,
+describe the tool, check the request and obtain the answer. The agent asks
+for a count of long exposures. Both the default and maximum row limits are one.
+
+<details>
+<summary>Check your answers</summary>
+
+**Pick.** `ask` reads the vector. West excludes frame 9 before ranking.
+The tie goes to the lower ID, so `result` is `vec![3]`. With no match it is
+an empty vector. `take(1)` bounds the length. `all()` chooses a vector.
+To request an optional ID, finish with `first()` instead.
+
+<!-- example: exposure_totals -->
+```rust
+let totals = long.summarize(|g| (g.count(), g.sum(|f| f.seconds)));
+let overall = frames.ask(&totals)?;
+let western = frames.under(&west).ask(&totals)?;
+```
+
+The answers are `(3, 210)` and `(2, 120)`. An empty selection gives `(0, 0)`.
+Each `ask` obtains both measures together.
+
+**Complete snapshot.** The command parses. The question carries West's
+restriction even to `frames.ask(&q)`. Two West frames qualify, so `visible`
+is an error (`SnapshotCapacityExceeded`). No partial snapshot escapes.
+A single read starts no subscription.
+
+<!-- example: exposure_edit -->
+```rust
+let before = &frames[1];
+let edited = |seconds| Frame { seconds, ..*before };
+let longer = q.change(Some(before), Some(&edited(61)))?;
+let shorter = q.change(Some(before), Some(&edited(59)))?;
+```
+
+The 61-second edit leaves the selected ID unchanged and returns `None`.
+The 59-second edit returns an exit for ID 7. Comparing two versions of one
+frame needs neither a read nor a count of all the other frames.
+
+<!-- example: exposure_search -->
+```rust
+let answers = permit.answers(limits);
+let tool = answers.describe_tool("search");
+let question = answers.json(request)?;
+let answer = frames.ask(&question)?;
+```
+
+**Bounded read.** The tool describes permitted requests. `json` checks
+the actual request. A request for two rows would fail here, before reading.
+The count is `2` because the limit applies to rows returned, not rows counted.
+
+</details>

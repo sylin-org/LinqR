@@ -19,6 +19,7 @@ These snippets follow the [waiting queue](wiki/Home.md) from an in-memory list t
 | Get the list | `let queue = waiting.on(&tickets).all()?;` |
 | Count the same rows | `let count = waiting.on(&tickets).count()?;` |
 | Save the count as a question | `let reviews = waiting.count();` |
+| Ask for several aggregates together | `let totals = waiting.summarize(\|g\| (g.count(), g.sum(\|t\| t.points)));` then `tickets.ask(&totals)?` |
 | Ask a vector | `let count = tickets.ask(&reviews)?;` |
 | Ask [a database](PROVIDERS.md#try-the-ticket-queries) | `let count = table.ask(&reviews).await?;` |
 | Follow [arrivals](wiki/Follow-a-count.md) | `let updates = feed.running().ask(&reviews);` |
@@ -70,7 +71,7 @@ Tables and collections are queried by borrow, so `table.query(..)` does not cons
 | `count` | Surviving row count after filters and windows. | `open.take(3).count()?` |
 | `top(n, key)` / `bottom(n, key)` | Highest or lowest `n` rows by `key`. | `table.top(5, \|t\| (t.points, t.id)).await?` |
 | `sum` / `avg` / `min` / `max` | Checked single-measure reductions (associative `i128`/`u128` for integer `sum`). | `open.sum(\|t\| t.points)?` |
-| `summarize` | Fold multiple measures (`count`, `sum`, `min`, `max`, `avg`) in one pass or server query. | `open.summarize(\|g\| (g.count(), g.sum(\|t\| t.points)))?` |
+| `summarize` | Fold multiple measures in one pass or server query. On empty input `count` and `sum` give zero, `min`, `max` and `avg` give `None`. | `open.summarize(\|g\| (g.count(), g.sum(\|t\| t.points)))?` |
 | `seek_after(cursor, n)` | Return `SeekPage<Out>`. The next cursor encodes order keys and requires unmasked fields. | `ranked.seek_after(cursor.as_ref(), 20).await?` |
 | `policy.rule(code)` | Borrow the condition that passes a named check. A missing code gives `None`. | `policy.rule("size").map(|rule| rule.failing())` |
 | `passing` / `failing` | Select rows meeting all required checks or failing at least one. | `policy.failing().on(&tickets).count()?` |
@@ -113,20 +114,49 @@ On vectors whose elements implement `Ord`, call `LinqSource::max(&tickets, |t| t
 
 ## Accept external questions
 
-Import `linqr_wire::{Questions, WirePermit}` and `linqr_codec::Console`.
-Choose `let answers = permit.answers(limits);`, then bind
-`let console = Console::new("tickets", &answers)?;` once per audience.
+Bind a console once per audience. Start the command with the entity name.
+Put `where` before `select`.
+
+<!-- example: quick_console -->
+```rust
+use linqr::prelude::*;
+use linqr_codec::Console;
+use linqr_wire::{Questions, WirePermit};
+
+let answers = permit.answers(limits);
+let tool = answers.describe_tool("search");
+let console = Console::new("tickets", &answers)?;
+let question = console.parse("tickets where open=true select id")?;
+let answer = tickets.ask(&question)?;
+```
+
+`WirePermit` supplies `answers`. Keep `Questions` in scope for
+`describe_tool`, `json` and `compile`.
 
 | Input | Expression | Result |
 | --- | --- | --- |
-| Help | `console.describe()` or `answers.describe_tool("search")` | CLI fields and keywords or a tool schema |
+| Help | `console.describe()` or `tool` | CLI fields and keywords or a tool schema |
 | Command | `console.parse(text)?` or `console.parse_tokens(&args)?` | Checked question |
 | JSON value | `answers.json(value)?` | Same question type |
 | Decoded request | `answers.compile(&request)?` | Same compiler after host dispatch |
-| Presentation | `let answer = source.ask(&question)?; format.write(&answer, sink)?;` | One presented answer per record |
+| Presentation | `format.write(&answer, sink)?;` | One presented answer per record |
 
-Use a permit alone for a row predicate or `permit.keyed(capacity)` for a
-complete selection. [Build a console](wiki/Build-a-query-language.md).
+`tickets.ask(&question)` enforces the question's permit even on a plain
+vector. A source may narrow it further. A permit alone accepts predicates.
+For reads, choose `linqr_wire::WireLimits` or `linqr_wire::AllOrError`.
+
+| What the caller needs | What happens with two matches |
+| --- | --- |
+| `permit.answers(WireLimits { default_take: 1, max_take: 1 })` | An ordinary row request gets one row. A count gives two. Requesting `take: 2` fails before a read. |
+| `permit.answers(AllOrError { max_rows: 1 })` | A complete keyed selection parses. `ask` fails with `SnapshotCapacityExceeded` and returns no partial results. |
+
+A complete selection needs visible keys. `ask` reads one snapshot.
+`selection.change(Some(&before), Some(&after))?` compares two permitted
+versions of one row. Use `None` for an absent version on insert or delete.
+A filter-only edit that preserves membership and the selected values gives
+`None`. Losing membership gives `Some(Delta::Exited(..))`.
+[Try the observatory exercise](SCENARIOS.md#can-you-predict-the-observatorys-answers)
+or [build a console](wiki/Build-a-query-language.md).
 
 ## Defining a rule and asking for index advice
 

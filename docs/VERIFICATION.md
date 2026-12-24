@@ -4,6 +4,14 @@
 
 ## Test coverage
 
+The [observatory exercise](SCENARIOS.md#can-you-predict-the-observatorys-answers)
+runs as `cargo test --locked -p linqr-doc-tests --test guides observatory`.
+Two West exposures match. A bounded one-row request returns a single ID,
+a count gives two and a complete one-row budget fails. The same complete
+question succeeds with one or zero matches. The fixture also checks the
+projected edit and the [quicksheet](QUICKSHEET.md#accept-external-questions)
+has a separate test for the permit on a plain vector.
+
 [External questions](../integration/tests/keyed_changes.rs) compare the
 fields and uses listed by tool and console for a predicate, bounded answer,
 complete watch and unavailable key. The same page arrives through text,

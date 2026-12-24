@@ -235,7 +235,7 @@ Build dynamic predicates with `Rule::try_from_expr`. Use the builder's
 The expression arena checks operand types as well as references. Convert a capture
 refusal into a request error before executing the plan.
 
-A trusted predicate uses `request.compile::<Ticket>()?`. For a caller, `permit.compile(&request)?.matches(&row)?` keeps the mandatory scope attached. Both reject any operation beyond a filter. A keyed inventory uses `permit.keyed(capacity).compile(&request)?` and requires every unmasked identity field. Ask for a complete snapshot or subscribe to a router. An overflow returns an error before the caller receives any rows.
+A trusted predicate uses `request.compile::<Ticket>()?`. For a caller, `permit.compile(&request)?.matches(&row)?` keeps the mandatory scope attached. Both reject any operation beyond a filter. A keyed inventory uses `permit.answers(AllOrError { max_rows }).compile(&request)?` and requires every unmasked identity field. Ask for a complete snapshot or subscribe to a router. An overflow returns an error before the caller receives any rows.
 
 ## Lowering and caching
 

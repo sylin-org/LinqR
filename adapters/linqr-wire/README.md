@@ -67,7 +67,7 @@ Even an unfiltered request stays restricted to tenant 42.
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Permit, Veil};
 use linqr::ir::ColumnDef;
 use linqr::prelude::*;
-use linqr_wire::{Questions, WirePermit, WireError, WireLimits, WireQuery, WireResponse};
+use linqr_wire::{AllOrError, Questions, WirePermit, WireError, WireLimits, WireQuery, WireResponse};
 use serde_json::json;
 
 #[derive(Queryable)]
@@ -134,7 +134,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let WireResponse::Rows(rows) = tickets.ask(&question)? else { unreachable!() };
     assert_eq!(rows, [json!({ "id": 1, "customer_email": "***@example.com" })]);
 
-    let selection = permit.keyed(10).compile(&ok)?;
+    let selection = permit.answers(AllOrError { max_rows: 10 }).compile(&ok)?;
     let baseline = tickets.ask(&selection)?;
     let inserted = selection.change(None, Some(&tickets[0]))?;
     assert_eq!(inserted, Some(Delta::Entered(baseline[0].clone())));
@@ -176,7 +176,7 @@ Supported filter `op` values: `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `in`, `contain
 
 ## Pick the answer the caller needs
 
-Import `linqr_wire::{Questions, WirePermit}`. Use `.json(value)?` for a JSON value or `.compile(&request)?` for a decoded `WireQuery`. Both paths check the same field uses, shape and budget.
+Import `linqr_wire::{AllOrError, Questions, WirePermit}`. Use `.json(value)?` for a JSON value or `.compile(&request)?` for a decoded `WireQuery`. Both paths check the same field uses, shape and budget.
 
 | Intent | Call | Result |
 | --- | --- | --- |
@@ -184,11 +184,11 @@ Import `linqr_wire::{Questions, WirePermit}`. Use `.json(value)?` for a JSON val
 | Match under a grant | `permit.compile(&request)?.matches(&ticket)?` | A Boolean after the mandatory scope and requested predicate. |
 | Answer a request | `permit.answers(limits).compile(&request)?` | Ask with `tickets.ask(&question)?` or `table.ask(&question).await?`. |
 | Choose output paths | `tickets.under(&permit).select_fields(&names)?.all()?` | Import `SelectFields` for checked paths and masked JSON. |
-| Track complete membership | `permit.keyed(capacity).compile(&request)?` | Ask for every matching key and visible row. Overflow fails the entire read. |
+| Track complete membership | `permit.answers(AllOrError { max_rows }).compile(&request)?` | Ask for every matching key and visible row. Overflow fails the entire read. |
 
 An answer carries `kind` and `data`. The kind is `rows`, `page`, `count`, `exists`, `summary` or `groups`. A page contains `items`, `next_cursor` and `has_more`. For nested row objects, call `.nested()` on the compiled question. [`linqr-codec`](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-codec/README.md) can write the same answer to multiple sinks.
 
-A keyed request accepts only a filter and a selection containing every unmasked identity field. Use `let watch = permit.keyed(capacity);` for both `watch.describe_tool("watch")` and `watch.compile(&request)?`. When the source imposes additional restrictions, bind them once with `let selection = selection.under(&source_permit)?;` before taking a baseline or processing edits.
+A keyed request accepts only a filter and a selection containing every unmasked identity field. Use `let watch = permit.answers(AllOrError { max_rows });` for both `watch.describe_tool("watch")` and `watch.compile(&request)?`. When the source imposes additional restrictions, bind them once with `let selection = selection.under(&source_permit)?;` before taking a baseline or processing edits.
 
 Use `rows.ask(&selection)?` for the baseline and `selection.change(before, after)?` for edits. Pass `Some(&row)` for each available version and `None` for a missing side. A change to a hidden field stays silent.
 
@@ -202,7 +202,7 @@ Every request runs under `WireLimits`. Each field may appear at most once in `or
 
 Output values round-trip as valid request literals: byte strings use hex (with or without `0x`) or `base64:`-prefixed base64; dates use `YYYY-MM-DD` (signed outside 0000 to 9999, such as `-0044-03-15` or `+10000-01-01`); unit enums use their canonical `QueryableEnum::VARIANTS` names (customizable via `#[linqr(rename_all = "...")]` / `#[linqr(rename = "...")]`). For floating-point parameters, integer literals must be exactly representable at the field's width (for `f32`, `16777216` is accepted while `16777217`, `16777217.0`, and `1.6777217e7` are rejected), fractional values round at the target width, and nonzero values that underflow to zero are rejected. Veiled columns are masked in row projections and rejected in `distinct`, `group_by`, and `summarize`/`aggregates` so raw values cannot leak through grouping or reductions.
 
-`permit.schema()` reports the general column grant. Use `permit.describe_tool("match")` for a predicate, `permit.answers(limits).describe_tool("search")` for bounded answers and `permit.keyed(capacity).describe_tool("watch")` for complete membership. Each tool offers only the uses available to that kind of question. A watch with an unavailable key offers no fields.
+`permit.schema()` reports the general column grant. Use `permit.describe_tool("match")` for a predicate, `permit.answers(limits).describe_tool("search")` for bounded answers and `permit.answers(AllOrError { max_rows }).describe_tool("watch")` for complete membership. Each tool offers only the uses available to that kind of question. A watch with an unavailable key offers no fields.
 
 ## Documentation
 

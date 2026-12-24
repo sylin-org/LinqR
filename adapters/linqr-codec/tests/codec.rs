@@ -4,7 +4,7 @@ use linqr_codec::{
     ClauseKind, ClauseSpec, Codec, CodecBuildError, CodecError, HotCodecCache, RESERVED_KEYWORDS,
     Span,
 };
-use linqr_wire::{Questions, WirePermit, WireFilter, WireLimits, WireOp, WireSort, WireSortDir, WireTerminal};
+use linqr_wire::{AllOrError, Questions, WirePermit, WireFilter, WireLimits, WireOp, WireSort, WireSortDir, WireTerminal};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -690,7 +690,7 @@ fn m0_decoded_queries_preserve_all_clauses_and_reject_unhandled_host_clauses() {
         .decode("services where state=running skip 1 select id")
         .unwrap();
     assert!(matches!(
-        Permit::<Service>::unrestricted().keyed(32).compile(&with_skip.query),
+        Permit::<Service>::unrestricted().answers(AllOrError { max_rows: 32 }).compile(&with_skip.query),
         Err(WireError::UnsupportedOperation {
             operation: "skip",
             delivery: WireDelivery::KeyedSnapshot,
@@ -702,7 +702,7 @@ fn m0_decoded_queries_preserve_all_clauses_and_reject_unhandled_host_clauses() {
         .decode("services where state=running count")
         .unwrap();
     assert!(matches!(
-        Permit::<Service>::unrestricted().keyed(32).compile(&with_count.query),
+        Permit::<Service>::unrestricted().answers(AllOrError { max_rows: 32 }).compile(&with_count.query),
         Err(WireError::UnsupportedOperation {
             operation: "terminal",
             delivery: WireDelivery::KeyedSnapshot,

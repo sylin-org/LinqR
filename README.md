@@ -318,7 +318,13 @@ let question = console.parse(input)?;
 let answer = tickets.ask(&question)?;
 ```
 
-`WireLimits` sets default and maximum row counts. A filter can nest up to 64 levels and contain up to 1,024 values across all `in` lists. For a JSON value, use `answers.json(value)?`. Both paths return the same type of question. For multiple entities use `Codec::builder().questions("tickets", &[], &answers)` and dispatch by `command.entity`.
+The question carries its permit even when `tickets` is a plain vector.
+`WireLimits` sets default and maximum row counts. For a complete keyed
+snapshot, use `permit.answers(linqr_wire::AllOrError { max_rows: 100 })`.
+If 101 rows qualify, `ask` fails without returning a partial result.
+[Try both cases](docs/SCENARIOS.md#can-you-predict-the-observatorys-answers).
+
+A filter can nest up to 64 levels and contain up to 1,024 values across all `in` lists. For a JSON value, use `answers.json(value)?`. Both paths return the same type of question. For multiple entities use `Codec::builder().questions("tickets", &[], &answers)` and dispatch by `command.entity`.
 
 `parse` rejects unhandled host clauses. Applications implementing custom verbs use `decode` and explicitly check the clauses they handle, such as `watch` for a live count.
 

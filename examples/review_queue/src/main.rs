@@ -21,7 +21,7 @@ use linqr_stream::{
     KeyedView, Follow, CompleteSnapshot, Feed, KeyedChange, KeyedError,
 };
 use linqr_wire::{
-    Questions, WirePermit, WireDelivery, WireError,
+    AllOrError, Questions, WirePermit, WireDelivery, WireError,
     WireExecError, WireLimits, WireResponse,
 };
 use serde_json::{json, Value};
@@ -380,7 +380,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let answers = tenant1_permit.answers(limits);
-    let watch = tenant1_permit.keyed(16);
+    let watch = tenant1_permit.answers(AllOrError { max_rows: 16 });
     let codec = Codec::builder()
         .questions("tickets", &["t"], &answers)
         .flag("watch", &[])

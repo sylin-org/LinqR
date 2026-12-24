@@ -141,19 +141,22 @@ fn column_type_schema(col: &ColumnDef, include_nullable: bool) -> Value {
 /// Compile and describe requests under the same authority.
 pub trait WirePermit<T: Queryable> {
     fn schema(&self) -> Value;
-    fn answers(&self, limits: WireLimits) -> Requests<T, WireLimits>;
-    fn keyed(&self, capacity: usize) -> Requests<T, usize>;
+    /// Choose bounded reads with [`WireLimits`] or complete keyed snapshots
+    /// with [`AllOrError`]. Both retain this permit through execution.
+    fn answers<L>(&self, limit: L) -> Requests<T, L>
+    where
+        Requests<T, L>: Questions<Entity = T>;
 }
 
 impl<T: Queryable> WirePermit<T> for Permit<T> {
     fn schema(&self) -> Value {
         entity_schema(T::NAME, fields(T::schema(), self.columns(), None))
     }
-    fn answers(&self, limits: WireLimits) -> Requests<T, WireLimits> {
-        Requests { permit: self.clone(), limit: limits }
-    }
-    fn keyed(&self, capacity: usize) -> Requests<T, usize> {
-        Requests { permit: self.clone(), limit: capacity }
+    fn answers<L>(&self, limit: L) -> Requests<T, L>
+    where
+        Requests<T, L>: Questions<Entity = T>,
+    {
+        Requests { permit: self.clone(), limit }
     }
 }
 
@@ -652,7 +655,7 @@ pub(crate) fn describe_filter(
     tool_name: &str,
     description: &str,
     fields: impl Iterator<Item = OfferedField>,
-    capacity: Option<usize>,
+    complete: Option<AllOrError>,
 ) -> Value {
     let mut branches = Vec::new();
     let mut projects = Vec::new();
@@ -674,12 +677,15 @@ pub(crate) fn describe_filter(
         "$defs": { "filter": build_filter_def(branches) },
         "x-linqr-entity": entity
     });
-    if let Some(max_rows) = capacity {
+    if let Some(AllOrError { max_rows }) = complete {
         // A usable key always contributes at least one projected field.
         let available = !projects.is_empty();
         input["x-linqr-max-rows"] = json!(max_rows);
         input["x-linqr-keyed-available"] = json!(available);
         if available {
+            input["description"] = json!(format!(
+                "Return every matching row with its key. If more than {max_rows} match, the entire read fails."
+            ));
             let keys: Vec<_> = schema.key.iter().map(|&id| field_name(schema.col(id))).collect();
             let mut select = build_select_schema(projects);
             select["minItems"] = json!(keys.len());

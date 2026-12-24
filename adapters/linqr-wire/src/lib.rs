@@ -260,7 +260,8 @@ impl From<serde_json::Error> for WireError {
 /// A request refusal or an error from the underlying source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WireExecError<E> {
-    /// Parsing, validation, [`WireLimits`], or [`Permit`] column authorization failed before execution.
+    /// The request failed validation or authorization, or a complete
+    /// snapshot exceeded its row budget during execution.
     Wire(WireError),
     /// The underlying [`linqr::LinqSource`] failed during query execution.
     Source(E),
@@ -296,6 +297,15 @@ pub struct WireSeekPage {
     pub items: Vec<Value>,
     pub next_cursor: Option<String>,
     pub has_more: bool,
+}
+
+/// Require a complete keyed snapshot of the permitted selection.
+/// Every key must be visible. A request cannot sort, skip or take rows.
+/// If more than `max_rows` qualify, `ask` returns
+/// [`WireError::SnapshotCapacityExceeded`] without delivering a partial answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllOrError {
+    pub max_rows: usize,
 }
 
 /// Server-enforced row limit policy applied when compiling a [`WireQuery`]. Every request is
