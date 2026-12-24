@@ -23,13 +23,12 @@ async fn a_detached_scope_gates_reads_sync_and_async() -> anyhow::Result<()> {
     let scoped_tbl = (&table).try_scoped_plan(&visible_to)?;
     let scoped = &scoped_tbl;
 
-    let initial: Vec<Record> = scoped.order_by(|row| row.id).take(1).all().run()?;
+    let initial: Vec<Record> = scoped.order_by(|row| row.id).take(1).all().await?;
     assert_eq!(initial, [Record { id: 2, tenant }]);
 
-    // Even `.or(|_| true)` cannot widen the sealed scope.
+    // Even `.query(|_| true)` cannot widen the sealed scope.
     let authorized: Vec<Record> = scoped
-        .query(|row| row.id == 1)
-        .or(|_| true)
+        .query(|_| true)
         .order_by(|row| row.id)
         .all()
         .await?;
@@ -38,7 +37,7 @@ async fn a_detached_scope_gates_reads_sync_and_async() -> anyhow::Result<()> {
         [2, 3]
     );
 
-    let all: Vec<Record> = (&table).order_by(|row| row.id).all().run()?;
+    let all: Vec<Record> = (&table).order_by(|row| row.id).all().await?;
     assert_eq!(
         all.into_iter().map(|row| row.id).collect::<Vec<_>>(),
         [1, 2, 3]

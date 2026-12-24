@@ -484,7 +484,7 @@ fn executes_decoded_wire_query_with_permit_enforcement() {
         .unwrap();
 
     // Caller is restricted to owner_tenant == 42; row 3 MUST be hidden by Permit!
-    let permit = Permit::from_filter(Service::filter(|s| s.owner_tenant == 42));
+    let permit = Permit::from_filter(Service::rule(|s| s.owner_tenant == 42));
     let out = decoded
         .query
         .execute_sync(&rows, Some(&permit), WireLimits::default())

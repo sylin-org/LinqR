@@ -1,5 +1,5 @@
 //! Static SQL index advisor (`S6`) synthesizing B-tree, covering, and partial indexes from
-//! LinqR [`Plan`], [`Filter`](linqr::Filter), and [`Question`](linqr::Question)
+//! LinqR [`Plan`], [`Rule`](linqr::Rule), and [`Question`](linqr::Question)
 //! specifications using classic **ESR** (**Equality, Sort, Range**) ordering.
 
 use crate::sql::chunks::quote_ident;
@@ -165,8 +165,8 @@ impl IndexAdvisor {
         self.observe_logical(question.plan())
     }
 
-    /// Inspects a reusable [`Filter`](linqr::Filter).
-    pub fn observe_filter<T: Queryable>(&mut self, filter: &linqr::Filter<T>) -> &mut Self {
+    /// Inspects a reusable [`Rule`](linqr::Rule).
+    pub fn observe_filter<T: Queryable>(&mut self, filter: &linqr::Rule<T>) -> &mut Self {
         self.observe_logical(filter)
     }
 
@@ -897,9 +897,9 @@ mod tests {
 
     #[test]
     fn observes_scope_question_filter_and_join_key() {
-        let scope = Order::filter(|o| !o.archived);
+        let scope = Order::rule(|o| !o.archived);
         let question = Order::plan().query(|o| o.tenant_id == 9).count();
-        let filter = Order::filter(|o| o.tenant_id == 9 && o.status == "paid");
+        let filter = Order::rule(|o| o.tenant_id == 9 && o.status == "paid");
 
         let mut advisor = IndexAdvisor::new(IndexDialect::Postgres);
         advisor

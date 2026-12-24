@@ -28,12 +28,12 @@
 //!     Ticket { id: 44, open: false, assignee: None },
 //! ];
 //!
-//! let open = tickets.query(|t| t.open).run()?;
+//! let open = tickets.query(|t| t.open).all()?;
 //! assert_eq!(open.len(), 3);
 //!
-//! let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
-//! let count = tickets.apply(&waiting).count().run()?;
-//! let ids = tickets.apply(&waiting).select(|t| t.id).run()?;
+//! let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
+//! let count = waiting.on(&tickets).count()?;
+//! let ids = waiting.on(&tickets).select(|t| t.id).all()?;
 //! assert_eq!(count, 2);
 //! assert_eq!(ids, [41, 43]);
 //! # Ok::<(), linqr::EvalError>(())
@@ -41,17 +41,17 @@
 //!
 //! # What can I reuse?
 //!
-//! - A [`Filter`] saves the condition shared by the count and the list.
+//! - A [`Rule`] saves the condition shared by the count and the list.
 //! - A [`Plan`] can also save an ordering, a window or a projection.
 //! - A [`Question`] adds the result you want, such as a count or a sum.
 //!   Call `source.ask(&question)` to run it on a [`LinqSource`].
 //!
 //! # When do I get an answer?
 //!
-//! Building a query reads no rows. A terminal such as `count()` returns a lazy
-//! [`Exec`]. Use `.run()?` on synchronous sources or `.await?` on any source.
-//! With no terminal, the answer is all matching rows. Use [`Rows`] to read one
-//! at a time and [`Monitor`] to follow progress during a run.
+//! A query reads no rows until you ask for an answer. Use `.count()?` on a
+//! collection or `.count().await?` on an async store. Use `.all()` to fetch
+//! every match, `.first()` for an optional first row and [`Rows`] to pull
+//! incrementally. Call `.measure()` or `.observe(monitor)` before the terminal.
 //!
 //! [Take the ticket tour](https://github.com/sylin-org/LinqR/wiki) to move the
 //! queue to a database, follow events and build a query language.
@@ -70,7 +70,6 @@ struct Skill;
 
 #[doc(hidden)]
 pub mod capture;
-pub mod cardinality;
 pub mod collections;
 mod describe;
 pub mod entity;
@@ -107,18 +106,17 @@ pub mod verify;
 /// Import the row derives, query operators, execution handles, and monitors with `use linqr::prelude::*;`.
 pub mod prelude {
     pub use crate::capture::{CharsVal, Leaf, Val};
-    pub use crate::collections::{IntoSource, RetainQuery};
+    pub use crate::collections::{IntoSource, RetainMatching};
     pub use crate::entity::{
         ColumnType, DecodeError, EncodeError, FromRow, HasKey, ProxyOf, Queryable, QueryableEnum,
     };
-    pub use crate::exec::{Exec, ExecReport};
     pub use crate::explicit::{Ex, Pred, Q};
     pub use crate::group::{GroupBy, Groups};
     #[cfg(feature = "guard")]
     pub use crate::guard::{Guard, GuardSourceExt, Permit, PermitSourceExt};
     pub use crate::inspect::ExplainSource;
     pub use crate::ir::{
-        CaptureError, Delta, EvalError, Filter, OrderState, Plan, Predicate, Projected, Scalar,
+        CaptureError, Delta, EvalError, Rule, OrderState, Plan, Predicate, Projected, Scalar,
         ScalarRow, SortDir, Transition, WholeRow,
     };
     pub use crate::join::{
@@ -138,26 +136,25 @@ pub mod prelude {
     pub use crate::value::{Date, Decimal, Timestamp, Uuid, Vector};
     #[cfg(feature = "verify")]
     pub use crate::verify::{Proof, Satisfiability, Verify};
-    pub use linqr_macros::{filter, guard, q, rules, Projection, Queryable, Validatable};
+    pub use linqr_macros::{guard, q, rules, Projection, Queryable, Validatable};
 }
 
-pub use cardinality::Cardinality;
 pub use describe::ScalarPresenter;
 pub use entity::{
     ColumnType, DecodeError, EncodeError, FromRow, HasKey, ProxyOf, Queryable, QueryableEnum,
 };
 pub use exec::{
-    AsyncAdapter, Exec, ExecAsync, ExecReport, ExecSync, InMemory, SyncAdapter,
+    AsyncAdapter, ExecAsync, ExecSync, InMemory, SyncAdapter,
 };
 pub use ir::{
-    AggregateOp, CaptureError, Delta, EvalError, Filter, GroupSlot, GroupSpec, Plan, Predicate,
+    AggregateOp, CaptureError, Delta, EvalError, Rule, GroupSlot, GroupSpec, Plan, Predicate,
     Projected, ScalarRow, SortDir, Transition, VectorData, VectorMetric, WholeRow,
 };
 pub use join::{FlatJoinExt, HasExt, Rel, RelatedTo};
-pub use linqr_macros::{filter, guard, q, rules, Projection, Queryable, Validatable};
+pub use linqr_macros::{guard, q, rules, Projection, Queryable, Validatable};
 pub use monitor::{LifecycleMonitor, Monitor, Observe, Progress, RunFacts, RunReport};
 pub use query::{AsyncExecutor, BoxFuture, Collect, Executor, Fetch, LinqSource, PlanAlgebraError, Query};
-pub use question::Question;
+pub use question::{Cardinality, Question};
 pub use rows::{
     AsyncCursor, CountMode, Counted, PageError, Pages, ReadyCursor, RowSource, Rows, RowsExt,
     SyncCursor, SyncRowSource, Uncounted,

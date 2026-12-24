@@ -108,18 +108,17 @@ fn associative_integer_sum_is_order_independent_and_checks_final_bounds() {
     let buckets = vec![SumBucket { id: 1 }];
 
     // `[i64::MAX, 1, -1]` sums to `Ok(i64::MAX)` in both Asc and Desc orders.
-    assert_eq!(entries.order_by(|r| r.seq).sum(|r| r.amount).run(), Ok(i64::MAX));
-    assert_eq!(entries.order_by(|r| r.seq.desc()).sum(|r| r.amount).run(), Ok(i64::MAX));
+    assert_eq!(entries.order_by(|r| r.seq).sum(|r| r.amount), Ok(i64::MAX));
+    assert_eq!(entries.order_by(|r| r.seq.desc()).sum(|r| r.amount), Ok(i64::MAX));
 
     assert_eq!(
-        entries.order_by(|r| r.seq).summarize(|g| (g.count(), g.sum(|r| r.amount))).run(),
+        entries.order_by(|r| r.seq).summarize(|g| (g.count(), g.sum(|r| r.amount))),
         Ok((3, i64::MAX))
     );
     assert_eq!(
         entries
             .order_by(|r| r.seq.desc())
-            .summarize(|g| (g.count(), g.sum(|r| r.amount)))
-            .run(),
+            .summarize(|g| (g.count(), g.sum(|r| r.amount))),
         Ok((3, i64::MAX))
     );
 
@@ -128,8 +127,7 @@ fn associative_integer_sum_is_order_independent_and_checks_final_bounds() {
             .order_by(|r| r.seq)
             .group_by(|r| r.bucket)
             .select(|g| (g.key, g.sum(|r| r.amount)))
-            .all()
-            .run(),
+            .all(),
         Ok(vec![(1, i64::MAX)])
     );
     assert_eq!(
@@ -137,23 +135,20 @@ fn associative_integer_sum_is_order_independent_and_checks_final_bounds() {
             .order_by(|r| r.seq.desc())
             .group_by(|r| r.bucket)
             .select(|g| (g.key, g.sum(|r| r.amount)))
-            .all()
-            .run(),
+            .all(),
         Ok(vec![(1, i64::MAX)])
     );
 
     assert_eq!(
         buckets
             .join(entries.order_by(|r| r.seq).on(|b, r| b.id == r.bucket))
-            .sum(|_, r| r.amount)
-            .run(),
+            .sum(|_, r| r.amount),
         Ok(i64::MAX)
     );
     assert_eq!(
         buckets
             .join(entries.order_by(|r| r.seq.desc()).on(|b, r| b.id == r.bucket))
-            .sum(|_, r| r.amount)
-            .run(),
+            .sum(|_, r| r.amount),
         Ok(i64::MAX)
     );
 
@@ -162,24 +157,22 @@ fn associative_integer_sum_is_order_independent_and_checks_final_bounds() {
         SignedEntry { seq: 1, bucket: 1, amount: i64::MAX },
         SignedEntry { seq: 2, bucket: 1, amount: 1 },
     ];
-    assert_eq!(signed_overflow.sum(|r| r.amount).run(), Err(EvalError::ArithmeticOverflow));
+    assert_eq!(signed_overflow.sum(|r| r.amount), Err(EvalError::ArithmeticOverflow));
     assert_eq!(
-        signed_overflow.summarize(|g| (g.count(), g.sum(|r| r.amount))).run(),
+        signed_overflow.summarize(|g| (g.count(), g.sum(|r| r.amount))),
         Err(EvalError::ArithmeticOverflow)
     );
     assert_eq!(
         signed_overflow
             .group_by(|r| r.bucket)
             .select(|g| (g.key, g.sum(|r| r.amount)))
-            .all()
-            .run(),
+            .all(),
         Err(EvalError::ArithmeticOverflow)
     );
     assert_eq!(
         buckets
             .join(signed_overflow.on(|b, r| b.id == r.bucket))
-            .sum(|_, r| r.amount)
-            .run(),
+            .sum(|_, r| r.amount),
         Err(EvalError::ArithmeticOverflow)
     );
 
@@ -187,9 +180,9 @@ fn associative_integer_sum_is_order_independent_and_checks_final_bounds() {
         UnsignedEntry { amount: u64::MAX },
         UnsignedEntry { amount: 1 },
     ];
-    assert_eq!(unsigned_overflow.sum(|r| r.amount).run(), Err(EvalError::ArithmeticOverflow));
+    assert_eq!(unsigned_overflow.sum(|r| r.amount), Err(EvalError::ArithmeticOverflow));
     assert_eq!(
-        unsigned_overflow.summarize(|g| (g.count(), g.sum(|r| r.amount))).run(),
+        unsigned_overflow.summarize(|g| (g.count(), g.sum(|r| r.amount))),
         Err(EvalError::ArithmeticOverflow)
     );
 }
@@ -207,7 +200,6 @@ fn composite_join_keys_isolate_tenants_across_inner_join_has_lacks_and_qualified
         .inner_join(&lines, |o, l| o.tenant == l.tenant && o.id == l.order_id)
         .select(|o, l| (o.tenant, o.id, l.qty))
         .all()
-        .run()
         .unwrap();
     assert_eq!(joined, vec![(1, 10, 2), (1, 10, 5), (1, 20, 1), (2, 10, 3)]);
 
@@ -216,7 +208,6 @@ fn composite_join_keys_isolate_tenants_across_inner_join_has_lacks_and_qualified
         .has(&lines, |o, l| o.tenant == l.tenant && o.id == l.order_id)
         .select(|o| (o.tenant, o.id))
         .all()
-        .run()
         .unwrap();
     assert_eq!(with_lines, vec![(1, 10), (1, 20), (2, 10)]);
 
@@ -224,7 +215,6 @@ fn composite_join_keys_isolate_tenants_across_inner_join_has_lacks_and_qualified
         .lacks(&lines, |o, l| o.tenant == l.tenant && o.id == l.order_id)
         .select(|o| (o.tenant, o.id))
         .all()
-        .run()
         .unwrap();
     assert_eq!(without_lines, vec![(1, 30)]);
 
@@ -237,7 +227,6 @@ fn composite_join_keys_isolate_tenants_across_inner_join_has_lacks_and_qualified
         )
         .select(|o| (o.tenant, o.id))
         .all()
-        .run()
         .unwrap();
     assert_eq!(multi_line, vec![(1, 10)]);
 }
@@ -254,7 +243,6 @@ fn left_join_returns_option_pairs_and_matches_null_safe_predicates_in_both_front
     let pairs: Vec<(&Order, Option<&Refund>)> = orders
         .left_join(&refunds, |o, r| o.tenant == r.tenant && o.id == r.order_id)
         .pairs()
-        .run()
         .unwrap();
     assert_eq!(
         pairs,
@@ -271,14 +259,12 @@ fn left_join_returns_option_pairs_and_matches_null_safe_predicates_in_both_front
         .query(|_, r| r.is_none() || r.cents < Some(100))
         .select(|o, r| (o.id, r.cents))
         .all()
-        .run()
         .unwrap();
     let explicit = orders
         .left_join(&refunds, q!(|o, r| o.tenant == r.tenant && o.id == r.order_id))
         .query(q!(|_, r| r.is_none() || r.cents < Some(100)))
         .select(q!(|o, r| (o.id, r.cents)))
         .all()
-        .run()
         .unwrap();
 
     assert_eq!(plain, explicit);
@@ -300,7 +286,6 @@ fn multi_binding_q_and_unadorned_closures_share_rules_on_both_join_sides() {
         .query(q!(|o, l| o.is_settled() && l.subtotal() >= min_sub))
         .select(q!(|o, l| (o.id, l.subtotal())))
         .all()
-        .run()
         .unwrap();
 
     let via_plain = orders
@@ -308,7 +293,6 @@ fn multi_binding_q_and_unadorned_closures_share_rules_on_both_join_sides() {
         .query(|o, l| o.is_settled() && l.subtotal() >= min_sub)
         .select(|o, l| (o.id, l.subtotal()))
         .all()
-        .run()
         .unwrap();
 
     assert_eq!(via_q, via_plain);
@@ -329,7 +313,6 @@ fn declared_rel_and_related_to_compose_joins_and_semi_joins() {
         .join(lines.via(ORDER_LINES))
         .select(|o, l| (o.tenant, o.id, l.qty))
         .all()
-        .run()
         .unwrap();
     assert_eq!(via_rel, vec![(1, 10, 2), (1, 10, 5), (1, 20, 1), (2, 10, 3)]);
 
@@ -337,7 +320,6 @@ fn declared_rel_and_related_to_compose_joins_and_semi_joins() {
         .has_rel(&refunds)
         .select(|o| (o.tenant, o.id))
         .all()
-        .run()
         .unwrap();
     assert_eq!(refunded, vec![(1, 10), (2, 10)]);
 
@@ -345,7 +327,6 @@ fn declared_rel_and_related_to_compose_joins_and_semi_joins() {
         .lacks_rel(&refunds)
         .select(|o| (o.tenant, o.id))
         .all()
-        .run()
         .unwrap();
     assert_eq!(unrefunded, vec![(1, 20), (1, 30)]);
 }
@@ -368,7 +349,7 @@ fn dynamic_scalar_row_projection_prunes_unused_columns() {
     );
     assert!(!dyn_plan.needed_fields(true).contains(&Order::F_TENANT));
 
-    let rows_out: Vec<ScalarRow> = orders.apply(&dyn_plan).all().run().unwrap();
+    let rows_out: Vec<ScalarRow> = dyn_plan.on(&orders).all().unwrap();
     assert_eq!(rows_out.len(), 3);
     for row in &rows_out {
         assert_eq!(row.len(), 2);
@@ -430,7 +411,6 @@ fn stateless_keyset_seek_after_handles_nullable_ties_projections_and_tampered_cu
             .as_slice()
             .order_by(|r| r.score.desc())
             .seek_after(cursor.as_ref(), 3)
-            .run()
             .unwrap();
         page_sizes.push(page.items.len());
         visited.extend(page.items.iter().map(|r| (r.id, r.score)));
@@ -447,7 +427,6 @@ fn stateless_keyset_seek_after_handles_nullable_ties_projections_and_tampered_cu
         .as_slice()
         .order_by(|r| r.score)
         .seek_after(None, 10)
-        .run()
         .unwrap();
     let asc_pairs: Vec<(u64, Option<i64>)> = asc_page.items.iter().map(|r| (r.id, r.score)).collect();
     assert_eq!(
@@ -476,7 +455,6 @@ fn stateless_keyset_seek_after_handles_nullable_ties_projections_and_tampered_cu
             .order_by(|r| r.score.desc())
             .select(|r| r.id)
             .seek_after(proj_cursor.as_ref(), 4)
-            .run()
             .unwrap();
         proj_ids.extend(page.items);
         match page.next_cursor {
@@ -493,7 +471,6 @@ fn stateless_keyset_seek_after_handles_nullable_ties_projections_and_tampered_cu
         .as_slice()
         .order_by(|r| r.score.desc())
         .seek_after(Some(&tampered), 3)
-        .run()
         .unwrap_err();
     assert!(matches!(err, SeekError::InvalidCursor(_)));
 }
@@ -528,7 +505,7 @@ fn seek_after_preserves_inherited_sort_keys_and_directions_across_intervening_fi
             .query(|r| r.1 > 0)
             .order_by(|r| r.1)
     };
-    let expected_grouped = grouped_q().all().run().unwrap();
+    let expected_grouped = grouped_q().all().unwrap();
     assert_eq!(
         expected_grouped,
         vec![
@@ -541,7 +518,7 @@ fn seek_after_preserves_inherited_sort_keys_and_directions_across_intervening_fi
     let mut cur = None;
     let mut paged_grouped = Vec::new();
     loop {
-        let page = grouped_q().seek_after(cur.as_ref(), 1).run().unwrap();
+        let page = grouped_q().seek_after(cur.as_ref(), 1).unwrap();
         paged_grouped.extend(page.items);
         match page.next_cursor {
             Some(c) => cur = Some(c),
@@ -556,8 +533,7 @@ fn seek_after_preserves_inherited_sort_keys_and_directions_across_intervening_fi
         .group_by(|t| t.department.clone())
         .select(|g| (g.key, g.count()))
         .order_by(|r| r.1)
-        .seek_after(None, 1)
-        .run();
+        .seek_after(None, 1);
     assert!(matches!(
         non_unique_grouped,
         Err(SeekError::RequiresUniqueSortKey)
@@ -573,7 +549,7 @@ fn seek_after_preserves_inherited_sort_keys_and_directions_across_intervening_fi
             .order_by(|t| t.points)
     };
     let expected_desc_tie: Vec<DeptTicket> =
-        desc_tie_q().all().run().unwrap().into_iter().cloned().collect();
+        desc_tie_q().all().unwrap().into_iter().cloned().collect();
     assert_eq!(
         expected_desc_tie.iter().map(|t| t.id).collect::<Vec<_>>(),
         vec![3, 2, 1]
@@ -581,7 +557,7 @@ fn seek_after_preserves_inherited_sort_keys_and_directions_across_intervening_fi
     let mut cur = None;
     let mut paged_desc_tie = Vec::new();
     loop {
-        let page = desc_tie_q().seek_after(cur.as_ref(), 1).run().unwrap();
+        let page = desc_tie_q().seek_after(cur.as_ref(), 1).unwrap();
         paged_desc_tie.extend(page.items);
         match page.next_cursor {
             Some(c) => cur = Some(c),
@@ -600,7 +576,7 @@ fn seek_after_preserves_inherited_sort_keys_and_directions_across_intervening_fi
             .order_by(|t| t.points)
     };
     let expected_multi: Vec<DeptTicket> =
-        multi_sort_q().all().run().unwrap().into_iter().cloned().collect();
+        multi_sort_q().all().unwrap().into_iter().cloned().collect();
     assert_eq!(
         expected_multi.iter().map(|t| t.id).collect::<Vec<_>>(),
         vec![3, 2, 1]
@@ -608,7 +584,7 @@ fn seek_after_preserves_inherited_sort_keys_and_directions_across_intervening_fi
     let mut cur = None;
     let mut paged_multi = Vec::new();
     loop {
-        let page = multi_sort_q().seek_after(cur.as_ref(), 2).run().unwrap();
+        let page = multi_sort_q().seek_after(cur.as_ref(), 2).unwrap();
         paged_multi.extend(page.items);
         match page.next_cursor {
             Some(c) => cur = Some(c),

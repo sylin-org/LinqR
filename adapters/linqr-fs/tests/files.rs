@@ -35,43 +35,42 @@ fn narrowing_a_source_preserves_each_handle() {
     let entries = fs.files(dir.path());
     let rust = entries.scoped(|f| f.matching("**/*.rs"));
     let nested = rust.scoped(|f| f.matching("nested/**"));
-    assert_eq!(entries.count().run().unwrap(), 5);
-    assert_eq!(nested.count().run().unwrap(), 2);
+    assert_eq!(entries.count().unwrap(), 5);
+    assert_eq!(nested.count().unwrap(), 2);
 
-    let filter = Permit::from_filter(FileEntry::filter(|f| f.matching("nested/**")));
+    let filter = Permit::from_filter(FileEntry::rule(|f| f.matching("nested/**")));
     let restricted = rust.permit(&Permit::unrestricted()).permit(&filter);
-    assert_eq!((&restricted).sum(|f| f.size).run().unwrap(), 6);
+    assert_eq!((&restricted).sum(|f| f.size).unwrap(), 6);
     let summary = restricted
         .summarize(|g| (g.count(), g.sum(|f| f.size + 4), g.sum(|f| f.depth)))
-        .run()
         .unwrap();
     assert_eq!(summary, (2, 14, 5));
-    assert_eq!(rust.count().run().unwrap(), 3);
+    assert_eq!(rust.count().unwrap(), 3);
 }
 
 #[tokio::test]
 async fn buffered_questions_match_the_same_inventory_in_memory() {
     let dir = tree();
     let entries = fs.files(dir.path());
-    let rows = (&entries).all().run().unwrap();
-    let scope = FileEntry::filter(|f| f.matching("**/*.rs"));
+    let rows = (&entries).all().unwrap();
+    let scope = FileEntry::rule(|f| f.matching("**/*.rs"));
     let memory = rows.scoped_filter(&scope);
     let files = entries.scoped_filter(&scope);
     let plan = FileEntry::plan().order_by(|f| f.path).skip(1);
-    let summary = plan.clone().summarize(|g| (g.count(), g.sum(|f| f.size), g.sum(|f| f.depth)));
-    assert_eq!((&files).ask(&summary).run().unwrap(), (&memory).ask(&summary).run().unwrap());
+    let summary = plan.summarize(|g| (g.count(), g.sum(|f| f.size), g.sum(|f| f.depth)));
+    assert_eq!((&files).ask(&summary).unwrap(), (&memory).ask(&summary).unwrap());
     let selected = plan.select(|f| f.size);
-    let expected = (&memory).apply(&selected).all().run().unwrap();
-    assert_eq!((&files).apply(&selected).all().run().unwrap(), expected);
-    assert_eq!((&files).apply(&selected).one().run().unwrap(), expected.first().copied());
-    assert_eq!((&files).apply(&selected).count().run().unwrap(), expected.len());
-    assert_eq!((&files).apply(&selected).exists().run().unwrap(), !expected.is_empty());
-    assert_eq!((&files).apply(&selected).is_unique().run().unwrap(), expected.len() == 1);
-    assert_eq!((&files).apply(&selected).rows().pull(9).await.unwrap().unwrap(), expected);
+    let expected = selected.on(&memory).all().unwrap();
+    assert_eq!(selected.on(&files).all().unwrap(), expected);
+    assert_eq!(selected.on(&files).first().unwrap(), expected.first().copied());
+    assert_eq!(selected.on(&files).count().unwrap(), expected.len());
+    assert_eq!(selected.on(&files).exists().unwrap(), !expected.is_empty());
+    assert_eq!(selected.on(&files).exactly(1).unwrap(), expected.len() == 1);
+    assert_eq!(selected.on(&files).rows().pull(9).await.unwrap().unwrap(), expected);
     let grouped = FileEntry::plan().group_by(|f| f.depth)
         .select(|g| (g.key, g.sum(|f| f.size))).sum(|g| g.1);
-    assert_eq!((&files).ask(&grouped).run().unwrap(), 9);
-    assert_eq!((&entries).ask(&grouped).run().unwrap(), (&rows).ask(&grouped).run().unwrap());
+    assert_eq!((&files).ask(&grouped).unwrap(), 9);
+    assert_eq!((&entries).ask(&grouped).unwrap(), (&rows).ask(&grouped).unwrap());
 }
 
 #[tokio::test]
@@ -79,9 +78,9 @@ async fn one_predicate_across_every_spelling_and_destination() {
     let dir = tree();
     let files_handle = fs.files(dir.path());
     let files = || &files_handle;
-    assert!(files().exists().run().unwrap());
-    assert!(files().exists().await.unwrap());
-    assert_eq!(files().count().run().unwrap(), 5);
+    assert!(files().exists().unwrap());
+    assert!(files().exists().unwrap());
+    assert_eq!(files().count().unwrap(), 5);
 
     let pat = "**/*.rs";
     let reference = files().query(|f| f.path.matches(pat)).plan();
@@ -98,13 +97,12 @@ async fn one_predicate_across_every_spelling_and_destination() {
         &window().matching(pat).plan(),
         &window().query(|f| f.path.matches(pat)).plan(),
     );
-    assert!(!window().matching(pat).exists().run().unwrap());
+    assert!(!window().matching(pat).exists().unwrap());
     assert!(files()
         .matching(pat)
         .order_by(|f| f.path)
         .take(1)
         .exists()
-        .run()
         .unwrap());
     let explicit = files().query(q!(|f| f.path.matches(pat))).plan();
     assert_same(&explicit, &files().query(q!(|f| f.matches(pat))).plan());
@@ -113,20 +111,19 @@ async fn one_predicate_across_every_spelling_and_destination() {
     assert_same(&FileEntry::plan().then(&reference), &FileEntry::plan().then(&explicit));
     assert_eq!(reference.describe(), explicit.describe());
     assert!(!reference.describe().contains(pat));
-    let captured: Vec<_> = files().matching(pat).all().run().unwrap();
+    let captured: Vec<_> = files().matching(pat).all().unwrap();
     assert_eq!(captured.len(), 3);
-    let all = files().all().run().unwrap();
-    assert_eq!(all.apply(&reference).count().run().unwrap(), 3);
-    assert_eq!(files().apply(&reference).count().run().unwrap(), 3);
-    assert_eq!(files().matching("*.rs").count().run().unwrap(), 1);
-    assert_eq!(files().matching("nested/?*.rs").count().run().unwrap(), 1);
-    assert_eq!(files().matching("**/?.rs").count().run().unwrap(), 1);
-    assert_eq!(files().matching(pat).sum(|f| f.size).run().unwrap(), 9);
+    let all = files().all().unwrap();
+    assert_eq!(reference.on(&all).count().unwrap(), 3);
+    assert_eq!(reference.on(files()).count().unwrap(), 3);
+    assert_eq!(files().matching("*.rs").count().unwrap(), 1);
+    assert_eq!(files().matching("nested/?*.rs").count().unwrap(), 1);
+    assert_eq!(files().matching("**/?.rs").count().unwrap(), 1);
+    assert_eq!(files().matching(pat).sum(|f| f.size).unwrap(), 9);
     assert_eq!(
         files()
             .query(|f| f.matches(pat) && f.size > 2)
             .count()
-            .run()
             .unwrap(),
         2
     );
@@ -134,57 +131,49 @@ async fn one_predicate_across_every_spelling_and_destination() {
         files()
             .query(|f| f.matches("other.*") || f.matches("**/*.rs"))
             .count()
-            .run()
             .unwrap(),
         4
     );
-    assert_eq!(files().query(|f| !f.matches(pat)).count().run().unwrap(), 2);
+    assert_eq!(files().query(|f| !f.matches(pat)).count().unwrap(), 2);
     assert_eq!(
         files()
             .query(|f| f.depth == 1)
             .matching(pat)
             .count()
-            .run()
             .unwrap(),
         1
     );
-    assert_eq!(fs.directories(dir.path()).all().run().unwrap().len(), 2);
-    assert_eq!(Entries::in_dir(dir.path()).all().run().unwrap().len(), 7);
+    assert_eq!(fs.directories(dir.path()).all().unwrap().len(), 2);
+    assert_eq!(Entries::in_dir(dir.path()).all().unwrap().len(), 7);
 
-    // Borrowed `&Entries` and `ScopedEntries` isolation across `.or(|_| true)`:
+    // Borrowed `&Entries` and `ScopedEntries` isolation across `.query(|_| true)`:
     let dir_entries = Entries::in_dir(dir.path());
-    assert_eq!((&dir_entries).count().run().unwrap(), 7);
+    assert_eq!((&dir_entries).count().unwrap(), 7);
     let scoped_rs = dir_entries
         .scoped(|f| f.kind == EntryKind::File)
         .scoped(|f| f.path.ends_with(".rs"));
     assert_eq!(
         (&scoped_rs)
-            .query(|f| f.size > 100)
-            .or(|_| true)
+            .query(|_| true)
             .count()
-            .run()
             .unwrap(),
         3
     );
     assert_eq!(
         (&scoped_rs)
             .order_by(|f| f.path)
-            .one()
-            .run()
+            .first()
             .unwrap()
             .unwrap()
             .path,
         "main.rs"
     );
 
-    assert!(files().matching("main.rs").exists().run().unwrap());
-    assert!(files().matching("*.rs").is_unique().run().unwrap());
+    assert!(files().matching("main.rs").exists().unwrap());
+    assert!(files().matching("*.rs").exactly(1).unwrap());
     let second = tempdir().unwrap();
-    assert!(!fs
-        .files(second.path())
-        .apply(&reference)
+    assert!(!reference.on(&fs.files(second.path()))
         .exists()
-        .run()
         .unwrap());
 }
 
@@ -197,7 +186,6 @@ async fn finite_barriers_progress_and_pages() {
         .take(2)
         .select(|f| f.size)
         .all()
-        .run()
         .unwrap();
     assert_eq!(sizes, [5, 3]);
     let groups = query()
@@ -205,7 +193,6 @@ async fn finite_barriers_progress_and_pages() {
         .select(|g| (g.key, g.count(), g.sum(|f| f.size)))
         .order_by(|g| g.0)
         .all()
-        .run()
         .unwrap();
     assert_eq!(groups, [(1, 1, 3), (2, 1, 5), (3, 1, 1)]);
 
@@ -234,9 +221,8 @@ async fn finite_barriers_progress_and_pages() {
     let mut pct = 0;
     query()
         .order_by(|f| f.depth)
+        .observe(Monitor::new().on_percent(|p| pct = p))
         .all()
-        .monitor(Monitor::new().on_percent(|p| pct = p))
-        .run()
         .unwrap();
     assert_eq!(pct, 100);
 }
@@ -246,12 +232,12 @@ async fn errors_are_not_exhaustion_and_unsupported_views_fail_before_open() {
     let dir = tree();
     let missing = dir.path().join("absent");
     assert!(matches!(
-        fs.files(&missing).all().run(),
+        fs.files(&missing).all(),
         Err(FeedError::Input(std::io::ErrorKind::NotFound, _))
     ));
-    assert!(fs.files(&missing).matching("*").count().run().is_err());
-    assert!(fs.files(&missing).matching("*").exists().run().is_err());
-    assert!(fs.files(&missing).sum(|f| f.size).run().is_err());
+    assert!(fs.files(&missing).matching("*").count().is_err());
+    assert!(fs.files(&missing).matching("*").exists().is_err());
+    assert!(fs.files(&missing).sum(|f| f.size).is_err());
     assert!(fs.files(&missing).rows().next_sync().is_err());
 
     let mut opened = false;
@@ -270,7 +256,7 @@ async fn errors_are_not_exhaustion_and_unsupported_views_fail_before_open() {
     assert!(!opened);
     assert!(fs.files(&missing).rows().pull_sync(1).is_err());
     assert!(matches!(
-        fs.files(&missing).take(5).changes().one().await,
+        fs.files(&missing).take(5).changes().ask(&linqr_fs::Change::plan().first()).await,
         Err(FeedError::Input(std::io::ErrorKind::InvalidInput, _))
     ));
     assert!(fs
@@ -440,7 +426,7 @@ async fn notify_deltas_and_watch_on_observe_filesystem_events_without_polling() 
     let root = dir.path();
     disk::write(root.join("a.rs"), "one").unwrap();
 
-    // 1. Typed `Delta<FileEntry>` stream via `Filter::classify` / `Filter::transition`:
+    // 1. Typed `Delta<FileEntry>` stream via `Rule::classify` / `Rule::transition`:
     let mut deltas = fs
         .files(root)
         .matching("**/*.rs")
@@ -508,14 +494,14 @@ async fn links_are_entries_and_unrepresentable_paths_fail_the_run() {
     let link = dir.path().join("other");
     symlink(outside.path(), &link).unwrap();
     assert_eq!(
-        fs.entries(dir.path()).all().run().unwrap()[0].kind,
+        fs.entries(dir.path()).all().unwrap()[0].kind,
         EntryKind::Symlink
     );
-    assert!(!fs.files(dir.path()).exists().run().unwrap());
-    assert!(fs.files(&link).all().run().is_err());
+    assert!(!fs.files(dir.path()).exists().unwrap());
+    assert!(fs.files(&link).all().is_err());
     disk::write(dir.path().join(OsString::from_vec(vec![0xff])), "hello").unwrap();
     assert!(matches!(
-        fs.files(dir.path()).count().run(),
+        fs.files(dir.path()).count(),
         Err(FeedError::Input(std::io::ErrorKind::InvalidData, _))
     ));
 }
@@ -527,9 +513,9 @@ fn bounded_counts_preserve_buffered_errors() {
     let plan = FileEntry::plan().order_by(|f| f.size / (f.size - f.size));
     let err = FeedError::Evaluation(EvalError::DivisionByZero);
     for k in [0, 1, 2, 6] {
-        assert_eq!((&entries).apply(&plan).at_least(k).run(), Err(err.clone()));
+        assert_eq!(plan.on(&entries).at_least(k), Err(err.clone()));
         assert_eq!(
-            (&entries).apply(&plan).take(k).count().run(),
+            plan.on(&entries).take(k).count(),
             Err(err.clone())
         );
     }
@@ -539,39 +525,37 @@ fn bounded_counts_preserve_buffered_errors() {
 fn file_terminals_observe_the_same_window_as_the_inventory() {
     let dir = tree();
     let entries = fs.files(dir.path());
-    let rows = (&entries).all().run().unwrap();
+    let rows = (&entries).all().unwrap();
     let checked = FileEntry::plan().query(|f| f.size / (f.size - f.size) > 0);
     for plan in [
         FileEntry::plan().query(|f| f.size > 3),
         FileEntry::plan().order_by(|f| f.size).skip(1),
-        checked.clone().skip(10),
+        checked.skip(10),
         checked.take(0),
     ] {
         let p = plan.select(|f| f.size);
-        let expected = rows.apply(&p).all().run().map_err(FeedError::Evaluation);
-        assert_eq!((&entries).apply(&p).all().run(), expected);
-        let page = (&entries).apply(&p).rows().pull_sync(rows.len() + 1);
+        let expected = p.on(&rows).all().map_err(FeedError::Evaluation);
+        assert_eq!(p.on(&entries).all(), expected);
+        let page = p.on(&entries).rows().pull_sync(rows.len() + 1);
         assert_eq!(
             page.map(Option::unwrap_or_default),
             expected.map_err(PageError::Source)
         );
         for k in [0, 1, 2, rows.len() + 1] {
-            let target = rows
-                .apply(&p)
+            let target = p.on(&rows)
                 .take(k)
                 .count()
-                .run()
                 .map(|n| n >= k)
                 .map_err(FeedError::Evaluation);
-            assert_eq!((&entries).ask(&p.clone().at_least(k)).run(), target);
+            assert_eq!((&entries).ask(&p.at_least(k)), target);
             assert_eq!(
-                (&entries).apply(&p).take(k).count().run().map(|n| n >= k),
+                p.on(&entries).take(k).count().map(|n| n >= k),
                 target
             );
             let suffix = u64::plan().take(k);
             assert_eq!(
-                (&entries).apply(&p).ask(&suffix.clone().all()).run(),
-                (&entries).apply(&p).apply(&suffix).all().run()
+                p.on(&entries).ask(&suffix.all()),
+                p.on(&entries).then(&suffix).all()
             );
         }
     }
@@ -591,11 +575,11 @@ fn a_file_dated_outside_the_nanosecond_range_is_listed_without_a_time() {
 
     let entries = &fs.files(dir.path());
     // A query that never looks at the file, or at its time, is not disturbed by it.
-    assert_eq!(entries.query(|f| f.matching("**/*.rs")).count().run().unwrap(), 3);
-    assert_eq!(entries.count().run().unwrap(), 5);
+    assert_eq!(entries.query(|f| f.matching("**/*.rs")).count().unwrap(), 3);
+    assert_eq!(entries.count().unwrap(), 5);
     // The time is neither before nor after any moment, and can be asked for by its absence.
-    let undated = entries.query(|f| f.modified_ns.is_none()).select(|f| f.path).run().unwrap();
+    let undated = entries.query(|f| f.modified_ns.is_none()).select(|f| f.path).all().unwrap();
     assert_eq!(undated, ["other.txt"]);
-    assert_eq!(entries.query(|f| f.modified_ns > Some(0)).count().run().unwrap(), 4);
-    assert_eq!(entries.query(|f| f.modified_ns < Some(i64::MAX)).count().run().unwrap(), 4);
+    assert_eq!(entries.query(|f| f.modified_ns > Some(0)).count().unwrap(), 4);
+    assert_eq!(entries.query(|f| f.modified_ns < Some(i64::MAX)).count().unwrap(), 4);
 }

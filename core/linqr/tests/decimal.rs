@@ -131,20 +131,20 @@ fn decimal_division_frontends_agree_on_values_and_errors() {
         (max, Decimal::new(1, 1), Err(EvalError::ArithmeticOverflow)),
     ] {
         let ratios = vec![DecimalRatio { numerator, denominator }];
-        assert_eq!(ratios.sum(|r| r.numerator / r.denominator).run(), expected);
-        assert_eq!(ratios.sum(q!(|r| r.numerator / r.denominator)).run(), expected);
-        assert_eq!(ratios.sum(|r| numerator / r.denominator).run(), expected);
-        assert_eq!(ratios.sum(q!(|r| numerator / r.denominator)).run(), expected);
-        assert_eq!(ratios.sum(|r| r.numerator / denominator).run(), expected);
-        assert_eq!(ratios.sum(q!(|r| r.numerator / denominator)).run(), expected);
+        assert_eq!(ratios.sum(|r| r.numerator / r.denominator), expected);
+        assert_eq!(ratios.sum(q!(|r| r.numerator / r.denominator)), expected);
+        assert_eq!(ratios.sum(|r| numerator / r.denominator), expected);
+        assert_eq!(ratios.sum(q!(|r| numerator / r.denominator)), expected);
+        assert_eq!(ratios.sum(|r| r.numerator / denominator), expected);
+        assert_eq!(ratios.sum(q!(|r| r.numerator / denominator)), expected);
     }
 }
 
 #[test]
 fn checked_integer_division_is_evaluated_even_at_a_trivial_comparison_bound() {
     let inputs = vec![(1_i64, 0_i64)];
-    assert_eq!(inputs.query(|p| p.0 / p.1 > i64::MAX).count().run(), Err(EvalError::DivisionByZero));
-    assert_eq!(inputs.query(q!(|p| 1 / p.1 <= i64::MAX)).count().run(), Err(EvalError::DivisionByZero));
+    assert_eq!(inputs.query(|p| p.0 / p.1 > i64::MAX).count(), Err(EvalError::DivisionByZero));
+    assert_eq!(inputs.query(q!(|p| 1 / p.1 <= i64::MAX)).count(), Err(EvalError::DivisionByZero));
 }
 
 #[test]
@@ -157,8 +157,7 @@ fn explicit_query_translates_decimal_division_with_a_field_divisor() {
     assert_eq!(
         ratios
             .query(q!(|r| r.numerator / r.denominator == one_and_a_half))
-            .sum(q!(|r| r.numerator / r.denominator))
-            .run(),
+            .sum(q!(|r| r.numerator / r.denominator)),
         Ok(one_and_a_half),
     );
 }
@@ -225,15 +224,15 @@ fn joined_streams_feed_group_by_summarize_distinct_watch_paging_and_zero_copy_pa
     ];
 
     // 1. `.contains(..)` in both frontends + `.distinct()`:
-    let vip_count_c = entries.query(|e| e.memo.contains("[VIP]")).count().run().unwrap();
-    let vip_count_q = entries.query(q!(|e| e.memo.contains("[VIP]"))).count().run().unwrap();
+    let vip_count_c = entries.query(|e| e.memo.contains("[VIP]")).count().unwrap();
+    let vip_count_q = entries.query(q!(|e| e.memo.contains("[VIP]"))).count().unwrap();
     assert_eq!((vip_count_c, vip_count_q), (3, 3));
 
     let distinct_regions: Vec<String> = accounts
         .select(|a| a.region)
         .distinct()
         .order_by(|r| *r)
-        .all().run().unwrap();
+        .all().unwrap();
     assert_eq!(distinct_regions, vec!["EU".to_owned(), "NA".to_owned()]);
 
     // 2. Zero-copy `.pairs()` on non-Clone entities with sealed `Scoped` handles:
@@ -243,7 +242,7 @@ fn joined_streams_feed_group_by_summarize_distinct_watch_paging_and_zero_copy_pa
         .clone()
         .join(t10_entries.clone().on(|a, e| a.id == e.account_id))
         .query(|_, e| e.memo.contains("[VIP]"))
-        .pairs().run().unwrap();
+        .pairs().unwrap();
     assert_eq!(zero_copy_pairs.len(), 2);
     assert!(std::ptr::eq(zero_copy_pairs[0].0, &accounts[0]));
     assert!(std::ptr::eq(zero_copy_pairs[0].1, &entries[0]));
@@ -261,7 +260,7 @@ fn joined_streams_feed_group_by_summarize_distinct_watch_paging_and_zero_copy_pa
             net_total: g.sum(|r| r.1),
         })
         .order_by(|r| r.region)
-        .all().run().unwrap();
+        .all().unwrap();
 
     assert_eq!(
         rollups,
@@ -285,7 +284,6 @@ fn joined_streams_feed_group_by_summarize_distinct_watch_paging_and_zero_copy_pa
         .join(t10_entries.clone().on(|a, e| a.id == e.account_id))
         .select(|_, e| e.unit_price * e.quantity)
         .summarize(|g| (g.count(), g.sum(|v| *v), g.min(|v| *v), g.max(|v| *v)))
-        .run()
         .unwrap();
     assert_eq!(
         summary,
@@ -302,7 +300,7 @@ fn joined_streams_feed_group_by_summarize_distinct_watch_paging_and_zero_copy_pa
         .select(|a, e| (a.region, e.unit_price * e.quantity))
         .group_by(|r| r.0)
         .select(|g| (g.key, g.sum(|r| r.1)))
-        .collect().run().unwrap();
+        .collect().unwrap();
     assert_eq!(
         map,
         BTreeMap::from([
@@ -340,7 +338,6 @@ fn rust_decimal_feature_round_trips_and_sums_checked() {
     let total = rows
         .query(q!(|i| i.subtotal >= Rd::new(5000, 2)))
         .sum(|i| i.subtotal + i.tax)
-        .run()
         .unwrap();
     assert_eq!(total, Rd::new(16250, 2));
 }

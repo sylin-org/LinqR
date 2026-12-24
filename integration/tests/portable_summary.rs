@@ -58,39 +58,35 @@ async fn open_ticket_summary_is_portable() -> anyhow::Result<()> {
     let sqlite = &sqlite_owned;
 
     let cases = [
-        (backlog.clone().take(2), (2, 8)),
-        (backlog.clone().take(1), (1, 0)),
-        (backlog.clone().take(0), (0, 0)),
-        (backlog.clone().skip(4).take(2).query(|t| t.id > 5), (1, -1)),
+        (backlog.take(2), (2, 8)),
+        (backlog.take(1), (1, 0)),
+        (backlog.take(0), (0, 0)),
+        (backlog.skip(4).take(2).query(|t| t.id > 5), (1, -1)),
         // Associative multiset `i64` sum: `[i64::MAX, 1, -1]` cancels to `i64::MAX`!
-        (backlog.clone().skip(2), (3, i64::MAX)),
+        (backlog.skip(2), (3, i64::MAX)),
     ];
     for (plan, expected) in &cases {
         assert_eq!(
-            rows.apply(plan)
-                .summarize(|g| (g.count(), g.sum(|t| t.points)))
-                .run()?,
+            plan.on(&rows)
+                .summarize(|g| (g.count(), g.sum(|t| t.points)))?,
             *expected
         );
         assert_eq!(
-            sqlite
-                .apply(plan)
+            plan.on(sqlite)
                 .summarize(|g| (g.count(), g.sum(|t| t.points)))
                 .await?,
             *expected
         );
     }
-    let true_overflow = backlog.clone().skip(2).take(2);
+    let true_overflow = backlog.skip(2).take(2);
     assert!(matches!(
-        sqlite
-            .apply(&true_overflow)
+        true_overflow.on(sqlite)
             .summarize(|g| (g.count(), g.sum(|t| t.points)))
             .await,
         Err(StorageError::Eval(linqr::EvalError::ArithmeticOverflow))
     ));
     assert_eq!(
-        (&sqlite.scoped(|t| t.id < 4))
-            .apply(&backlog)
+        backlog.on(&sqlite.scoped(|t| t.id < 4))
             .summarize(|g| (g.count(), g.sum(q!(|t| t.points))))
             .await?,
         (2, 8)
@@ -106,23 +102,20 @@ async fn open_ticket_summary_is_portable() -> anyhow::Result<()> {
     let mongo = &mongo_owned;
     for (plan, expected) in cases {
         assert_eq!(
-            mongo
-                .apply(&plan)
+            plan.on(mongo)
                 .summarize(|g| (g.count(), g.sum(|t| t.points)))
                 .await?,
             expected
         );
     }
     assert!(matches!(
-        mongo
-            .apply(&true_overflow)
+        true_overflow.on(mongo)
             .summarize(|g| (g.count(), g.sum(|t| t.points)))
             .await,
         Err(StorageError::Eval(linqr::EvalError::ArithmeticOverflow))
     ));
     assert_eq!(
-        (&mongo.scoped(|t| t.id < 4))
-            .apply(&backlog)
+        backlog.on(&mongo.scoped(|t| t.id < 4))
             .summarize(|g| (g.count(), g.sum(q!(|t| t.points))))
             .await?,
         (2, 8)
@@ -141,8 +134,7 @@ async fn mongo_summary_yields_while_waiting_for_server_handshake() -> anyhow::Re
     let coll_owned = mongo_db.collection_named::<Ticket>("tickets");
     let coll = &coll_owned;
     let plan = Ticket::plan().query(|t| t.open);
-    let result = coll
-        .apply(&plan)
+    let result = plan.on(coll)
         .summarize(|g| (g.count(), g.sum(|t| t.points)))
         .into_future();
     tokio::pin!(result);

@@ -36,7 +36,7 @@
 //!         .order_by(|t| t.points.desc())
 //!         .take(1)
 //!         .select(|t| t.id)
-//!         .run()?;
+//!         .all()?;
 //!
 //!     assert_eq!(biggest_open, [43]);
 //!     Ok(())

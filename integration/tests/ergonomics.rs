@@ -74,8 +74,7 @@ async fn std_string_len_vs_chars_count_fidelity_across_memory_and_sqlite() -> an
     let mem_5_bytes: Vec<Product> = catalog
         .query(|p| p.name.len() == 5usize)
         .order_by(|p| p.id)
-        .collect::<Vec<_>>()
-        .run()?;
+        .collect::<Vec<_>>()?;
     let sql_5_bytes: Vec<Product> = db
         .query(|p| p.name.len() == 5usize)
         .order_by(|p| p.id)
@@ -90,8 +89,7 @@ async fn std_string_len_vs_chars_count_fidelity_across_memory_and_sqlite() -> an
     // 2. `.chars().count()` counts Unicode scalar values ("Café" == 4, "🦀" == 1):
     let mem_4_chars: Vec<Product> = catalog
         .query(|p| p.name.chars().count() == 4usize)
-        .collect::<Vec<_>>()
-        .run()?;
+        .collect::<Vec<_>>()?;
     let sql_4_chars: Vec<Product> = db
         .query(|p| p.name.chars().count() == 4usize)
         .all()
@@ -102,7 +100,7 @@ async fn std_string_len_vs_chars_count_fidelity_across_memory_and_sqlite() -> an
 
     let sql_1_char: Option<Product> = db
         .query(|p| p.name.chars().count() == 1usize)
-        .one()
+        .first()
         .await?;
     assert_eq!(sql_1_char.unwrap().name, "🦀");
 
@@ -122,22 +120,21 @@ async fn destination_inference_into_iterator_and_tokio_spawn_send() -> anyhow::R
     for item in catalog
         .query(|p| p.available)
         .order_by(|p| (p.price, SortDir::Desc))
-        .all()
-        .run()?
+        .all()?
     {
         visited_ids.push(item.id);
     }
     assert_eq!(visited_ids, vec![2, 1]);
 
-    // 2. Async materialization and sync `.run()` on the same API:
+    // 2. Async and sync materialization on the same API:
     let count = db.query(|p| p.available).count().await?;
     let exists = db.query(|p| p.tier == Tier::Vip).exists().await?;
     if db.query(|p| p.price > 10_000).exists().await? {
         panic!("no product is that expensive");
     }
-    assert_eq!(catalog.query(|p| p.available).count().run()?, 2);
-    assert!(catalog.query(|p| p.tier == Tier::Vip).exists().run()?);
-    let first: Option<Product> = db.query(|p| p.available).order_by(|p| p.price).one().await?;
+    assert_eq!(catalog.query(|p| p.available).count()?, 2);
+    assert!(catalog.query(|p| p.tier == Tier::Vip).exists()?);
+    let first: Option<Product> = db.query(|p| p.available).order_by(|p| p.price).first().await?;
     assert_eq!(count, 2);
     assert!(exists);
     assert_eq!(first.unwrap().id, 1);
@@ -169,7 +166,7 @@ async fn destination_inference_into_iterator_and_tokio_spawn_send() -> anyhow::R
     })?;
     assert_eq!(json, r#"{"data":[[2,900]]}"#);
 
-    // 4. Multi-threaded `tokio::spawn` proves `Exec`'s `IntoFuture` is `Send + 'static`:
+    // 4. Multi-threaded `tokio::spawn` proves a terminal future is `Send + 'static`:
     let db_clone = db_owned.clone();
     let spawned = tokio::spawn(async move {
         let rows: Vec<Product> = (&db_clone)

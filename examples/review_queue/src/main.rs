@@ -136,7 +136,7 @@ impl Executor for LiveTicketProvider {
 #[derive(Clone)]
 struct ScopedLiveProvider {
     inner: LiveTicketProvider,
-    scope: linqr::Filter<Ticket>,
+    scope: linqr::Rule<Ticket>,
 }
 
 impl LinqSource for ScopedLiveProvider {
@@ -146,7 +146,7 @@ impl LinqSource for ScopedLiveProvider {
 
 impl linqr::ScopeExt for LiveTicketProvider {
     type Scoped = ScopedLiveProvider;
-    fn scoped_filter(self, filter: &linqr::Filter<Ticket>) -> Self::Scoped {
+    fn scoped_filter(self, filter: &linqr::Rule<Ticket>) -> Self::Scoped {
         ScopedLiveProvider {
             inner: self,
             scope: filter.clone(),
@@ -156,7 +156,7 @@ impl linqr::ScopeExt for LiveTicketProvider {
 
 impl linqr::ScopeExt for ScopedLiveProvider {
     type Scoped = Self;
-    fn scoped_filter(self, filter: &linqr::Filter<Ticket>) -> Self::Scoped {
+    fn scoped_filter(self, filter: &linqr::Rule<Ticket>) -> Self::Scoped {
         linqr::scoped::NarrowScope::narrow(self, filter)
     }
 }
@@ -164,7 +164,7 @@ impl linqr::ScopeExt for ScopedLiveProvider {
 impl linqr::scoped::NarrowScope for ScopedLiveProvider {
     type Entity = Ticket;
     type OwnedSource = Self;
-    fn narrow(mut self, filter: &linqr::Filter<Ticket>) -> Self {
+    fn narrow(mut self, filter: &linqr::Rule<Ticket>) -> Self {
         self.scope = self.scope.then(filter);
         self
     }
@@ -258,7 +258,7 @@ type AsyncGate = (
 #[derive(Clone)]
 struct AsyncTicketProvider {
     rows: Vec<Ticket>,
-    scope: linqr::Filter<Ticket>,
+    scope: linqr::Rule<Ticket>,
     entries: Arc<AtomicUsize>,
     completions: Arc<AtomicUsize>,
     gate: Arc<Mutex<Option<AsyncGate>>>,
@@ -271,7 +271,7 @@ impl LinqSource for AsyncTicketProvider {
 
 impl linqr::ScopeExt for AsyncTicketProvider {
     type Scoped = Self;
-    fn scoped_filter(self, filter: &linqr::Filter<Ticket>) -> Self {
+    fn scoped_filter(self, filter: &linqr::Rule<Ticket>) -> Self {
         linqr::scoped::NarrowScope::narrow(self, filter)
     }
 }
@@ -279,7 +279,7 @@ impl linqr::ScopeExt for AsyncTicketProvider {
 impl linqr::scoped::NarrowScope for AsyncTicketProvider {
     type Entity = Ticket;
     type OwnedSource = Self;
-    fn narrow(mut self, filter: &linqr::Filter<Ticket>) -> Self {
+    fn narrow(mut self, filter: &linqr::Rule<Ticket>) -> Self {
         self.scope = self.scope.then(filter);
         self
     }
@@ -365,7 +365,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Setup: tenant permit + column guard + codec + permission-aware discovery
     // -------------------------------------------------------------------------
     let guard = Guard::allow_unclassified().with(SupportGuard);
-    let tenant1_permit = Permit::new(Ticket::filter(|t| t.tenant_id == 1), guard, ());
+    let tenant1_permit = Permit::new(Ticket::rule(|t| t.tenant_id == 1), guard, ());
     let limits = WireLimits {
         default_take: 25,
         max_take: 100,
@@ -465,18 +465,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         v
     };
     let closure_rows = to_sorted(
-        (&snap0)
-            .permit(&tenant1_permit)
-            .apply(&plan_closure)
-            .all()
-            .run()?,
+        plan_closure.on(&(&snap0).permit(&tenant1_permit))
+            .all()?,
     );
     let q_rows = to_sorted(
-        (&snap0)
-            .permit(&tenant1_permit)
-            .apply(&plan_q)
-            .all()
-            .run()?,
+        plan_q.on(&(&snap0).permit(&tenant1_permit))
+            .all()?,
     );
     let codec_rows = to_sorted(
         keyed_from_codec
@@ -508,7 +502,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .permit(&tenant1_permit)
         .select(|t| (t.id, t.secret_note))
         .all()
-        .run()
         .is_err());
     assert!(matches!(
         WireQuery::from_json_value(json!({ "select": ["id", "secret_note"] }))?
@@ -789,7 +782,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .clone();
         let prov = AsyncTicketProvider {
             rows,
-            scope: linqr::Filter::empty(),
+            scope: linqr::Rule::empty(),
             entries: re.clone(),
             completions: rc.clone(),
             gate: if idx == 1 {
@@ -842,7 +835,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     host.reauthorize(2);
     let prov_gen2 = AsyncTicketProvider {
         rows: snap0.clone(),
-        scope: linqr::Filter::empty(),
+        scope: linqr::Rule::empty(),
         entries: race_entries.clone(),
         completions: race_completions.clone(),
         gate: Arc::new(Mutex::new(None)),
@@ -899,8 +892,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // -------------------------------------------------------------------------
     // 6. Rule comparison (`except` + `verify`), `Unknown` vs proof, and audit outcomes
     // -------------------------------------------------------------------------
-    let before = Ticket::filter(|t| t.open && t.points >= 8);
-    let after = Ticket::filter(|t| t.open && (t.points >= 8 || t.priority >= 9));
+    let before = Ticket::rule(|t| t.open && t.points >= 8);
+    let after = Ticket::rule(|t| t.open && (t.points >= 8 || t.priority >= 9));
 
     let diff = before.compare(&after);
     assert_eq!(diff.removed, Satisfiability::Unsatisfiable);
@@ -915,12 +908,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ticket(41, 1, true, 5, 4, "Normal", "linus"),
         ticket(42, 1, true, 8, 5, "Existing", "ada"),
     ];
-    let newly_admitted = impact_rows.ask(&after.except(&before).count()).run()?;
+    let newly_admitted = impact_rows.ask(&after.except(&before).count())?;
     assert_eq!(newly_admitted, 1);
 
     // Keep `Satisfiability::Unknown` distinct from `Unsatisfiable` or `Satisfiable` on an
     // unsupported string predicate (`contains`).
-    let unsupported_rule = Ticket::filter(|t| t.open && t.title.contains("urgent"));
+    let unsupported_rule = Ticket::rule(|t| t.open && t.title.contains("urgent"));
     assert_eq!(
         linqr::verify::is_satisfiable(&unsupported_rule),
         Satisfiability::Unknown,
@@ -931,13 +924,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let policy = Ticket::policy();
     let clean_rows = vec![ticket(1, 1, true, 8, 5, "Clean", "ada")];
     assert!(clean_rows[0].non_negative_points() && clean_rows[0].large_ticket_should_be_split());
-    assert!(clean_rows.audit(&policy).run()?.is_empty());
+    assert!(clean_rows.audit(&policy)?.is_empty());
 
     let flagged_rows = vec![
         ticket(2, 1, true, 21, 8, "Too big", "grace"),
         ticket(3, 1, true, -1, 8, "Negative", "linus"),
     ];
-    let findings = flagged_rows.audit(&policy).run()?;
+    let findings = flagged_rows.audit(&policy)?;
     assert_eq!(findings.len(), 2);
     assert!(findings.iter().flat_map(|(_, vs)| vs).any(|v| {
         v.code == "NON_NEGATIVE_POINTS" && v.severity == RuleSeverity::Must
@@ -952,7 +945,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         flagged_rows
             .guarded(&revoke_points, &())
             .audit(&policy)
-            .run()
             .is_err(),
         "audit failure must stay distinct from a clean zero-violation audit"
     );

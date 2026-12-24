@@ -76,7 +76,7 @@ where
 /// let tickets = vec![Ticket { id: 1 }];
 /// let work = vec![Work { ticket: 1 }];
 /// let missing = tickets.without(work.on(|t, w| t.id == w.ticket)).plan();
-/// let _ = tickets.apply(&missing).exists();
+/// let _ = missing.on(&tickets).exists();
 /// ```
 pub struct MultiPlan<P, T: Queryable, O, M> {
     inputs: P,

@@ -169,7 +169,7 @@ async fn live_pg_database_supports_scoped_permits_joins_semi_joins_grouping_rows
     let orders = db.create_table_named(&orders_name, &orders_seed).await?;
     let lines = db.create_table_named(&lines_name, &lines_seed).await?;
 
-    // Sealed tenant scope + `Exec` / `Monitor` / `Explain`:
+    // Sealed tenant scope + `Monitor` / `Explain`:
     let tenant_orders = orders.scoped(|o| o.tenant_id == 10);
     let ranked = (&tenant_orders)
         .query(|o| o.customer.contains_at_least(["APPROVED", ": ", "unlisted"], 2))
@@ -185,7 +185,7 @@ async fn live_pg_database_supports_scoped_permits_joins_semi_joins_grouping_rows
     let saved = LedgerOrder::plan()
         .query(|o| o.customer.starts_with("APPROVED"))
         .sum(|o| o.id);
-    let bounded = LedgerOrder::plan().query(|o| o.id > 0).is_unique();
+    let bounded = LedgerOrder::plan().query(|o| o.id > 0).exactly(1);
     assert_eq!(
         (&tenant_orders).explain(&bounded).await?.logical,
         bounded.describe()
@@ -197,15 +197,14 @@ async fn live_pg_database_supports_scoped_permits_joins_semi_joins_grouping_rows
     let expected = (&tenant_orders).ask(&saved).await?;
     let mut observed = None;
     let (val, report) = (&tenant_orders)
+        .observe(Monitor::new().on_item(|v, _| observed = Some(*v)))
         .ask(&saved)
-        .with_monitor(|m| m.on_item(|v, _| observed = Some(*v)))
-        .report()
         .await?;
     assert_eq!((val, observed, report.progress.yielded), (expected, Some(expected), 1));
 
     let (ids, report) = ranked
+        .measure()
         .all()
-        .report()
         .await?;
     assert_eq!(ids, [1]);
     assert_eq!(report.progress.yielded, 1);
@@ -349,21 +348,20 @@ async fn live_pg_database_supports_scoped_permits_joins_semi_joins_grouping_rows
         )
         .await?;
     let guard = Guard::allow_unclassified().with(DenySecret);
-    let permit = Permit::new(ProtectedOrder::filter(|o| o.tenant_id == 10), guard, false);
+    let permit = Permit::new(ProtectedOrder::rule(|o| o.tenant_id == 10), guard, false);
     let denied = protected.permit(&permit).all().await;
     assert!(matches!(denied, Err(GuardedError::Denied(_))));
     let permitted_ids = protected
         .permit(&permit)
         .order_by(|o| o.id)
-        .select(|o| o.id)
-        .await?;
+        .select(|o| o.id).all().await?;
     assert_eq!(permitted_ids, vec![1]);
 
     // Layered boundary permits deduplicate repeated grants; `scoped_permit` lifts
     // the mandatory row scope into same-entity relationship queries.
     let layered = protected.permit(&permit).permit(&permit);
     assert!(matches!((&layered).all().await, Err(GuardedError::Denied(_))));
-    assert_eq!((&layered).select(|o| o.id).await?, vec![1]);
+    assert_eq!((&layered).select(|o| o.id).all().await?, vec![1]);
     let eligible = protected.scoped_permit(&permit);
     let visible = (&protected)
         .has(&eligible, |o, e| o.id == e.id)
@@ -702,14 +700,13 @@ async fn integer_arithmetic_and_checked_projection_use_the_logical_input() -> an
         .order_by(|l| (l.n, l.id))
         .take(1)
         .select(|l| l.n + 1);
-    let mut pages = (&lines).apply(&p).rows().pages(1);
+    let mut pages = p.on(lines).rows().pages(1);
     assert_eq!(pages.next().await?, Some(vec![0]));
     assert_eq!(pages.total(), Some(1));
     drop(pages);
 
     let mut values = Vec::new();
-    (&lines)
-        .apply(&p)
+    p.on(lines)
         .rows()
         .try_for_each::<StorageError, _>(async |n| {
             values.push(n);
@@ -761,7 +758,7 @@ async fn checked_values_round_trip_without_replacing_a_table() -> anyhow::Result
     let plan = Amount::plan().order_by(|r| r.index).select(|r| (
         r.unit * r.quantity + r.unit + r.unit + r.unit, r.stock + r.stock, r.stock / 7, r.rate / 2.0,
     ));
-    assert_eq!((&table).apply(&plan).all().await?, rows.apply(&plan).all().run()?);
+    assert_eq!(plan.on(&table).all().await?, plan.on(&rows).all()?);
     assert_eq!((&table).order_by(|r| r.index).sum(|r| r.unit * r.quantity).await?, Decimal::new(5, 0));
     assert!((&table).select(|r| r.stock * 4).all().await.is_err());
     db.drop_table(&name).await?;

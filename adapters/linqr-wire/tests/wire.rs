@@ -61,7 +61,7 @@ impl GuardContributor<()> for SupportGuard {
 
 fn support_permit() -> Permit<Ticket> {
     Permit::new(
-        Ticket::filter(|t| t.tenant_id == 42),
+        Ticket::rule(|t| t.tenant_id == 42),
         Guard::allow_unclassified().with(SupportGuard),
         (),
     )
@@ -208,7 +208,7 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
     // column guards, limits, and scalar veiling in one step — even when the Permit's
     // mandatory row scope references a column (`secret_token`) denied to user filters!
     let strict_permit = Permit::new(
-        Ticket::filter(|t| t.tenant_id == 42 && t.secret_token == "tok-1"),
+        Ticket::rule(|t| t.tenant_id == 42 && t.secret_token == "tok-1"),
         Guard::allow_unclassified().with(SupportGuard),
         (),
     );
@@ -352,7 +352,7 @@ fn wire_binds_comparisons_and_membership_in_the_declared_float_domain() {
     bind("gain", "eq", json!(16777218)).unwrap();
     bind("wide", "eq", json!(9007199254740994_i64)).unwrap();
     let narrow = bind("gain", "eq", json!(0.1)).unwrap();
-    let typed = Reading::filter(|r| r.gain == 0.1_f32);
+    let typed = Reading::rule(|r| r.gain == 0.1_f32);
     assert_eq!(narrow.plan().params_unredacted(), typed.params_unredacted());
     let wide = bind("wide", "eq", json!(0.1)).unwrap();
     let set = bind("gain", "in", json!([0.1, 16777216])).unwrap();
@@ -388,7 +388,7 @@ fn authorized_wire_seek_reuses_the_window_and_omits_keys_from_items() {
             label: format!("r{id}"),
         })
         .collect();
-    let permit = Permit::new(Item::filter(|i| i.id > 1), Guard::allow_unclassified(), ());
+    let permit = Permit::new(Item::rule(|i| i.id > 1), Guard::allow_unclassified(), ());
     let limits = WireLimits::default();
     let mut wire = WireQuery::from_json_value(json!({
         "order_by": [{"field": "weight", "dir": "asc"}], "take": 2, "select": ["label"]
@@ -404,7 +404,7 @@ fn authorized_wire_seek_reuses_the_window_and_omits_keys_from_items() {
             }
         }
     }
-    let denied = Permit::new(Item::filter(|_| true), Guard::allow_unclassified().with(DenyId), ());
+    let denied = Permit::new(Item::rule(|_| true), Guard::allow_unclassified().with(DenyId), ());
     assert!(matches!(
         wire.compile_seek_plan(Some(&denied), limits).unwrap().bind(&items).unwrap().run(),
         Err(GuardedError::Denied(d)) if d.field == "id"
@@ -468,7 +468,7 @@ fn layered_permits_keep_user_fields_scopes_and_presentation_separate() {
     }
     let calls = Arc::new(AtomicUsize::new(0));
     let permit = Permit::new(
-        Row::filter(|r| !r.hidden),
+        Row::rule(|r| !r.hidden),
         Guard::allow_unclassified().with(Private(calls.clone())),
         (),
     );
@@ -489,8 +489,6 @@ fn layered_permits_keep_user_fields_scopes_and_presentation_separate() {
     let compiled = wire.compile_scalar_plan(Some(&permit), limits).unwrap();
     assert!(!compiled.plan().describe().contains("hidden"));
     drop(compiled.bind(source()).unwrap().into_future());
-    let never = Monitor::lifecycle().on_start(|_| panic!("unpolled denial started"));
-    drop(source().all().monitor(never).into_future());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(
         wire.execute_sync(source(), Some(&permit), limits).unwrap(),
@@ -554,18 +552,12 @@ fn layered_permits_keep_user_fields_scopes_and_presentation_separate() {
             implicit.execute_seek_sync(&binding, None, limits).unwrap()
         );
     }
-    assert_eq!((&restricted).count().run().unwrap(), 2);
+    assert_eq!((&restricted).count().unwrap(), 2);
     assert_eq!(
         (&restricted).select(|r| r.id).rows().next_sync().unwrap(),
         Some(2)
     );
-    let mut count = Box::pin((&restricted).count().into_future());
-    assert!(matches!(
-        count.as_mut().poll(&mut cx),
-        std::task::Poll::Ready(Ok(2))
-    ));
-
-    let narrowed = permit.and_filter(&Row::filter(|r| r.id > 2));
+    let narrowed = permit.and_filter(&Row::rule(|r| r.id > 2));
     calls.store(0, Ordering::SeqCst);
     let names = WireQuery::from_json_value(json!({"select":["name"]})).unwrap();
     assert_eq!(
@@ -590,17 +582,16 @@ fn layered_permits_keep_user_fields_scopes_and_presentation_separate() {
                 .bind(std::slice::from_ref(row))
                 .unwrap()
                 .exists()
-                .run()
                 .unwrap()
         );
     }
-    let second = Permit::from_filter(Row::filter(|r| r.hidden));
+    let second = Permit::from_filter(Row::rule(|r| r.hidden));
     assert!(wire
         .execute_sync(source(), Some(&second), limits)
         .unwrap()
         .is_empty());
     let wrapped = source().permit(&permit);
-    assert_eq!(wrapped.sum(|r| r.id).run().unwrap(), 5);
+    assert_eq!(wrapped.sum(|r| r.id).unwrap(), 5);
     let narrow = source().permit(&second);
     assert!(narrow
         .select(|r| r.id)
@@ -724,9 +715,9 @@ fn every_cursor_consumer_retains_the_implicit_key_until_binding() {
     whole_q.select = None;
     let whole = whole_q.compile_whole_plan::<Row>(None, limits).unwrap();
     let saved = whole.bind(&bound).unwrap().plan();
-    assert!(matches!((&bound).apply(&saved).count().run(),
+    assert!(matches!(saved.on(&bound).count(),
         Err(GuardedError::Denied(d)) if d.field == "id" && d.usage == ColumnUsage::Project));
-    assert_eq!(rows.apply(&saved).count().run().unwrap(), 1);
+    assert_eq!(saved.on(&rows).count().unwrap(), 1);
 
     for token in [cursor, "broken".into()] {
         q.cursor = Some(token);
@@ -749,7 +740,7 @@ fn every_cursor_consumer_retains_the_implicit_key_until_binding() {
         whole_q.select = None;
         let compiled = whole_q.compile_whole_plan::<Row>(None, limits).unwrap();
         match compiled.bind(&bound) {
-            Ok(query) => assert!(matches!(query.count().run(), Err(GuardedError::Denied(d)) if d.field == "id")),
+            Ok(query) => assert!(matches!(query.count(), Err(GuardedError::Denied(d)) if d.field == "id")),
             Err(WireError::AccessDenied(d)) => assert_eq!(d.field, "id"),
             Err(other) => panic!("expected key denial, got {other:?}"),
         }
@@ -815,9 +806,9 @@ fn cursor_windows_only_require_keys_and_the_final_projection() {
     for (cursor, expected) in [(None, 5), (Some(next), 6)] {
         q.cursor = cursor;
         let page = q.compile_whole_plan::<Row>(None, limits).unwrap();
-        assert_eq!(page.bind(&source).unwrap().count().run().unwrap(), 1);
-        assert_eq!(page.bind(&source).unwrap().select(|t| t.points).all().run().unwrap(), [expected]);
-        assert!(matches!(page.bind(&source).unwrap().all().run(),
+        assert_eq!(page.bind(&source).unwrap().count().unwrap(), 1);
+        assert_eq!(page.bind(&source).unwrap().select(|t| t.points).all().unwrap(), [expected]);
+        assert!(matches!(page.bind(&source).unwrap().all(),
             Err(GuardedError::Denied(d)) if d.field == "internal"));
     }
 }
@@ -855,7 +846,7 @@ fn binary_literals_decode_complete_ascii_pairs() {
         "filter": {"field": "bytes", "op": "eq", "value": value}
     })).unwrap().compile_filter::<Payload>(None);
     let rows = vec![Payload { bytes: vec![0, 255, 171] }];
-    assert!(query("0x00ffAB").unwrap().bind(&rows).unwrap().exists().run().unwrap());
+    assert!(query("0x00ffAB").unwrap().bind(&rows).unwrap().exists().unwrap());
     for value in ["0x0", "0xGG", "0xé"] {
         assert!(matches!(query(value), Err(WireError::TypeMismatch { .. })));
     }
@@ -1338,7 +1329,7 @@ fn veiled_columns_are_rejected_in_summarize_distinct_and_group_by_without_spurio
 
     let events = Arc::new(Mutex::new(Vec::new()));
     let permit = Permit::new(
-        Ticket::filter(|t| t.tenant_id == 42),
+        Ticket::rule(|t| t.tenant_id == 42),
         Guard::allow_unclassified().with(AuditGuard {
             events: Arc::clone(&events),
         }),
@@ -1768,8 +1759,8 @@ fn m1_reusable_prepared_answer_and_keyed_selection_enforce_current_authority_and
     }))
     .unwrap();
     let prepared_sum = sum_q.compile_answer::<Ticket>(None, limits).unwrap();
-    let tenant1 = Permit::from_filter(Ticket::filter(|t| t.tenant_id == 1));
-    let tenant2 = Permit::from_filter(Ticket::filter(|t| t.tenant_id == 2));
+    let tenant1 = Permit::from_filter(Ticket::rule(|t| t.tenant_id == 1));
+    let tenant2 = Permit::from_filter(Ticket::rule(|t| t.tenant_id == 2));
 
     assert_eq!(
         prepared_sum.run_sync((&snap_a).permit(&tenant1)).unwrap(),
@@ -1857,8 +1848,8 @@ fn router_and_full_refresh_apply_source_scope_before_compiled_scope() {
     }
 
     let rows = vec![Reading { id: 2, divisor: 0 }];
-    let visible = Permit::from_filter(Reading::filter(|r| r.id == 1));
-    let fallible = Permit::from_filter(Reading::filter(|r| 100 / r.divisor > 0));
+    let visible = Permit::from_filter(Reading::rule(|r| r.id == 1));
+    let fallible = Permit::from_filter(Reading::rule(|r| 100 / r.divisor > 0));
     for (source, compiled, expect_error) in [
         (&visible, &fallible, false),
         (&fallible, &visible, true),
@@ -1952,7 +1943,7 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
     #[derive(Clone)]
     struct ScopedCounting {
         inner: CountingSource,
-        scope: linqr::Filter<Metric>,
+        scope: linqr::Rule<Metric>,
     }
 
     impl LinqSource for ScopedCounting {
@@ -1962,7 +1953,7 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
 
     impl linqr::ScopeExt for CountingSource {
         type Scoped = ScopedCounting;
-        fn scoped_filter(self, filter: &linqr::Filter<Metric>) -> Self::Scoped {
+        fn scoped_filter(self, filter: &linqr::Rule<Metric>) -> Self::Scoped {
             ScopedCounting {
                 inner: self,
                 scope: filter.clone(),
@@ -1972,7 +1963,7 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
 
     impl linqr::ScopeExt for ScopedCounting {
         type Scoped = Self;
-        fn scoped_filter(self, filter: &linqr::Filter<Metric>) -> Self::Scoped {
+        fn scoped_filter(self, filter: &linqr::Rule<Metric>) -> Self::Scoped {
             linqr::scoped::NarrowScope::narrow(self, filter)
         }
     }
@@ -1980,7 +1971,7 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
     impl linqr::scoped::NarrowScope for ScopedCounting {
         type Entity = Metric;
         type OwnedSource = Self;
-        fn narrow(mut self, filter: &linqr::Filter<Metric>) -> Self {
+        fn narrow(mut self, filter: &linqr::Rule<Metric>) -> Self {
             self.scope = self.scope.then(filter);
             self
         }
@@ -2248,7 +2239,7 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
     assert_parity(exists_filtered.clone(), Some(&deny_filter_n), None, Some(("n", ColumnUsage::Filter)));
 
     // 5. Permit-only, source-only, and combined (permit + source) restrictions
-    let tenant1_permit = Permit::from_filter(Metric::filter(|m| m.tenant == 1));
+    let tenant1_permit = Permit::from_filter(Metric::rule(|m| m.tenant == 1));
     let permit_deny_filter_n = Permit::from_guard(deny_filter_n.clone(), ());
     assert_parity(sum_n.clone(), None, Some(&permit_deny_filter_n), Some(("n", ColumnUsage::Filter)));
     assert_parity(group_with_agg.clone(), Some(&deny_filter_n), Some(&tenant1_permit), Some(("n", ColumnUsage::Filter)));
@@ -2260,7 +2251,7 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
         .compile_answer::<Metric>(None, limits)
         .unwrap();
     let (src, reads) = CountingSource::new(seed.clone());
-    let tenant2_permit = Permit::from_filter(Metric::filter(|m| m.tenant == 2));
+    let tenant2_permit = Permit::from_filter(Metric::rule(|m| m.tenant == 2));
 
     let r1 = prepared.run_sync(src.clone().permit(&tenant1_permit)).unwrap();
     assert_eq!(
@@ -2385,7 +2376,7 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
         ));
         assert_eq!(p_reads.load(Ordering::SeqCst), 0);
         let expected = seed.iter().any(|row| predicate.matches(row).unwrap());
-        assert_eq!(predicate.bind(&seed).unwrap().exists().run().unwrap(), expected);
+        assert_eq!(predicate.bind(&seed).unwrap().exists().unwrap(), expected);
 
         let whole = whole_q.compile_whole_plan::<Metric>(None, limits).unwrap();
         assert!(matches!(

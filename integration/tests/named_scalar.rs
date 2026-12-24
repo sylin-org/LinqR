@@ -79,21 +79,21 @@ fn named_scalar_projects_and_sums_on_vec_with_current_parameters() -> Result<(),
         let named = line_value(rate);
         let explicit = explicit_line_value(rate);
         let expected = [14 * rate, 33 * rate];
-        assert_eq!(lines.order_by(|l| l.id).select(&named).all().run()?, expected);
+        assert_eq!(lines.order_by(|l| l.id).select(&named).all()?, expected);
         assert_eq!(
-            lines.order_by(|l| l.id).select(&explicit).all().run()?,
+            lines.order_by(|l| l.id).select(&explicit).all()?,
             expected
         );
-        assert_eq!(lines.sum(&named).run()?, 47 * rate);
-        assert_eq!(lines.sum(&explicit).run()?, 47 * rate);
-        assert_eq!(lines.sum(|l| l.unit_price * l.quantity * rate).run()?, 47 * rate);
+        assert_eq!(lines.sum(&named)?, 47 * rate);
+        assert_eq!(lines.sum(&explicit)?, 47 * rate);
+        assert_eq!(lines.sum(|l| l.unit_price * l.quantity * rate)?, 47 * rate);
     }
     let cancelling = cancelling_seed();
-    assert_eq!(cancelling.sum(line_value(1)).run()?, i64::MAX);
+    assert_eq!(cancelling.sum(line_value(1))?, i64::MAX);
     let lines = overflowing_seed();
-    assert_eq!(lines.sum(line_value(1)).run(), Err(EvalError::ArithmeticOverflow));
+    assert_eq!(lines.sum(line_value(1)), Err(EvalError::ArithmeticOverflow));
     assert_eq!(
-        lines.sum(explicit_line_value(1)).run(),
+        lines.sum(explicit_line_value(1)),
         Err(EvalError::ArithmeticOverflow)
     );
     Ok(())
@@ -110,29 +110,29 @@ fn named_scalar_projects_and_sums_on_mongodb_with_current_parameters() -> Result
         let named = line_value(rate);
         let explicit = explicit_line_value(rate);
         let expected = [14 * rate, 33 * rate];
-        assert_eq!(lines.order_by(|l| l.id).select(&named).all().run()?, expected);
+        assert_eq!(lines.order_by(|l| l.id).select(&named).all()?, expected);
         assert_eq!(
-            lines.order_by(|l| l.id).select(&explicit).all().run()?,
+            lines.order_by(|l| l.id).select(&explicit).all()?,
             expected
         );
-        assert_eq!(lines.sum(&named).run()?, 47 * rate);
-        assert_eq!(lines.sum(&explicit).run()?, 47 * rate);
-        assert_eq!(lines.sum(|l| l.unit_price * l.quantity * rate).run()?, 47 * rate);
+        assert_eq!(lines.sum(&named)?, 47 * rate);
+        assert_eq!(lines.sum(&explicit)?, 47 * rate);
+        assert_eq!(lines.sum(|l| l.unit_price * l.quantity * rate)?, 47 * rate);
     }
     let cancel_scratch = live::Scratch::seeded(db, &cancelling_seed())?;
     assert_eq!(
-        (&cancel_scratch.0).order_by(|l| l.id).sum(line_value(1)).run()?,
+        (&cancel_scratch.0).order_by(|l| l.id).sum(line_value(1))?,
         i64::MAX
     );
 
     let scratch = live::Scratch::seeded(db, &overflowing_seed())?;
     let lines = &scratch.0;
     assert!(matches!(
-        lines.order_by(|l| l.id).sum(line_value(1)).run(),
+        lines.order_by(|l| l.id).sum(line_value(1)),
         Err(StorageError::Eval(EvalError::ArithmeticOverflow))
     ));
     assert!(matches!(
-        lines.order_by(|l| l.id).sum(explicit_line_value(1)).run(),
+        lines.order_by(|l| l.id).sum(explicit_line_value(1)),
         Err(StorageError::Eval(EvalError::ArithmeticOverflow))
     ));
     Ok(())

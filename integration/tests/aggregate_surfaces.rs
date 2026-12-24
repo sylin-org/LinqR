@@ -184,76 +184,64 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
 
     // 1. Vec<Deal>
     let t1_vec: Vec<Deal> = data.iter().filter(|d| d.tenant_id == 1).cloned().collect();
-    assert_eq!(t1_vec.apply(&open_plan).sum(|d| d.amount).run()?, 1100);
+    assert_eq!(open_plan.on(&t1_vec).sum(|d| d.amount)?, 1100);
     assert_eq!(
-        t1_vec.apply(&open_plan).min(|d| d.stage).run()?,
+        open_plan.on(&t1_vec).min(|d| d.stage)?,
         Some(Stage::Prospect)
     );
     assert_eq!(
-        t1_vec.apply(&open_plan).max(|d| d.stage).run()?,
+        open_plan.on(&t1_vec).max(|d| d.stage)?,
         Some(Stage::Proposal)
     );
     assert_eq!(
-        t1_vec.apply(&open_plan).avg(|d| d.amount).run()?,
+        open_plan.on(&t1_vec).avg(|d| d.amount)?,
         Some(275.0)
     );
     assert_eq!(
-        t1_vec
-            .apply(&open_plan)
+        open_plan.on(&t1_vec)
             .summarize(|g| (
                 g.count(),
                 g.sum(|d| d.amount),
                 g.min(|d| d.amount),
                 g.max(|d| d.amount),
                 g.avg(|d| d.amount),
-            ))
-            .run()?,
+            ))?,
         expected_five
     );
 
     // 2. &[Deal] slice & Scoped<&[Deal]>
     let scoped_slice = slice.scoped(|d| d.tenant_id == 1);
     assert_eq!(
-        scoped_slice
-            .clone()
-            .apply(&open_plan)
+        open_plan.on(&scoped_slice.clone())
             .summarize(|g| (
                 g.count(),
                 g.sum(q!(|d| d.amount)),
                 g.min(q!(|d| d.amount)),
                 g.max(q!(|d| d.amount)),
                 g.avg(q!(|d| d.amount)),
-            ))
-            .run()?,
+            ))?,
         expected_five
     );
     assert_eq!(
-        scoped_slice
-            .clone()
-            .apply(&open_plan)
-            .summarize(|g| (g.min(|d| d.stage), g.max(|d| d.stage)))
-            .run()?,
+        open_plan.on(&scoped_slice.clone())
+            .summarize(|g| (g.min(|d| d.stage), g.max(|d| d.stage)))?,
         expected_stages
     );
     assert_eq!(
-        scoped_slice
-            .apply(&open_plan)
+        open_plan.on(&scoped_slice)
             .summarize(|g| (
                 g.count(),
                 g.sum(|d| d.bonus),
                 g.min(|d| d.bonus),
                 g.max(|d| d.bonus),
                 g.avg(|d| d.bonus),
-            ))
-            .run()?,
+            ))?,
         expected_bonus
     );
 
     // 3. linqr_stream::Feed & ScopedFeed
     let (feed, polls) = counting_feed(&data);
-    let feed_five = feed
-        .scoped(|d| d.tenant_id == 1)
-        .apply(&open_plan)
+    let feed_five = open_plan.on(feed.scoped(|d| d.tenant_id == 1))
         .summarize(|g| {
             (
                 g.count(),
@@ -270,9 +258,7 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
 
     let (feed2, _) = counting_feed(&data);
     assert_eq!(
-        feed2
-            .scoped(q!(|d| d.tenant_id == 1))
-            .apply(&open_plan)
+        open_plan.on(feed2.scoped(q!(|d| d.tenant_id == 1)))
             .summarize(|g| (g.min(q!(|d| d.stage)), g.max(q!(|d| d.stage))))
             .await
             .unwrap(),
@@ -283,8 +269,7 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
     let scoped_sql_owned = sqlite.scoped(|d| d.tenant_id == 1);
     let scoped_sql = &scoped_sql_owned;
     assert_eq!(
-        scoped_sql
-            .apply(&open_plan)
+        open_plan.on(scoped_sql)
             .summarize(|g| (
                 g.count(),
                 g.sum(|d| d.amount),
@@ -296,15 +281,13 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
         expected_five
     );
     assert_eq!(
-        scoped_sql
-            .apply(&open_plan)
+        open_plan.on(scoped_sql)
             .summarize(|g| (g.min(q!(|d| d.stage)), g.max(q!(|d| d.stage))))
             .await?,
         expected_stages
     );
     assert_eq!(
-        scoped_sql
-            .apply(&open_plan)
+        open_plan.on(scoped_sql)
             .summarize(|g| (
                 g.count(),
                 g.sum(|d| d.bonus),
@@ -323,33 +306,30 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
 
     for (plan, want) in [(&apac, expected_all_null), (&empty, expected_empty)] {
         assert_eq!(
-            data.apply(plan)
+            plan.on(&data)
                 .summarize(|g| (
                     g.count(),
                     g.sum(|d| d.bonus),
                     g.min(|d| d.bonus),
                     g.max(|d| d.bonus),
                     g.avg(|d| d.bonus),
-                ))
-                .run()?,
+                ))?,
             want
         );
         assert_eq!(
-            slice
-                .apply(plan)
+            plan.on(slice)
                 .summarize(|g| (
                     g.count(),
                     g.sum(|d| d.bonus),
                     g.min(|d| d.bonus),
                     g.max(|d| d.bonus),
                     g.avg(|d| d.bonus),
-                ))
-                .run()?,
+                ))?,
             want
         );
         let (f, _) = counting_feed(&data);
         assert_eq!(
-            f.apply(plan)
+            plan.on(f)
                 .summarize(|g| (
                     g.count(),
                     g.sum(|d| d.bonus),
@@ -362,8 +342,7 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
             want
         );
         assert_eq!(
-            sqlite
-                .apply(plan)
+            plan.on(sqlite)
                 .summarize(|g| (
                     g.count(),
                     g.sum(|d| d.bonus),
@@ -413,22 +392,20 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
     ];
     let ordered = Deal::plan().order_by(|d| d.id);
     assert_eq!(
-        cancelling_rows.apply(&ordered).sum(|d| d.amount).run(),
+        ordered.on(&cancelling_rows).sum(|d| d.amount),
         Ok(i64::MAX)
     );
     assert_eq!(
-        overflow_rows.apply(&ordered).sum(|d| d.amount).run(),
+        ordered.on(&overflow_rows).sum(|d| d.amount),
         Err(EvalError::ArithmeticOverflow)
     );
     assert_eq!(
-        (&overflow_rows[..]).apply(&ordered).sum(|d| d.amount).run(),
+        ordered.on(&overflow_rows[..]).sum(|d| d.amount),
         Err(EvalError::ArithmeticOverflow)
     );
     let expected_mean = (i64::MAX as f64) / 3.0;
-    let slice_avg = (&cancelling_rows[..])
-        .apply(&ordered)
-        .avg(|d| d.amount)
-        .run()?
+    let slice_avg = ordered.on(&cancelling_rows[..])
+        .avg(|d| d.amount)?
         .unwrap();
     assert!((slice_avg - expected_mean).abs() <= 1e3);
 
@@ -446,12 +423,12 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
     let ov_sql_db = Sqlite::in_memory()?;
     let ov_sql = ov_sql_db.create_table::<Deal>()?;
     ov_sql_db.insert(&cancelling_rows)?;
-    assert_eq!((&ov_sql).apply(&ordered).sum(|d| d.amount).await?, i64::MAX);
-    let sql_mean = (&ov_sql).apply(&ordered).avg(|d| d.amount).await?.unwrap();
+    assert_eq!(ordered.on(&ov_sql).sum(|d| d.amount).await?, i64::MAX);
+    let sql_mean = ordered.on(&ov_sql).avg(|d| d.amount).await?.unwrap();
     assert!((sql_mean - expected_mean).abs() <= 1e3);
     ov_sql_db.replace_rows(&overflow_rows)?;
     assert!(matches!(
-        (&ov_sql).apply(&ordered).sum(|d| d.amount).await,
+        ordered.on(&ov_sql).sum(|d| d.amount).await,
         Err(StorageError::Eval(EvalError::ArithmeticOverflow))
     ));
 
@@ -464,28 +441,24 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
         let async_mongo = &async_mongo_owned;
 
         assert_eq!(
-            (&sync_mongo.scoped(|d| d.tenant_id == 1))
-                .apply(&open_plan)
+            open_plan.on(&sync_mongo.scoped(|d| d.tenant_id == 1))
                 .summarize(|g| (
                     g.count(),
                     g.sum(|d| d.amount),
                     g.min(|d| d.amount),
                     g.max(|d| d.amount),
                     g.avg(|d| d.amount),
-                ))
-                .run()?,
+                ))?,
             expected_five
         );
         assert_eq!(
-            (&async_mongo.scoped(q!(|d| d.tenant_id == 1)))
-                .apply(&open_plan)
+            open_plan.on(&async_mongo.scoped(q!(|d| d.tenant_id == 1)))
                 .summarize(|g| (g.min(q!(|d| d.stage)), g.max(q!(|d| d.stage))))
                 .await?,
             expected_stages
         );
         assert_eq!(
-            (&async_mongo.scoped(|d| d.tenant_id == 1))
-                .apply(&open_plan)
+            open_plan.on(&async_mongo.scoped(|d| d.tenant_id == 1))
                 .summarize(|g| (
                     g.count(),
                     g.sum(|d| d.bonus),
@@ -498,8 +471,7 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
         );
         for (plan, want) in [(&apac, expected_all_null), (&empty, expected_empty)] {
             assert_eq!(
-                async_mongo
-                    .apply(plan)
+                plan.on(async_mongo)
                     .summarize(|g| (
                         g.count(),
                         g.sum(|d| d.bonus),
@@ -514,12 +486,12 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
 
         let cancel_scratch = live::Scratch::seeded(db, &cancelling_rows)?;
         assert_eq!(
-            (&cancel_scratch.0).apply(&ordered).sum(|d| d.amount).run()?,
+            ordered.on(&cancel_scratch.0).sum(|d| d.amount)?,
             i64::MAX
         );
         let ov_scratch = live::Scratch::seeded(db, &overflow_rows)?;
         assert!(matches!(
-            (&ov_scratch.0).apply(&ordered).sum(|d| d.amount).run(),
+            ordered.on(&ov_scratch.0).sum(|d| d.amount),
             Err(StorageError::Eval(EvalError::ArithmeticOverflow))
         ));
     }
@@ -571,18 +543,17 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
         },
     ];
 
-    assert_eq!(data.apply(&by_stage).all().run()?, expected_stages);
-    assert_eq!(slice.apply(&by_stage).all().run()?, expected_stages);
-    assert_eq!(slice.apply(&by_stage).count().run()?, 3);
-    assert!(slice.apply(&by_stage).exists().run()?);
+    assert_eq!(by_stage.on(&data).all()?, expected_stages);
+    assert_eq!(by_stage.on(slice).all()?, expected_stages);
+    assert_eq!(by_stage.on(slice).count()?, 3);
+    assert!(by_stage.on(slice).exists()?);
 
     let mem_with_members: Vec<(String, u64, Vec<&Deal>)> = slice
         .query(|d| d.tenant_id == 1)
         .order_by(|d| d.region)
         .group_by(|d| d.region)
         .select(|g| (g.key, g.count(), g.rows()))
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(mem_with_members.len(), 2);
     assert_eq!(
         (
@@ -605,17 +576,15 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
     for check in 0..6 {
         let (feed, polls) = counting_feed(&data);
         let err = match check {
-            0 => feed.apply(&by_stage).all().await.unwrap_err(),
-            1 => feed.apply(&by_stage).one().await.unwrap_err(),
-            2 => feed.apply(&by_stage).count().await.unwrap_err(),
-            3 => feed.apply(&by_stage).exists().await.unwrap_err(),
-            4 => match feed.apply(&by_stage).rows().next().await {
+            0 => by_stage.on(feed).all().await.unwrap_err(),
+            1 => by_stage.on(feed).first().await.unwrap_err(),
+            2 => by_stage.on(feed).count().await.unwrap_err(),
+            3 => by_stage.on(feed).exists().await.unwrap_err(),
+            4 => match by_stage.on(feed).rows().next().await {
                 Err(PageError::Source(e)) => e,
                 _ => panic!("expected a source refusal"),
             },
-            _ => match feed
-                .scoped(|d| d.tenant_id == 1)
-                .apply(&by_stage)
+            _ => match by_stage.on(feed.scoped(|d| d.tenant_id == 1))
                 .rows()
                 .pull(2)
                 .await
@@ -633,14 +602,13 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
         );
     }
 
-    let sql_stages: Vec<StageRollup> = sqlite.apply(&by_stage).all().await?;
+    let sql_stages: Vec<StageRollup> = by_stage.on(sqlite).all().await?;
     assert_eq!(sql_stages, expected_stages);
-    assert_eq!(sqlite.apply(&by_stage).count().await?, 3);
-    assert!(sqlite.apply(&by_stage).exists().await?);
+    assert_eq!(by_stage.on(sqlite).count().await?, 3);
+    assert!(by_stage.on(sqlite).exists().await?);
 
     let watched_sql = Mutex::new(Vec::new());
-    let sql_report = sqlite
-        .apply(&by_stage)
+    let sql_report = by_stage.on(sqlite)
         .rows()
         .monitor(Monitor::new().on_item(|row: &StageRollup, _| watched_sql.lock().unwrap().push(row.clone())))
         .try_for_each::<StorageError, _>(async |_| Ok(()))
@@ -649,7 +617,7 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
     assert_eq!(sql_report.progress.yielded, 3);
     assert_eq!(watched_sql.into_inner().unwrap(), expected_stages);
 
-    let mut sql_pager = sqlite.apply(&by_stage).rows();
+    let mut sql_pager = by_stage.on(sqlite).rows();
     let p1 = sql_pager.pull(2).await?.unwrap();
     assert_eq!(p1.len(), 2);
     assert_eq!(sql_pager.total(), Some(3));
@@ -670,10 +638,10 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
         (Some("bo".to_owned()), 2, 540, Some(270.0)),
         (Some("cy".to_owned()), 1, 800, Some(800.0)),
     ];
-    assert_eq!(data.apply(&by_rep_exact).all().run()?, want_reps);
-    assert_eq!(slice.apply(&by_rep_exact).all().run()?, want_reps);
+    assert_eq!(by_rep_exact.on(&data).all()?, want_reps);
+    assert_eq!(by_rep_exact.on(slice).all()?, want_reps);
     let sql_reps: Vec<(Option<String>, u64, i64, Option<f64>)> =
-        sqlite.apply(&by_rep_exact).all().await?;
+        by_rep_exact.on(sqlite).all().await?;
     assert_eq!(sql_reps, want_reps);
 
     let per_tenant_region = Deal::plan()
@@ -685,9 +653,9 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
         .order_by(|t| t.0);
     let two_stage_rollup = per_tenant_region.then(&per_tenant_totals);
     let want_tenants = vec![(1u64, 2u64, 1500i64), (2u64, 2u64, 1200i64)];
-    assert_eq!(data.apply(&two_stage_rollup).all().run()?, want_tenants);
-    assert_eq!(slice.apply(&two_stage_rollup).all().run()?, want_tenants);
-    let sql_tenants: Vec<(u64, u64, i64)> = sqlite.apply(&two_stage_rollup).all().await?;
+    assert_eq!(two_stage_rollup.on(&data).all()?, want_tenants);
+    assert_eq!(two_stage_rollup.on(slice).all()?, want_tenants);
+    let sql_tenants: Vec<(u64, u64, i64)> = two_stage_rollup.on(sqlite).all().await?;
     assert_eq!(sql_tenants, want_tenants);
 
     let want_t1_stages = vec![StageRollup {
@@ -698,15 +666,11 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
         highest: Some(500),
     }];
     assert_eq!(
-        slice
-            .scoped(|d| d.tenant_id == 1)
-            .apply(&by_stage)
-            .all()
-            .run()?,
+        by_stage.on(&slice.scoped(|d| d.tenant_id == 1))
+            .all()?,
         want_t1_stages
     );
-    let sql_t1_stages: Vec<StageRollup> = (&sqlite.scoped(|d| d.tenant_id == 1))
-        .apply(&by_stage)
+    let sql_t1_stages: Vec<StageRollup> = by_stage.on(&sqlite.scoped(|d| d.tenant_id == 1))
         .all()
         .await?;
     assert_eq!(sql_t1_stages, want_t1_stages);
@@ -718,28 +682,25 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
         let async_mongo_owned = async_mongo_db.collection_named::<Deal>(sync_mongo.name());
         let async_mongo = &async_mongo_owned;
 
-        assert_eq!(sync_mongo.apply(&by_stage).all().run()?, expected_stages);
-        assert_eq!(sync_mongo.apply(&by_stage).count().run()?, 3);
-        assert!(sync_mongo.apply(&by_stage).exists().run()?);
-        assert_eq!(sync_mongo.apply(&by_rep_exact).all().run()?, want_reps);
+        assert_eq!(by_stage.on(sync_mongo).all()?, expected_stages);
+        assert_eq!(by_stage.on(sync_mongo).count()?, 3);
+        assert!(by_stage.on(sync_mongo).exists()?);
+        assert_eq!(by_rep_exact.on(sync_mongo).all()?, want_reps);
         assert_eq!(
-            sync_mongo.apply(&two_stage_rollup).all().run()?,
+            two_stage_rollup.on(sync_mongo).all()?,
             want_tenants
         );
         assert_eq!(
-            (&sync_mongo.scoped(|d| d.tenant_id == 1))
-                .apply(&by_stage)
-                .all()
-                .run()?,
+            by_stage.on(&sync_mongo.scoped(|d| d.tenant_id == 1))
+                .all()?,
             want_t1_stages
         );
 
-        let async_stages: Vec<StageRollup> = async_mongo.apply(&by_stage).all().await?;
+        let async_stages: Vec<StageRollup> = by_stage.on(async_mongo).all().await?;
         assert_eq!(async_stages, expected_stages);
 
         let watched_mongo = Mutex::new(Vec::new());
-        let mongo_report = async_mongo
-            .apply(&by_stage)
+        let mongo_report = by_stage.on(async_mongo)
             .rows()
             .monitor(Monitor::new().on_item(|row: &StageRollup, _| {
                 watched_mongo.lock().unwrap().push(row.clone())
@@ -750,7 +711,7 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
         assert_eq!(mongo_report.progress.yielded, 3);
         assert_eq!(watched_mongo.into_inner().unwrap(), expected_stages);
 
-        let mut mongo_pager = async_mongo.apply(&by_stage).rows();
+        let mut mongo_pager = by_stage.on(async_mongo).rows();
         let mp1 = mongo_pager.pull(2).await?.unwrap();
         assert_eq!(mp1.len(), 2);
         assert_eq!(mongo_pager.total(), Some(3));
@@ -796,15 +757,10 @@ async fn guard_inspects_group_slots_and_aggregate_demands() -> anyhow::Result<()
         .group_by(|d| d.region)
         .select(|g| (g.key, g.count(), g.sum(|d| d.amount)))
         .order_by(|r| r.0);
-    let rows_mem = data
-        .guarded(&guard, &false)
-        .apply(&public_rollup)
+    let rows_mem = public_rollup.on(&data.guarded(&guard, &false))
         .all()
-        .run()
         .unwrap();
-    let rows_sql: Vec<(String, u64, i64)> = sqlite
-        .guarded(&guard, &false)
-        .apply(&public_rollup)
+    let rows_sql: Vec<(String, u64, i64)> = public_rollup.on(&sqlite.guarded(&guard, &false))
         .all()
         .await
         .unwrap();
@@ -814,11 +770,8 @@ async fn guard_inspects_group_slots_and_aggregate_demands() -> anyhow::Result<()
     let margin_in_proj = Deal::plan()
         .group_by(|d| d.region)
         .select(|g| (g.key, g.sum(|d| d.secret_margin)));
-    let err_proj = data
-        .guarded(&guard, &false)
-        .apply(&margin_in_proj)
+    let err_proj = margin_in_proj.on(&data.guarded(&guard, &false))
         .all()
-        .run()
         .unwrap_err();
     assert!(matches!(
         err_proj,
@@ -830,9 +783,7 @@ async fn guard_inspects_group_slots_and_aggregate_demands() -> anyhow::Result<()
         .select(|g| (g.key, g.count(), g.sum(|d| d.secret_margin)))
         .query(|r| r.2 > 100)
         .select(|r| (r.0, r.1));
-    let err_having = sqlite
-        .guarded(&guard, &false)
-        .apply(&margin_in_having)
+    let err_having = margin_in_having.on(&sqlite.guarded(&guard, &false))
         .count()
         .await
         .unwrap_err();
@@ -842,9 +793,7 @@ async fn guard_inspects_group_slots_and_aggregate_demands() -> anyhow::Result<()
     ));
 
     assert_eq!(
-        sqlite
-            .guarded(&guard, &true)
-            .apply(&margin_in_having)
+        margin_in_having.on(&sqlite.guarded(&guard, &true))
             .count()
             .await
             .unwrap(),

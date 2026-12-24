@@ -72,7 +72,7 @@ impl PgBindings {
     }
 }
 
-// Only traverse plan nodes. Filter, index condition and output expressions can contain values.
+// Only traverse plan nodes. Rule, index condition and output expressions can contain values.
 fn pg_steps(node: &sqlx::types::JsonValue, steps: &mut Vec<PlanStep>) {
     if let Some(name) = node["Node Type"].as_str() {
         let kind = match name {

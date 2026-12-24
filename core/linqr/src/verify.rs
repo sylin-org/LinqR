@@ -281,11 +281,11 @@ pub trait Verify {
     fn compare(&self, new: &Self) -> Comparison<Self::Entity>;
 }
 
-impl<T: Queryable> Verify for Filter<T> {
+impl<T: Queryable> Verify for Rule<T> {
     type Entity = T;
 
     fn is_satisfiable(&self) -> Satisfiability<T> {
-        search(self, &Filter::empty(), |a, _| a)
+        search(self, &Rule::empty(), |a, _| a)
     }
     fn is_subset_of(&self, other: &Self) -> Proof<T> {
         search(self, other, |a, b| a && !b).absence()
@@ -301,15 +301,15 @@ impl<T: Queryable> Verify for Filter<T> {
     }
 }
 
-pub fn is_satisfiable<T: Queryable>(filter: &Filter<T>) -> Satisfiability<T> {
+pub fn is_satisfiable<T: Queryable>(filter: &Rule<T>) -> Satisfiability<T> {
     filter.is_satisfiable()
 }
 
-pub fn implies<T: Queryable>(lhs: &Filter<T>, rhs: &Filter<T>) -> Proof<T> {
+pub fn implies<T: Queryable>(lhs: &Rule<T>, rhs: &Rule<T>) -> Proof<T> {
     lhs.is_subset_of(rhs)
 }
 
-pub fn are_equivalent<T: Queryable>(lhs: &Filter<T>, rhs: &Filter<T>) -> Proof<T> {
+pub fn are_equivalent<T: Queryable>(lhs: &Rule<T>, rhs: &Rule<T>) -> Proof<T> {
     match lhs.is_subset_of(rhs) {
         Proof::Proven => rhs.is_subset_of(lhs),
         other => other,
@@ -366,14 +366,14 @@ impl<T: Queryable> Policy<T> {
     pub fn audit_rules(&self) -> PolicyAuditReport {
         let mut issues = Vec::new();
         let mut unchecked_codes = Vec::new();
-        let mut acc_must = Filter::<T>::empty();
+        let mut acc_must = Rule::<T>::empty();
         let mut prior_must_codes: Vec<String> = Vec::new();
-        let mut prior_warns: Vec<(String, Filter<T>)> = Vec::new();
+        let mut prior_warns: Vec<(String, Rule<T>)> = Vec::new();
 
         let source_arena = self.arena();
         for entry in self.entries() {
             let expr_id = entry.expr;
-            let Ok(rule_filter) = Filter::<T>::from_arena::<crate::PlanAlgebraError>(|dest| Ok(dest.import_expr(source_arena, expr_id))) else {
+            let Ok(rule_filter) = Rule::<T>::from_arena::<crate::PlanAlgebraError>(|dest| Ok(dest.import_expr(source_arena, expr_id))) else {
                 unchecked_codes.push(entry.code.clone());
                 continue;
             };
@@ -521,7 +521,7 @@ impl Collected {
     }
 }
 
-fn collect_plan<T: Queryable>(plan: &Filter<T>, out: &mut Collected) -> Option<()> {
+fn collect_plan<T: Queryable>(plan: &Rule<T>, out: &mut Collected) -> Option<()> {
     if plan.validate().is_err() {
         return None;
     }
@@ -1294,7 +1294,7 @@ fn sample_bytes_order(raw_cuts: &[Vec<u8>], k: usize) -> BTreeSet<Vec<u8>> {
     out
 }
 
-fn evaluate_filter_row<T: Queryable>(plan: &Filter<T>, row: &[Scalar]) -> Option<bool> {
+fn evaluate_filter_row<T: Queryable>(plan: &Rule<T>, row: &[Scalar]) -> Option<bool> {
     if let Some(known) = plan.known_filter() {
         return Some(match known {
             crate::ir::KnownExpr::Field(f) => row[f.0 as usize] == Scalar::Bool(true),
@@ -1346,8 +1346,8 @@ fn domain_bounds(domain: ScalarDomain) -> Vec<Scalar> {
 }
 
 fn search<T: Queryable>(
-    a: &Filter<T>,
-    b: &Filter<T>,
+    a: &Rule<T>,
+    b: &Rule<T>,
     test: fn(bool, bool) -> bool,
 ) -> Satisfiability<T> {
     use Satisfiability::*;
@@ -1530,8 +1530,8 @@ mod tests {
 
     #[test]
     fn optional_ancestors_follow_present_descendants_in_both_frontends() {
-        let explicit = filter!(Envelope => |e| e.event.audit.score == Some(5));
-        let plain = Envelope::filter(|e| e.event.audit.score == Some(5));
+        let explicit = Envelope::rule(q!(|e| e.event.audit.score == Some(5)));
+        let plain = Envelope::rule(|e| e.event.audit.score == Some(5));
         let row = explicit
             .is_satisfiable()
             .materialize()
@@ -1540,9 +1540,9 @@ mod tests {
         assert!(plain.matches(&row).unwrap());
         assert!(row.event.unwrap().audit.unwrap().note.is_none());
 
-        let missing = Envelope::filter(|e| e.event.is_none());
+        let missing = Envelope::rule(|e| e.event.is_none());
         assert_eq!(missing.is_disjoint(&explicit), Proof::Proven);
-        let parent_only = Envelope::filter(|e| e.event.is_some() && e.event.audit.is_none());
+        let parent_only = Envelope::rule(|e| e.event.is_some() && e.event.audit.is_none());
         let row = parent_only
             .is_satisfiable()
             .materialize()
@@ -1578,9 +1578,9 @@ mod tests {
 
     #[test]
     fn witnesses_respect_optional_objects_and_independently_optional_children() {
-        let absent = Event::filter(|e| e.audit.is_none());
-        let scored = Event::filter(|e| e.audit.score == Some(5));
-        let impossible = Event::filter(|e| e.audit.is_none() && e.audit.score == Some(5));
+        let absent = Event::rule(|e| e.audit.is_none());
+        let scored = Event::rule(|e| e.audit.score == Some(5));
+        let impossible = Event::rule(|e| e.audit.is_none() && e.audit.score == Some(5));
         assert_eq!(impossible.is_satisfiable(), Satisfiability::Unsatisfiable);
         assert_eq!(absent.is_disjoint(&scored), Proof::Proven);
         let row = absent
@@ -1603,17 +1603,17 @@ mod tests {
     #[test]
     fn proves_enums_inset_decimals_narrow_ints_and_materializes_witness_entities() {
         // Exhaustive enum coverage via `InSet` + equality:
-        let all_statuses = Deal::filter(|d| {
+        let all_statuses = Deal::rule(|d| {
             d.status.is_in([Status::Draft, Status::Review]) || d.status == Status::Live
         });
         assert_eq!((!all_statuses).is_satisfiable(), Satisfiability::Unsatisfiable);
 
         // `u8` narrow bound (`quota > 250 && quota > 255` is Unsatisfiable):
-        let impossible_u8 = Deal::filter(|d| d.quota > 254u8 && d.quota != 255u8);
+        let impossible_u8 = Deal::rule(|d| d.quota > 254u8 && d.quota != 255u8);
         assert_eq!(impossible_u8.is_satisfiable(), Satisfiability::Unsatisfiable);
 
         // Dense `Decimal` interval between adjacent integers (`margin > 1 && margin < 2` is Satisfiable!):
-        let dec_between = Deal::filter(|d| {
+        let dec_between = Deal::rule(|d| {
             d.margin > Decimal::from(1) && d.margin < Decimal::from(2) && d.status == Status::Review
         });
         let sat = dec_between.is_satisfiable();
@@ -1626,13 +1626,13 @@ mod tests {
     #[test]
     fn proves_field_to_field_inequalities_and_discrete_vs_dense_gaps() {
         // Transitive 3-field cycle `min_price < max_price < ceiling <= min_price` -> Unsatisfiable:
-        let cycle = Deal::filter(|d| {
+        let cycle = Deal::rule(|d| {
             d.min_price < d.max_price && d.max_price < d.ceiling && d.ceiling <= d.min_price
         });
         assert_eq!(cycle.is_satisfiable(), Satisfiability::Unsatisfiable);
 
         // Discrete integer squeezing: `10 < min_price < max_price < ceiling < 13` has only {11, 12} -> Unsatisfiable!
-        let squeezed = Deal::filter(|d| {
+        let squeezed = Deal::rule(|d| {
             d.min_price > 10
                 && d.min_price < d.max_price
                 && d.max_price < d.ceiling
@@ -1641,7 +1641,7 @@ mod tests {
         assert_eq!(squeezed.is_satisfiable(), Satisfiability::Unsatisfiable);
 
         // Relaxing `ceiling < 14` opens `{11, 12, 13}` -> Satisfiable and materializable!
-        let fits = Deal::filter(|d| {
+        let fits = Deal::rule(|d| {
             d.min_price > 10
                 && d.min_price < d.max_price
                 && d.max_price < d.ceiling
@@ -1654,12 +1654,12 @@ mod tests {
     /// `min_price < quota`, where `min_price` is `i64` and `quota` is `u8`. A closure cannot
     /// compare columns of two integer types, so the test builds the comparison directly, as a
     /// bridge from another policy language does.
-    fn price_below_quota(extra: Option<(CmpOp, i64)>) -> Filter<Deal> {
+    fn price_below_quota(extra: Option<(CmpOp, i64)>) -> Rule<Deal> {
         let field = |name: &str| {
             let index = Deal::schema().columns.iter().position(|c| c.path == [name]).unwrap();
             FieldId(index as u16)
         };
-        Filter::try_from_expr(|b| {
+        Rule::try_from_expr(|b| {
             let price = b.intern(N::Field(field("min_price")));
             let quota = b.intern(N::Field(field("quota")));
             let below = b.intern(N::Cmp(CmpOp::Lt, price, quota));
@@ -1676,8 +1676,8 @@ mod tests {
 
     #[test]
     fn columns_of_different_integer_widths_share_sampling_points() {
-        let nothing = Deal::filter(|_| false);
-        let admits = |f: &Filter<Deal>, price: i64, quota: u8| {
+        let nothing = Deal::rule(|_| false);
+        let admits = |f: &Rule<Deal>, price: i64, quota: u8| {
             let deal = Deal {
                 id: 1,
                 status: Status::Draft,
@@ -1717,16 +1717,16 @@ mod tests {
     #[test]
     fn proves_string_prefix_suffix_and_lexicographic_order() {
         // `starts_with("INV-")` implies `starts_with("INV")`:
-        let narrow = Deal::filter(|d| d.code.starts_with("INV-") && d.code.ends_with(".pdf"));
-        let wide = Deal::filter(|d| d.code.starts_with("INV"));
+        let narrow = Deal::rule(|d| d.code.starts_with("INV-") && d.code.ends_with(".pdf"));
+        let wide = Deal::rule(|d| d.code.starts_with("INV"));
         assert_eq!(narrow.is_subset_of(&wide), Proof::Proven);
 
         // Conflicting prefixes `starts_with("INV-") && starts_with("PO-")` -> Unsatisfiable:
-        let conflict = Deal::filter(|d| d.code.starts_with("INV-") && d.code.starts_with("PO-"));
+        let conflict = Deal::rule(|d| d.code.starts_with("INV-") && d.code.starts_with("PO-"));
         assert_eq!(conflict.is_satisfiable(), Satisfiability::Unsatisfiable);
 
         // `starts_with("ab") && ends_with("ba") && code != "aba"` is Satisfiable:
-        let affix = Deal::filter(|d| {
+        let affix = Deal::rule(|d| {
             d.code.starts_with("ab") && d.code.ends_with("ba") && d.code != "aba"
         });
         let deal = affix.is_satisfiable().materialize().unwrap().unwrap();
@@ -1747,7 +1747,7 @@ mod tests {
     #[test]
     fn f32_ulp_boundary_subnormals_and_decimal_96bit_intervals_are_sound_and_complete() {
         // 1. Exact P0.2 `f32` `2^24` ULP boundary (`16_777_216.0_f32` -> next representable is `16_777_218.0_f32`):
-        let above_2p24 = FloatAndDecimalProbe::filter(|s| s.gain > 16_777_216.0_f32);
+        let above_2p24 = FloatAndDecimalProbe::rule(|s| s.gain > 16_777_216.0_f32);
         let witness = above_2p24
             .is_satisfiable()
             .materialize()
@@ -1757,14 +1757,14 @@ mod tests {
         assert!(witness.gain >= 16_777_218.0_f32);
 
         // Between `16_777_216.0_f32` and `16_777_218.0_f32`, NO `f32` exists -> truly Unsatisfiable!
-        let squeezed_f32 = FloatAndDecimalProbe::filter(|s| {
+        let squeezed_f32 = FloatAndDecimalProbe::rule(|s| {
             s.gain > 16_777_216.0_f32 && s.gain < 16_777_218.0_f32
         });
         assert_eq!(squeezed_f32.is_satisfiable(), Satisfiability::Unsatisfiable);
 
         // Subnormal `f32` chain (`0.0 < gain < gain_b < f32::from_bits(3)` has bits {1, 2} -> Satisfiable!):
         let sub_3 = f32::from_bits(3);
-        let subnormal_chain = FloatAndDecimalProbe::filter(move |s| {
+        let subnormal_chain = FloatAndDecimalProbe::rule(move |s| {
             s.gain > 0.0_f32 && s.gain < s.gain_b && s.gain_b < sub_3
         });
         let sub_w = subnormal_chain
@@ -1775,7 +1775,7 @@ mod tests {
         assert!(subnormal_chain.matches(&sub_w).unwrap());
 
         // 2. Exact P0.2 `Decimal` `10 < a && a < b && b < 11` (and high-magnitude `10^27 < a < b < 10^27 + 1`):
-        let dec_chain = FloatAndDecimalProbe::filter(|s| {
+        let dec_chain = FloatAndDecimalProbe::rule(|s| {
             s.dec_a > Decimal::from(10)
                 && s.dec_a < s.dec_b
                 && s.dec_b < Decimal::from(11)
@@ -1789,7 +1789,7 @@ mod tests {
 
         let huge_lo = Decimal::try_new(10i128.pow(27), 0).unwrap();
         let huge_hi = Decimal::try_new(10i128.pow(27) + 1, 0).unwrap();
-        let huge_chain = FloatAndDecimalProbe::filter(move |s| {
+        let huge_chain = FloatAndDecimalProbe::rule(move |s| {
             s.dec_a > huge_lo && s.dec_a < s.dec_b && s.dec_b < huge_hi
         });
         let huge_w = huge_chain
@@ -1802,7 +1802,7 @@ mod tests {
         // A high-precision interval with room for two ordered values, even
         // when a fixed-width arithmetic stride would exceed the mantissa.
         let ceiling = Decimal::try_new(6 * 10i128.pow(28) + 1, 27).unwrap();
-        let interval = FloatAndDecimalProbe::filter(move |s| {
+        let interval = FloatAndDecimalProbe::rule(move |s| {
             s.dec_a > Decimal::ZERO && s.dec_a < s.dec_b && s.dec_b < ceiling
         });
         let row = interval
@@ -1836,13 +1836,13 @@ mod tests {
         // Adjacent ULP Decimal squeeze (`d < a < d.next_up()`) is genuinely Unsatisfiable:
         let d10 = Decimal::from(10);
         let d10_next = d10.next_up().unwrap();
-        let squeezed_dec = FloatAndDecimalProbe::filter(move |s| {
+        let squeezed_dec = FloatAndDecimalProbe::rule(move |s| {
             s.dec_a > d10 && s.dec_a < d10_next
         });
         assert_eq!(squeezed_dec.is_satisfiable(), Satisfiability::Unsatisfiable);
 
         // 3. `char` witness materialization (`letter != 'a'` -> valid 1-Unicode-scalar `char` witness):
-        let char_ne = FloatAndDecimalProbe::filter(|s| s.letter != 'a');
+        let char_ne = FloatAndDecimalProbe::rule(|s| s.letter != 'a');
         let cw = char_ne
             .is_satisfiable()
             .materialize()

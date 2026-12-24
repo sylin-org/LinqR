@@ -11,13 +11,7 @@ Count the open tickets that have no owner:
 
 <!-- example: readme_count -->
 ```rust
-let count = tickets          // From my collection of tickets,
-    .query(|t|               // find the ones that
-        t.open &&            // are open and
-        t.assignee.is_none() // have no owner.
-    )
-    .count()                 // Just give me the total.
-    .run()?;                 // Do it!
+let count = tickets.query(|t| t.open && t.assignee.is_none()).count()?;
 ```
 
 ```sh
@@ -29,14 +23,14 @@ cargo add linqr
 ### For experienced engineers: LinqR in 30 seconds
 
 - Not an ORM: your application owns writes, migrations, pools, and transactions (`sqlx`, `rusqlite`, `mongodb`, etc.). LinqR captures typed read queries, policies, and mandatory tenant/column guards as IR, compiles them to native SQL or pipelines, and refuses unsupported shapes instead of silently pulling rows to the client.
-- How plain closures work (and when to use `q!`): `#[derive(Queryable)]` generates a proxy struct whose fields are typed `Val<T>` handles. Rust checks field names and types at compile time; LinqR traces pure closure branches into a logical plan and binds captured values as parameters. For branch-heavy predicates or single-pass compile-time AST capture, use `q!(|t| ...)` or `filter!(T => |t| ...)`.
+- How plain closures work (and when to use `q!`): `#[derive(Queryable)]` generates a proxy struct whose fields are typed `Val<T>` handles. Rust checks field names and types at compile time; LinqR traces pure closure branches into a logical plan and binds captured values as parameters. For branch-heavy predicates or single-pass compile-time AST capture, use `q!(|t| ...)`.
 - Footprint and maturity: `linqr` `0.2.0` (pre-1.0 [LinqR:Prelude](VISION.md#prelude), Rust `1.89+`) has zero runtime dependencies with default features (`linqr-macros` only).
 
 Jump straight to: [Architecture](docs/ARCHITECTURE.md) · [Providers & conformance matrix](docs/PROVIDERS.md) · [Query reference](docs/QUERY.md) · [Operator quicksheet](docs/QUICKSHEET.md) · [Verification & benchmarks](docs/VERIFICATION.md) · [Security boundaries](SECURITY.md)
 
 | Workload | Primitive | Crate |
 | --- | --- | --- |
-| In-memory collections, policies, guards, rule diffs, `Router` | `query`, `Filter`, `Policy`, `Permit`, `verify`, `Router` | `linqr` |
+| In-memory collections, policies, guards, rule diffs, `Router` | `query`, `Rule`, `Policy`, `Permit`, `verify`, `Router` | `linqr` |
 | SQLite, PostgreSQL (`sqlx` + `pgvector`), MongoDB, Parquet, Redb, Qdrant | `Table` / `Collection` / `Dataset`, `.seam()` | `linqr-sqlite`, `linqr-sqlx`, `linqr-mongodb`, `linqr-parquet`, `linqr-redb`, `linqr-qdrant` |
 | Append-only arrival streams & running counts | `Feed::new`, `.rows()`, `.changes(&q)` | `linqr-stream` |
 | Signal-driven refresh & keyed snapshot diffs | `watch_on`, `watch_keyed_on`, `watch_keyed_snapshots` | `linqr-stream` |
@@ -73,11 +67,11 @@ Suppose `tickets` is a `Vec<Ticket>` with four rows (a dash marks `assignee: Non
 | 43 | Yes | — | 13 |
 | 44 | No | — | 21 |
 
-Use `select` to project fields from each row and `run()` to execute the query synchronously:
+Use `select` to choose a field from each row and `all()?` to collect the values into a vector.
 
 <!-- example: readme_ids -->
 ```rust
-let ids = tickets.select(|t| t.id).run()?;
+let ids = tickets.select(|t| t.id).all()?;
 // result: [41, 42, 43, 44]
 ```
 
@@ -89,7 +83,7 @@ Pass a closure to `query` to filter rows:
 
 <!-- example: readme_open -->
 ```rust
-let open = tickets.query(|t| t.open).run()?;
+let open = tickets.query(|t| t.open).all()?;
 // result: tickets 41, 42 and 43
 ```
 
@@ -97,34 +91,34 @@ Combine conditions with standard Rust operators to find open tickets with no own
 
 <!-- example: readme_waiting -->
 ```rust
-let waiting = tickets.query(|t| t.open && t.assignee.is_none()).run()?;
+let waiting = tickets.query(|t| t.open && t.assignee.is_none()).all()?;
 // result: tickets 41 and 43
 ```
 
-## Reusing a filter
+## Reusing a rule
 
-When a dashboard needs a count and a support queue needs the matching rows, bind the filter once with `Ticket::filter` and apply it to both queries:
+A dashboard needs a count. A support queue needs the tickets. Name the condition once and ask for each answer separately.
 
 <!-- example: readme_rule -->
 ```rust
-let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
+let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
 
-let count = tickets.apply(&waiting).count().run()?;
+let count = waiting.on(&tickets).count()?;
 // result: 2
 
-let queue = tickets.apply(&waiting).run()?;
+let queue = waiting.on(&tickets).all()?;
 // result: tickets 41 and 43
 ```
 
-At shift change, the same filter can [check whether any tickets still need an owner](docs/wiki/Run-the-example.md#is-the-queue-ready-for-handoff).
+At shift change, the same rule can [check whether any tickets still need an owner](docs/wiki/Run-the-example.md#is-the-queue-ready-for-handoff).
 
 ## Querying a database
 
-If the tickets live in a database table (see [SQLite](adapters/linqr-sqlite/README.md) or [PostgreSQL via SQLx](adapters/linqr-sqlx/README.md) for table setup), pass the same filter and `.await` the result:
+If the tickets live in a database table (see [SQLite](adapters/linqr-sqlite/README.md) or [PostgreSQL via SQLx](adapters/linqr-sqlx/README.md) for table setup), use the same rule and `.await` the result.
 
 <!-- example: readme_database -->
 ```rust
-let count = table.apply(&waiting).count().await?;
+let count = waiting.on(&table).count().await?;
 // result: 2
 ```
 
@@ -134,7 +128,7 @@ To pull matching rows incrementally instead of collecting them into a `Vec`, cal
 
 <!-- example: readme_rows -->
 ```rust
-let mut rows = table.apply(&waiting).rows();
+let mut rows = waiting.on(&table).rows();
 while let Some(ticket) = rows.next().await? {
     println!("Ticket {} needs an owner", ticket.id);
 }
@@ -142,7 +136,7 @@ while let Some(ticket) = rows.next().await? {
 
 ## Following a stream
 
-You can run the same filter over an async stream of arrivals, built here with `stream!` from `async-stream` ([complete example](docs/wiki/Follow-a-count.md#what-if-the-stream-never-ends)):
+You can run the same rule over an async stream of arrivals, built here with `stream!` from `async-stream` ([complete example](docs/wiki/Follow-a-count.md#what-if-the-stream-never-ends)):
 
 <!-- example: readme_incoming -->
 ```rust
@@ -165,7 +159,7 @@ Wrapping it in a [`linqr-stream`](adapters/linqr-stream/README.md) `Feed` lets y
 use futures_util::TryStreamExt;
 use linqr_stream::Feed;
 
-let reviews = waiting.clone().count();
+let reviews = waiting.count();
 let mut updates = Feed::new(incoming).changes(&reviews);
 
 while let Some(count) = updates.try_next().await? {
@@ -202,23 +196,23 @@ Back on the original four tickets, suppose the team proposes switching the revie
 
 <!-- example: readme_proposed -->
 ```rust
-let proposed = Ticket::filter(|t| t.open && t.points >= 8);
+let proposed = Ticket::rule(|t| t.open && t.points >= 8);
 
-let count = tickets.apply(&proposed).count().run()?;
+let count = proposed.on(&tickets).count()?;
 // result: 2
 ```
 
-The count is still 2, even though the set of matching tickets changed. `except` computes the difference between two filters:
+The count is still 2, even though the set of matching tickets changed. `except` computes the difference between two rules.
 
 <!-- example: readme_change -->
 ```rust
 let joining = proposed.except(&waiting);
 let leaving = waiting.except(&proposed);
 
-let joins = tickets.apply(&joining).select(|t| t.id).run()?;
+let joins = joining.on(&tickets).select(|t| t.id).all()?;
 // result: [42]
 
-let leaves = tickets.apply(&leaving).select(|t| t.id).run()?;
+let leaves = leaving.on(&tickets).select(|t| t.id).all()?;
 // result: [41]
 ```
 
@@ -226,14 +220,13 @@ Ticket 42 enters the queue and ticket 41 leaves it. Even without sample data, Li
 
 ## Reacting to live arrivals
 
-Filters combine with `&`. On a live `incoming` stream, you can alert whenever a ticket matches both `waiting` and `proposed`:
+Combine saved rules with `&`. Borrow both to keep them available. On a live `incoming` stream, you can alert whenever a ticket matches both `waiting` and `proposed`:
 
 <!-- example: readme_alert_query -->
 ```rust
-let urgent = waiting & proposed;
+let urgent = &waiting & &proposed;
 
-let alerts = Feed::new(incoming)   // As tickets arrive,
-    .apply(&urgent)                // keep the ones that match both rules
+let alerts = urgent.on(Feed::new(incoming)) // Keep arrivals that match both rules.
     .select(|t| (t.id, t.points)); // and give me the ID and estimate.
 ```
 

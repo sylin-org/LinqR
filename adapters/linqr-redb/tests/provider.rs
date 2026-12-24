@@ -188,7 +188,6 @@ fn a_count_never_opens_a_value_and_only_reached_cells_are_decoded() {
         fixture(&[])
             .table_named::<Event>("events")
             .count()
-            .run()
             .unwrap(),
         1
     );
@@ -207,20 +206,19 @@ fn a_count_never_opens_a_value_and_only_reached_cells_are_decoded() {
     let db = fixture(&bytes);
     let events = db.table_named::<Event>("events");
     assert_eq!(
-        events.select(|e| (e.level, e.id, e.level)).run().unwrap(),
+        events.select(|e| (e.level, e.id, e.level)).all().unwrap(),
         [(7, 1, 7)]
     );
     // The invalid string is statically demanded in both queries.
     assert!(
         events
             .query(|e| e.level < 0)
-            .select(|e| e.body)
-            .run()
+            .select(|e| e.body).all()
             .unwrap()
             .is_empty()
     );
     assert!(matches!(
-        events.query(|e| e.level > 0).select(|e| e.body).run(),
+        events.query(|e| e.level > 0).select(|e| e.body).all(),
         Err(StorageError::Engine(_))
     ));
 
@@ -228,8 +226,8 @@ fn a_count_never_opens_a_value_and_only_reached_cells_are_decoded() {
     bytes.truncate(pos + 1);
     let db = fixture(&bytes);
     let events = db.table_named::<Event>("events");
-    assert!(events.select(|e| e.level).run().is_err());
-    assert_eq!(events.select(|e| e.id).run().unwrap(), [1]);
+    assert!(events.select(|e| e.level).all().is_err());
+    assert_eq!(events.select(|e| e.id).all().unwrap(), [1]);
 }
 
 #[test]
@@ -261,8 +259,7 @@ fn btree_point_get_multi_point_and_composite_key_range_avoid_full_scans() {
     db.reset_scan_stats();
     let one: Vec<String> = tbl
         .query(|e| e.tenant == 3 && e.seq == -2)
-        .select(|e| e.label)
-        .run()
+        .select(|e| e.label).all()
         .unwrap();
     assert_eq!(one, vec!["t3-s-2"]);
     let st = db.scan_stats();
@@ -275,8 +272,7 @@ fn btree_point_get_multi_point_and_composite_key_range_avoid_full_scans() {
     let range: Vec<i64> = tbl
         .query(|e| e.tenant == 3 && e.seq >= -1 && e.seq < 2)
         .order_by(|e| e.seq)
-        .select(|e| e.seq)
-        .run()
+        .select(|e| e.seq).all()
         .unwrap();
     assert_eq!(range, vec![-1, 0, 1]);
     let st = db.scan_stats();
@@ -290,8 +286,7 @@ fn btree_point_get_multi_point_and_composite_key_range_avoid_full_scans() {
     let multi: Vec<i64> = tbl
         .query(q!(|e| e.tenant == 4 && e.seq.is_in(targets.as_slice())))
         .order_by(|e| e.seq)
-        .select(|e| e.seq)
-        .run()
+        .select(|e| e.seq).all()
         .unwrap();
     assert_eq!(multi, vec![-5, 0, 10]);
     let st = db.scan_stats();
@@ -300,14 +295,13 @@ fn btree_point_get_multi_point_and_composite_key_range_avoid_full_scans() {
     assert_eq!(st.full_scans, 0);
 
     db.reset_scan_stats();
-    assert!(tbl.query(|e| e.seq == -3).exists().run().unwrap());
+    assert!(tbl.query(|e| e.seq == -3).exists().unwrap());
     assert_eq!(db.scan_stats().entries_read, 3);
 
     db.reset_scan_stats();
     assert!(
         tbl.query(q!(|e| e.tenant == 4 && e.seq.is_in(targets.as_slice())))
             .exists()
-            .run()
             .unwrap()
     );
     assert_eq!(db.scan_stats().point_lookups, 1);
@@ -318,17 +312,16 @@ fn btree_point_get_multi_point_and_composite_key_range_avoid_full_scans() {
         .skip(2)
         .take(3)
         .sum(|e| e.seq)
-        .run()
         .unwrap();
     assert_eq!(total, -6);
     assert_eq!(db.scan_stats().entries_read, 5);
 
     db.reset_scan_stats();
-    assert_eq!(tbl.take(0).count().run().unwrap(), 0);
+    assert_eq!(tbl.take(0).count().unwrap(), 0);
     assert_eq!(db.scan_stats().entries_read, 0);
 
     db.reset_scan_stats();
-    assert!(!tbl.take(1).query(|e| e.seq > 0).exists().run().unwrap());
+    assert!(!tbl.take(1).query(|e| e.seq > 0).exists().unwrap());
     assert_eq!(db.scan_stats().entries_read, 1);
 
     db.reset_scan_stats();
@@ -352,15 +345,14 @@ fn btree_point_get_multi_point_and_composite_key_range_avoid_full_scans() {
     let top = tbl
         .order_by(|e| e.seq.desc())
         .take(1)
-        .select(|e| e.seq)
-        .run()
+        .select(|e| e.seq).all()
         .unwrap();
     assert_eq!(top, vec![14]);
     assert_eq!(db.scan_stats().entries_read, 100);
 
     db.reset_scan_stats();
     assert!(matches!(
-        tbl.select(|e| 1 / (e.seq + 5)).run(),
+        tbl.select(|e| 1 / (e.seq + 5)).all(),
         Err(StorageError::Eval(linqr::ir::EvalError::DivisionByZero))
     ));
     assert_eq!(db.scan_stats().entries_read, 1);
@@ -383,10 +375,10 @@ fn btree_point_get_multi_point_and_composite_key_range_avoid_full_scans() {
     ] {
         db.reset_scan_stats();
         let query = Entry::plan().query(|e| e.tenant == 4 && e.seq.is_in(&targets));
-        let explanation = tbl.apply(&query).explain().unwrap();
+        let explanation = query.on(&tbl).explain().unwrap();
         assert_eq!(explanation.steps[0].operation, step);
         assert_eq!(db.scan_stats().point_lookups, 0);
-        assert_eq!(tbl.apply(&query).count().run().unwrap(), reads);
+        assert_eq!(query.on(&tbl).count().unwrap(), reads);
         assert_eq!(db.scan_stats().point_lookups, reads as u64);
     }
 }
@@ -412,7 +404,6 @@ fn key_pushdown_never_suppresses_fallible_arithmetic_errors() {
     let err = tbl
         .query(|r| (r.num / r.den) > 5 && r.id == 2)
         .all()
-        .run()
         .unwrap_err();
     assert!(matches!(err, StorageError::Eval(linqr::ir::EvalError::DivisionByZero)));
 
@@ -420,8 +411,7 @@ fn key_pushdown_never_suppresses_fallible_arithmetic_errors() {
     db.reset_scan_stats();
     let ok: Vec<i64> = tbl
         .query(|r| r.id == 2 && (r.num / r.den) > 5)
-        .select(|r| r.id)
-        .run()
+        .select(|r| r.id).all()
         .unwrap();
     assert_eq!(ok, vec![2]);
     let st = db.scan_stats();
@@ -500,7 +490,6 @@ fn single_file_persistence_and_three_way_redb_parquet_sqlite_seam_join() {
         .select(|a, _f, e| (a.handle, e.ms))
         .order_by(|r| r.1)
         .all()
-        .run()
         .unwrap();
     assert_eq!(rows, vec![("ada".into(), 12)]);
 }

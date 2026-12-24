@@ -25,7 +25,6 @@ pub enum CaptureError {
     ForeignCapture,
     InvalidReference,
     InvalidOperands,
-    InvalidComposition,
     DecisionDiagram,
     RowDependentDirection,
 }
@@ -38,7 +37,6 @@ impl fmt::Display for CaptureError {
             Self::DecisionsPerProbe => write!(f, "closure capture exceeded {MAX_DECISIONS_PER_PROBE} decisions in one probe"),
             Self::TotalDecisions => write!(f, "closure capture exceeded {MAX_TOTAL_DECISIONS} decisions in total"),
             Self::InvalidReference => f.write_str("expression references an unavailable field, operand, parameter or group slot"),
-            Self::InvalidComposition => f.write_str("disjunction needs a trailing filter and set operations require filter-only plans"),
             Self::InvalidOperands => f.write_str("expression operands have incompatible types"),
             Self::ForeignCapture => f.write_str("this value belongs to a different query capture. Use rows, keys and measures from the current builder"),
             Self::ReplayDrift => f.write_str("the closure's decisions changed during capture replay"),
@@ -1019,6 +1017,14 @@ pub fn expression_is_fallible(nodes: &[TypedNode], id: ExprId) -> bool {
     nodes[id.0 as usize].effects.checked
 }
 
+// A joined row shifts field numbers. A projection replaces fields with
+// expressions. Both substitutions visit only fields reached by the import.
+#[derive(Clone, Copy)]
+pub(crate) enum FieldMap<'a> {
+    Offset(u16),
+    Projection(&'a [ExprId]),
+}
+
 impl PlanArena {
     pub(crate) fn predicate<E>(
         &mut self,
@@ -1527,10 +1533,10 @@ impl PlanArena {
     }
 
     pub fn import_expr(&mut self, other: &PlanArena, id: ExprId) -> ExprId {
-        self.import_mapped(other, id, &[])
+        self.import_mapped(other, id, FieldMap::Offset(0))
     }
 
-    pub(crate) fn import_mapped(&mut self, other: &PlanArena, id: ExprId, fields: &[ExprId]) -> ExprId {
+    pub(crate) fn import_mapped(&mut self, other: &PlanArena, id: ExprId, fields: FieldMap<'_>) -> ExprId {
         if let Some(error) = other.capture_error {
             return self.refuse(error);
         }
@@ -1543,7 +1549,7 @@ impl PlanArena {
         &mut self,
         other: &PlanArena,
         id: ExprId,
-        fields: &[ExprId],
+        fields: FieldMap<'_>,
         gen_offset: u16,
     ) -> ExprId {
         if let Some(error) = self.capture_error {
@@ -1554,11 +1560,21 @@ impl PlanArena {
         };
         let mut node = src.op.clone();
         match &mut node {
-            ExprNode::Field(fid) if !fields.is_empty() => {
-                return fields.get(fid.0 as usize).copied()
-                    .unwrap_or_else(|| self.refuse(CaptureError::InvalidReference));
-            }
-            ExprNode::And(xs) | ExprNode::Or(xs) if self.bound && fields.is_empty() => {
+            ExprNode::Field(fid) => match fields {
+                FieldMap::Projection([]) => {}
+                FieldMap::Projection(ids) => {
+                    return ids.get(fid.0 as usize).copied()
+                        .unwrap_or_else(|| self.refuse(CaptureError::InvalidReference));
+                }
+                FieldMap::Offset(base) => {
+                    let Some(index) = fid.0.checked_add(base) else {
+                        return self.refuse(CaptureError::InvalidReference);
+                    };
+                    fid.0 = index;
+                }
+            },
+            ExprNode::And(xs) | ExprNode::Or(xs)
+                if self.bound && matches!(fields, FieldMap::Offset(0) | FieldMap::Projection([])) => {
                 other.canonicalize_operands(xs);
             }
             ExprNode::GroupSlot { generation, .. } => {
@@ -1601,6 +1617,19 @@ mod compact_capture {
         escalated: bool,
     }
 
+    #[test]
+    fn importing_a_rule_offsets_only_referenced_fields() {
+        use super::{CaptureError, ExprNode, FieldMap, PlanArena};
+        let rule = Ticket::rule(|t| t.open);
+        let mut arena = PlanArena::for_schema(Ticket::schema());
+        let id = rule.prepare().unwrap().import_predicate(&mut arena, 2);
+        assert_eq!(arena.nodes.len(), 1);
+        assert!(matches!(arena.node(id), ExprNode::Field(FieldId(3))));
+        let mut refused = PlanArena::for_schema(Ticket::schema());
+        refused.import_mapped(&arena, id, FieldMap::Offset(u16::MAX));
+        assert_eq!(refused.capture_error(), Some(CaptureError::InvalidReference));
+    }
+
     fn compact(plan: &LogicalPlan<Ticket>) -> KnownExpr {
         let Snapshot::Inline { filter: Some(expr), tree } = &plan.snapshot else {
             panic!("expected a single inline predicate");
@@ -1626,8 +1655,8 @@ mod compact_capture {
         let max = u64::MAX;
         macro_rules! check {
             (|$t:ident| $body:expr, $expected:expr) => {{
-                let plain = Ticket::filter(|$t| $body);
-                let explicit = Ticket::filter(q!(|$t| $body));
+                let plain = Ticket::rule(|$t| $body);
+                let explicit = Ticket::rule(q!(|$t| $body));
                 assert_eq!(compact(&plain), $expected);
                 assert_eq!(compact(&explicit), $expected);
                 assert_eq!(plain.describe(), explicit.describe());
@@ -1639,7 +1668,7 @@ mod compact_capture {
         check!(|t| t.points > lo, Signed(FieldId(2), Ge, 8));
         check!(|t| t.points != lo, Signed(FieldId(2), Ne, lo));
         check!(|t| t.id <= max, Unsigned(FieldId(0), Le, max));
-        assert_eq!(compact(&Ticket::filter(|t| lo < t.points)), Signed(FieldId(2), Ge, 8));
+        assert_eq!(compact(&Ticket::rule(|t| lo < t.points)), Signed(FieldId(2), Ge, 8));
     }
 
     #[test]
@@ -1650,12 +1679,11 @@ mod compact_capture {
             points: 1,
             escalated: false,
         }];
-        let filter = Ticket::filter(|t| t.open);
-        let query = rows.apply(&filter).exists();
-        assert!(!query.question().plan().is_filter_only());
-        assert!(!query.question().plan().has_group());
-        let question = query.question().clone();
-        assert!(rows.ask(&question).run().unwrap());
+        let filter = Ticket::rule(|t| t.open);
+        let question = filter.exists();
+        assert!(!question.plan().is_filter_only());
+        assert!(!question.plan().has_group());
+        assert!(rows.ask(&question).unwrap());
         assert_eq!(compact(question.plan()), compact(&filter));
     }
 

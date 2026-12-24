@@ -8,7 +8,7 @@ A database adapter connects LinqR's logical query plans to a storage engine. For
 
 | Concern | Reuse |
 | --- | --- |
-| Query composition, source slots, checked arithmetic, `Exec`, `Rows`, `Monitor`, `seek_after` | `linqr`. Keep account rules and credentials outside the expression. |
+| Query composition, source slots, checked arithmetic, terminal execution, `Rows`, `Monitor`, `seek_after` | `linqr`. Keep account rules and credentials outside the expression. |
 | Universal `Db<D>` / `Dataset<D, T>` handles, shape lowering, parameter positions, relation order, `ArtifactCache`, scalar decoding | `linqr-store`. Implement `DriverBase`. Supply native candidates with `InputDriver` or handle execution through `SyncDriver`, `AsyncDriver`, or both. Convert normalized rows through `decode_row` or `decode_rows`. |
 | SQL queries and index DDL advice | `linqr_store::sql` (`default-features = false, features = ["sql"]`). Pass a `RelationalDialect` to `compile_relational`. Use `advise_indexes` with an `IndexDialect` and logical plans. |
 | Document queries | `linqr_store::doc` (`features = ["doc"]`). Read `DocPipeline::result`, `columns()` and `empty_defaults()`. Never infer the result from the spelling of the last stage. |
@@ -32,7 +32,7 @@ used by the adapter itself. Put features used solely by tests in
 | Required input | Honor `QueryBlock::requires_input`. Follow a checked sort with `take(0)`, a false filter and contradictory filters. Each must report the original error. |
 | Membership | Read the `InSet` operand as an expression. Preserve its checks even for an empty list. |
 | Composition & joins | Support composite non-null equijoin keys, `left_join` (`NullableRow`), `.with` / `.without` / `.has` / `.lacks` semi-joins, and post-group `HAVING` filters, sorts and windows. |
-| Exact totals & cancellation | Count after the final window and pass the selected total straight to `RunFacts::output`. Keep pending work on the cursor across waits. Dropping the traversal or a running `Exec` future cancels its work. |
+| Exact totals & cancellation | Count after the final window and pass the selected total straight to `RunFacts::output`. Keep pending work on the cursor across waits. Dropping the traversal or a running query future cancels its work. |
 
 An optional capability can be refused. A successful result must satisfy the whole contract.
 Report unsupported shapes before execution when the limitation is known during compilation.
@@ -49,10 +49,12 @@ Report unsupported shapes before execution when the limitation is known during c
 
 Out-of-tree adapters: `linqr-conformance` is not published to crates.io (`publish = false`). For an external adapter crate, either pin `linqr`, `linqr-store`, and `linqr-conformance` together from the same Git tag/revision of `sylin-org/LinqR` (so Cargo resolves a single `linqr` crate), or keep a small workspace test harness targeting the matching checkout.
 
-Use `SyncAdapter` for a synchronous driver. Its async interface runs the
-synchronous answer on first poll. Use `AsyncAdapter` when the driver provides
-its own futures. If the driver also implements `SyncDriver`, use the same cursor
-type in both implementations. The next pull can switch from sync to async.
+Use `SyncAdapter` when the terminal returns its answer directly and
+`AsyncAdapter` when the terminal returns a future. A driver can expose
+separate handles for each, as managed SQLite does with `db.blocking()`
+and `db`. Cursor pulls are independent. A synchronous cursor also supports
+asynchronous pulls, and a driver providing both cursor interfaces uses the
+same cursor type.
 
 Return movable future handles (`Future + Unpin`) from `AsyncExecutor`,
 `RowSource::open_rows` and `AsyncCursor::next_item`. A ready result can use
@@ -75,7 +77,7 @@ Implement `ScopeExt` only for base sources. For a reusable handle, implement it 
 `&Handle`. For an owned stream, consume the handle. The implementation supplies
 `type Scoped` and `scoped_filter`. Implement `linqr::scoped::NarrowScope`
 on that scoped handle. Its `narrow(self, filter)` method must retain every
-earlier restriction. Use `Filter::then` for a stored filter. Apply all scopes
+earlier restriction. Use `Rule::then` for a stored filter. Apply all scopes
 ahead of every caller stage and preserve capture errors even for a filter with
 no stages. A database driver inherits this contract from `Dataset`.
 
@@ -139,7 +141,7 @@ See [which decisions stay native](ARCHITECTURE.md#native-access-and-local-work).
 ### Implementing a terminal directly
 
 Read `LogicalPlan::reduction()` for the terminal operation. One count implementation
-serves `count`, `exists`, `every`, `none`, `at_least` and `is_unique`.
+serves `count`, `exists`, `every`, `none`, `at_least` and `exactly(n)`.
 The plan supplies `count_limit()`. Return the bounded count and let the terminal
 decode it. A sequential source can use `into_count_input()` to turn the bound
 into a final `take`. Storage lowers that window before stage fusion and can
@@ -151,7 +153,7 @@ For every selected row consumed by a count or summary, evaluate
 after the final window. They can fail even when the caller only needs a count.
 A direct field reader may bypass the general fold when the check list is empty.
 
-For dynamic filters, `Filter::try_build` lends a `PredicateBuilder`.
+For dynamic filters, `Rule::try_build` lends a `PredicateBuilder`.
 Expression and parameter handles stay inside its closure. For physical lowering,
 read `PlanArena::nodes()` and `params()` or take ownership with `into_parts()`.
 
@@ -208,7 +210,7 @@ Compilation checks names, types, and request limits. A `select` lists each field
 
 Implement `GuardContributor::veil` to return a formatter from scalar and context to `String` (returning `None` preserves the JSON type, and conflicting replacements across grants redact the value). Filtering or sorting on a veiled column needs an explicit grant, and `Explain` governs diagnostics separately. `Guard::new()` uses an allowlist; choose `Guard::allow_unclassified()` only when unclassified columns are public by default. `Permit::from_filter` adds row filtering with no column rules.
 
-Build dynamic predicates with `Filter::try_from_expr`. Use the builder's
+Build dynamic predicates with `Rule::try_from_expr`. Use the builder's
 `compare_literal`, `ieq` and `icontains` methods for their shared comparison rules.
 The expression arena checks operand types as well as references. Convert a capture
 refusal into a request error before executing the plan.

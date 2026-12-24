@@ -8,7 +8,7 @@ This example enforces one rebate policy across three execution boundaries: in-me
 let policy = eligibility(minimum)?;
 let intake = policy.triage(&invoices)?;
 let eligible = policy.compliant_plan();
-let ids = eligible.clone().select(|i| i.id);
+let ids = eligible.select(|i| i.id);
 let predicate = compile_postgres_where(&eligible)?;
 ```
 

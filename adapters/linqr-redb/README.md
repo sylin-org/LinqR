@@ -6,9 +6,9 @@ Pure-Rust embedded key-value adapter for [`linqr`](https://crates.io/crates/linq
 cargo add linqr linqr-redb
 ```
 
-Minimum supported Rust version: `1.89` (no async runtime required; supports both `.run()?` and `.await?`).
+Minimum supported Rust version: `1.89` (synchronous terminals return a `Result`).
 
-Open a single `.redb` file with `Redb::open(path)` or run in memory with `Redb::in_memory()`. Built on `linqr_store::kv`, it pushes leading infallible primary and composite `#[linqr(key)]` (or default `id`) predicates directly into B-tree `PointGet`, `MultiPointGet`, and lexicographic `KeyRange` scans without decoding out-of-range keys. It passes all 43 capabilities in `linqr-conformance` and composes across engines via explicit cross-source [`.seam()`](https://github.com/sylin-org/LinqR/blob/main/docs/QUICKSHEET.md#compose-filters-joins-policies-proofs-and-routers) joins.
+Open a single `.redb` file with `Redb::open(path)` or run in memory with `Redb::in_memory()`. Built on `linqr_store::kv`, it pushes leading infallible primary and composite `#[linqr(key)]` (or default `id`) predicates directly into B-tree `PointGet`, `MultiPointGet`, and lexicographic `KeyRange` scans without decoding out-of-range keys. It passes all 43 capabilities in `linqr-conformance` and composes across engines via explicit cross-source [`.seam()`](https://github.com/sylin-org/LinqR/blob/main/docs/QUICKSHEET.md#compose-rules-joins-policies-proofs-and-routers) joins.
 
 Single-table queries pull entries from one read snapshot. A filter followed by `exists()` stops at the first match. Use `.rows().uncounted()` to stop a flat scan when you drop the cursor. A sort before a limit still consumes the sort input.
 
@@ -40,8 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let active_users: Vec<String> = sessions
         .query(|s| s.id >= 1 && s.id <= 3 && s.active)
         .order_by(|s| s.id)
-        .select(|s| s.user)
-        .run()?;
+        .select(|s| s.user).all()?;
     assert_eq!(active_users, vec!["ada", "linus"]);
     Ok(())
 }

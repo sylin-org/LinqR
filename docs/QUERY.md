@@ -2,13 +2,16 @@
 
 [Run your first query](wiki/Run-the-example.md) · [Operator quicksheet](QUICKSHEET.md) · [Recipes](SCENARIOS.md) · [Provider support](PROVIDERS.md)
 
-Queries run left to right in the order written: `query` filters rows, `select` projects outputs, and `run()` executes the plan. See [why stage order matters](wiki/Build-a-queue.md#why-stage-order-matters) for an example with `take(2)`.
+Stages run in the order you write them. `query` filters rows and `select` chooses the output for each row. See [why stage order matters](wiki/Build-a-queue.md#why-stage-order-matters) for an example with `take(2)`.
 
-- [Save a filter, plan, or question](#plans-filters-and-questions) and [compare two rules](#bind-and-compare-filters)
+- [Save a rule, plan or question](#rules-plans-and-questions) and [compare two rules](#bind-and-compare-rules)
 - [Order and page results](#order-windows-and-keyset-pagination), [stream rows incrementally](#reading-rows-and-pages), or [observe progress](#observe-a-run-with-monitor)
 - [Project fields](#project-and-reuse-rows), [group rows](#group-members-or-compute-measures), or [join sources](#joins-and-relationships)
 
-Terminals such as `count`, `one`, and `sum` return a lazy `Exec` handle. Call `.await?` on any source or `.run()?` on a synchronous source; calling `.run()?` or `.await?` with no terminal is equivalent to `.all()`.
+A terminal asks for an answer. Use `.count()?` on a collection or synchronous
+store and `.count().await?` on an asynchronous source. Choose `.all()` to
+materialize rows, `.first()` for an optional first match or `.rows()` for a
+cursor. A query without a terminal does no work.
 
 ## Declaring entities
 
@@ -87,20 +90,20 @@ Text compares in Unicode scalar order (`t.title >= "M"` works in both closures a
 
 ## Capture a predicate
 
-`#[derive(Queryable)]` generates a proxy struct whose fields are typed `Val<T>` handles rather than plain Rust values, so Rust checks field names and operator types at compile time. Use a plain closure for ordinary expressions (`|t| t.open && t.id.is_in(&ids)`), `q!` to lower an expression in a single compile-time AST pass, or `filter!(Ticket => |t| ..)` to build a composable `Filter<Ticket>` directly (`&`, `|`, `!`). Keep closures pure and terminating; captured Rust values become bound parameters. After a scalar `.select(...)`, dereference the scalar proxy with `*p` (for example, `.query(|p| *p > 6)`). Compare `Option<T>` fields to concrete values with `Some(...)` (for example, `t.assignee == Some("Jo")`).
+`#[derive(Queryable)]` generates a proxy struct whose fields are typed `Val<T>` handles rather than plain Rust values, so Rust checks field names and operator types at compile time. Use a plain closure for ordinary expressions (`|t| t.open && t.id.is_in(&ids)`). Use `q!` for single-pass capture. `Ticket::rule` accepts either form. Keep closures pure and terminating. Captured Rust values become bound parameters. After a scalar `.select(...)`, dereference the scalar proxy with `*p` (for example, `.query(|p| *p > 6)`). Compare `Option<T>` fields to concrete values with `Some(...)` (for example, `t.assignee == Some("Jo")`).
 
-LinqR may replay a plain closure to trace which branches it takes, so independent Boolean decisions can double the number of explored paths (a probe caps at 64 decisions, and a capture caps at 2,048 total). Counting matches with `terms.iter().filter(...).count() >= 2` fits at eight terms and hits `CaptureError::TotalDecisions` at nine; use `t.title.contains_at_least(terms, 2)` to express that threshold directly, or `q!` to lower a fixed Boolean expression in one pass. Both frontends share the arena limits of 1,024 nodes and 1,024 parameters. Call `try_filter` or `try_query` when you want capture errors immediately.
+LinqR may replay a plain closure to trace which branches it takes, so independent Boolean decisions can double the number of explored paths (a probe caps at 64 decisions, and a capture caps at 2,048 total). Counting matches with `terms.iter().filter(...).count() >= 2` fits at eight terms and hits `CaptureError::TotalDecisions` at nine; use `t.title.contains_at_least(terms, 2)` to express that threshold directly, or `q!` to lower a fixed Boolean expression in one pass. Both frontends share the arena limits of 1,024 nodes and 1,024 parameters. Call `try_rule` or `try_query` when you want capture errors immediately.
 
-Only reference proxies, group keys, and measures created by the current closure. Reusing a handle from another builder produces `CaptureError::ForeignCapture`; to share logic across queries, save a filter, plan, or question instead.
+Only reference proxies, group keys, and measures created by the current closure. Reusing a handle from another builder produces `CaptureError::ForeignCapture`; to share logic across queries, save a rule, plan or question.
 
 <!-- example: predicate -->
 ```rust
 let min = 4;
-let by_closure = tickets.query(|t| t.open && t.points >= min).run()?;
-let by_macro = tickets.query(q!(|t| t.open && t.points >= min)).run()?;
+let by_closure = tickets.query(|t| t.open && t.points >= min).all()?;
+let by_macro = tickets.query(q!(|t| t.open && t.points >= min)).all()?;
 
-let urgent = q!(Ticket => |t| t.meta.priority >= Priority::High);
-let urgent_open = tickets.query(urgent).query(|t| t.open).run()?;
+let urgent = Ticket::rule(q!(|t| t.meta.priority >= Priority::High));
+let urgent_open = urgent.and(|t| t.open).on(&tickets).all()?;
 ```
 
 ### Differences between the frontends
@@ -108,41 +111,58 @@ let urgent_open = tickets.query(urgent).query(|t| t.open).run()?;
 When a query does not compile, [Read a compiler error](DIAGNOSTICS.md) explains the
 common messages.
 
-| | Unadorned closure | `q!` / `filter!` |
+| | Unadorned closure | `q!` |
 | --- | --- | --- |
 | How it is captured | Replays the decisions reached by the closure. Unused flags add no paths. | Rewritten at compile time and called once |
 | Control flow | pure Rust over the supported proxy operations | `&&` `\|\|` `!`, comparisons, arithmetic, `if`/`else`, `match` on unit enums and literals with an `if` guard on any arm but the last, `let`, calls to predicate helpers taking the row (`#[rules]` methods) |
 | Joined bindings | Flat closures (`\|a, b\| ..`) for `inner_join`, `left_join`, `has`, `lacks`, `select`, `query`, and `sum` | Single- and multi-row `q!(\|a, b\| ..)` across joins and single-source stages |
 | Wide entities | Direct proxy fields allow >128-column structs under default recursion limits | Single-pass AST lowering with zero replay budget |
-| Rebinding values | capture a closure with current values | `q!(Ticket => \|t, min: i64\| t.points >= min)` returns a callable filter factory; `filter!(Ticket => \|t\| ..)` returns a `Filter<Ticket>` |
+| Rebinding values | capture a closure with current values | `q!(Ticket => \|t, min: i64\| t.points >= min)` returns a function that builds a rule for each threshold; `Ticket::rule(q!(\|t\| ..))` names an explicit rule |
 
-## Plans, filters and questions
+## Rules, plans and questions
 
-Save a filter when you need both a count and a row list, save a plan when callers share an ordering or window, and save a `Question` when you want to run the same terminal across multiple sources ([see the tour](wiki/Follow-a-count.md)).
+A **rule** decides whether one row qualifies. Capture it once with
+`let open = Ticket::rule(|t| t.open);`. Check a ticket with `open.matches(&ticket)?`
+or use `open.on(&tickets)` to start a query. Narrow it with
+`let urgent = open.and(|t| t.points >= 8);`. Both rules stay available.
 
-`Ticket::plan()` creates a source-free `Plan<Ticket>`. A `Filter<T>` (`Plan<T, T, Predicate>`) supports `&`, `|`, `!`, `.not()`, `.or_plan(&other)`, `.except(&other)`, and single-row `.matches(&row)`, `.classify(before, after)`, and `.transition(before, after)`. Adding a sort or window widens it to a whole-row plan. Combine detached stages with `first.then(&second)` and bind a plan with `source.apply(&plan)`.
+- `urgent.or(|t| t.id == 7)` accepts urgent tickets and ticket 7.
+- Combine saved rules with `&open & &large`, `&open | &large`, `!&open` or `open.except(&large)`.
+- Pass `open.test()` wherever a predicate closure is expected, for example
+  `tickets.every(open.test())?` or `tickets.retain_matching(open.test())?`.
+- Name a reusable calculation with `let price = Ticket::value(|t| t.points * 2);`.
+  Both `tickets.select(&price).all()?` and `tickets.sum(&price)?` infer the input type.
+  Each use captures the calculation with its current inputs.
 
-Each `query` adds a filter stage, and `query(a).query(b).or(c)` means `a && (b || c)`. Only a trailing filter stage accepts `or`; after a sort, window, or projection, start a new `query` (for example, `tickets.select(|t| t.points).query(|p| *p > 6)`). Use `try_or` for immediate errors. On a whole plan, `try_not` and `try_or_plan` require filter-only inputs, while their chainable variants defer `CaptureError::InvalidComposition` until execution.
+A **plan** can also contain ordering, windows or projections. For example,
+`let top = urgent.order_by(|t| (t.points.desc(), t.id)).take(2);`
+describes a selection whose membership depends on other rows. It cannot test
+one ticket. Use `top.on(&tickets)`, or append a saved selection after a stage
+with `then(&next)`. Later predicates see the surviving rows in the current shape.
+Bind a one-shot feed by value, as in `open.on(feed)`. A bound query consumes that input when you ask for an answer.
 
-Calling a scalar or aggregate terminal on a detached `Plan` creates a `Question`. Execute it on any
-source with `source.ask(&question)`:
+A **question** fixes the answer shape. Save `let count = urgent.count();`
+and reuse `tickets.ask(&count)?` or `table.ask(&count).await?`.
+Borrowing the rule or selection to build another question shares its plan.
+Neither a rule nor a question caches results.
 
 <!-- example: summary -->
 ```rust
-let summary = Ticket::plan().query(|t| t.open)
+let summary = Ticket::rule(|t| t.open)
     .summarize(|g| (g.count(), g.sum(|t| t.points)));
-assert_eq!(tickets.ask(&summary).run()?, (4, 29));
+assert_eq!(tickets.ask(&summary)?, (4, 29));
 let mut seen = Vec::new();
 tickets
-    .ask(&summary)
-    .monitor(Monitor::new().on_item(|&(n, total), _| seen.push((n, total))))
-    .run()?;
+    .observe(Monitor::new().on_item(|&(n, total), _| seen.push((n, total))))
+    .ask(&summary)?;
 assert_eq!(seen, [(4, 29)]);
 ```
 
-The lazy handle returned by `ask(&summary)` borrows `summary`, so keep the question in scope until the handle runs (or chain the terminal directly for a one-off query). Execution starts at `.run()` or on the first poll of the future; dropping an unpolled future touches no source and emits no monitor events.
+`ask` borrows the question. A synchronous call returns its answer immediately.
+An async read starts on the first poll. Dropping an unpolled future performs
+no read and emits no monitor events.
 
-A query can also apply a saved question to its current output. For instance, `tickets.select(|t| t.points).ask(&first)` with `first = i64::plan().take(1).all()` merges the stages before opening the source and evaluates the projection only for the first row.
+A query can also apply a saved question to its current output. For instance, `tickets.select(|t| t.points).ask(&first)` with `first = i64::plan().first()` merges the stages before opening the source and evaluates the projection only for the first row.
 
 `at_least(k)` counts up to `k` selected rows and observes the same errors as `take(k).count()`. With `k == 0`, a streaming filter can finish without reading a row, although an earlier sort or group still reads its input and a feed still refuses unsupported stages. A known output length reports progress without guaranteeing the query will succeed.
 
@@ -166,9 +186,9 @@ If a timeout drops a pending `next` or `pull` future, keep the `Rows` cursor and
 
 Only normal exhaustion returns `Ok(None)`. A source failure yields `PageError::Source`, after which further reads return `PageError::Closed`. Requesting zero items returns `PageError::ZeroSize` without advancing, and calling a sync read while an async open is still pending returns `PageError::Opening` (resume with an async read). `try_for_each` consumes the cursor and wraps callback errors in `PageError::Source`. Return `Result<_, PageError<E>>` to propagate traversal errors with `?`, or use `.map_err(PageError::map_source)` to convert the source error while preserving `Opening`, `Closed`, and `ZeroSize`.
 
-## Bind and compare filters
+## Bind and compare rules
 
-With `linqr`'s `verify` feature (`linqr::verify::Verify`), compare two filters formally and
+With `linqr`'s `verify` feature (`linqr::verify::Verify`), compare two rules formally and
 synthesize concrete counterexample witnesses without opening a database:
 
 <!-- example: verify -->
@@ -187,7 +207,7 @@ assert!(matches!(urgent.is_subset_of(&critical), Proof::Counterexample(_)));
 floats, `Date`, `Timestamp`, `Uuid`, `char`, `String` prefixes/suffixes and ordering, byte strings,
 field-to-field inequality chains, `Witness::materialize()`, and `policy.audit_rules()`.
 
-To measure a rule change against existing rows, run `after.except(&before).count()` (and reverse the operands for rows leaving the set). The [rule change example](../examples/tickets/examples/rule_change.rs) runs one question across `Vec`, SQLite, and a `Feed`.
+Count newly admitted rows with `after.except(&before).on(&tickets).count()?`. Reverse the operands for rows leaving the set. To save the question for several sources, use `let added = after.except(&before).count();` and `tickets.ask(&added)?`. The [rule change example](../examples/tickets/examples/rule_change.rs) runs one question across `Vec`, SQLite, and a `Feed`.
 
 To search for a distinguishing row without data, use `before.compare(&after).added`. Calling `materialize()` constructs an entity that satisfies `after` and fails `before`, filling unconstrained required fields of nested structs with valid defaults while leaving independent optional fields `None`. Inspect the verdict before calling `materialize()` if you need to tell `Unsatisfiable` apart from `Unknown`, since both return `Ok(None)`.
 
@@ -198,9 +218,9 @@ The last `order_by` is primary and earlier keys break ties. When all sort keys t
 <!-- example: sort -->
 ```rust
 let stacked = tickets.order_by(|t| t.id)
-    .order_by(|t| t.meta.priority.desc()).run()?;
-let composite = tickets.order_by(|t| (t.meta.priority.desc(), t.id)).run()?;
-let cheap_then_open = tickets.order_by(|t| t.points).take(2).query(|t| t.open).run()?;
+    .order_by(|t| t.meta.priority.desc()).all()?;
+let composite = tickets.order_by(|t| (t.meta.priority.desc(), t.id)).all()?;
+let cheap_then_open = tickets.order_by(|t| t.points).take(2).query(|t| t.open).all()?;
 ```
 
 For stateless keyset pagination over a totally ordered query, call `.seek_after(cursor.as_ref(), limit)` to get a `SeekPage<Out>` with `items` and `next_cursor: Option<Cursor>`. On a detached plan this builds a reusable single-page question: LinqR prepares the cursor comparison, any implicit tie-breaker, and the one-row lookahead once per complete query, and `query.ask(&page)` inherits the query's order (resolving the unique key even if a projection hides it). Passing the question to `source.ask(&page)` checks every key, including hidden keys, and applies the source's row scope. Build a fresh question for each subsequent cursor. Treat cursors as opaque in application code, keeping in mind that they encode ordering values reversibly. Guards check both projection and cursor access for every key (following a cursor does not require filter permission on the key), and masked keys cannot be used in cursors, so choose a public unique sort key for paged endpoints.
@@ -213,22 +233,26 @@ On a `Vec<T>` where `T: Ord`, Rust resolves `tickets.max(...)` to `Ord::max`. Ca
 
 <!-- example: collect -->
 ```rust
-let top: Option<&Ticket> = tickets.order_by(|t| t.points.desc()).one().run()?;
-let owned: Vec<Ticket> = tickets.query(|t| !t.open).collect().run()?;
+let top: Option<&Ticket> = tickets.order_by(|t| t.points.desc()).first()?;
+let owned: Vec<Ticket> = tickets.query(|t| !t.open).collect()?;
 let titles: HashMap<u64, String> = tickets.query(|t| !t.open)
-    .select(|t| (t.id, t.title)).collect().run()?;
+    .select(|t| (t.id, t.title)).collect()?;
 let points: BTreeMap<u64, i64> = tickets.query(|t| !t.open)
-    .select(|t| (t.id, t.points)).collect().run()?;
+    .select(|t| (t.id, t.points)).collect()?;
 ```
 
-`retain_query` filters a `Vec`, `VecDeque` or `HashSet` in place and returns the number removed.
+Choose a map when the last value for each key should win. Supply a total order
+if duplicate keys are possible. To keep every value, collect pairs into a
+vector or use [groups](#group-members-or-compute-measures) to retain the members of each key.
+
+`retain_matching` filters a `Vec`, `VecDeque` or `HashSet` in place and returns the number removed.
 `into_source` moves matching rows out of an owned `Vec` or `VecDeque`:
 
 <!-- example: retain -->
 ```rust
 let mut working = seed();
-assert_eq!(working.retain_query(|t| t.open)?, 1);
-let large: Vec<Ticket> = working.into_source().query(|t| t.points >= 8).run()?;
+assert_eq!(working.retain_matching(|t| t.open)?, 1);
+let large: Vec<Ticket> = working.into_source().query(|t| t.points >= 8).all()?;
 ```
 
 ## Project and reuse rows
@@ -242,11 +266,10 @@ and supports struct literals inside `q!`, without auxiliary `*Proj` wrapper name
 struct Summary { id: u64, priority: Priority, weight: i64 }
 
 let weights = tickets.order_by(|t| t.id)
-    .select(q!(|t| if t.open { t.points * 2 } else { 0 })).run()?;
+    .select(q!(|t| if t.open { t.points * 2 } else { 0 })).all()?;
 let summaries = tickets.query(|t| t.tenant_id == 42 && t.open)
     .order_by(|t| t.id)
-    .select(|t| Summary(t.id, t.meta.priority, t.points * 2))
-    .run()?;
+    .select(|t| Summary(t.id, t.meta.priority, t.points * 2)).all()?;
 ```
 
 ## Apply a plan to different collections
@@ -255,12 +278,12 @@ let summaries = tickets.query(|t| t.tenant_id == 42 && t.open)
 ```rust
 let by_id: HashMap<u64, Ticket> = seed().into_iter().map(|t| (t.id, t)).collect();
 let critical = by_id.query(|t| t.meta.priority == Priority::Critical)
-    .order_by(|t| t.id).run()?;
-let backlog = Ticket::plan().query(|t| t.open)
+    .order_by(|t| t.id).all()?;
+let backlog = Ticket::rule(|t| t.open)
     .order_by(|t| (t.meta.priority.desc(), t.id)).take(3);
-let from_vec = tickets.apply(&backlog).run()?;
-let from_map = by_id.apply(&backlog).run()?;
-let queue: VecDeque<u64> = tickets.apply(&backlog).select(|t| t.id).collect().run()?;
+let from_vec = backlog.on(&tickets).all()?;
+let from_map = backlog.on(&by_id).all()?;
+let queue: VecDeque<u64> = backlog.on(&tickets).select(|t| t.id).collect()?;
 ```
 
 ## Bind a plan to different providers
@@ -269,11 +292,11 @@ Here `sqlite` is a `&Table<SqliteDriver, Ticket>` and `docs` is a `&Collection<J
 
 <!-- example: sources -->
 ```rust
-let filtered = Ticket::plan().query(|t| t.open && t.meta.reviewer.is_none())
+let filtered = Ticket::rule(|t| t.open && t.meta.reviewer.is_none())
     .order_by(|t| (t.meta.priority.desc(), t.id)).skip(1);
-let in_memory = tickets.apply(&filtered).run()?;
-let from_sqlite: Vec<Ticket> = sqlite.apply(&filtered).await?;
-let from_docs: Vec<Ticket> = docs.apply(&filtered).await?;
+let in_memory = filtered.on(&tickets).all()?;
+let from_sqlite: Vec<Ticket> = filtered.on(sqlite).all().await?;
+let from_docs: Vec<Ticket> = filtered.on(docs).all()?;
 ```
 
 A mandatory filter runs before the first caller stage. Collections, datasets
@@ -286,26 +309,27 @@ mandatory row scope into multi-relation joins.
 <!-- example: scope -->
 ```rust
 let tenant = sqlite.scoped(|t| t.tenant_id == 42);
-let widened: Vec<Ticket> = (&tenant)
-    .query(|t| t.points > 100).or(|_| true).order_by(|t| t.id).await?;
+let any_status = Ticket::rule(|t| t.open).or(|t| !t.open);
+let widened: Vec<Ticket> = any_status.on(&tenant)
+    .order_by(|t| t.id).all().await?;
 let first_two: Vec<Ticket> = (&tenant)
-    .order_by(|t| (t.points, SortDir::Desc)).take(2).await?;
+    .order_by(|t| (t.points, SortDir::Desc)).take(2).all().await?;
 ```
 
 ## Group members or compute measures
 
 <!-- example: groups -->
 ```rust
-let by_tenant: Groups<u64, &Ticket> = tickets.group_by(|t| t.tenant_id).collect().run()?;
+let by_tenant: Groups<u64, &Ticket> = tickets.group_by(|t| t.tenant_id).collect()?;
 assert_eq!(by_tenant.keys().copied().collect::<Vec<_>>(), [42, 99]);
 assert_eq!(by_tenant.get(&42).len(), 4);
 assert!(by_tenant.get(&7).is_empty());
 
 let open = by_tenant.get(&42).query(|t| t.open && t.points > 4)
-    .order_by(|t| t.points.desc()).run()?;
+    .order_by(|t| t.points.desc()).all()?;
 assert_eq!(open.iter().map(|t| t.id).collect::<Vec<_>>(), [2, 1]);
 
-let by_priority: Groups<Priority, &Ticket> = tickets.group_by(q!(|t| t.meta.priority)).collect().run()?;
+let by_priority: Groups<Priority, &Ticket> = tickets.group_by(q!(|t| t.meta.priority)).collect()?;
 assert_eq!(by_priority.get(&Priority::Critical).len(), 2);
 ```
 
@@ -317,15 +341,13 @@ let totals: BTreeMap<u64, (u64, i64)> = tickets
     .query(|t| t.points > 1)
     .group_by(|t| t.tenant_id)
     .select(|g| (g.key, (g.count(), g.sum(|t| t.points))))
-    .collect()
-    .run()?;
+    .collect()?;
 assert_eq!(totals, BTreeMap::from([(42, (3, 16)), (99, (1, 13))]));
 
 let busiest = tickets.group_by(|t| t.tenant_id)
     .select(|g| (g.key, g.count()))
     .order_by(|r| (r.1.desc(), r.0))
-    .one()
-    .run()?;
+    .first()?;
 assert_eq!(busiest, Some((42, 4)));
 ```
 
@@ -339,16 +361,14 @@ qualified `having` subqueries:
 ```rust
 let large = orders
     .with(items.having(|g| g.at_least(2)).on(|o, i| o.id == i.order_id))
-    .select(|o| o.id)
-    .run()?;
+    .select(|o| o.id).all()?;
 assert_eq!(large, [1]);
 
 let regions: Vec<String> = orders
     .has(&items, |o, i| o.id == i.order_id)
     .select(|o| o.region)
     .distinct()
-    .order_by(|r| *r)
-    .run()?;
+    .order_by(|r| *r).all()?;
 assert_eq!(regions, ["NA"]);
 
 let by_region: Vec<(String, u64, Decimal)> = orders
@@ -357,15 +377,15 @@ let by_region: Vec<(String, u64, Decimal)> = orders
     .select(|o, i| (o.region, i.qty * i.unit_price))
     .group_by(|r| r.0)
     .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
-    .order_by(|r| r.0)
-    .run()?;
+    .order_by(|r| r.0).all()?;
 assert_eq!(by_region, [("NA".into(), 2, dec("36.00"))]);
 ```
 
 ## Observe a run with `Monitor`
 
-Attach a `Monitor` at the execution leaf via `.monitor(mon)` or request `(Output, RunReport)` via
-`.report()`. Plans stay free of side effects and callbacks:
+Use `.measure()` before a terminal to receive `(answer, report)`.
+Use `.observe(monitor)` for the same report with item or lifecycle callbacks.
+Pull cursors take `.monitor(monitor)` directly. Plans contain no callbacks.
 
 <!-- example: watch -->
 ```rust
@@ -381,14 +401,13 @@ let mut scores = Vec::new();
 let (_, report) = samples
     .query(|s| s.active)
     .select(|s| s.score)
-    .monitor(
+    .observe(
         Monitor::new()
             .on_start(|facts| assert_eq!(facts.input_total, Some(3)))
             .on_item(|score: &i64, _| scores.push(*score))
             .on_percent(|p| println!("{p}%")),
     )
-    .report()
-    .run()?;
+    .all()?;
 assert_eq!(scores, [80, 95]);
 assert_eq!((report.progress.seen, report.progress.yielded), (Some(3), 2));
 ```
@@ -416,7 +435,7 @@ Guard division in the predicate when a zero denominator should fail the rule,
 as in `|t| t.units != 0 && t.price / t.units > 5`. `explain` is diagnostic
 and can report an individual rule's error in `Violation::error`.
 
-At a base single-entity source boundary, `.guarded(&guard, &context)` borrows a `Sync` context and `.permit(&permit)` attaches owned column rules and a sealed row filter. Combining them merges all rules into one flat binding; borrow cloneable handles as `(&checked).count().run()?` to reuse them. `permit.and_filter(&extra)` retains the original checks. A column guard preserves a collection's known length, while adding a row filter makes the input total unknown regardless of attachment order (collected results report the in-scope count, whereas `.rows()` on a scoped or permitted collection scans underneath and leaves `Progress::seen` as `None`). `permit.matches(&filter, &row)` validates capture first and skips the caller predicate when the scope excludes the row.
+At a base single-entity source boundary, `.guarded(&guard, &context)` borrows a `Sync` context and `.permit(&permit)` attaches owned column rules and a sealed row filter. Combining them merges all rules into one flat binding; borrow cloneable handles as `(&checked).count()?` to reuse them. `permit.and_filter(&extra)` retains the original checks. A column guard preserves a collection's known length, while adding a row filter makes the input total unknown regardless of attachment order (collected results report the in-scope count, whereas `.rows()` on a scoped or permitted collection scans underneath and leaves `Progress::seen` as `None`). `permit.matches(&filter, &row)` validates capture first and skips the caller predicate when the scope excludes the row.
 
 For multi-relation joins and semi-joins, attach row visibility per input with `.scoped(..)` or `.scoped_permit(&permit)` (which applies only the row predicate, for trusted joins). Two inputs of the same Rust type keep independent row scopes.
 
@@ -424,4 +443,4 @@ For multi-relation joins and semi-joins, attach row visibility per input with `.
 
 `GuardContributor::veil` chooses a formatter for a field and context before reading rows, applying to presented scalars including wire JSON while leaving typed Rust values intact. Filtering or sorting on a masked field requires an explicit permit, and cursor keys must be unmasked. `ColumnUsage::Explain` governs diagnostics: because an audit embeds the values its rules read into each explanation, a guarded handle requires `Explain` on those columns and refuses the audit if any is masked. To explain rows with masked values, call `policy.explain_with(&row, handle.columns())`. See [`linqr-wire`'s column-grant and veiling example](../adapters/linqr-wire/README.md#column-grants-and-veiling) for a complete runnable implementation of `GuardContributor` and `Permit::new`.
 
-With `feature = "router"`, `Router<T>` indexes saved filters; call `route` for incoming events and `route_cdc` for before/after row updates.
+With `feature = "router"`, `Router<T>` indexes saved rules. Call `route` for incoming events and `route_cdc` for before/after row updates.

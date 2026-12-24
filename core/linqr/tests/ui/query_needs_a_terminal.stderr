@@ -1,0 +1,14 @@
+error[E0277]: `Query<&[i64], i64, WholeRow, &[i64]>` is not a future
+ --> tests/ui/query_needs_a_terminal.rs:4:36
+  |
+4 |     let _ = rows.query(|r| *r > 0).await;
+  |                                    ^^^^^ `Query<&[i64], i64, WholeRow, &[i64]>` is not a future
+  |
+  = help: the trait `Future` is not implemented for `Query<&[i64], i64, WholeRow, &[i64]>`
+  = note: Query<&[i64], i64, WholeRow, &[i64]> must be a future or must implement `IntoFuture` to be awaited
+  = note: required for `Query<&[i64], i64, WholeRow, &[i64]>` to implement `IntoFuture`
+help: remove the `.await`
+  |
+4 -     let _ = rows.query(|r| *r > 0).await;
+4 +     let _ = rows.query(|r| *r > 0);
+  |

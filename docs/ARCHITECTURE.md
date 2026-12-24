@@ -2,17 +2,17 @@
 
 This document describes the current implementation; for planned and exploratory work, see the [roadmap](ROADMAP.md).
 
-Consider a [saved question](QUERY.md#plans-filters-and-questions) that sums points on open, unassigned tickets. Each source runs the same question differently:
+Consider a [saved question](QUERY.md#rules-plans-and-questions) that sums points on open, unassigned tickets. Each source runs the same question differently:
 
 | Source | Work performed | Result delivered |
 | --- | --- | --- |
-| `Vec<Ticket>` | The collection executor filters rows and accumulates the total in one pass. | A scalar total or an evaluation error (`.run()?` or `.await?`). |
+| `Vec<Ticket>` | The collection executor filters rows and accumulates the total in one pass. | A scalar total or an evaluation error. |
 | SQLite table | The adapter compiles and binds a SQL statement. SQLite filters and aggregates inside the database. | A scalar or a `StorageError`, which can carry the evaluation error. |
 | `Feed<Ticket>` | The stream adapter folds matching arrivals into the running total. | With `changes`, the first answer and each subsequent change. |
 
 ## Execution paths
 
-`#[derive(Queryable)]` describes a row type, and plain closures, `q!`, and `filter!` all build the same typed logical plan. Calling a terminal such as `sum`, `count`, `exists`, `one`, or `all` returns a lazy `Exec` handle.
+`#[derive(Queryable)]` describes a row type, and plain closures and `q!` build the same typed logical plan. The question fixes the answer shape. The bound source determines whether the terminal returns a result or a future.
 
 ```text
 Rust closure or q! ──────────────────────┐
@@ -37,7 +37,7 @@ Start with the smallest interface the caller needs.
 
 | Input | Existing path | Responsibility of the application |
 | --- | --- | --- |
-| Rust expression | `Filter`, `Plan` or `Question` bound with `apply` or `ask` | Provide the source and any mandatory scope |
+| Rust expression | `Rule`, `Plan` or `Question` bound with `on` or `ask` | Provide the source and any mandatory scope |
 | Text | [`Codec::decode`](../adapters/linqr-codec/README.md) resolves a registered entity and returns a `DecodedQuery` | Dispatch to the typed source and handle or reject each host clause (`ClauseBag::reject_unhandled`) |
 | JSON or decoded text | [`WireQuery::answer_sync` / `answer_async`](../adapters/linqr-wire/src/exec.rs), `compile_answer`, or `compile_keyed_selection` validate every field for the requested delivery | Authenticate, supply grants and limits, re-bind with current authority, and deliver the presented answer |
 
@@ -52,7 +52,7 @@ Start with the smallest interface the caller needs.
 | Current answer after invalidation | [`watch_on`](SCENARIOS.md#19-render-a-total-and-follow-updates) | Initial run plus one serialized refresh per signal, suppressing consecutive equal answers |
 | Keyed snapshots and ordered changes | [`KeyedChanges`, `watch_keyed_on`, `watch_keyed_snapshots`, `KeyedCdcState`](../adapters/linqr-stream/src/keyed.rs) | One visible map per subscription, bounded by `max_rows`. An initial `Baseline` precedes atomic batches (exits first, then entries and modifications in key order). Watches coalesce pending invalidations. Hosts can [alternate complete answers and CDC](../adapters/linqr-stream/README.md#continuing-a-change-log-with-a-complete-answer). A CDC gap reports `HistoryLost`. |
 | Explicit-time sliding window counts | [`Feed::sliding_window_count`](../adapters/linqr-stream/src/window.rs) | Caller-supplied UTC `Timestamp` arrivals and monotonic ticks over `(t - window, t]`, identical across `Feed::new` and `Feed::replay`, refusing late arrivals, clock regression, budget overflow, and missing final ticks |
-| Membership of an edited entity | `Filter::classify` / `transition` | The caller supplies the previous and current versions |
+| Membership of an edited entity | `Rule::classify` / `transition` | The caller supplies the previous and current versions |
 | Many filters over the same change | [`Router::route_cdc`](../core/linqr/src/router.rs) | The router indexes standing filters and checks candidate matches |
 | Membership of a directory | [`Entries` and filesystem changes](SCENARIOS.md#16-which-rust-files-change) | The adapter maintains an inventory keyed by relative path |
 
@@ -81,7 +81,7 @@ show how source costs affect that choice.
 
 ### Crate boundaries
 
-The core crate (`linqr`) owns the query language, observable semantics, collection execution, `Exec` / `Rows` / `Monitor`, `#[rules]` / `Policy<T>`, `Guard` / `Permit<T>`, `verify`, and `Router<T>`. The store tier (`linqr-store`) lowers plans and join DAGs into value-free templates, provides the shared `Db<D>` / `Dataset<D, T>` driver shells, compiles SQL (`feature = "sql"`, including `pgvector` and `advise_indexes`), document pipelines (`feature = "doc"`), columnar projection and row-group pruning plans (`feature = "columnar"`), key-value access plans with order-preserving key encoding (`feature = "kv"`), and vector search pre-filter / Top-K plans (`feature = "vector"`), and pairs with `linqr-conformance`. Adapters connect concrete engines, live streams, filesystems, policy languages, and wire boundaries. See [ADR 0013](adr/0013-an-agnostic-core.md) and [ADR 0043](adr/0043-minimalist-ddd-topology-and-unified-execution.md).
+The core crate (`linqr`) owns the query language, observable semantics, collection execution, `Rows` / `Monitor`, `#[rules]` / `Policy<T>`, `Guard` / `Permit<T>`, `verify`, and `Router<T>`. The store tier (`linqr-store`) lowers plans and join DAGs into value-free templates, provides the shared `Db<D>` / `Dataset<D, T>` driver shells, compiles SQL (`feature = "sql"`, including `pgvector` and `advise_indexes`), document pipelines (`feature = "doc"`), columnar projection and row-group pruning plans (`feature = "columnar"`), key-value access plans with order-preserving key encoding (`feature = "kv"`), and vector search pre-filter / Top-K plans (`feature = "vector"`), and pairs with `linqr-conformance`. Adapters connect concrete engines, live streams, filesystems, policy languages, and wire boundaries. See [ADR 0013](adr/0013-an-agnostic-core.md) and [ADR 0043](adr/0043-minimalist-ddd-topology-and-unified-execution.md).
 
 ## Workspace
 
@@ -90,8 +90,8 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 
 | Path | Tier | Contents |
 | --- | --- | --- |
-| `core/linqr-macros` | core | `#[derive(Queryable)]` (>128-column direct proxy fields, `Option<Nested>`, unit enums with optional `rename_all`/`rename`), `#[derive(Projection)]` (value constructors without `*Proj` leak), `q!` (single- and multi-row), `filter!`, `#[rules]` (`#[must]` / `#[should]`), `#[guard(..)]` |
-| `core/linqr` | core | entity contract, capture, logical plans (`ScalarRow`, backward column pruning), `Exec` / `Rows` / `Pages` / `Monitor`, `seek_after`, composite & `left_join`, `Rel<A, B>`, in-memory execution, `policy`, `guard` (`Permit<T>`), `verify`, `router` (`Router<T>`) |
+| `core/linqr-macros` | core | `#[derive(Queryable)]` (>128-column direct proxy fields, `Option<Nested>`, unit enums with optional `rename_all`/`rename`), `#[derive(Projection)]` (value constructors without `*Proj` leak), `q!` (single- and multi-row), `#[rules]` (`#[must]` / `#[should]`), `#[guard(..)]` |
+| `core/linqr` | core | entity contract, capture, logical plans (`ScalarRow`, backward column pruning), `Rows` / `Pages` / `Monitor`, `seek_after`, composite & `left_join`, `Rel<A, B>`, in-memory execution, `policy`, `guard` (`Permit<T>`), `verify`, `router` (`Router<T>`) |
 | `core/linqr-fixture` | core | sample entities for workspace tests |
 | `storage/linqr-store` | storage | value-free `PhysicalTemplate`, `lower_to_physical`, `lower_join_to_physical`, `ArtifactCache`, `StorageError`, universal `Db<'a, D>` / `Dataset<'a, D, T>`, `sql` compiler (`pgvector` + `advise_indexes`), `doc` pipeline compiler, `columnar` projection/row-group pruning compiler, `kv` order-preserving key-access compiler, `vector` pre-filter/Top-K search compiler, fused reference evaluators |
 | `storage/linqr-store-macros` | storage | `#[relational(..)]` table and column naming attribute |
@@ -106,7 +106,7 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | `adapters/linqr-stream` | stream source | `Feed<S>` (`RowStream`), single-pass $O(1)$ aggregates, `Rows` / `Pages` cursors, `changes` live totals, `watch_on` invalidation refresh, `KeyedChanges` / `reconcile_keyed` / `watch_keyed_on` / `watch_keyed_snapshots` / `KeyedCdcState`, and explicit-time `Feed::sliding_window_count` |
 | `adapters/linqr-fs` | filesystem source | `Entries` directory traversal and `notify`-backed `.changes()` live membership feed |
 | `adapters/linqr-garde` | bridge | `validate_garde(&Policy<T>)` mapping structural `&ColumnDef` clause metadata onto `garde` field paths |
-| `adapters/linqr-cedar` | bridge | structured Cedar `when` emission and partial-evaluation `Filter<T>` lifting |
+| `adapters/linqr-cedar` | bridge | structured Cedar `when` emission and partial-evaluation `Rule<T>` lifting |
 | `adapters/linqr-wire` | boundary | `Guard`-filtered JSON Schema / MCP tool & keyed-subscription descriptors, exhaustive delivery validation (`WireDelivery`), reusable `PreparedAnswer` & completeness-checked `KeyedSelection`, and bounded JSON query + analytical execution (`execute_sync`, `execute_async`, `answer_sync`, `answer_async`) |
 | `adapters/linqr-codec` | boundary | `Codec`, `DecodedQuery`, host clauses (`ClauseBag::reject_unhandled`), canonical formatting, grammar descriptions, `HotCodecCache` and binary row encoders |
 | `integration` | all | cross-adapter tests, 20,000-case live-database multi-oracle property tests, and benchmarks |
@@ -119,12 +119,12 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | Module | Contents |
 | --- | --- |
 | `entity` | `Queryable`, `QueryableEnum`, `HasKey` (1..=8 `#[linqr(key)]` fields or `id`), `Field`, `OptionalField`, `ColumnType`, `FromRow`, `RowAccess`, `Schema`, `ColumnDef`, `ProxyOf` |
-| `capture`, `explicit`, `expression` | unadorned-closure probe driver & MDD reducer, `q!` / `filter!` single- and multi-row AST lowering, typed `Ex<T>` operators |
+| `capture`, `explicit`, `expression` | unadorned-closure probe driver & MDD reducer, `q!` single- and multi-row AST lowering, typed `Ex<T>` operators |
 | `ir` | `#[non_exhaustive]` `Scalar`, `ScalarRow`, `PlanArena`, `ExprNode`, `Plan`, `LogicalStage`, backward `needed_fields`, reference evaluator |
-| `query`, `seek` | `Query`, `LinqSource`, `Filter<T>` (`&`, `\|`, `!`, `matches`, `classify`, `transition`), `IntoFilter` / `IntoOrder` / `IntoSelect`, stateless keyset `Cursor` / `SeekPage` (`seek_after`) |
-| `exec`, `rows`, `monitor` | lazy `Exec` / `ExecReport` (`IntoFuture` `.await` + sync `.run()`), pull-based `Rows` / `Pages`, `Monitor` / `Observe` / `RunFacts` / `Progress` / `RunReport` |
+| `query`, `seek` | `Query`, `LinqSource`, `Rule<T>` (`&`, `\|`, `!`, `matches`, `classify`, `transition`), `IntoFilter` / `IntoOrder` / `IntoSelect`, stateless keyset `Cursor` / `SeekPage` (`seek_after`) |
+| `exec`, `rows`, `monitor` | source-directed terminal answers, pull-based `Rows` / `Pages`, `Monitor` / `Observe` / `RunFacts` / `Progress` / `RunReport` |
 | `group`, `join`, `seam` | `GroupBy` (`group_by`), `Summary` measures for `summarize`, server-pushed `GroupSpec`, `Rel<A, B>` / `RelatedTo<B>`, `FlatJoinExt` (`inner_join`, `left_join`, `NullableRow<R>`), `HasExt` (`has`, `lacks`, `with`, `without`, `having`), explicit cross-source `Seam` / `AsyncSeam` (`.seam()` / `.seam_async()`) |
-| `collections` | 64-row bitmask scans, prefix first-hit seeking, associative `i128`/`u128` `.sum()`, zero-copy borrows and `retain_query` |
+| `collections` | 64-row bitmask scans, prefix first-hit seeking, associative `i128`/`u128` `.sum()`, zero-copy borrows and `retain_matching` |
 | `policy`, `guard`, `verify`, `router` | `#[rules]` / `Policy<T>` (`audit`, `Policy::only`, `any_violating_filter`), `Guard` / `Permit<T>`, interval & string/enum/field-chain `verify` (`Witness::materialize`, `audit_rules`), sub-linear `Router<T>` standing-query & CDC router |
 
 ## 1. Entities, proxies and column types
@@ -140,6 +140,14 @@ right input after all leaves of the left input, recursively. Each `q!` capture
 owns one arena for all inputs. A nested capture restores its caller on return
 or unwind. A custom `Field` builds a proxy with `Val::field(FieldId(base))`
 and leaves expression interning to capture.
+
+`Rule<T>` is a plan in predicate mode. Sorting or windowing changes its
+mode, so only a condition can be applied to one row. `rule.on(source)`
+binds its existing stages. `rule.test()` imports the captured expression
+into a predicate position. Domain methods and saved rules use the same
+field mapping. Each referenced field is shifted to its row in a join or
+replaced by its expression after a projection. `T::value` supplies selector
+type inference and leaves the closure itself unchanged.
 
 The `summarize` and group `select` builders issue their own keys and measures.
 They check the returned shape once, including nested tuples and derived
@@ -189,7 +197,7 @@ conditions it can represent. For example, a columnar reader can use exact
 bounds on an integer column, while alphabetical bounds on enum names cannot
 establish declaration order.
 
-## 2. Unified execution (`Exec`), cursors (`Rows`), and observation (`Monitor`)
+## 2. Execution, cursors (`Rows`), and observation (`Monitor`)
 
 [ADR 0046](adr/0046-question-binding-run.md) and
 [ADR 0050](adr/0050-terminal-demand.md) define the ownership boundaries.
@@ -203,14 +211,14 @@ establish declaration order.
 | Binding | One source and question | Check the caller's operations against the source capabilities. Keep mandatory predicates separate until every layer has checked the user operations. Retain output masking through serialization. |
 | Run | One execution | Own dispatch, pending work, observed facts, partial pages and completion. A borrowed wait can be interrupted and resumed. |
 
-- Execution: call `.await` on any source and `.run()` on synchronous sources. A query without a terminal builds its `all` question first, so `.run()`, `.await`, `.monitor(..)`, and `.report()` behave identically to the named form. Converting an `Exec` into a future does nothing until first poll, when authorization, monitoring, and dispatch start (`InMemory` and `SyncAdapter` call `QuestionSync` there, while `AsyncAdapter` polls the driver's own future and may also support `.run()`). Saved questions stay borrowed during sync and first-poll runs, whereas async drivers take ownership when needed. See [ADR 0045](adr/0045-suspended-sqlite-readers.md) for SQLite's shared cursor.
+- Synchronous sources answer at the terminal. Async sources return a future that starts on first poll. Capture, composition and lowering have no scheduling choice. A guarded source preserves the underlying timing and keeps its grant attached. SQLite can run the same query on the calling thread through `db.blocking()` or on its worker through `db`. See [SQLite readers](adr/0045-suspended-sqlite-readers.md).
 - Expression ownership: every predicate, including `find(key)`, names fields on the current output, which a projection may turn into a computed expression or group slot. Composition, seek windows, and storage lowering share `LogicalStage`'s expression mapping. Failed captures still record field uses from completed stages and the requested reduction. Saved seek pages keep their input stages, cursor, and limit, and composition constructs a fresh page over the combined stages before deriving order or binding the cursor. See [ADR 0049](adr/0049-expression-ownership.md).
 - Aggregation: `Question<T, Measures<Out>>` stores its reduction in `LogicalPlan::reduction()` and carries the Rust output type in `Measures<Out>`. Scoped sources filter which rows reach `MeasureFold` while the fold reads the original plan; collections share the same fold for summaries and groups. Counts and summaries evaluate the final projection's checked expressions in order, and column discovery and physical lowering read the same list. The filesystem adapter streams entries when possible and delegates sorts or groups to the collection executor.
 - Restrictions: `ScopeExt::scoped_filter` seals a mandatory predicate on a base source, and each join or semi-join input keeps its own row scope. With the `guard` feature, `Restricted<'g, S>` adds column checks to single-entity sources, narrowing the scoped handle via `NarrowScope` at bind time so input totals and observed rows stay consistent regardless of attachment order. All grants check distinct field uses before any `on_access` callback fires. Saved seek pages retain their key requirements even if the final output changes, and guards reject masked cursor keys because cursors encode values reversibly. Bound wire selections own both execution and JSON presentation. See [ADR 0048](adr/0048-binding-demands-and-presentation.md) and [ADR 0053](adr/0053-expression-and-result-boundaries.md).
 - Inspection: `LogicalPlan::visit_columns` traverses stages, group slots, cursor keys, and consumed output expressions for inspection, routing, and column checks. Row-producing operations (including audits) share `Fetch`, and `linqr-store` compiles against `linqr` with all optional features disabled.
 - Async execution: sources own pinning for their futures, while core and storage poll movable future handles (`Ready` or pinned boxes). Watches pair an initial run with one refresh per signal, and `Changes` pins the subscription and suppresses equal consecutive answers. See [ADR 0054](adr/0054-movable-future-handles.md).
-- Traversal: `Rows` owns one open operation, cursor, and partial page; `next()`, `pull(n)`, and `pages(n)` follow the [same delivery rules](QUERY.md#reading-rows-and-pages). On feeds, `.all()` and `.one()` drive the same cursor with a shared per-poll input budget, and both `linqr-fs` and `linqr-stream` decode accepted rows through `StreamingSelection`. Dropping a cursor cancels pending work, and `ActiveRun` ensures the monitor receives exactly one terminal event (finish, error, or cancel).
-- Observation (`Monitor`): observers live outside `Plan` and attach at execution via `.monitor(mon)` or `.report()`, keeping logical plans pure and reusable.
+- Traversal: `Rows` owns one open operation, cursor, and partial page; `next()`, `pull(n)`, and `pages(n)` follow the [same delivery rules](QUERY.md#reading-rows-and-pages). On feeds, `.all()` and `.first()` drive the same cursor with a shared per-poll input budget, and both `linqr-fs` and `linqr-stream` decode accepted rows through `StreamingSelection`. Dropping a cursor cancels pending work, and `ActiveRun` ensures the monitor receives exactly one terminal event (finish, error, or cancel).
+- Observation belongs to a run. Place `.observe(mon)` or `.measure()` before the terminal. A pull cursor uses `.monitor(mon)`.
 
 ### Federated joins
 

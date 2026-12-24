@@ -33,11 +33,10 @@ async fn watch(
 ) -> Result<(), Box<dyn Error>> {
     // Building the query does not poll the API.
     let releases = Feed::new(incoming).query(|a| a.release);
-    let unsigned = Artifact::filter(|a| !a.signed);
+    let unsigned = Artifact::rule(|a| !a.signed);
 
     if signing_only {
-        releases
-            .apply(&unsigned)
+        unsigned.on(&releases)
             .rows()
             .try_for_each(check_signature)
             .await?;
@@ -46,7 +45,7 @@ async fn watch(
 
     let mut checks = Router::new();
     let signing = checks.subscribe(unsigned)?;
-    let storage = checks.subscribe(Artifact::filter(|a| a.size_mb > 100))?;
+    let storage = checks.subscribe(Artifact::rule(|a| a.size_mb > 100))?;
 
     let mut rows = releases.rows();
     while let Some(artifact) = rows.next().await? {

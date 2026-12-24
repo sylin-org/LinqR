@@ -6,21 +6,21 @@ This lesson runs the same unassigned-ticket count against a `Vec`, an in-memory 
 
 ## Saving a question
 
-A filter decides which tickets match. Calling `count()` on it fixes the result shape as well:
+A rule decides which tickets match. Calling `count()` on the rule saves a question.
 
 <!-- example: wiki_question -->
 ```rust
-let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
-let reviews = waiting.clone().count();
+let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
+let reviews = waiting.count();
 ```
 
-`count()` takes ownership of the filter, so cloning keeps `waiting` around for row queries. Neither line reads any data.
+`count()` borrows `waiting`. You can still use `waiting.on(&tickets)` to list the matches. Neither line reads any data.
 
 ## Querying a vector and a table
 
 <!-- example: wiki_ask -->
 ```rust
-let local = tickets.ask(&reviews).run()?;
+let local = tickets.ask(&reviews)?;
 // result: 2
 
 let stored = table.ask(&reviews).await?;
@@ -35,7 +35,7 @@ Calling `rows()` lets you read matches as the database yields them rather than b
 
 <!-- example: wiki_cursor -->
 ```rust
-let mut rows = table.apply(&waiting).order_by(|t| t.id).rows();
+let mut rows = waiting.on(&table).order_by(|t| t.id).rows();
 while let Some(ticket) = rows.next().await? {
     println!("Waiting: {}", ticket.id);
 }
@@ -75,16 +75,16 @@ use linqr_stream::Feed;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tickets = backlog();
-    let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
-    let reviews = waiting.clone().count();
-    let local = tickets.ask(&reviews).run()?;
+    let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
+    let reviews = waiting.count();
+    let local = tickets.ask(&reviews)?;
 
     let db = Sqlite::in_memory()?;
     let table = db.create_table::<Ticket>()?;
     db.insert(&tickets)?;
     let stored = table.ask(&reviews).await?;
 
-    let mut rows = table.apply(&waiting).order_by(|t| t.id).rows();
+    let mut rows = waiting.on(&table).order_by(|t| t.id).rows();
     while let Some(ticket) = rows.next().await? {
         println!("Waiting: {}", ticket.id);
     }
@@ -122,7 +122,7 @@ use linqr_stream::Feed;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tickets = backlog();
-    let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
+    let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
     let incoming = stream! {
         for ticket in tickets {
             println!("Ticket {} arrives", ticket.id);

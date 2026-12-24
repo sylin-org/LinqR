@@ -15,7 +15,7 @@
 //!
 //! fn inspect() -> Result<(), linqr_fs::FeedError> {
 //!     let rust = fs.files("src").matching("**/*.rs").plan();
-//!     let bytes = fs.files("src").apply(&rust).sum(|f| f.size).run()?;
+//!     let bytes = rust.on(&fs.files("src")).sum(|f| f.size)?;
 //!     println!("{bytes} bytes");
 //!     Ok(())
 //! }
@@ -131,13 +131,13 @@ impl Entries {
 #[derive(Clone, Debug)]
 pub struct ScopedEntries {
     entries: Entries,
-    mandatory_scope: Filter<FileEntry>,
+    mandatory_scope: Rule<FileEntry>,
 }
 
 impl ScopeExt for &Entries {
     type Scoped = ScopedEntries;
 
-    fn scoped_filter(self, filter: &Filter<FileEntry>) -> ScopedEntries {
+    fn scoped_filter(self, filter: &Rule<FileEntry>) -> ScopedEntries {
         ScopedEntries {
             entries: self.clone(),
             mandatory_scope: filter.clone(),
@@ -148,7 +148,7 @@ impl ScopeExt for &Entries {
 impl ScopeExt for &ScopedEntries {
     type Scoped = ScopedEntries;
 
-    fn scoped_filter(self, filter: &Filter<FileEntry>) -> ScopedEntries {
+    fn scoped_filter(self, filter: &Rule<FileEntry>) -> ScopedEntries {
         self.clone().narrow(filter)
     }
 }
@@ -162,7 +162,7 @@ impl NarrowScope for ScopedEntries {
     type Entity = FileEntry;
     type OwnedSource = OwnedScopedEntries;
 
-    fn narrow(mut self, filter: &Filter<FileEntry>) -> Self {
+    fn narrow(mut self, filter: &Rule<FileEntry>) -> Self {
         self.mandatory_scope = self.mandatory_scope.then(filter);
         self
     }
@@ -309,7 +309,7 @@ pub trait Changes {
 }
 
 /// Existing matches arrive as `Delta::Entered`. Subsequent OS events classify transitions
-/// with [`Filter::classify`] / [`Filter::transition`] into [`Delta::Entered`],
+/// with [`Rule::classify`] / [`Rule::transition`] into [`Delta::Entered`],
 /// [`Delta::Modified`], and [`Delta::Exited`].
 pub trait Deltas {
     fn deltas(self) -> DeltaStream;
@@ -317,17 +317,17 @@ pub trait Deltas {
 
 impl Changes for Entries {
     fn changes(self) -> ChangeFeed {
-        self.apply(&FileEntry::plan()).changes()
+        FileEntry::plan().on(self).changes()
     }
 }
 impl Changes for &Entries {
     fn changes(self) -> ChangeFeed {
-        self.apply(&FileEntry::plan()).changes()
+        FileEntry::plan().on(self).changes()
     }
 }
 impl Changes for &ScopedEntries {
     fn changes(self) -> ChangeFeed {
-        self.apply(&FileEntry::plan()).changes()
+        FileEntry::plan().on(self).changes()
     }
 }
 impl<M: WholeRowMode + Send + 'static> Changes for Query<Entries, FileEntry, M> {
@@ -352,17 +352,17 @@ impl<M: WholeRowMode + Send + 'static> Changes for Query<&ScopedEntries, FileEnt
 
 impl Deltas for Entries {
     fn deltas(self) -> DeltaStream {
-        self.apply(&FileEntry::plan()).deltas()
+        FileEntry::plan().on(self).deltas()
     }
 }
 impl Deltas for &Entries {
     fn deltas(self) -> DeltaStream {
-        self.apply(&FileEntry::plan()).deltas()
+        FileEntry::plan().on(self).deltas()
     }
 }
 impl Deltas for &ScopedEntries {
     fn deltas(self) -> DeltaStream {
-        self.apply(&FileEntry::plan()).deltas()
+        FileEntry::plan().on(self).deltas()
     }
 }
 impl<M: WholeRowMode + Send + 'static> Deltas for Query<Entries, FileEntry, M> {

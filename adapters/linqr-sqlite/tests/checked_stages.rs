@@ -79,8 +79,7 @@ async fn checked_work_survives_indexed_filters_windows_and_terminals() -> Result
         table
             .query(|r| r.numerator + 1 > 0)
             .query(|r| r.id == 1)
-            .count()
-            .run(),
+            .count().await,
         Err(StorageError::Eval(linqr::EvalError::ArithmeticOverflow))
     ));
     assert_eq!(
@@ -94,8 +93,7 @@ async fn checked_work_survives_indexed_filters_windows_and_terminals() -> Result
     assert_eq!(
         table
             .query(q!(|r| r.id == 2 || r.numerator / r.denominator > 0))
-            .count()
-            .run()?,
+            .count().await?,
         2
     );
     assert!(matches!(
@@ -111,25 +109,24 @@ async fn checked_work_survives_indexed_filters_windows_and_terminals() -> Result
         table
             .has(selected, |r, s| r.id == s.id)
             .query(|r| r.numerator + 1 > 0)
-            .count()
-            .run()?,
+            .count().await?,
         1
     );
-    assert!(table.apply(&checked_filter).exists().run()?);
-    assert_eq!(table.apply(&checked_filter.clone().take(1)).count().run()?, 1);
+    assert!(checked_filter.on(table).exists().await?);
+    assert_eq!(checked_filter.take(1).on(table).count().await?, 1);
     assert!(matches!(
-        table.apply(&checked_filter).count().run(),
+        checked_filter.on(table).count().await,
         Err(StorageError::Eval(linqr::EvalError::ArithmeticOverflow))
     ));
-    assert!(!table.apply(&checked_filter.take(0)).exists().run()?);
+    assert!(!checked_filter.take(0).on(table).exists().await?);
 
     let checked_projection = Reading::plan()
         .order_by(|r| r.id)
         .select(|r| r.numerator + 1);
-    assert!(table.apply(&checked_projection).exists().run()?);
-    assert!(table.apply(&checked_projection).at_least(1).run()?);
+    assert!(checked_projection.on(table).exists().await?);
+    assert!(checked_projection.on(table).at_least(1).await?);
     assert!(matches!(
-        table.apply(&checked_projection).at_least(2).await,
+        checked_projection.on(table).at_least(2).await,
         Err(StorageError::Eval(linqr::EvalError::ArithmeticOverflow))
     ));
     Ok(())
@@ -151,20 +148,17 @@ async fn projection_only_observes_visible_rows_in_rows_and_monitors() -> anyhow:
         .take(1)
         .select(|r| r.numerator + 1);
 
-    assert_eq!(table.apply(&selected).all().run()?, [0]);
-    assert_eq!(table.apply(&selected).all().await?, [0]);
-    let mut cursor = table.apply(&selected).rows();
+    assert_eq!(selected.on(&db.blocking().table::<Reading>()).all()?, [0]);
+    assert_eq!(selected.on(table).all().await?, [0]);
+    let mut cursor = selected.on(table).rows();
     assert_eq!(cursor.pull_sync(1)?, Some(vec![0]));
     assert_eq!(cursor.total(), Some(1));
     drop(cursor);
 
     let watched = std::sync::Mutex::new(Vec::new());
-    let (_, report) = table
-        .apply(&selected)
-        .all()
-        .with_monitor(|m| m.on_item(|n, _| watched.lock().unwrap().push(*n)))
-        .report()
-        .run()?;
+    let (_, report) = selected.on(table)
+        .observe(Monitor::new().on_item(|n: &i64, _| watched.lock().unwrap().push(*n)))
+        .all().await?;
     assert_eq!(*watched.lock().unwrap(), [0]);
     assert_eq!(report.progress.yielded, 1);
     Ok(())
@@ -195,14 +189,14 @@ async fn wide_grouped_sums_keep_numeric_order() -> anyhow::Result<()> {
         .group_by(|r| r.id < 2)
         .select(|g| (g.key, g.sum(|r| r.units)))
         .order_by(|r| r.1);
-    assert_eq!(table.apply(&p).all().run()?, [(true, max + 1), (false, max * 2)]);
-    assert_eq!(table.apply(&p).take(1).sum(|r| r.1).await?, max + 1);
+    assert_eq!(p.on(table).all().await?, [(true, max + 1), (false, max * 2)]);
+    assert_eq!(p.on(table).take(1).sum(|r| r.1).await?, max + 1);
     assert_eq!(
-        table.apply(&p).avg(|r| r.1).run()?,
-        (&rows).apply(&p).avg(|r| r.1).run()?
+        p.on(table).avg(|r| r.1).await?,
+        p.on(&rows).avg(|r| r.1)?
     );
     assert!(matches!(
-        table.apply(&p).sum(|r| r.1).run(),
+        p.on(table).sum(|r| r.1).await,
         Err(StorageError::Eval(linqr::EvalError::ArithmeticOverflow))
     ));
     Ok(())
@@ -235,7 +229,7 @@ async fn streaming_sqlite_cursor_evaluates_lazily_supports_uncounted_and_aborts_
     // 1. Default counted cursor computes `total() == Some(80)` over base columns WITHOUT
     //    evaluating `numerator + 1` on row 80; pulling 2 rows and dropping aborts cleanly!
     {
-        let mut sync_cur = table.apply(&fallible_proj).rows();
+        let mut sync_cur = fallible_proj.on(table).rows();
         assert_eq!(sync_cur.pull_sync(2)?, Some(vec![11, 21]));
         assert_eq!(sync_cur.total(), Some(80));
         // Dropping early releases the statement without reaching row 80.
@@ -244,14 +238,14 @@ async fn streaming_sqlite_cursor_evaluates_lazily_supports_uncounted_and_aborts_
     // 2. Uncounted async cursor skips `COUNT(*) OVER ()` (`total() == None`), streams bounded
     //    batches, and aborts cleanly on drop before reaching row 80.
     {
-        let mut async_cur = table.apply(&fallible_proj).rows().uncounted();
+        let mut async_cur = fallible_proj.on(table).rows().uncounted();
         assert_eq!(async_cur.pull(5).await?, Some(vec![11, 21, 31, 41, 51]));
         assert_eq!(async_cur.total(), None);
     }
 
     // 3. Immediately reusing the connection after dropping an open cursor works without contention,
     //    and pulling all the way to row 80 surfaces the exact `ArithmeticOverflow`.
-    let mut full_cur = table.apply(&fallible_proj).rows().uncounted();
+    let mut full_cur = fallible_proj.on(table).rows().uncounted();
     let _first_79 = full_cur.pull(79).await?;
     let err = full_cur.pull(1).await.unwrap_err();
     assert!(matches!(
@@ -288,7 +282,7 @@ async fn nested_queries_and_two_readers_progress_across_refill_boundaries() -> a
                 assert!(db.with_connection(|_| ()).is_err());
             }
             if id % 32 == 1 {
-                assert_eq!((&table).count().run()?, n as usize);
+                assert_eq!(db.blocking().table::<Reading>().count()?, n as usize);
                 assert_eq!((&table).count().await?, n as usize);
                 (&table).query(|r| r.id == id).explain()?;
             }
@@ -337,21 +331,21 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
     let table = db.create_table::<Entry>()?;
     db.insert(&rows)?;
     let visible = Permit::new(
-        Entry::filter(|r| r.active),
+        Entry::rule(|r| r.active),
         Guard::allow_unclassified(),
         (),
     );
-    let denied = Permit::new(Entry::filter(|r| r.active), Guard::allow_unclassified().with(HideId), ());
+    let denied = Permit::new(Entry::rule(|r| r.active), Guard::allow_unclassified().with(HideId), ());
     // Both capabilities restrict rows, including a field denied to caller filters.
-    let restrict_ids = Permit::from_filter(Entry::filter(|r| r.id < 4));
+    let restrict_ids = Permit::from_filter(Entry::rule(|r| r.id < 4));
     let layered = || table.permit(&denied).permit(&restrict_ids);
-    assert_eq!(layered().sum(|r| r.score).run()?, 6);
+    assert_eq!(db.blocking().table::<Entry>().permit(&denied).permit(&restrict_ids).sum(|r| r.score)?, 6);
     assert_eq!(layered().sum(|r| r.score).await?, 6);
     assert_eq!(
         layered().select(|r| r.score).rows().pull(3).await?.unwrap(),
         [3, 3]
     );
-    assert!(layered().query(|r| r.id > 0).count().run().is_err());
+    assert!(layered().query(|r| r.id > 0).count().await.is_err());
 
     // A saved window consumes the effective keys even if a caller only counts.
     struct HideProjection(&'static str);
@@ -367,54 +361,54 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
     let deny = |name| Permit::from_guard(Guard::allow_unclassified().with(HideProjection(name)), ());
     let window = Entry::plan().order_by(|e| e.score)
         .prepare_seek(None, 2)?.into_windowed_plan();
-    let refused = window.clone()
+    let refused = window
         .order_by(|e| (e.id, if e.id > 0 { SortDir::Asc } else { SortDir::Desc }));
     let prefixed = Entry::plan().query(|e| e.active).then(&refused);
     for plan in [&refused, &prefixed] {
         let rule = deny("id");
-        let count = plan.clone().count();
-        assert!(matches!(rows.permit(&rule).ask(&count).run(),
+        let count = plan.count();
+        assert!(matches!(rows.permit(&rule).ask(&count),
             Err(GuardedError::Denied(d)) if d.field == "id" && d.usage == ColumnUsage::Project));
         assert!(matches!(table.permit(&rule).ask(&count).await,
             Err(GuardedError::Denied(d)) if d.field == "id" && d.usage == ColumnUsage::Project));
     }
     let composed = Entry::plan().query(|e| e.active).then(&window);
     for plan in [&window, &composed] {
-        let count = plan.clone().count();
+        let count = plan.count();
         for field in ["score", "id"] {
             let rule = deny(field);
-            assert!(matches!(rows.permit(&rule).ask(&count).run(),
+            assert!(matches!(rows.permit(&rule).ask(&count),
                 Err(GuardedError::Denied(d)) if d.field == field && d.usage == ColumnUsage::Project));
             assert!(matches!(table.permit(&rule).ask(&count).await,
                 Err(GuardedError::Denied(d)) if d.field == field && d.usage == ColumnUsage::Project));
         }
         let unrelated = deny("label");
         assert_eq!(table.permit(&unrelated).ask(&count).await?, 2);
-        assert_eq!(rows.permit(&unrelated).ask(&count).run()?, 2);
+        assert_eq!(rows.permit(&unrelated).ask(&count)?, 2);
     }
 
     let ordered = Entry::plan()
         .order_by(|r| r.score)
         .select(|r| r.label.clone());
-    let first = ordered.clone().seek_after(None, 2);
+    let first = ordered.seek_after(None, 2);
     assert_eq!(first.plan().projections().len(), 3);
-    let local = (&rows).permit(&visible).ask(&first).run()?;
+    let local = (&rows).permit(&visible).ask(&first)?;
     assert_eq!(local.items, ["r2", "r3"]);
     assert_eq!(table.permit(&visible).ask(&first).await?, local);
     let unscoped = (&table).ask(&first);
-    assert!(unscoped.explain()?.logical.contains("seek_after(limit=2)"));
-    assert_eq!(unscoped.run()?.items, ["r1", "r2"]);
+    assert!(table.explain(&first)?.logical.contains("seek_after(limit=2)"));
+    assert_eq!(unscoped.await?.items, ["r1", "r2"]);
 
-    let next = ordered.clone().seek_after(local.next_cursor.as_ref(), 2);
-    let last = table.permit(&visible).ask(&next).run()?;
+    let next = ordered.seek_after(local.next_cursor.as_ref(), 2);
+    let last = table.permit(&visible).ask(&next).await?;
     assert_eq!(last.items, ["r4", "r5"]);
     assert!(!last.has_more);
-    assert_eq!((&rows).permit(&visible).ask(&next).await?, last);
+    assert_eq!((&rows).permit(&visible).ask(&next)?, last);
     // The implicit tie-breaker is absent from the user's projection.
     for page in [&first, &next] {
         assert!(matches!(table.permit(&denied).ask(page).await,
             Err(GuardedError::Denied(d)) if d.field == "id"));
-        assert!(matches!((&rows).permit(&denied).ask(page).run(),
+        assert!(matches!((&rows).permit(&denied).ask(page),
             Err(GuardedError::Denied(d)) if d.field == "id"));
     }
     let forbidden = Entry::plan()
@@ -425,15 +419,15 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
     assert!(matches!(table.permit(&denied).ask(&forbidden).await,
         Err(GuardedError::Denied(d)) if d.field == "id"));
     let bad = "invalid".parse().unwrap();
-    let invalid_token = ordered.clone().seek_after(Some(&bad), 2);
+    let invalid_token = ordered.seek_after(Some(&bad), 2);
     let zero = ordered.seek_after(None, 0);
     for page in [&invalid_token, &zero] {
-        assert!(matches!((&rows).permit(&denied).ask(page).run(),
+        assert!(matches!((&rows).permit(&denied).ask(page),
             Err(GuardedError::Denied(d)) if d.field == "id"));
         assert!(matches!(table.permit(&denied).ask(page).await,
             Err(GuardedError::Denied(d)) if d.field == "id"));
     }
-    assert!(matches!((&rows).permit(&visible).ask(&zero).run(),
+    assert!(matches!((&rows).permit(&visible).ask(&zero),
         Err(GuardedError::Source(SeekError::ZeroLimit))));
     assert!(matches!(table.permit(&visible).ask(&zero).await,
         Err(GuardedError::Source(SeekError::ZeroLimit))));
@@ -450,29 +444,29 @@ async fn inspection_uses_the_prepared_question_or_its_refusal() -> anyhow::Resul
     let db = Sqlite::in_memory()?;
     let table = db.create_table::<Issue>()?;
     db.insert(&[Issue { id: 1 }, Issue { id: 2 }])?;
-    let policy = Policy::new().must_filter("valid", "id != 2", &Issue::filter(|r| r.id != 2))?;
+    let policy = Policy::<Issue>::new().must("valid", "id != 2", |r| r.id != 2)?;
     let saved = Issue::plan().audit(&policy);
-    let audit = (&table).ask(&saved);
-    let expected = (&table).apply(&policy.violating_filter()).all().explain()?;
-    let actual = audit.explain()?;
+    let direct = db.blocking().table::<Issue>();
+    let expected = policy.violating_filter().on(&table).explain()?;
+    let actual = table.explain(&saved)?;
     assert_eq!(actual.steps, expected.steps);
-    assert_ne!(actual.steps, (&table).all().explain()?.steps);
-    assert_eq!(audit.question().plan().stages().len(), 1);
-    assert_eq!(audit.run()?[0].0.id, 2);
+    assert_ne!(actual.steps, table.explain(&Issue::plan().all())?.steps);
+    assert_eq!(saved.plan().stages().len(), 1);
+    assert_eq!(direct.ask(&saved)?[0].0.id, 2);
     assert_eq!((&table).audit(&policy).await?[0].0.id, 2);
 
     let bad = "invalid".parse().unwrap();
     let ordered = Issue::plan().order_by(|r| r.id);
     for question in [
         Issue::plan().seek_after(None, 0),
-        ordered.clone().take(1).seek_after(None, 2),
+        ordered.take(1).seek_after(None, 2),
         ordered.seek_after(Some(&bad), 2),
     ] {
-        let inspection = (&table).ask(&question).explain().unwrap_err();
+        let inspection = table.explain(&question).unwrap_err();
         let refusal = inspection.reason::<SeekError>().unwrap().to_string();
         assert_eq!(
             refusal,
-            (&table).ask(&question).run().err().unwrap().to_string()
+            direct.ask(&question).err().unwrap().to_string()
         );
         assert_eq!(
             refusal,
@@ -569,12 +563,12 @@ fn row_scopes_compose_across_same_schema_joins_and_boundary_permits_notify_atomi
         Task { id: 1, parent: 2, points: 8 },
         Task { id: 2, parent: 0, points: 9 },
     ];
-    let db = Sqlite::in_memory().unwrap();
+    let db = Sqlite::in_memory().unwrap().blocking();
     let table = db.create_table::<Task>().unwrap();
     db.insert(&tasks).unwrap();
     let log = Arc::new(Log::default());
     let rule = |deny| Guard::allow_unclassified().with(Rule(deny));
-    let permit = Permit::new(Task::filter(|t| t.id == 2), rule(true), log.clone());
+    let permit = Permit::new(Task::rule(|t| t.id == 2), rule(true), log.clone());
     let allow = Permit::from_guard(rule(false), log.clone());
     let one_id_project = vec![("id".to_owned(), ColumnUsage::Project)];
     let refused = Task::plan().query(|t| t.points > 0)
@@ -589,9 +583,9 @@ fn row_scopes_compose_across_same_schema_joins_and_boundary_permits_notify_atomi
             // A late capture error cannot hide an earlier denied field or publish partial access.
             let checked = rows.permit(&permit);
             for result in [
-                (&checked).apply(&refused).count().run(),
-                (&checked).apply(&composed).count().run(),
-                (&checked).query(|t| t.id > 0).apply(&refused).count().run(),
+                refused.on(&checked).count(),
+                composed.on(&checked).count(),
+                (&checked).query(|t| t.id > 0).then(&refused).count(),
             ] {
                 assert!(matches!(result, Err(linqr::guard::GuardedError::Denied(d))
                     if d.field == "points" && d.usage == ColumnUsage::Filter));
@@ -602,14 +596,14 @@ fn row_scopes_compose_across_same_schema_joins_and_boundary_permits_notify_atomi
             let left = rows.scoped(|t| t.id == 1);
             let narrower = left.scoped(|t| t.points > 0);
             let ids = (&left).join((&right).on(|a, b| a.parent == b.id))
-                .select(|a, _| a.id).all().run().unwrap();
+                .select(|a, _| a.id).all().unwrap();
             assert_eq!(ids, [1]);
             let ids = (&left).inner_join(&right, |a, b| a.parent == b.id)
                 .inner_join(&narrower, |a, _, c| a.id == c.id)
-                .select(|a, b, c| (a.id, b.id, c.id)).all().run().unwrap();
+                .select(|a, b, c| (a.id, b.id, c.id)).all().unwrap();
             assert_eq!(ids, [(1, 2, 1)]);
-            assert_eq!((&left).count().run().unwrap(), 1);
-            let matched = rows.has(&right, |a, b| a.parent == b.id).all().run().unwrap();
+            assert_eq!((&left).count().unwrap(), 1);
+            let matched = rows.has(&right, |a, b| a.parent == b.id).all().unwrap();
             assert_eq!(matched.len(), 1);
             assert_eq!(matched[0].points, 8);
 
@@ -618,7 +612,6 @@ fn row_scopes_compose_across_same_schema_joins_and_boundary_permits_notify_atomi
                 .lacks(rows.query(|b| b.points > 0), |a, b| a.parent == b.id)
                 .select(|t| t.id)
                 .all()
-                .run()
                 .unwrap();
             assert_eq!(left, [2]);
 
@@ -627,12 +620,11 @@ fn row_scopes_compose_across_same_schema_joins_and_boundary_permits_notify_atomi
                 .query(|_, b| b.id == 2)
                 .select(|a, _| a.id)
                 .all()
-                .run()
                 .unwrap();
             assert_eq!(ids, [1]);
 
             assert_eq!(
-                rows.permit(&permit).select(|r| r.id).all().run().unwrap(),
+                rows.permit(&permit).select(|r| r.id).all().unwrap(),
                 [2]
             );
             assert_eq!(log.take(), one_id_project);
@@ -643,7 +635,6 @@ fn row_scopes_compose_across_same_schema_joins_and_boundary_permits_notify_atomi
                 .permit(&permit)
                 .select(|r| r.points)
                 .all()
-                .run()
                 .is_err());
             assert!(log.take().is_empty());
 
@@ -653,14 +644,13 @@ fn row_scopes_compose_across_same_schema_joins_and_boundary_permits_notify_atomi
                 .permit(&permit)
                 .select(|r| r.points)
                 .all()
-                .run()
                 .is_err());
             assert!(log.take().is_empty());
         }};
     }
     let scoped = table.scoped(|r| r.id == 2);
-    assert_eq!((&scoped).count().run().unwrap(), 1);
-    assert_eq!((&table).count().run().unwrap(), 2);
+    assert_eq!((&scoped).count().unwrap(), 1);
+    assert_eq!((&table).count().unwrap(), 2);
     check!(&tasks);
     check!(&table);
 }
@@ -675,7 +665,7 @@ fn a_fence_guards_grouped_rows_only_from_a_filter_that_can_fail() {
         .group_by(|r| r.denominator)
         .select(|g| (g.key, g.count()));
     for (plan, fenced) in [
-        (grouped.clone().query(|g| g.0 > 1), false),
+        (grouped.query(|g| g.0 > 1), false),
         (grouped.query(|g| 10 / g.0 > 1), true),
     ] {
         let (template, _) = lower_to_physical(None, &plan, Fetch::All).unwrap();
@@ -695,7 +685,7 @@ fn a_fence_guards_grouped_rows_only_from_a_filter_that_can_fail() {
 
 #[test]
 fn a_fence_guards_join_inputs_only_from_a_filter_that_can_fail() -> Result<(), StorageError> {
-    let db = Sqlite::in_memory()?;
+    let db = Sqlite::in_memory()?.blocking();
     let table = db.create_table::<Reading>()?;
     db.insert(&[
         Reading { id: 1, numerator: 8, denominator: 2 },
@@ -706,9 +696,9 @@ fn a_fence_guards_join_inputs_only_from_a_filter_that_can_fail() -> Result<(), S
         plan.steps.iter().any(|step| step.operation.contains("CO-ROUTINE") || step.operation.contains("MATERIALIZE"))
     };
     let joined = || (&visible).inner_join(&visible, |a, b| a.id == b.id);
-    assert!(!closed(joined().query(|_, b| b.numerator > 0).select(|a, _| a.id).all().explain()?));
-    let checked = || joined().query(|_, b| b.numerator / b.denominator > 0).select(|a, _| a.id).all();
+    assert!(!closed(joined().query(|_, b| b.numerator > 0).select(|a, _| a.id).explain()?));
+    let checked = || joined().query(|_, b| b.numerator / b.denominator > 0).select(|a, _| a.id);
     assert!(closed(checked().explain()?));
-    assert_eq!(checked().run()?, [1]);
+    assert_eq!(checked().all()?, [1]);
     Ok(())
 }

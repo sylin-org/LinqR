@@ -110,9 +110,9 @@ impl WholeRowMode for Predicate {}
 impl WholeRowMode for WholeRow {}
 
 /// A statically guaranteed filter-only plan over `T`.
-pub type Filter<T> = Plan<T, T, Predicate>;
+pub type Rule<T> = Plan<T, T, Predicate>;
 
-/// How a row's membership in a [`Filter`] changed between `before` and `after`.
+/// How a row's membership in a [`Rule`] changed between `before` and `after`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Transition {
     Unmatched,
@@ -121,7 +121,7 @@ pub enum Transition {
     Exited,
 }
 
-/// Change-data-capture transition event classified by [`Filter::transition`].
+/// Change-data-capture transition event classified by [`Rule::transition`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Delta<R> {
     Entered(R),
@@ -231,7 +231,9 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
                 .max()
                 .unwrap_or(0);
             let mut import =
-                |id| plan.arena.import_mapped_shifted(other.arena(), id, &plan.projections, gen_offset);
+                |id| plan.arena.import_mapped_shifted(
+                    other.arena(), id, FieldMap::Projection(&plan.projections), gen_offset,
+                );
             for stage in other.stages() {
                 plan.stages.push(stage.remap(gen_offset, &mut import));
             }
@@ -244,7 +246,6 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
             }
             if !other.projections().is_empty() {
                 plan.projections = other.projections().iter().copied().map(import).collect();
-                plan.projection_start = start + other.projection_start();
             }
             // Column checks must see the same completed stages as a directly bound plan.
             if let Some(error) = other.capture_error() {
@@ -353,7 +354,6 @@ impl<T: Queryable, M: WholeRowMode> Plan<T, T, M> {
             .map(|&fid| data.arena.intern(ExprNode::Field(fid)))
             .collect();
         data.projections = projections;
-        data.projection_start = data.stages.len();
         Ok(Plan::from_logical(self.logical))
     }
 
@@ -453,12 +453,12 @@ impl<T: Queryable> Plan<T> {
         Self::from_logical(LogicalPlan { reduction: crate::question::Reduction::Rows, snapshot: Snapshot::Inline { filter: None, tree: OnceLock::new() } })
     }
 }
-impl<T: Queryable> Default for Filter<T> {
+impl<T: Queryable> Default for Rule<T> {
     fn default() -> Self { Self::empty() }
 }
-impl<T: Queryable> Filter<T> {
+impl<T: Queryable> Rule<T> {
     pub fn empty() -> Self {
-        Self::from_logical(LogicalPlan { reduction: crate::question::Reduction::Rows, snapshot: Snapshot::Inline { filter: None, tree: OnceLock::new() } })
+        Self::from_logical(Plan::new().logical)
     }
     /// A refused predicate can have zero stages and must still fail on execution.
     pub(crate) fn is_identity(&self) -> bool {
@@ -472,8 +472,8 @@ impl<T: Queryable> Filter<T> {
         Plan::from_logical(self.logical)
     }
 }
-impl<T: Queryable> From<Filter<T>> for Plan<T> {
-    fn from(filter: Filter<T>) -> Self {
+impl<T: Queryable> From<Rule<T>> for Plan<T> {
+    fn from(filter: Rule<T>) -> Self {
         filter.into_plan()
     }
 }
@@ -504,8 +504,6 @@ pub(crate) struct PlanData<T: Queryable> {
     // The stage that resumes after a cursor's position. It compares the cursor keys and
     // nothing else, so it is a use of the cursor and not a filter the caller wrote.
     pub(crate) cursor_stage: Option<usize>,
-    // A trailing disjunction may only extend a filter written since the last select.
-    pub(crate) projection_start: usize,
     // Provider-only plans and one-shot predicates never allocate collection execution state.
     local: OnceLock<Box<crate::collections::prepared::Recipe<T>>>,
 }
@@ -534,7 +532,6 @@ impl<T: Queryable> Clone for PlanData<T> {
             projections: self.projections.clone(),
             cursor_keys: self.cursor_keys.clone(),
             cursor_stage: self.cursor_stage,
-            projection_start: self.projection_start,
             local: OnceLock::new(),
         }
     }
@@ -831,9 +828,7 @@ impl<T: Queryable> LogicalPlan<T> {
         self.data_mut().arena.intern(ExprNode::Field(field))
     }
 
-    pub(crate) fn projection_start(&self) -> usize {
-        match &self.snapshot { Snapshot::Inline { .. } => 0, Snapshot::Built(data) => data.projection_start }
-    }
+
 }
 
 /// Uniqueness domain governing when a composite sort key establishes a [`OrderState::TotalOrder`].
@@ -976,7 +971,7 @@ impl<T: Queryable> LogicalPlan<T> {
 impl<T: Queryable> PlanData<T> {
     fn new() -> Self {
         Self { arena: PlanArena::for_schema(T::schema()), stages: Vec::new(), projections: Vec::new(),
-            cursor_keys: Vec::new(), cursor_stage: None, projection_start: 0, local: OnceLock::new() }
+            cursor_keys: Vec::new(), cursor_stage: None, local: OnceLock::new() }
     }
 
     fn from_filter(filter: Option<KnownExpr>) -> Self {

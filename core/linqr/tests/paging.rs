@@ -15,8 +15,8 @@ fn variable_pulls_share_one_ordered_run() -> Result<(), Box<dyn std::error::Erro
         })
         .collect();
     let plan = Ticket::plan().order_by(|t| (t.rank, t.id)).skip(2).take(23);
-    let mut cursor: Rows<'_, _, Ticket> = rows.apply(&plan).rows();
-    let mut another = rows.apply(&plan).rows();
+    let mut cursor: Rows<'_, _, Ticket> = plan.on(&rows).rows();
+    let mut another = plan.on(&rows).rows();
     assert_eq!(
         (cursor.position(), cursor.total(), cursor.percent()),
         (0, Some(23), Some(0))

@@ -1,4 +1,4 @@
-//! Grouping, whole-query measures, and [`Exec`] aggregate execution.
+//! Grouping, whole-query measures, and aggregate execution.
 //!
 //! `source.group_by(|t| key)` partitions the rows a query yields. What is built from each group is
 //! decided by what is asked for:
@@ -17,7 +17,6 @@ use crate::collections::{
     visit_selected, MemSource, ProjectedMembers,
 };
 use crate::entity::{ColumnType, FromRow, Queryable};
-use crate::exec::{Exec, MemClosureOp};
 use crate::join::QueryInput;
 use crate::question::{Question, Measures};
 use crate::ir::{
@@ -29,7 +28,6 @@ use crate::query::{Collect, IntoSelect, LinqSource, MeasureExpr, Query};
 use std::borrow::{Borrow, Cow};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::future::IntoFuture;
 use std::marker::PhantomData;
 use std::ops::Deref;
 
@@ -187,7 +185,6 @@ pub(crate) fn append_slots<T: Queryable>(
         distinct,
     }));
     data.projections = projections;
-    data.projection_start = data.stages.len();
 }
 
 /// A query whose rows are partitioned by a key. Built by `group_by`; consumed by `.select(..)`
@@ -480,39 +477,14 @@ impl<S: MemSource, Sh: GroupShape<S::Entity, S::Item>> Aggregated<S, Sh> {
             .collect()
     }
 
-    /// Lazily materializes the requested group rows, reporting expression and accumulation errors.
-    pub fn all(
-        self,
-    ) -> Exec<
-        Self,
-        MemClosureOp<
-            Sh::Out,
-            Vec<Sh::Out>,
-            fn(Self) -> Result<Vec<Sh::Out>, EvalError>,
-            fn(Vec<Sh::Out>) -> Vec<Sh::Out>,
-        >,
-    > {
-        Exec::new(self, MemClosureOp::new(Self::eval_vec, std::convert::identity))
+    /// Materializes the requested group rows, reporting expression and accumulation errors.
+    pub fn all(self) -> Result<Vec<Sh::Out>, EvalError> {
+        self.eval_vec()
     }
 
-    /// Materializes the requested group rows. Shorthand for `.all().run()`.
-    pub fn run(self) -> Result<Vec<Sh::Out>, EvalError> {
-        self.all().run()
-    }
-
-    /// Lazily collects the requested group rows into `Dest`.
-    pub fn collect<Dest: Collect<Sh::Out>>(
-        self,
-    ) -> Exec<
-        Self,
-        MemClosureOp<
-            Sh::Out,
-            Dest,
-            fn(Self) -> Result<Vec<Sh::Out>, EvalError>,
-            fn(Vec<Sh::Out>) -> Dest,
-        >,
-    > {
-        Exec::new(self, MemClosureOp::new(Self::eval_vec, Dest::from_vec))
+    /// Collects the requested group rows into `Dest`.
+    pub fn collect<Dest: Collect<Sh::Out>>(self) -> Result<Dest, EvalError> {
+        self.all().map(Dest::from_vec)
     }
 }
 

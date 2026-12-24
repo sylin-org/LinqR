@@ -9,7 +9,7 @@ use linqr::guard::{Guard, Permit};
 use linqr::ir::{
     CmpOp, ExprNode, FieldId, PredicateBuilder, PredicateExpr, Scalar, ValueKind, ValueType,
 };
-use linqr::{Filter, Queryable};
+use linqr::{Rule, Queryable};
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -65,7 +65,7 @@ impl fmt::Display for CedarLiftRefusal {
 impl std::error::Error for CedarLiftRefusal {}
 
 /// Lifts the allow decision for a Cedar request with a known principal, action, and context,
-/// and an unknown resource into a typed [`Filter<T>`]. Cedar's forbid policies take precedence
+/// and an unknown resource into a typed [`Rule<T>`]. Cedar's forbid policies take precedence
 /// over its permit policies.
 ///
 /// Partially evaluate the request with its resource unknown before calling this function.
@@ -76,11 +76,11 @@ impl std::error::Error for CedarLiftRefusal {}
 /// attributes are refused because Cedar skips a policy on `AttrDoesNotExist`.
 pub fn lift_authorization<T: Queryable>(
     response: &PartialResponse,
-) -> Result<Filter<T>, CedarLiftRefusal> {
+) -> Result<Rule<T>, CedarLiftRefusal> {
     if response.definitely_errored().next().is_some() {
         return Err(CedarLiftRefusal::PolicyEvaluationError);
     }
-    Filter::try_build(|arena| lift::<T>(response, arena))
+    Rule::try_build(|arena| lift::<T>(response, arena))
 }
 
 impl From<linqr::PlanAlgebraError> for CedarLiftRefusal {

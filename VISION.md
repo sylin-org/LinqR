@@ -2,9 +2,19 @@
 
 ## Thesis
 
-LinqR turns application rules into typed queries that both callers and programs can inspect and run. The developer writes what qualifies, each caller picks the answer shape it needs, and the application controls what that caller is allowed to see.
+LinqR turns application rules into typed queries that people and programs can inspect and run. The application controls what each caller can see.
 
-Take [a ticket queue](README.md). A reviewer wants the matching tickets, a dashboard wants a count, and a notification worker wants to know when a ticket enters the queue. A proposed rule change can swap out half the queue without moving the count. Because the rule is a typed value, you can ask which current rows change and whether the two rules could ever disagree on a ticket you have not seen yet.
+[**Rules, Questions and Answers**](docs/SCENARIOS.md#rules-questions-and-answers)
+describe the same [ticket queue](README.md) from three angles.
+
+- **Rule** · An open ticket with at least eight points qualifies.
+- **Question** · How many tickets qualify?
+- **Answer** · A collection gives you a number now. A watched table gives you the first count and each new total.
+
+A ticket can enter the queue as another leaves. The count stays the same.
+A reviewer who needs to see that swap can ask which tickets changed using
+the same rule. A developer can also compare two rules and look for a ticket
+on which they disagree, even if that ticket has never appeared in the queue.
 
 Queries should be as straightforward to read, test, and reuse as ordinary functions, and they must keep operations in the order written. Taking the ten newest tickets and then filtering for unassigned ones can return fewer than ten rows; filtering first returns the ten newest unassigned tickets.
 
@@ -70,7 +80,7 @@ Adoption stays incremental: a crate that only wants a filter on a slice stops at
 
 ## Core, store, and adapters
 
-`linqr` owns query composition, expression semantics, domain policies, column and row guards (`Permit<T>`), formal filter verification, standing-query routing (`Router<T>`), lazy execution (`Exec`), pull cursors (`Rows`), execution observation (`Monitor`), and in-memory evaluation.
+`linqr` owns query composition, expression semantics, domain policies, column and row guards (`Permit<T>`), formal filter verification, standing-query routing (`Router<T>`), terminal execution, pull cursors (`Rows`), execution observation (`Monitor`), and in-memory evaluation.
 
 `linqr-store` lowers a logical plan or multi-relation join DAG into a value-free `PhysicalTemplate` and separates the bound values for each run. Relational adapters share `linqr_store::sql` (including index DDL advice) and document adapters share `linqr_store::doc`, with no runtime dependencies outside the workspace. A driver can execute a whole query in its database or supply native candidates through `InputDriver`. A candidate can lend its fields to the shared evaluator while its own read guard, batch or JSON point stays alive. Stream sources talk to `linqr` directly.
 
@@ -80,7 +90,7 @@ Third-party adapters get the same lowering and conformance tools as the in-repo 
 
 A reviewer, human or automated, should be able to spot a business-rule change by reading the query. Extra wrapper mappings, callbacks, and temporary collections create places for bugs to hide.
 
-Because queries are data structures, tools can inspect them before execution: compare [filters](docs/QUERY.md#bind-and-compare-filters), [govern row and column access](docs/SCENARIOS.md#13-check-a-plan-before-sending-it-to-a-provider), describe permitted queries with `linqr-wire`, and [inspect a database plan](docs/PROVIDERS.md#inspect-a-run). A scoped or permitted handle always prepends its mandatory filter ahead of caller stages.
+Because queries are data structures, tools can inspect them before execution: compare [rules](docs/QUERY.md#bind-and-compare-rules), [govern row and column access](docs/SCENARIOS.md#13-check-a-plan-before-sending-it-to-a-provider), describe permitted queries with `linqr-wire`, and [inspect a database plan](docs/PROVIDERS.md#inspect-a-run). A scoped or permitted handle always prepends its mandatory filter ahead of caller stages.
 
 ## Prelude
 
@@ -92,7 +102,7 @@ For `1.0.0`, an application that depends only on `linqr` should be able to upgra
 
 ## Principles
 
-1. **Separate the query from the run.** A detached plan holds only the query, while each `Exec` or `Rows` traversal supplies its data, scope, and `Monitor`. Cursors own their position and live subscriptions track their last answer, leaving the engine with no identity map or history of returned entities.
+1. **Separate the query from the run.** A detached plan holds only the query, while each execution or `Rows` traversal supplies its data, scope, and `Monitor`. Cursors own their position and live subscriptions track their last answer, leaving the engine with no identity map or history of returned entities.
 2. **One meaning.** Plain closures and `q!` both produce the same core expressions. Core defines values, ordering, and observable errors once, and every source must either preserve those semantics or refuse the request. See [ADR 0032](docs/adr/0032-semantic-authority.md) and [ADR 0033](docs/adr/0033-thin-adapters.md).
 3. **Bind values separately.** Captured inputs travel as parameters. Cached database artifacts describe query shape, and each execution binds its own values.
 4. **Keep execution costs honest.** Stage order and the work needed for the requested terminal stay explicit. A database adapter never silently pulls rows to finish an unsupported operation on the client.
@@ -100,7 +110,7 @@ For `1.0.0`, an application that depends only on `linqr` should be able to upgra
 6. **Reuse mechanisms.** Give each responsibility one owner and share the implementation when two features need the same behavior. For example, `Rows` paging reads the same progress counters that `Monitor` reports.
 7. **Break and rebuild throughout Prelude.** Backward compatibility carries no weight before `1.0.0`. Replace misaligned designs across the workspace in one change, updating callers, tests, and docs together and deleting old shims.
 8. **One intent, one plan.** A shorthand belongs in the API when it names a common intent and expands to an ordinary query. Field, row, and source spellings preserve stage position, expression, and bound values, so they share evaluation, traversal, caching, subscriptions, and optimizations. See [ADR 0029](docs/adr/0029-canonical-predicates-and-filesystem-changes.md).
-9. **Intent without scaffolding.** Callers should not have to write ceremony the engine can infer: a query with no terminal returns its rows, a table answers without an explicit borrow, and a generated witness needs no type argument.
+9. **Intent without scaffolding.** Read the call without its implementation. A person or an agent should be able to name the rule, the question, the answer shape and when work happens. Keep choices that change authority, completeness, ownership or cost visible. Remove any step that only repeats what the preceding expression already established.
 
 ## When to stop generalizing
 

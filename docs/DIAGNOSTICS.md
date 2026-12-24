@@ -4,11 +4,13 @@
 
 LinqR type-checks queries at compile time, so misspelled columns, mismatched value types, or unsupported sync calls fail the build. Because several diagnostics mention generated helper types, this reference maps the most common compiler messages to their causes and fixes.
 
-Each message is quoted from a [recorded UI test](VERIFICATION.md#test-coverage), and every fix below runs under `linqr-doc-tests` against a `Product` struct with integer `price` and Boolean `available` and `adult_only` fields.
+Each message is quoted from a [recorded UI test](VERIFICATION.md#test-coverage), and every fix below runs under `linqr-doc-tests`. The product examples use an integer `price` and Boolean `available` and `adult_only` fields.
 
 | The compiler says | What happened |
 | --- | --- |
-| the method `run` exists … but its trait bounds were not satisfied | [The source answers only with `.await`](#the-source-answers-only-with-await) |
+| the `?` operator can only be applied to values that implement `Try` | [The source answers only with `.await`](#the-source-answers-only-with-await) |
+| `Query<…>` is not a future | [Choose an answer before awaiting](#choose-an-answer-before-awaiting) |
+| no method named `matches` found for struct `Plan<i64>` | [Test a row before adding a window](#test-a-row-before-adding-a-window) |
 | a filter closure must return `bool` | [The filter returns a column](#the-filter-returns-a-column) |
 | type annotations needed | [A `q!` saved in a variable has no row type](#a-q-saved-in-a-variable-has-no-row-type) |
 | `linqr::explicit::Cap<'_, &str>` cannot be used as a query value of type `i64` | [A value has a different type from its column](#a-value-has-a-different-type-from-its-column) |
@@ -22,19 +24,59 @@ Each message is quoted from a [recorded UI test](VERIFICATION.md#test-coverage),
 
 ## The source answers only with `.await`
 
-<!-- recorded: core/linqr/tests/ui/sync_run_without_terminal_on_async_only_source -->
+<!-- recorded: core/linqr/tests/ui/async_answer_requires_await -->
 ```text
-error[E0599]: the method `run` exists for struct `Query<AsyncTickets, Ticket>`, but its trait bounds were not satisfied
-47 |     let _ = AsyncTickets.query(|t| t.open).run();
-   = note: the following trait bounds were not satisfied:
-           `AllOp<Ticket, WholeRow>: QuestionSync<AsyncTickets, (), linqr::AsyncAdapter>`
+error[E0277]: the `?` operator can only be applied to values that implement `Try`
+46 |     let _ = AsyncTickets.query(|t| t.open).all()?;
+note: this implements `Future` and its output type supports `?`, but the future cannot be awaited in a synchronous function
 ```
 
-`.run()` executes synchronously on the calling thread, which requires `QuestionSync`. Async-only sources (`Feed`, SQLx handles, and `Mongo`) must be awaited with `.await?`, whereas collections, `linqr-sqlite`, `linqr-jsondoc`, `MongoSync`, and directory scans accept both `.run()?` and `.await?`.
+An async source returns a future. Await its terminal in an async function.
+A synchronous caller needs an executor supplied by the application or a
+synchronous source. Collections, JSON documents, directory scans and
+`MongoSync` return results directly, even in an async function.
 
 <!-- example: diagnostic_await -->
 ```rust
-let available = Feed::replay(products).query(|p| p.available).await?;
+let available = Feed::replay(products).query(|p| p.available).all().await?;
+```
+
+## Choose an answer before awaiting
+
+<!-- recorded: core/linqr/tests/ui/query_needs_a_terminal -->
+```text
+error[E0277]: `Query<&[i64], i64, WholeRow, &[i64]>` is not a future
+4 |     let _ = rows.query(|r| *r > 0).await;
+```
+
+Choose a terminal such as `count` or `all`. A slice answers directly.
+An asynchronous source returns a future from the terminal.
+
+<!-- example: diagnostic_terminal -->
+```rust
+let numbers = [-1_i64, 1, 2, 3];
+let rows = numbers.as_slice();
+let count = rows.query(|r| *r > 0).count()?;
+```
+
+## Test a row before adding a window
+
+<!-- recorded: core/linqr/tests/ui/window_is_not_a_rule -->
+```text
+error[E0599]: no method named `matches` found for struct `Plan<i64>` in the current scope
+6 |     let _ = first_two.matches(&1);
+```
+
+A rule can decide whether a single number qualifies. Whether it appears
+among the first two matches also depends on the other numbers and their
+order. Keep the rule for `matches` and give the window a source.
+
+<!-- example: diagnostic_window -->
+```rust
+let positive = i64::rule(|n| *n > 0);
+let first_two = positive.take(2);
+assert!(positive.matches(&3)?);
+assert_eq!(first_two.on(rows).all()?, [&1, &2]);
 ```
 
 ## The filter returns a column
@@ -50,7 +92,7 @@ condition on that column.
 
 <!-- example: diagnostic_bool -->
 ```rust
-let priced = Product::plan().query(|p| p.price > 0);
+let priced = Product::rule(|p| p.price > 0);
 ```
 
 ## A `q!` saved in a variable has no row type
@@ -62,12 +104,12 @@ error[E0282]: type annotations needed
   |                 ^^^^^^^^^^^^^^^^^^^^^ cannot infer type
 ```
 
-Inside `.query(..)`, the row type comes from the source. A standalone `q!` has no source to infer from, so name the entity type before the closure and pass the result to `query`:
+Inside `.query(..)`, the row type comes from the source. For a reusable condition, `Product::rule` supplies it.
 
 <!-- example: diagnostic_named -->
 ```rust
-let cheap = q!(Product => |p| p.price < 300);
-let count = products.query(cheap).count().run()?;
+let cheap = Product::rule(q!(|p| p.price < 300));
+let count = cheap.on(&products).count()?;
 ```
 
 ## A value has a different type from its column
@@ -84,7 +126,7 @@ error[E0277]: `linqr::explicit::Cap<'_, &str>` cannot be used as a query value o
 <!-- example: diagnostic_value -->
 ```rust
 let minimum = 100;
-let at_least = Product::plan().query(q!(|p| p.price >= minimum));
+let at_least = Product::rule(q!(|p| p.price >= minimum));
 ```
 
 ## A column name is misspelled
@@ -111,7 +153,7 @@ custom column type without `OrdSem` supports only equality (`==` and `!=`):
 
 <!-- example: diagnostic_flag -->
 ```rust
-let exact = Record::plan().query(q!(|r| r.tag == OpaqueId(1)));
+let exact = Record::rule(q!(|r| r.tag == OpaqueId(1)));
 ```
 
 ## `q!` cannot translate the expression
@@ -132,8 +174,8 @@ error: q!: this expression form is not supported in a query predicate
 
 <!-- example: diagnostic_inline -->
 ```rust
-let half_price = Product::plan().query(q!(|p| p.price / 2 >= 100));
-let above_five = Product::plan().query(q!(|p| p.price > 5));
+let half_price = Product::rule(q!(|p| p.price / 2 >= 100));
+let above_five = Product::rule(q!(|p| p.price > 5));
 ```
 
 ## A projection has more than eight values
@@ -152,7 +194,7 @@ a struct for a wider row and give it as many fields as you need.
 #[derive(Projection)]
 struct Brief { id: u64, price: i64 }
 
-let briefs = products.select(|p| Brief(p.id, p.price)).run()?;
+let briefs = products.select(|p| Brief(p.id, p.price)).all()?;
 ```
 
 ## A saved plan changes the row type
@@ -160,7 +202,7 @@ let briefs = products.select(|p| Brief(p.id, p.price)).run()?;
 <!-- recorded: core/linqr/tests/ui/detached_projection_output -->
 ```text
 error[E0308]: mismatched types
-9 |     let _: Vec<Reading> = data.apply(&reversed).all().run().unwrap();
+9 |     let _: Vec<Reading> = reversed.on(&data).all().unwrap();
   = note: expected struct `Vec<Reading>`
              found struct `Vec<(i64, i64)>`
 ```
@@ -170,7 +212,7 @@ When a saved plan ends in `select`, applying it returns the projected row type r
 <!-- example: diagnostic_saved -->
 ```rust
 let prices = Product::plan().select(|p| (p.id, p.price));
-let rows: Vec<(u64, i64)> = products.apply(&prices).run()?;
+let rows: Vec<(u64, i64)> = prices.on(&products).all()?;
 ```
 
 ## An optional nested struct has only optional fields

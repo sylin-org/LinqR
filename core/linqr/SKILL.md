@@ -17,12 +17,12 @@ These playbooks are CI-tested against `linqr 0.2.0`. Start with the answer the a
 
 | Task | Reference |
 | --- | --- |
-| Reuse a predicate, apply tenant row scopes, or run a policy audit | [Save a filter, plan or question](references/queries.md) |
+| Reuse a predicate, apply tenant row scopes, or run a policy audit | [Save a rule, plan or question](references/queries.md) |
 | Move a query to a table, file, or another backend (`StorageError`, `.rows()`) | [Choose a provider and check execution](references/providers.md) |
 | Query OS observations across machines with different units and capabilities | [Normalize platform data](references/platform.md) |
 | React to each new item or let several handlers match one event | [Consume and route arrivals](references/arrivals.md) |
 | Follow current state, refresh on signals, or detect additions, edits, and removals | [Choose a watch and reconcile snapshots](references/snapshots.md) |
-| Compare filters, validate rows, or materialize a counterexample witness | [Test a rule change](references/rules.md) |
+| Compare rules, validate rows, or materialize a counterexample witness | [Test a rule change](references/rules.md) |
 | Enforce column grants/veiling or expose a bounded CLI, JSON, or MCP query language | [Build a bounded query language](references/console.md) |
 
 ## Start small
@@ -30,7 +30,7 @@ These playbooks are CI-tested against `linqr 0.2.0`. Start with the answer the a
 For a single collection, `cargo add linqr` is enough. Derive `Queryable`
 on the application's row type. Keep storage names in the adapter.
 Default features include `policy` and `guard`. Add `router` for standing
-queries or `verify` to reason about a filter without data.
+queries or `verify` to reason about a rule without data.
 
 ```rust
 use linqr::prelude::*;
@@ -40,8 +40,8 @@ struct Ticket { id: i64, open: bool, assignee: Option<String> }
 
 fn main() -> Result<(), EvalError> {
     let tickets = vec![Ticket { id: 41, open: true, assignee: None }];
-    let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
-    let count = tickets.apply(&waiting).count().run()?;
+    let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
+    let count = waiting.on(&tickets).count()?;
     assert_eq!(count, 1);
     Ok(())
 }
@@ -59,7 +59,7 @@ fn main() -> Result<(), EvalError> {
 - Decide what an item means. A new event, an edit and a complete list of
   current rows call for different handling. Ask if this changes the answer
   and the source contract is unclear.
-- Use `.run()?` on sync sources or `.await?` for a finite async result.
+- Use `?` directly on synchronous answers and `.await?` for asynchronous answers. Choose `.all()` to materialize the selection.
   For an open stream, drive `.rows()` or read changes incrementally.
 - Test the answer on a small fixture and the intended provider. Check
   membership as well as counts. If a stage is refused, surface the error

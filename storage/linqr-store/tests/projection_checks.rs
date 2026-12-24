@@ -35,12 +35,12 @@ fn the_fused_evaluator_checks_the_consumed_prefix_in_order() {
         .order_by(|n| *n)
         .select(q!(|n| *n + 1));
     for plan in [direct, grouped] {
-        let (all, params) = lower_to_physical(None, plan.clone().count().plan(), Fetch::All).unwrap();
+        let (all, params) = lower_to_physical(None, plan.count().plan(), Fetch::All).unwrap();
         assert_eq!(
             eval_fused_count(&all, &params, &rows),
             Err(EvalError::ArithmeticOverflow)
         );
-        let (first, p) = lower_to_physical(None, plan.clone().exists().plan(), Fetch::All).unwrap();
+        let (first, p) = lower_to_physical(None, plan.exists().plan(), Fetch::All).unwrap();
         assert_eq!(
             eval_fused_multi_exists(&first, &p, &[relation_rows(&rows)]),
             Ok(true)

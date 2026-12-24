@@ -19,9 +19,11 @@ bridge can use `linqr` directly. The core is what the project is measured by.
   no driver contract, no storage error, no stored form of a value, no table, collection or
   column name, no engine term. Its tests depend on nothing outside `core/`.
   Guards: `cargo tree -p linqr`, `core/linqr/tests/ui/storage_name_on_entity.rs`.
-- **Execution contracts carry logical intent.** Every query terminal returns a lazy `Exec<S, K>`
-  (`.await` across all sources; `.run()` on synchronous sources). A query with no terminal
-  builds its `all` question and executes that. `Rows` drives pull-based row
+- **Execution contracts carry logical intent.** Keep source timing out of query
+  construction. A terminal on a synchronous source returns its result directly.
+  An async source starts work on first poll. A detached terminal builds a question.
+  Require `all()` for materialization. Keep thread and runtime choices at the
+  endpoint. `Rows` drives pull-based row
   streaming and `.pages(n)` batching. `Monitor` / `Observe` observe execution lifecycle facts,
   items, percentages and timings outside the logical plan. `Executor` / `AsyncExecutor`
   (rows, counts and aggregate measures), `JoinSource` / `JoinBackend`, and `RowSource` carry
@@ -56,6 +58,10 @@ bridge can use `linqr` directly. The core is what the project is measured by.
    `IntoSelect`). Do not move the trait onto the argument: an untyped `|p|` then loses its
    parameter type and fails with `E0282`. Guard:
    `core/linqr/tests/ui/naive_arg_trait_loses_closure_inference.rs`.
+   Bind a saved rule with `rule.on(source)`. In a predicate position, `rule.test()`
+   lends the captured condition through the existing closure bound. Keep field
+   offsets and parameter rebinding in expression import. Avoid a second set of
+   overloads for named conditions.
 
 3. **`PhysicalTemplate` holds no runtime value** (`linqr-store`). It carries the schema,
    expression nodes, parameter kinds, blocks and demand. Parameter values travel beside it as
@@ -109,7 +115,12 @@ bridge can use `linqr` directly. The core is what the project is measured by.
 - **Break and rebuild throughout [LinqR:Prelude](VISION.md#prelude).** Until `1.0.0`,
   give backward compatibility no weight in public or internal changes. Remove obsolete
   APIs, duplicate representations and compatibility shims. Update all affected tiers, examples,
-  tests and documentation in the same change.
+  tests and documentation in the same change. Communicate breaking changes to
+  downstream users with a before/after example and any change in meaning.
+- **Design from the call site.** Write the consumer's [rule, question and
+  expected answer](VISION.md#thesis) before choosing a signature. Include a
+  case that would expose a wrong reading. Name and delete the competing path.
+  If the existing design wins, delete the experiment.
 - **Share the mechanics. Give each semantic decision a single owner.**
   Before adding a path, name the decision, the tier that has the facts to make it,
   and which existing mechanism can do the work. Try removing a duplicate path first.

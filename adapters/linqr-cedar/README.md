@@ -8,7 +8,7 @@ cargo add linqr linqr-cedar
 
 Minimum supported Rust version: `1.89` (no async runtime required).
 
-`emit_when` writes a filter as a Cedar `when` clause. `lift_authorization` turns a partial authorization response for an unknown resource into a `Filter<T>` (and `lift_permit` into a `Permit<T>`), so the database returns only the rows the policy allows. Both directions cover Boolean, integer, string, and unit-enum attributes, plus optional attributes behind a `has` test rooted at the resource. Conditions outside that fragment are refused, never approximated.
+`emit_when` writes a filter as a Cedar `when` clause. `lift_authorization` turns a partial authorization response for an unknown resource into a `Rule<T>` (and `lift_permit` into a `Permit<T>`), so the database returns only the rows the policy allows. Both directions cover Boolean, integer, string, and unit-enum attributes, plus optional attributes behind a `has` test rooted at the resource. Conditions outside that fragment are refused, never approximated.
 
 Because Cedar's partial evaluation and `cedar-policy-core` can change between minor releases, this crate pins `cedar-policy` to a single minor series (`~4.15.0`, accepting patch releases).
 
@@ -28,7 +28,7 @@ struct Ticket {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // LinqR to Cedar: a filter becomes a `when` clause.
-    let urgent = Ticket::filter(|t| t.open && t.points >= 8);
+    let urgent = Ticket::rule(|t| t.open && t.points >= 8);
     let clause = emit_when(&urgent)?;
     let policies: PolicySet = format!("permit (principal, action, resource) {clause};").parse()?;
 
@@ -39,20 +39,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .context(Context::empty())
         .build();
     let partial = Authorizer::new().is_authorized_partial(&request, &policies, &Entities::empty());
-    let allowed: Filter<Ticket> = lift_authorization(&partial)?;
+    let allowed: Rule<Ticket> = lift_authorization(&partial)?;
 
     let tickets = vec![
         Ticket { id: 41, open: true, points: 3 },
         Ticket { id: 42, open: true, points: 8 },
     ];
-    assert_eq!(tickets.apply(&allowed).select(|t| t.id).run()?, [42]);
+    assert_eq!(allowed.on(&tickets).select(|t| t.id).all()?, [42]);
     Ok(())
 }
 ```
 
 ## Documentation
 
-[API docs](https://docs.rs/linqr-cedar) · [Reuse a filter at a policy boundary](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md#15-reuse-a-filter-at-a-policy-boundary) · [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md)
+[API docs](https://docs.rs/linqr-cedar) · [Reuse a rule at a policy boundary](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md#15-reuse-a-rule-at-a-policy-boundary) · [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md)
 
 ## Versions
 

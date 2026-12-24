@@ -1062,16 +1062,7 @@ where
     let mut tmp = PlanArena::for_schema(T::schema());
     let ex = crate::explicit::run_explicit::<T, _, _>(&mut tmp, f, Ex::resolve);
     let id = DRIVER.with_borrow_mut(|ctx| {
-        let arena = ctx.arena();
-        if let Some(error) = tmp.capture_error() { return arena.refuse(error); }
-        if base == 0 {
-            arena.import_expr(&tmp, ex)
-        } else {
-            let fields: Vec<ExprId> = (0..T::LEAVES)
-                .map(|i| arena.intern(ExprNode::Field(FieldId(base + i as u16))))
-                .collect();
-            arena.import_mapped(&tmp, ex, &fields)
-        }
+        ctx.arena().import_mapped(&tmp, ex, crate::ir::FieldMap::Offset(base))
     });
     Col::from_expr(id)
 }

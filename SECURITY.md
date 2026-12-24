@@ -17,7 +17,7 @@ Maintainers aim to acknowledge private reports within 5 business days and coordi
 
 LinqR distinguishes three trust boundaries:
 
-1. Trusted Rust callers constructing typed `Filter`, `Plan`, and `Question` values in-process.
+1. Trusted Rust callers constructing typed `Rule`, `Plan`, and `Question` values in-process.
 2. Untrusted external callers submitting JSON (`linqr-wire`) or text (`linqr-codec`) queries against an application-supplied `Permit` and `WireLimits`.
 3. External storage engines and drivers executing compiled, parameterized requests.
 

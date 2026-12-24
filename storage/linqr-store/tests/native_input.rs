@@ -116,31 +116,27 @@ fn a_native_snapshot_inherits_the_query_language() -> Result<(), StorageError> {
     let urgent = Ticket::plan().query(|t| t.open && t.title.trim().starts_with("urgent"));
     let tickets = db.dataset::<Ticket>().scoped(|t| t.tenant == 1);
     let page = urgent
-        .clone()
         .order_by(|t| t.title.trim())
         .skip(1)
         .take(1)
         .select(|t| t.title.trim());
-    let explanation = tickets.apply(&page).explain()?;
+    let explanation = page.on(&tickets).explain()?;
     assert!(explanation.sorts() && explanation.scans_table());
     assert!(!explanation.logical.contains("urgent"));
     let missing = db.dataset_named::<Ticket>("missing");
-    assert!(missing.apply(&urgent).explain().is_err());
-    assert!(missing.apply(&urgent).count().run().is_err());
+    assert!(urgent.on(&missing).explain().is_err());
+    assert!(urgent.on(&missing).count().is_err());
     assert_eq!(reads.load(Relaxed), 0);
 
-    assert!(tickets.apply(&urgent).exists().run()?);
+    assert!(urgent.on(&tickets).exists()?);
     assert_eq!(reads.swap(0, Relaxed), 2);
-    assert_eq!(tickets.apply(&urgent).count().run()?, 2);
+    assert_eq!(urgent.on(&tickets).count()?, 2);
     assert_eq!(reads.swap(0, Relaxed), 5);
-    let titles = tickets.apply(&page).all().run()?;
+    let titles = page.on(&tickets).all()?;
     // A different grant reaches the malformed title in the very first row.
     assert!(
-        db.dataset::<Ticket>()
-            .scoped(|t| t.tenant == 2)
-            .apply(&urgent)
+        urgent.on(&db.dataset::<Ticket>().scoped(|t| t.tenant == 2))
             .exists()
-            .run()
             .is_err()
     );
     drop(tickets);

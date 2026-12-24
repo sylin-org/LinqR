@@ -47,7 +47,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     command.clauses.reject_unhandled(&["watch"])?;
 
     let permit = Permit::new(
-        Service::filter(|s| s.host == 7),
+        Service::rule(|s| s.host == 7),
         Guard::allow_unclassified().with(OpsGuard),
         (),
     );

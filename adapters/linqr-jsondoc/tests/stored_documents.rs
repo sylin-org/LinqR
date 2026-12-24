@@ -35,20 +35,20 @@ macro_rules! seen_through {
             found.sort_unstable();
             found
         };
-        let plain = ids(scoped.select(|p| p.id).run().unwrap());
-        let checked = ids(scoped.query(|p| p.price * p.qty > 0).select(|p| p.id).run().unwrap());
+        let plain = ids(scoped.select(|p| p.id).all().unwrap());
+        let checked = ids(scoped.query(|p| p.price * p.qty > 0).select(|p| p.id).all().unwrap());
         let windowed = ids(
-            scoped.query(|p| p.price * p.qty > 0).order_by(|p| p.id).take(100).select(|p| p.id).run().unwrap(),
+            scoped.query(|p| p.price * p.qty > 0).order_by(|p| p.id).take(100).select(|p| p.id).all().unwrap(),
         );
         let n = plain.len();
         assert_eq!(checked, plain, "a checked filter changed the rows of the scope");
         assert_eq!(windowed, plain, "a checked, windowed filter changed the rows of the scope");
-        assert_eq!(scoped.count().run().unwrap(), n);
-        assert_eq!(scoped.query(|p| p.price * p.qty > 0).count().run().unwrap(), n);
-        assert_eq!(scoped.query(|p| p.qty > 0).count().run().unwrap(), n);
-        assert_eq!(scoped.exists().run().unwrap(), n > 0);
-        assert_eq!(scoped.sum(|p| p.qty).run().unwrap(), 3 * n as i64);
-        assert_eq!(scoped.query(|p| p.price * p.qty > 0).sum(|p| p.price * p.qty).run().unwrap(), 6 * n as i64);
+        assert_eq!(scoped.count().unwrap(), n);
+        assert_eq!(scoped.query(|p| p.price * p.qty > 0).count().unwrap(), n);
+        assert_eq!(scoped.query(|p| p.qty > 0).count().unwrap(), n);
+        assert_eq!(scoped.exists().unwrap(), n > 0);
+        assert_eq!(scoped.sum(|p| p.qty).unwrap(), 3 * n as i64);
+        assert_eq!(scoped.query(|p| p.price * p.qty > 0).sum(|p| p.price * p.qty).unwrap(), 6 * n as i64);
         plain
     }};
 }
@@ -80,8 +80,8 @@ fn a_scope_decides_the_same_rows_in_every_query_and_refuses_what_it_cannot_read(
     assert_eq!(seen_through!(papers.scoped(|p| p.public && p.level <= 3)), [1]);
 
     // Reading a field the document does not hold is an error, never a default value.
-    assert!(papers.scoped(|p| p.id == 3).select(|p| p.level).run().is_err());
-    assert!(papers.scoped(|p| p.id == 3).select(|p| p.clearance).run().is_err());
+    assert!(papers.scoped(|p| p.id == 3).select(|p| p.level).all().is_err());
+    assert!(papers.scoped(|p| p.id == 3).select(|p| p.clearance).all().is_err());
 }
 
 #[test]
@@ -92,13 +92,14 @@ fn a_scope_is_matched_ahead_of_a_fold_and_its_shape_stays_out_of_the_report() {
 
     // A sum over arithmetic sorts its rows and reads them into one group. The scope is
     // matched before either, so the group never holds a row outside it.
-    let fold = (&scoped).query(|p| p.price * p.qty > 0).sum(|p| p.price * p.qty).explain().unwrap();
+    let cost = Paper::rule(|p| p.price * p.qty > 0).sum(|p| p.price * p.qty);
+    let fold = (&scoped).explain(&cost).unwrap();
     let steps: Vec<&str> = fold.steps.iter().map(|step| step.operation.as_str()).collect();
     assert_eq!(steps[0], "$match", "{steps:?}");
     assert!(steps.contains(&"$group"), "{steps:?}");
 
     // The report names stages. It holds no field or operator of the mandatory scope.
-    let unscoped = (&papers).query(|p| p.price * p.qty > 0).sum(|p| p.price * p.qty).explain().unwrap();
+    let unscoped = (&papers).explain(&cost).unwrap();
     assert_eq!(unscoped.steps[0].operation, "$sort");
     for report in [fold, (&scoped).select(|p| p.id).explain().unwrap()] {
         let text = format!("{report:?}");
@@ -117,13 +118,13 @@ fn a_stored_byte_string_that_is_not_hex_is_an_error() {
     let db = JsonDoc::new();
     db.driver().insert_documents("blobs", [json!({"id": 1, "body": {"$bytes": "00ff"}})]);
     let blobs = db.collection_named::<Blob>("blobs");
-    assert_eq!((&blobs).select(|b| b.body).run().unwrap(), [vec![0x00, 0xff]]);
+    assert_eq!((&blobs).select(|b| b.body).all().unwrap(), [vec![0x00, 0xff]]);
 
     // Two bytes that do not fall on a character boundary, a sign, and an odd length.
     for (name, stored) in [("split", "a€"), ("signed", "+f"), ("odd", "abc")] {
         db.driver().insert_documents(name, [json!({"id": 2, "body": {"$bytes": stored}})]);
         let blobs = db.collection_named::<Blob>(name);
-        assert!(matches!((&blobs).select(|b| b.body).run(), Err(StorageError::Engine(_))), "{name}");
-        assert!(matches!((&blobs).count().run(), Err(StorageError::Engine(_))), "{name}");
+        assert!(matches!((&blobs).select(|b| b.body).all(), Err(StorageError::Engine(_))), "{name}");
+        assert!(matches!((&blobs).count(), Err(StorageError::Engine(_))), "{name}");
     }
 }

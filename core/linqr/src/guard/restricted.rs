@@ -14,7 +14,7 @@ pub struct GuardedFamily<F>(PhantomData<fn() -> F>);
 /// once by value.
 pub struct Restricted<'g, S: NarrowScope> {
     pub(super) source: S,
-    pub(super) parts: Vec<Arc<Filter<S::Entity>>>,
+    pub(super) parts: Vec<Arc<Rule<S::Entity>>>,
     pub(super) columns: Columns<'g, S::Entity>,
 }
 

@@ -16,5 +16,5 @@ note: required by a bound in `query::<impl Plan<T, Out, M>>::query`
   |
   | impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
 ...
-  |     pub fn query<R: IntoFilter<Out>, F: Fn(&Out::Proxy) -> R>(mut self, f: F) -> Self {
+  |     pub fn query<R: IntoFilter<Out>>(&self, f: impl Fn(&Out::Proxy) -> R) -> Self {
   |                     ^^^^^^^^^^^^^^^ required by this bound in `query::<impl Plan<T, Out, M>>::query`

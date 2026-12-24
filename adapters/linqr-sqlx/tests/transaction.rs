@@ -154,7 +154,7 @@ async fn postgres_native_values_bind_inside_a_caller_transaction() -> anyhow::Re
     let delivered = Timestamp::from_micros(due.start().micros() + 123_456);
     let filter =
         Delivery::plan().query(|row| row.id == id && row.due == due && row.delivered == delivered);
-    let statement = compile_postgres(&filter.clone().select(|row| row.id))?;
+    let statement = compile_postgres(&filter.select(|row| row.id))?;
     let mut builder = QueryBuilder::<sqlx::Postgres>::new("SELECT id FROM (");
     push_postgres_with_tables(&mut builder, &statement, &["caller_deliveries".to_owned()]).unwrap();
     builder.push(") AS selected WHERE id = ");
@@ -441,8 +441,8 @@ async fn sqlite_decimal_predicates_bind_the_ordered_blob_in_an_existing_table() 
     }
     let amount: Decimal = "10.5".parse()?;
     for (query, expected) in [
-        (Bill::filter(|b| b.amount == amount), 1_i64),
-        (Bill::filter(|b| b.amount < amount), 2),
+        (Bill::rule(|b| b.amount == amount), 1_i64),
+        (Bill::rule(|b| b.amount < amount), 2),
     ] {
         let predicate = compile_sqlite_where(&query)?;
         let mut sql = QueryBuilder::new("SELECT COUNT(*) FROM bills WHERE ");
@@ -527,7 +527,7 @@ async fn sqlx_sqlite_pool_and_tx_participate_in_uncommitted_transactions() -> an
         let lines = db.table::<TxLine>();
         let scoped = (&orders).scoped(|o| o.tenant == 10);
 
-        let ids = (&scoped).order_by(|o| o.id).select(|o| o.id).await?;
+        let ids = (&scoped).order_by(|o| o.id).select(|o| o.id).all().await?;
         assert_eq!(ids, vec![1, 2]);
         assert!((&scoped).exists().await?);
         assert_eq!(
@@ -556,18 +556,16 @@ async fn sqlx_sqlite_pool_and_tx_participate_in_uncommitted_transactions() -> an
 
         let has_gpu = (&scoped)
             .has((&lines).query(|l| l.sku == "NIC"), |o, l| o.id == l.order_id)
-            .select(|o| o.id)
-            .await?;
+            .select(|o| o.id).all().await?;
         assert_eq!(has_gpu, vec![2]);
 
         let guard = Guard::allow_unclassified().with(DenySecret);
-        let permit = Permit::new(TxOrder::filter(|o| o.tenant == 10), guard, false);
+        let permit = Permit::new(TxOrder::rule(|o| o.tenant == 10), guard, false);
         assert!(matches!(orders.permit(&permit).all().await, Err(GuardedError::Denied(_))));
         let permitted = orders
             .permit(&permit)
             .order_by(|o| o.id)
-            .select(|o| o.customer)
-            .await?;
+            .select(|o| o.customer).all().await?;
         assert_eq!(permitted, vec!["Committed", "Uncommitted A"]);
 
         let mut pages = (&scoped)
@@ -667,7 +665,7 @@ async fn postgres_tx_participates_in_uncommitted_transactions() -> anyhow::Resul
         let lines = db.table::<TxPgLine>();
         let scoped = (&orders).scoped(|o| o.tenant == 10);
 
-        let ids = (&scoped).order_by(|o| o.id).select(|o| o.id).await?;
+        let ids = (&scoped).order_by(|o| o.id).select(|o| o.id).all().await?;
         assert_eq!(ids, vec![1, 2]);
         assert!((&scoped).exists().await?);
         assert_eq!(
@@ -692,18 +690,16 @@ async fn postgres_tx_participates_in_uncommitted_transactions() -> anyhow::Resul
         let with_lines = (&scoped)
             .has(&lines, |o, l| o.id == l.order_id)
             .order_by(|o| o.id)
-            .select(|o| o.id)
-            .await?;
+            .select(|o| o.id).all().await?;
         assert_eq!(with_lines, vec![1, 2]);
 
         let guard = Guard::allow_unclassified().with(DenySecret);
-        let permit = Permit::new(TxPgOrder::filter(|o| o.tenant == 10), guard, false);
+        let permit = Permit::new(TxPgOrder::rule(|o| o.tenant == 10), guard, false);
         assert!(matches!(orders.permit(&permit).all().await, Err(GuardedError::Denied(_))));
         let permitted = orders
             .permit(&permit)
             .order_by(|o| o.id)
-            .select(|o| o.customer)
-            .await?;
+            .select(|o| o.customer).all().await?;
         assert_eq!(permitted, vec!["Committed", "Draft"]);
 
         let seen = std::sync::Mutex::new(Vec::new());
@@ -784,11 +780,11 @@ async fn keyword_identifiers_and_complete_relation_bindings() -> anyhow::Result<
         index: 7, name: "É".into(), stock: 1, reserved: 2, price: 1., quantity: 0.,
     }])?;
     let plan = Stock::plan().query(|s| s.index == 7).select(|s| s.index);
-    assert_eq!((&table).apply(&plan).all().run()?, [7]);
+    assert_eq!(plan.on(&table).all().await?, [7]);
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(file.path())).await?;
     let reader = SqlxSqlite::pool(&pool).table_named::<Stock>("values");
-    assert_eq!((&reader).apply(&plan).all().await?, [7]);
+    assert_eq!(plan.on(&reader).all().await?, [7]);
     let mut builder = QueryBuilder::new("prefix");
     let stmt = compile_postgres(&plan)?;
     assert!(push_postgres_with_tables(&mut builder, &stmt, &[]).is_err());
@@ -835,7 +831,7 @@ async fn a_postgres_evaluation_error_ends_the_callers_transaction_unless_a_savep
     // The caller's savepoint takes the failure. The transaction and its insert continue.
     let mut savepoint = tx.begin().await?;
     assert!(matches!(
-        (&Postgres::tx(&mut savepoint).table::<TxPgStep>()).apply(&overflows).all().await,
+        overflows.on(&Postgres::tx(&mut savepoint).table::<TxPgStep>()).all().await,
         Err(StorageError::Eval(EvalError::ArithmeticOverflow))
     ));
     savepoint.rollback().await?;
@@ -843,7 +839,7 @@ async fn a_postgres_evaluation_error_ends_the_callers_transaction_unless_a_savep
 
     // Without one, PostgreSQL refuses every later statement until the caller rolls back.
     assert!(matches!(
-        (&Postgres::tx(&mut tx).table::<TxPgStep>()).apply(&overflows).all().await,
+        overflows.on(&Postgres::tx(&mut tx).table::<TxPgStep>()).all().await,
         Err(StorageError::Eval(EvalError::ArithmeticOverflow))
     ));
     assert!(Postgres::tx(&mut tx).table::<TxPgStep>().count().await.is_err());

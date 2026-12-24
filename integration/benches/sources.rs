@@ -73,13 +73,13 @@ fn local() {
         black_box(&rows).iter().filter(|t| t.open).nth(1).is_some()
     });
     measure("LinqR at_least(2), early", true, || {
-        black_box(&rows).apply(&open).at_least(2).run().unwrap()
+        open.on(black_box(&rows)).at_least(2).unwrap()
     });
     measure("LinqR is_unique, early duplicate", false, || {
-        black_box(&rows).apply(&open).is_unique().run().unwrap()
+        open.on(black_box(&rows)).exactly(1).unwrap()
     });
     measure("LinqR exists, early", true, || {
-        black_box(&rows).apply(&open).exists().run().unwrap()
+        open.on(black_box(&rows)).exists().unwrap()
     });
     measure("Rust at least two, miss", false, || {
         let limit = black_box(0);
@@ -90,10 +90,10 @@ fn local() {
             .is_some()
     });
     measure("LinqR at_least(2), miss", false, || {
-        black_box(&rows).apply(&none).at_least(2).run().unwrap()
+        none.on(black_box(&rows)).at_least(2).unwrap()
     });
     measure("LinqR exists, miss", false, || {
-        black_box(&rows).apply(&none).exists().run().unwrap()
+        none.on(black_box(&rows)).exists().unwrap()
     });
     measure("Rust fused checked summary", (count, total), || {
         black_box(&rows)
@@ -106,19 +106,17 @@ fn local() {
     measure("LinqR separate count and sum", (count, total), || {
         let rows = black_box(&rows);
         (
-            rows.apply(&open).count().run().unwrap() as u64,
-            rows.apply(&open).sum(|t| t.points).run().unwrap(),
+            open.on(rows).count().unwrap() as u64,
+            open.on(rows).sum(|t| t.points).unwrap(),
         )
     });
     measure("LinqR summarize", (count, total), || {
-        black_box(&rows)
-            .apply(&open)
+        open.on(black_box(&rows))
             .summarize(|g| (g.count(), g.sum(|t| t.points)))
-            .run()
             .unwrap()
     });
     let rate = black_box(3);
-    let scaled = |t: &ProxyOf<Ticket>| t.points * rate;
+    let scaled = Ticket::value(|t| t.points * rate);
     measure("Rust checked scalar sum", total * rate, || {
         black_box(&rows)
             .iter()
@@ -129,17 +127,15 @@ fn local() {
             })
     });
     measure("LinqR named scalar checked sum", total * rate, || {
-        black_box(&rows).apply(&open).sum(&scaled).run().unwrap()
+        open.on(black_box(&rows)).sum(scaled).unwrap()
     });
     measure("LinqR inline scalar checked sum", total * rate, || {
-        black_box(&rows)
-            .apply(&open)
+        open.on(black_box(&rows))
             .sum(|t| t.points * rate)
-            .run()
             .unwrap()
     });
 
-    let ids = open.clone().select(|t| t.id);
+    let ids = open.select(|t| t.id);
     let expected: Vec<_> = rows.iter().filter(|t| t.open).map(|t| t.id).collect();
     measure("Rust first 20 IDs", expected[..20].to_vec(), || {
         black_box(&rows)
@@ -150,11 +146,10 @@ fn local() {
             .collect()
     });
     measure("LinqR first 20 via take", expected[..20].to_vec(), || {
-        black_box(&rows).apply(&ids).take(20).all().run().unwrap()
+        ids.on(black_box(&rows)).take(20).all().unwrap()
     });
     measure("LinqR first pull of 20", expected[..20].to_vec(), || {
-        black_box(&rows)
-            .apply(&ids)
+        ids.on(black_box(&rows))
             .rows()
             .pull_sync(20)
             .unwrap()
@@ -174,8 +169,7 @@ fn local() {
     });
     measure("LinqR rows full traversal", expected_sum, || {
         let mut sum = 0;
-        black_box(&rows)
-            .apply(&ids)
+        ids.on(black_box(&rows))
             .rows()
             .try_for_each_sync::<EvalError, _>(|id| {
                 sum += id;
@@ -185,7 +179,7 @@ fn local() {
         sum
     });
     measure("LinqR full traversal in pages of 256", expected_sum, || {
-        let mut pages = black_box(&rows).apply(&ids).rows().pages(256);
+        let mut pages = ids.on(black_box(&rows)).rows().pages(256);
         let mut sum = 0;
         while let Some(page) = pages.next_sync().unwrap() {
             sum += page.iter().sum::<i64>();
@@ -210,20 +204,16 @@ fn relationships(rows: &Vec<Ticket>) {
             .count()
     });
     measure("LinqR without, then count", 25_000usize, || {
-        black_box(rows)
-            .apply(&open)
+        open.on(black_box(rows))
             .without(black_box(&invoices).on(|t, i| t.id == i.ticket_id))
             .count()
-            .run()
             .unwrap()
     });
     measure("LinqR indexed without, first", 25_000usize, || {
         let right = black_box(&invoices).indexed();
-        black_box(rows)
-            .apply(&open)
+        open.on(black_box(rows))
             .without(right.on(|t, i| t.id == i.ticket_id))
             .count()
-            .run()
             .unwrap()
     });
     measure("Rust with via fresh HashSet", 25_000usize, || {
@@ -235,21 +225,18 @@ fn relationships(rows: &Vec<Ticket>) {
     });
     measure("LinqR indexed with, first", 25_000usize, || {
         let right = black_box(&invoices).indexed();
-        black_box(rows)
-            .apply(&open)
+        open.on(black_box(rows))
             .with(right.on(|t, i| t.id == i.ticket_id))
             .count()
-            .run()
             .unwrap()
     });
 
     let rust_index: HashSet<_> = invoices.iter().map(|i| i.ticket_id).collect();
     let indexed = invoices.indexed();
     assert_eq!(
-        rows.apply(&open)
+        open.on(rows)
             .with(indexed.on(|t, i| t.id == i.ticket_id))
             .count()
-            .run()
             .unwrap(),
         25_000
     );
@@ -262,18 +249,16 @@ fn relationships(rows: &Vec<Ticket>) {
                 .count()
         });
         measure(&format!("LinqR {name}, reused index"), 25_000usize, || {
-            let query = black_box(rows).apply(&open);
+            let query = open.on(black_box(rows));
             if present {
                 query
                     .with(indexed.on(|t, i| t.id == i.ticket_id))
                     .count()
-                    .run()
                     .unwrap()
             } else {
                 query
                     .without(indexed.on(|t, i| t.id == i.ticket_id))
                     .count()
-                    .run()
                     .unwrap()
             }
         });
@@ -294,18 +279,16 @@ fn relationships(rows: &Vec<Ticket>) {
         let indexed = black_box(&invoices).indexed();
         (0..5)
             .map(|repeat| {
-                let query = black_box(rows).apply(&open);
+                let query = open.on(black_box(rows));
                 if repeat % 2 == 0 {
                     query
                         .with(indexed.on(|t, i| t.id == i.ticket_id))
                         .count()
-                        .run()
                         .unwrap()
                 } else {
                     query
                         .without(indexed.on(|t, i| t.id == i.ticket_id))
                         .count()
-                        .run()
                         .unwrap()
                 }
             })
@@ -318,13 +301,13 @@ macro_rules! database_pages {
         let source = &$dataset;
         measure(&format!("{} first 20", $name), 20, || {
             $runtime.block_on(async {
-                let mut pages = source.apply(&$ids).rows().pages(20);
+                let mut pages = $ids.on(source).rows().pages(20);
                 pages.next().await.unwrap().unwrap().len()
             })
         });
         measure(&format!("{} all pages of 256", $name), $sum, || {
             $runtime.block_on(async {
-                let mut pages = source.apply(&$ids).rows().pages(256);
+                let mut pages = $ids.on(source).rows().pages(256);
                 let mut sum = 0;
                 while let Some(rows) = pages.next().await.unwrap() {
                     sum += rows.iter().sum::<i64>();
@@ -335,7 +318,7 @@ macro_rules! database_pages {
         measure(concat!($name, " rows all"), $sum, || {
             $runtime.block_on(async {
                 let mut sum = 0;
-                let mut cursor = source.apply(&$ids).rows();
+                let mut cursor = $ids.on(source).rows();
                 while let Some(id) = cursor.next().await.unwrap() {
                     sum += id;
                 }
@@ -370,22 +353,20 @@ fn databases() -> anyhow::Result<()> {
     let open = Ticket::plan().query(|t| t.open);
     let points: i64 = rows.iter().filter(|t| t.open).map(|t| t.points).sum();
     measure("MongoDB separate count and sum", (5_000, points), || {
-        let count = collection.apply(&open).count().run().unwrap() as u64;
-        let sum = collection.apply(&open).sum(|t| t.points).run().unwrap();
+        let count = open.on(collection).count().unwrap() as u64;
+        let sum = open.on(collection).sum(|t| t.points).unwrap();
         (count, sum)
     });
     measure("MongoDB summarize", (5_000, points), || {
-        collection
-            .apply(&open)
+        open.on(collection)
             .summarize(|g| (g.count(), g.sum(|t| t.points)))
-            .run()
             .unwrap()
     });
     measure("MongoDB bounded at_least(2)", true, || {
-        collection.apply(&open).at_least(2).run().unwrap()
+        open.on(collection).at_least(2).unwrap()
     });
     measure("MongoDB exact count >= 2", true, || {
-        collection.apply(&open).count().run().unwrap() >= 2
+        open.on(collection).count().unwrap() >= 2
     });
     Ok(())
 }
@@ -408,10 +389,8 @@ fn portable_summary() -> anyhow::Result<()> {
     println!("Portable summary: 10,000 tickets, 5,000 open, median microseconds per call");
     measure("Vec handwritten checked fold", expected, native);
     measure("Vec LinqR", expected, || {
-        black_box(&rows)
-            .apply(&backlog)
+        backlog.on(black_box(&rows))
             .summarize(|g| (g.count(), g.sum(|t| t.points)))
-            .run()
             .unwrap()
     });
 
@@ -456,8 +435,7 @@ fn portable_summary() -> anyhow::Result<()> {
     measure("SQLite LinqR async", expected, || {
         runtime
             .block_on(async {
-                sqlite
-                    .apply(&backlog)
+                backlog.on(sqlite)
                     .summarize(|g| (g.count(), g.sum(|t| t.points)))
                     .await
             })
@@ -500,8 +478,7 @@ fn portable_summary() -> anyhow::Result<()> {
     measure("MongoDB LinqR async", expected, || {
         runtime
             .block_on(async {
-                mongo
-                    .apply(&backlog)
+                backlog.on(mongo)
                     .summarize(|g| (g.count(), g.sum(|t| t.points)))
                     .await
             })

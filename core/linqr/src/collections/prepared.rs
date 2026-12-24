@@ -259,7 +259,7 @@ pub(crate) fn prepare<S: MemSource>(
     prepare_with(source, plan, true, true, |scan, input| scan.collect(input))
 }
 
-/// Demand-pruned preparation for cardinality terminals (`count`, `exists`, `at_least`, `is_unique`)
+/// Demand-pruned preparation for cardinality terminals (`count`, `exists`, `at_least`, `exactly`)
 /// where output order is unobserved. Trailing unwindowed sorts whose keys cannot fail are skipped.
 pub(crate) fn prepare_unordered<S: MemSource>(
     source: S,
@@ -434,7 +434,7 @@ pub(super) fn prepare_paging_observed<S: MemSource>(
     Ok((input, scan.position, seen_during_sort, direct_source, single_row))
 }
 
-// `retain_query` builds a filter-only plan. It can reuse the same bound predicates.
+// `retain_matching` builds a filter-only plan. It can reuse the same bound predicates.
 pub(super) fn filters<'a, T: Queryable>(ready: PreparedPlan<'a, T>) -> Selection<'a, T> {
     if let Some(scan) = single_filter(&ready) { return scan; }
     let plan = ready.plan();

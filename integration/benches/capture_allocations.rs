@@ -128,20 +128,20 @@ fn main() {
         }};
     }
     report!("flag",
-        |_| Product::plan().query(|p| p.available),
-        |_| Product::plan().query(q!(|p| p.available)));
+        |_| Product::rule(|p| p.available),
+        |_| Product::rule(q!(|p| p.available)));
     report!("integer comparison",
-        |min| Product::plan().query(|p| p.price >= min),
-        |min| Product::plan().query(q!(|p| p.price >= min)));
+        |min| Product::rule(|p| p.price >= min),
+        |min| Product::rule(q!(|p| p.price >= min)));
     report!("compound predicate",
-        |min| Product::plan().query(|p| p.available && p.price >= min),
-        |min| Product::plan().query(q!(|p| p.available && p.price >= min)));
+        |min| Product::rule(|p| p.available && p.price >= min),
+        |min| Product::rule(q!(|p| p.available && p.price >= min)));
     report!("sum",
         |_| Product::plan().sum(|p| p.price),
         |_| Product::plan().sum(q!(|p| p.price)));
     report!("flag then sum",
-        |_| Product::plan().query(|p| p.available).sum(|p| p.price),
-        |_| Product::plan().query(q!(|p| p.available)).sum(q!(|p| p.price)));
+        |_| Product::rule(|p| p.available).sum(|p| p.price),
+        |_| Product::rule(q!(|p| p.available)).sum(q!(|p| p.price)));
 
     #[derive(Queryable)]
     struct Ticket {
@@ -154,27 +154,17 @@ fn main() {
         open: true,
         points: 9,
     }];
-    let filter = Ticket::plan().query(|t| t.open);
-    let search = filter.clone().exists();
-    let first_q = filter.clone().one();
-    let total = filter.clone().sum(|t| t.points);
-    let bind = count(|_| black_box(&tickets).ask(&total));
-    let saved = count(|_| black_box(&tickets).apply(&filter).exists().run().unwrap());
-    let hit = count(|_| black_box(&tickets).ask(&search).run().unwrap());
-    let one = count(|_| black_box(&tickets).ask(&first_q).run().unwrap());
-    let found = count(|_| black_box(&tickets).find(42).run().unwrap());
-    let sum = count(|_| black_box(&tickets).ask(&total).run().unwrap());
-    let ready = count(|_| {
-        use std::future::{Future, IntoFuture};
-        use std::task::{Context, Poll, Waker};
-        let mut fut = std::pin::pin!(black_box(&tickets).ask(&total).into_future());
-        assert_eq!(
-            fut.as_mut().poll(&mut Context::from_waker(Waker::noop())),
-            Poll::Ready(Ok(9))
-        );
-    });
-    println!("Allocations per 1,000 warm Vec calls: bind {bind}, apply + exists {saved}, saved exists {hit}, saved one {one}, find(42) {found}, saved sum {sum}, first poll {ready}");
-    assert_eq!([bind, saved, hit, one, found, sum, ready], [0; 7]);
+    let filter = Ticket::rule(|t| t.open);
+    let search = filter.exists();
+    let first_q = filter.first();
+    let total = filter.sum(|t| t.points);
+    let saved = count(|_| filter.on(black_box(&tickets)).exists().unwrap());
+    let hit = count(|_| black_box(&tickets).ask(&search).unwrap());
+    let one = count(|_| black_box(&tickets).ask(&first_q).unwrap());
+    let found = count(|_| black_box(&tickets).find(42).unwrap());
+    let sum = count(|_| black_box(&tickets).ask(&total).unwrap());
+    println!("Allocations per 1,000 warm Vec calls: on + exists {saved}, saved exists {hit}, saved first {one}, find(42) {found}, saved sum {sum}");
+    assert_eq!([saved, hit, one, found, sum], [0; 5]);
 
     // The completed ScalarRow owns its buffer. Width alone must not cause
     // repeated growth or a second collection during decoding.
@@ -183,7 +173,7 @@ fn main() {
             .select_fields(&vec![Ticket::F_ID; width])
             .unwrap();
         count(|_| {
-            let rows = black_box(&tickets).apply(&plan).all().run().unwrap();
+            let rows = plan.on(black_box(&tickets)).all().unwrap();
             assert_eq!(rows[0].len(), width);
             assert_eq!(rows[0][width - 1], linqr::ir::Scalar::U64(42));
         })
@@ -214,23 +204,23 @@ fn main() {
         "refreshes must not allocate for a saved Vec search"
     );
 
-    let sqlite = linqr_sqlite::Sqlite::in_memory().unwrap();
+    let sqlite = linqr_sqlite::Sqlite::in_memory().unwrap().blocking();
     let sql_tickets = sqlite.create_table::<Ticket>().unwrap();
     sqlite.insert(&tickets).unwrap();
     let sql_one = count(|_| {
-        let got: Option<Ticket> = black_box(&sql_tickets).ask(&first_q).run().unwrap();
+        let got: Option<Ticket> = black_box(&sql_tickets).ask(&first_q).unwrap();
         assert_eq!(got.unwrap().id, 42);
     });
     let sql_sum = count(|_| {
-        let got = black_box(&sql_tickets).ask(&total).run().unwrap();
+        let got = black_box(&sql_tickets).ask(&total).unwrap();
         assert_eq!(got, 9);
     });
     let jsondoc = linqr_jsondoc::JsonDoc::new();
     let doc_tickets = jsondoc.collection::<Ticket>();
     jsondoc.insert(&tickets).unwrap();
     let doc_one = count(|_| {
-        let got: Option<Ticket> = black_box(&doc_tickets).ask(&first_q).run().unwrap();
+        let got: Option<Ticket> = black_box(&doc_tickets).ask(&first_q).unwrap();
         assert_eq!(got.unwrap().id, 42);
     });
-    println!("Allocations per 1,000 warm adapter calls: Sqlite saved one {sql_one}, Sqlite saved sum {sql_sum}, JsonDoc saved one {doc_one}");
+    println!("Allocations per 1,000 warm adapter calls: Sqlite saved first {sql_one}, Sqlite saved sum {sql_sum}, JsonDoc saved first {doc_one}");
 }

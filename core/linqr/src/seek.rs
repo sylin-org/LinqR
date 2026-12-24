@@ -512,9 +512,6 @@ impl<T: Queryable, Out> PreparedSeek<T, Out> {
         // The window still consumes its ordering keys. Keep only those intrinsic
         // expressions when a later terminal supplies the actual output projection.
         data.projections.truncate(width);
-        if width == 0 {
-            data.projection_start = 0;
-        }
         if let Some(LogicalStage::Take(n)) = data.stages.last_mut() {
             *n = self.layout.limit;
         }
@@ -550,7 +547,6 @@ impl<T: Queryable, Out> PreparedSeek<T, Out> {
             let seek_pred = build_seek_predicate(&mut data.arena, effective_keys, &vals);
             data.stages.insert(index, LogicalStage::Filter(seek_pred));
             data.cursor_stage = Some(index);
-            data.projection_start += 1;
             self.exec_plan.validate().map_err(SeekError::Source)?;
         }
         Ok(())
@@ -833,7 +829,6 @@ impl<T: Queryable> LogicalPlan<T> {
         data.cursor_keys.extend(effective_keys.iter().map(|k| k.expr));
         projections.extend_from_slice(&data.cursor_keys);
         data.projections = projections;
-        data.projection_start = data.stages.len();
 
         out_plan.logical.validate().map_err(SeekError::Source)?;
 

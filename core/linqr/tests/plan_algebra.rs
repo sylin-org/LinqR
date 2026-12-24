@@ -8,8 +8,8 @@ struct Row {
     open: bool,
 }
 
-fn above(limit: i64) -> Plan<Row> {
-    Plan::try_filter_expr(|arena| {
+fn above(limit: i64) -> Rule<Row> {
+    Rule::try_from_expr(|arena| {
         let value = arena.intern(ExprNode::Field(FieldId(0)));
         let limit = arena.bind_param(Scalar::I64(limit));
         arena.intern(ExprNode::Cmp(CmpOp::Ge, value, limit))
@@ -38,33 +38,25 @@ fn the_complement_includes_null_and_respects_set_algebra() {
         },
     ];
     let value = above(20);
-    let open = Row::plan().query(|row| row.open);
-    let both = value.clone().then(&open);
-    assert_eq!(rows.apply(&both).count().run().unwrap(), 1);
-    assert_eq!(rows.apply(&both.clone().not()).count().run().unwrap(), 3);
-    let de_morgan = value.clone().not().try_or_plan(&open.clone().not()).unwrap();
-    assert_eq!(rows.apply(&de_morgan).count().run().unwrap(), 3);
-    // Canonical De Morgan & commutative `or_plan` normalize to identical expressions:
-    let commuted = open.not().try_or_plan(&value.not()).unwrap();
-    let complemented = both.clone().not();
+    let open = Row::rule(|row| row.open);
+    let both = &value & &open;
+    assert_eq!(both.on(&rows).count().unwrap(), 1);
+    assert_eq!((!&both).on(&rows).count().unwrap(), 3);
+    let de_morgan = !&value | !&open;
+    assert_eq!(de_morgan.on(&rows).count().unwrap(), 3);
+    let commuted = !&open | !&value;
+    let complemented = !&both;
     assert_eq!(de_morgan.to_string(), commuted.to_string());
     assert_eq!(de_morgan.to_string(), complemented.to_string());
-    assert_eq!(rows.apply(&Row::plan().not()).count().run().unwrap(), 0);
+    assert_eq!((!Rule::<Row>::empty()).on(&rows).count().unwrap(), 0);
     assert!(matches!(
-        both.clone().take(1).try_not(),
+        Rule::try_from(both.take(1)),
         Err(PlanAlgebraError::ExpectedFilterOnly)
     ));
-    assert!(matches!(
-        rows.apply(&both).take(1).try_or(|row| row.open),
-        Err(PlanAlgebraError::TrailingStageBarrier)
-    ));
-    let query = rows
-        .apply(&both)
-        .skip_opt(None)
-        .take_opt(Some(1))
-        .apply_if(false, &Row::plan().not())
-        .apply_when_some(None::<i64>, above);
-    assert_eq!(query.count().run().unwrap(), 1);
+    let query = both.on(&rows).skip_opt(None).take_opt(Some(1))
+        .when(false, |_| false)
+        .when_some(None::<i64>, |r, n| r.value == Some(n));
+    assert_eq!(query.count().unwrap(), 1);
 }
 
 #[derive(Queryable)]
@@ -125,49 +117,47 @@ fn typed_filter_composes_infallibly_and_widens_on_sort_or_window() {
         },
     ];
 
-    let open: Filter<Row> = Row::filter(|r| r.open);
-    let high: Filter<Row> = Filter::try_from_expr(|arena| {
+    let open: Rule<Row> = Row::rule(|r| r.open);
+    let high: Rule<Row> = Rule::try_from_expr(|arena| {
         let value = arena.intern(ExprNode::Field(FieldId(0)));
         let limit = arena.bind_param(Scalar::I64(20));
         arena.intern(ExprNode::Cmp(CmpOp::Ge, value, limit))
     })
     .unwrap();
 
-    // Infallible `Filter<Row>::not()` and `or_plan()` — no Result unwrap or runtime check:
-    let conj: Filter<Row> = high.clone().then(&open);
-    let complement: Filter<Row> = conj.clone().not();
-    let de_morgan: Filter<Row> = high.not().or_plan(&open.clone().not());
+    // Only conditions support Boolean composition.
+    let conj: Rule<Row> = high.then(&open);
+    let complement: Rule<Row> = !&conj;
+    let de_morgan: Rule<Row> = !high | !&open;
     assert_eq!(complement.to_string(), de_morgan.to_string());
-    assert_eq!(rows.apply(&conj).count().run().unwrap(), 1);
-    assert_eq!(rows.apply(&complement).count().run().unwrap(), 3);
+    assert_eq!(conj.on(&rows).count().unwrap(), 1);
+    assert_eq!(complement.on(&rows).count().unwrap(), 3);
 
-    // Borrowing rows (`&Row`), `group_by`, and dead-sort pruning work directly on `Filter<Row>`:
-    let borrowed: Vec<&Row> = rows.apply(&open).all().run().unwrap();
+    // Borrowing rows (`&Row`), `group_by`, and dead-sort pruning work directly on `Rule<Row>`:
+    let borrowed: Vec<&Row> = open.on(&rows).all().unwrap();
     assert_eq!(borrowed.len(), 3);
-    let grouped: Vec<(bool, u64)> = rows
-        .apply(&open)
+    let grouped: Vec<(bool, u64)> = open.on(&rows)
         .group_by(|r| r.open)
         .select(|g| (g.key, g.count()))
         .all()
-        .run()
         .unwrap();
     assert_eq!(grouped, vec![(true, 3)]);
 
-    // Adding `.order_by` or `.take` widens `Filter<Row>` to `Plan<Row>` (`WholeRow` mode):
+    // Adding `.order_by` or `.take` widens `Rule<Row>` to `Plan<Row>` (`WholeRow` mode):
     let staged: Plan<Row> = conj.order_by(|r| r.open).take(1);
-    assert!(Filter::<Row>::try_from(staged.clone()).is_err());
-    assert!(Filter::<Row>::try_from(Plan::<Row>::from(open)).is_ok());
-    assert_eq!(rows.apply(&staged).count().run().unwrap(), 1);
+    assert!(Rule::<Row>::try_from(staged.clone()).is_err());
+    assert!(Rule::<Row>::try_from(Plan::<Row>::from(open)).is_ok());
+    assert_eq!(staged.on(&rows).count().unwrap(), 1);
 
     // Dead-sort pruning on collections preserves exact count/existence and fallible sort errors:
-    assert_eq!(rows.query(|r| r.open).order_by(|r| r.value).count().run().unwrap(), 3);
-    assert!(rows.query(|r| r.open).order_by(|r| r.value).exists().run().unwrap());
+    assert_eq!(rows.query(|r| r.open).order_by(|r| r.value).count().unwrap(), 3);
+    assert!(rows.query(|r| r.open).order_by(|r| r.value).exists().unwrap());
 }
 
 #[test]
 fn dynamic_predicates_refuse_invalid_references_before_type_inference() {
     use linqr::ir::{CaptureError, ExprId, ParamId, PlanArena, ValueType};
-    let invalid = Filter::<Row>::try_from_expr(|b| b.intern(ExprNode::Field(FieldId(99))));
+    let invalid = Rule::<Row>::try_from_expr(|b| b.intern(ExprNode::Field(FieldId(99))));
     assert!(matches!(
         invalid,
         Err(PlanAlgebraError::Capture(CaptureError::InvalidReference))
@@ -198,7 +188,7 @@ fn fallible_predicates_preserve_the_first_capture_refusal() {
 
     // A translator can reject the expression after the arena has already refused a node.
     let translate = |parameters: usize| {
-        Filter::<Row>::try_build(|b| {
+        Rule::<Row>::try_build(|b| {
             b.intern(ExprNode::ConstBool(false));
             for i in 0..parameters {
                 b.bind_param(Scalar::I64(i as i64));
@@ -220,7 +210,7 @@ fn fallible_predicates_preserve_the_first_capture_refusal() {
 fn a_reduction_is_never_an_embeddable_filter() {
     let count = Row::plan().query(|t| t.open).count();
     assert!(matches!(
-        Filter::try_from(count.plan().clone()),
+        Rule::try_from(count.plan().clone()),
         Err(PlanAlgebraError::ExpectedFilterOnly)
     ));
 }
@@ -229,20 +219,20 @@ fn a_reduction_is_never_an_embeddable_filter() {
 fn every_dynamic_operand_is_checked_before_simplification() {
     use linqr::ir::CaptureError;
     for bad in [
-        Filter::<Row>::try_from_expr(|b| {
+        Rule::<Row>::try_from_expr(|b| {
             let n = b.bind_param(Scalar::I64(7));
             b.intern(ExprNode::Not(n))
         }),
-        Filter::<Row>::try_from_expr(|b| {
+        Rule::<Row>::try_from_expr(|b| {
             let n = b.bind_param(Scalar::I64(7));
             let yes = b.intern(ExprNode::ConstBool(true));
             b.mk_and(yes, n)
         }),
-        Filter::<Row>::try_from_expr(|b| {
+        Rule::<Row>::try_from_expr(|b| {
             let n = b.bind_param(Scalar::I64(7));
             b.compare_literal(CmpOp::Eq, n, Scalar::Bool(true))
         }),
-        Filter::<Row>::try_from_expr(|b| {
+        Rule::<Row>::try_from_expr(|b| {
             let n = b.bind_param(Scalar::I64(7));
             b.ieq(n, "7")
         }),
@@ -252,19 +242,18 @@ fn every_dynamic_operand_is_checked_before_simplification() {
 }
 
 #[test]
-fn disjunction_needs_a_trailing_filter_in_the_current_shape() {
-    use linqr::ir::CaptureError;
+fn disjunction_is_part_of_a_rule_before_it_joins_the_query() {
     let rows = vec![
         Row { value: Some(1), open: true },
         Row { value: Some(2), open: true },
         Row { value: Some(2), open: false },
     ];
-    assert_eq!(rows.query(|r| r.open).query(|r| r.value == Some(1))
-        .or(|r| r.value == Some(2)).count().run(), Ok(2));
-    assert!(matches!(rows.select(|r| r.value).try_or(|v| v.is_some()), Err(PlanAlgebraError::TrailingStageBarrier)));
-    assert_eq!(rows.query(|r| r.open).select(|r| r.value).or(|v| v.is_some()).plan().capture_error(), Some(CaptureError::InvalidComposition));
-    assert_eq!(Row::plan().take(1).not().capture_error(), Some(CaptureError::InvalidComposition));
-    assert_eq!(Row::plan().or_plan(&Row::plan().take(1)).capture_error(), Some(CaptureError::InvalidComposition));
+    let either = Row::rule(|r| r.value == Some(1)).or(|r| r.value == Some(2));
+    let open = Row::rule(|r| r.open);
+    assert_eq!((&open & &either).on(&rows).count(), Ok(2));
+    assert_eq!(open.on(&rows).then(&either).count(), Ok(2));
+    assert_eq!(open.on(&rows).take(1).then(&either).count(), Ok(1));
+    assert_eq!(open.or(|r| r.value == Some(2)).on(&rows).count(), Ok(3));
 }
 
 #[test]
@@ -274,8 +263,8 @@ fn text_order_works_with_both_inputs_and_ordered_vectors() {
     let rows: Vec<_> = ["A", "M", "É"].into_iter().map(|s| Name {
         value: s.to_owned(), alias: None, initial: s.chars().next().unwrap(),
     }).collect();
-    assert_eq!(rows.query(|r| r.value >= "M" && r.alias == None).count().run(), Ok(2));
-    assert_eq!(rows.query(q!(|r| r.value >= "M")).count().run(), Ok(2));
-    assert_eq!(rows.query(|r| r.initial >= 'M').max(|r| r.initial).run(), Ok(Some('É')));
-    assert_eq!(LinqSource::min(&rows, |r| r.initial).run(), Ok(Some('A')));
+    assert_eq!(rows.query(|r| r.value >= "M" && r.alias == None).count(), Ok(2));
+    assert_eq!(rows.query(q!(|r| r.value >= "M")).count(), Ok(2));
+    assert_eq!(rows.query(|r| r.initial >= 'M').max(|r| r.initial), Ok(Some('É')));
+    assert_eq!(LinqSource::min(&rows, |r| r.initial), Ok(Some('A')));
 }

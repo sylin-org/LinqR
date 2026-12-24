@@ -1,6 +1,6 @@
 # linqr-sqlite
 
-SQLite adapter for [`linqr`](https://crates.io/crates/linqr), supporting both synchronous (`.run()`) and asynchronous (`.await`) execution with no async runtime dependency.
+SQLite adapter for [`linqr`](https://crates.io/crates/linqr), supporting direct and worker-thread queries with no async runtime dependency.
 
 ```sh
 cargo add linqr linqr-sqlite
@@ -25,7 +25,7 @@ struct Ticket {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let db = Sqlite::in_memory()?;
+    let db = Sqlite::in_memory()?.blocking();
     let tickets = db.create_table::<Ticket>()?;
     db.insert(&[
         Ticket { id: 41, open: true, assignee: None, points: 3 },
@@ -33,16 +33,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ticket { id: 43, open: true, assignee: None, points: 13 },
     ])?;
 
-    let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
-    let ids = tickets.apply(&waiting).order_by(|t| t.id).select(|t| t.id).run()?;
-    let points = tickets.apply(&waiting).sum(|t| t.points).run()?;
+    let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
+    let ids = waiting.on(&tickets).order_by(|t| t.id).select(|t| t.id).all()?;
+    let points = waiting.on(&tickets).sum(|t| t.points)?;
 
     assert_eq!((ids, points), (vec![41, 43], 16));
     Ok(())
 }
 ```
 
-Use `.run()?` on the calling thread or `.await?` in an async context ([async example](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Follow-a-count.md)).
+Use `db.blocking().table::<Ticket>()` for direct calls on this connection. The default handle dispatches queries to a worker on first poll ([async example](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Follow-a-count.md)).
 
 ## Managed and headless SQLite
 

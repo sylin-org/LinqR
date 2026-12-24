@@ -33,8 +33,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Volume { host: 2, id: 9, writable: false, free_bytes: Some(0) },
     ];
 
-    let low = Volume::filter(|v| v.writable && v.free_bytes < Some(GIB));
-    let ids = volumes.apply(&low).select(|v| (v.host, v.id)).run()?;
+    let low = Volume::rule(|v| v.writable && v.free_bytes < Some(GIB));
+    let ids = low.on(&volumes).select(|v| (v.host, v.id)).all()?;
     assert_eq!(ids, [(2, 7)]);
 
     let before = &volumes[0];

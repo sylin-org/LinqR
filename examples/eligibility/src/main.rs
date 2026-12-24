@@ -61,13 +61,13 @@ async fn main() -> anyhow::Result<()> {
         let policy = eligibility(minimum)?;
         let intake = policy.triage(&invoices)?;
         let eligible = policy.compliant_plan();
-        let ids = eligible.clone().select(|i| i.id);
-        let local: Vec<i64> = invoices.apply(&ids).run()?;
+        let ids = eligible.select(|i| i.id);
+        let local: Vec<i64> = ids.on(&invoices).all()?;
         let mut arrivals = Vec::new();
-        Feed::replay(invoices.iter().cloned())
-            .apply(&ids)
-            .monitor(Monitor::new().on_item(|id: &i64, _| arrivals.push(*id)))
-            .await?;
+        ids.on(Feed::replay(invoices.iter().cloned()))
+            .observe(Monitor::new().on_item(|id: &i64, _| arrivals.push(*id)))
+            .all()
+            .await?.0;
 
         let predicate = compile_postgres_where(&eligible)?;
         let historical = backfill(&predicate, batch, false)

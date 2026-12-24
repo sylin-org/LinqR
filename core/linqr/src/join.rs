@@ -3,7 +3,7 @@
 use crate::capture::{capture_predicate, capture_values, Leaf, Val};
 use crate::collections::{try_run, MemSource};
 use crate::entity::NotAColumn;
-use crate::exec::{Exec, InMemory, MemClosureOp};
+use crate::exec::{Answer, AnswerOf, InMemory};
 use crate::group::{SumTotal, Summable};
 use crate::ir::*;
 use crate::query::{LinqSource, Query, SelectShape};
@@ -996,7 +996,6 @@ macro_rules! joined_scope {
                     let data = plan.logical.data_mut();
                     let exprs = P::lower_select(&mut data.arena, |p| f($(&p$(.$field)+),+));
                     data.projections = exprs;
-                    data.projection_start = data.stages.len();
                 }
                 Query::from_input(
                     Bound { spec: self.plan, handles: self.handles },
@@ -1008,12 +1007,12 @@ macro_rules! joined_scope {
             pub fn sum<M: IntoJoinMeasure<$shape>>(
                 self,
                 f: impl Fn($(&$ty::Proxy),+) -> M,
-            ) -> Exec<
-                Backend::Source<$shape>,
-                crate::Question<$shape, crate::question::Measures<<M::Value as Summable>::Total>>,
-            > {
+            ) -> AnswerOf<Backend::Source<$shape>, crate::Question<$shape, crate::question::Measures<<M::Value as Summable>::Total>>>
+            where
+                (): Answer<Backend::Source<$shape>, crate::Question<$shape, crate::question::Measures<<M::Value as Summable>::Total>>>,
+            {
                 let (plan, expr) = M::lower_measure(|p| f($(&p$(.$field)+),+));
-                Exec::new(
+                ().answer(
                     Backend::into_source::<$shape>(self.into_tree()),
                     crate::Question::reduce(
                         plan,
@@ -1027,19 +1026,19 @@ macro_rules! joined_scope {
 
             pub fn count(
                 self,
-            ) -> Exec<
-                Backend::Source<$shape>,
-                crate::Question<$shape, crate::question::RowCount>,
-            > {
+            ) -> AnswerOf<Backend::Source<$shape>, crate::Question<$shape, crate::question::RowCount>>
+            where
+                (): Answer<Backend::Source<$shape>, crate::Question<$shape, crate::question::RowCount>>,
+            {
                 Backend::into_source::<$shape>(self.into_tree()).count()
             }
 
             pub fn exists(
                 self,
-            ) -> Exec<
-                Backend::Source<$shape>,
-                crate::Question<$shape, crate::question::Exists>,
-            > {
+            ) -> AnswerOf<Backend::Source<$shape>, crate::Question<$shape, crate::question::Exists>>
+            where
+                (): Answer<Backend::Source<$shape>, crate::Question<$shape, crate::question::Exists>>,
+            {
                 Backend::into_source::<$shape>(self.into_tree()).exists()
             }
         }
@@ -1506,20 +1505,10 @@ where
         Ok(out)
     }
 
-    /// Lazily materializes zero-copy borrowed entity reference pairs `(&A, &B)` without cloning rows.
+    /// Materializes zero-copy borrowed entity reference pairs `(&A, &B)` without cloning rows.
     /// Available only on in-memory borrowed sources (`MemoryJoin`).
-    pub fn pairs(
-        self,
-    ) -> Exec<
-        Self,
-        MemClosureOp<
-            (&'a A, &'a B),
-            Vec<(&'a A, &'a B)>,
-            fn(Self) -> Result<Vec<(&'a A, &'a B)>, EvalError>,
-            fn(Vec<(&'a A, &'a B)>) -> Vec<(&'a A, &'a B)>,
-        >,
-    > {
-        Exec::new(self, MemClosureOp::new(Self::eval_pairs, std::convert::identity))
+    pub fn pairs(self) -> Result<Vec<(&'a A, &'a B)>, EvalError> {
+        self.eval_pairs()
     }
 }
 
@@ -1568,20 +1557,10 @@ where
         Ok(out)
     }
 
-    /// Lazily materializes zero-copy borrowed entity reference pairs `(&A, Option<&B>)` for a `left_join`.
+    /// Materializes zero-copy borrowed entity reference pairs `(&A, Option<&B>)` for a `left_join`.
     /// Available only on in-memory borrowed sources (`MemoryJoin`).
-    pub fn pairs(
-        self,
-    ) -> Exec<
-        Self,
-        MemClosureOp<
-            (&'a A, Option<&'a B>),
-            Vec<(&'a A, Option<&'a B>)>,
-            fn(Self) -> Result<Vec<(&'a A, Option<&'a B>)>, EvalError>,
-            fn(Vec<(&'a A, Option<&'a B>)>) -> Vec<(&'a A, Option<&'a B>)>,
-        >,
-    > {
-        Exec::new(self, MemClosureOp::new(Self::eval_pairs, std::convert::identity))
+    pub fn pairs(self) -> Result<Vec<(&'a A, Option<&'a B>)>, EvalError> {
+        self.eval_pairs()
     }
 }
 
@@ -1616,18 +1595,8 @@ impl<
         Ok(out)
     }
 
-    pub fn tuples(
-        self,
-    ) -> Exec<
-        Self,
-        MemClosureOp<
-            (&'a A, &'a B, &'a C),
-            Vec<(&'a A, &'a B, &'a C)>,
-            fn(Self) -> Result<Vec<(&'a A, &'a B, &'a C)>, EvalError>,
-            fn(Vec<(&'a A, &'a B, &'a C)>) -> Vec<(&'a A, &'a B, &'a C)>,
-        >,
-    > {
-        Exec::new(self, MemClosureOp::new(Self::eval_tuples, std::convert::identity))
+    pub fn tuples(self) -> Result<Vec<(&'a A, &'a B, &'a C)>, EvalError> {
+        self.eval_tuples()
     }
 }
 
@@ -1667,18 +1636,8 @@ impl<
         Ok(out)
     }
 
-    pub fn tuples(
-        self,
-    ) -> Exec<
-        Self,
-        MemClosureOp<
-            (&'a A, &'a B, &'a C, &'a D),
-            Vec<(&'a A, &'a B, &'a C, &'a D)>,
-            fn(Self) -> Result<Vec<(&'a A, &'a B, &'a C, &'a D)>, EvalError>,
-            fn(Vec<(&'a A, &'a B, &'a C, &'a D)>) -> Vec<(&'a A, &'a B, &'a C, &'a D)>,
-        >,
-    > {
-        Exec::new(self, MemClosureOp::new(Self::eval_tuples, std::convert::identity))
+    pub fn tuples(self) -> Result<Vec<(&'a A, &'a B, &'a C, &'a D)>, EvalError> {
+        self.eval_tuples()
     }
 }
 

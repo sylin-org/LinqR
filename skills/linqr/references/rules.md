@@ -14,14 +14,14 @@ use linqr::verify::Satisfiability;
 struct Reading { online: bool, temp_c: i64 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let current = Reading::filter(|r| r.online && r.temp_c >= 80);
-    let proposed = Reading::filter(|r| r.online && r.temp_c >= 75);
+    let current = Reading::rule(|r| r.online && r.temp_c >= 80);
+    let proposed = Reading::rule(|r| r.online && r.temp_c >= 75);
     let joining = proposed.except(&current);
     let rows = vec![
         Reading { online: true, temp_c: 80 },
         Reading { online: false, temp_c: 76 },
     ];
-    assert!(rows.apply(&joining).run()?.is_empty());
+    assert!(joining.on(&rows).all()?.is_empty());
 
     let change = current.compare(&proposed);
     match &change.added {

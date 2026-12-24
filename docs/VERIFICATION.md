@@ -59,8 +59,8 @@ report a vulnerability in LinqR, see the [security policy](../SECURITY.md).
 | Coverage | Tests |
 | --- | --- |
 | Capture, >128-column proxies, canonical form, replay drift and compile diagnostics | `core/linqr/tests/capture.rs`, `core/linqr/tests/ui` |
-| Unified `Exec`, pull-based `Rows`/`Pages`, `Monitor` lifecycle hooks and cancellation | `core/linqr/src/exec.rs`, `core/linqr/tests/terminals.rs`, `integration/tests/questions.rs` |
-| A query run, awaited, monitored or reported without a terminal equals its `all` form; a table is asked repeatedly without a borrow | `core/linqr/tests/terminals.rs`, `storage/linqr-store/src/driver.rs`, `adapters/linqr-sqlite/tests/provider.rs`, `core/linqr/tests/ui/sync_run_without_terminal_on_async_only_source.rs` |
+| Direct terminal answers, pull-based `Rows`/`Pages`, `Monitor` lifecycle hooks and cancellation | `core/linqr/src/exec.rs`, `core/linqr/tests/terminals.rs`, `integration/tests/questions.rs` |
+| Explicit materialization, first match, exact cardinality and source timing | [Terminals](../core/linqr/tests/terminals.rs), [async answer](../core/linqr/tests/ui/async_answer_requires_await.rs), [unfinished query](../core/linqr/tests/ui/query_needs_a_terminal.rs) |
 | Sync and async observation agree on fetch errors, mapping errors and cancellation | `core/linqr/src/exec/futures.rs`, `core/linqr/tests/terminals.rs` |
 | All six raw comparisons in both operand orders, below, at and above the boundary, checked against explicit answers for single rows, prepared scans and routing | [Router tests](../core/linqr/src/router.rs) |
 | A nested conjunction puts an indexable guard before or after division by zero. Row evaluation, prepared execution and routing check the result or error. Key-value, columnar and vector planners check the allowed scan restriction. | [Storage plan tests](../storage/linqr-store/src/plan/mod.rs) |
@@ -159,8 +159,10 @@ Vec, in-memory SQLite, JsonDoc and finite feeds exercise the operations they
 support. The [filesystem cases](../adapters/linqr-fs/tests/files.rs) also compare
 streaming selection with buffered execution.
 
-- `core/linqr/src/exec.rs` defines a test terminal with only a synchronous answer.
-  Both a collection and a synchronous adapter can await it. Neither runs until polled.
+- [Typed questions](../integration/tests/questions.rs) compare the same saved sum on
+  a collection, direct and worker-backed SQLite, and a feed. Compiler tests reject
+  [implicit materialization](../core/linqr/tests/ui/query_needs_a_terminal.rs)
+  and [a synchronous attempt to unwrap a future](../core/linqr/tests/ui/async_answer_requires_await.rs).
 - `adapters/linqr-sqlite/tests/checked_stages.rs` executes one projected seek
   question on Vec and SQLite with different scopes. It checks both pages, the
   implicit key, denial, inspection and a zero limit. `adapters/linqr-wire/tests/wire.rs`
@@ -185,9 +187,9 @@ Run `cargo bench --locked -p linqr-integration --bench frontends` and
 `cargo bench --locked -p linqr-integration --bench capture_allocations` to measure
 plain-closure and `q!` capture latency and heap allocation counts per plan shape.
 The allocation probe also asserts zero allocations across 1,000 warm Vec calls
-for each of five operations: binding a saved question, applying a saved filter
-and testing existence, running a saved existence question, running a saved sum,
-and polling the saved sum to completion. The fixture has one matching row.
+for each of five operations. Bind a saved rule and test existence, ask
+saved existence, first-row and sum questions, and find a row by key.
+The fixture has one matching row.
 These checks exclude capture, initialization, observers and output collections.
 A separate comparison checks that 32 signal-driven refreshes of the saved Vec
 search allocate no more than the initial watch and its collected answer.
@@ -222,8 +224,8 @@ native Rust iterators and handwritten database queries.
 ### Local measurements
 
 Use `cargo bench --locked -p linqr-integration --bench open_tickets -- --polling`
-to measure first-poll latency and future sizes, a saved sum over 100,000 rows,
-and a watch over one matching row with 32 signals. The SQLite portion runs
+to measure a direct first hit, a saved sum over 100,000 rows, a watch over
+one matching row with 32 signals and the size of the SQLite sum future. The SQLite portion runs
 in memory on 65 rows, enough to cross two 32-row refills after the first row.
 Its timings include worker scheduling. Compare repeated runs on the same CPU
 affinity with other builds stopped.
@@ -249,13 +251,13 @@ set affinity. The three pinned medians for the saved sum were 82.40, 92.94, 97.0
 With default scheduling, the same binary recorded 85.42, 88.62 and 144.29 µs.
 These samples show how much a single measurement can vary.
 
-| Vec operation | Rust iterator | Plain closure | `q!` | Saved filter | Saved question |
+| Vec operation | Rust iterator | Plain closure | `q!` | Saved rule | Saved question |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | First ticket matches | 0.6 ns | 210.3 ns | 103.2 ns | 44.0 ns | 31.9 ns |
 | No ticket matches | 29.14 µs | 23.34 µs | 25.79 µs | 23.89 µs | 21.08 µs |
 | Sum open points | 50.25 µs | 85.61 µs | 86.52 µs | 82.99 µs | 92.94 µs |
 
-A saved filter still builds its terminal. A saved question includes the terminal.
+A saved rule still builds its terminal. A saved question includes the terminal.
 Both LinqR and Rust accumulate signed points in `i128` and check the final `i64`
 result. The two capture frontends use the same scan. The timings describe this
 build and make no assumption about SIMD instructions.

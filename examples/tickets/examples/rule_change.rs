@@ -13,8 +13,8 @@ struct Ticket {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let before = Ticket::filter(|t| t.open && t.assignee.is_none());
-    let after = Ticket::filter(|t| t.open && (t.assignee.is_none() || t.points >= 8));
+    let before = Ticket::rule(|t| t.open && t.assignee.is_none());
+    let after = Ticket::rule(|t| t.open && (t.assignee.is_none() || t.points >= 8));
 
     let change = before.compare(&after);
     assert_eq!(change.removed, Satisfiability::Unsatisfiable);
@@ -70,7 +70,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // How many real tickets would the new rule admit?
     let added = after.except(&before);
     let impact = added.count();
-    let local_count = tickets.ask(&impact).run()?;
+    let local_count = tickets.ask(&impact)?;
     let stored_count = table.ask(&impact).await?;
     let arrivals = Feed::replay(tickets.clone()).changes(&impact).await?;
     assert_eq!((local_count, stored_count), (2, 2));
@@ -80,7 +80,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let workload = after.sum(|t| t.points);
-    let local = tickets.ask(&workload).run()?;
+    let local = tickets.ask(&workload)?;
     let stored = table.ask(&workload).await?;
     let updates = Feed::replay(tickets).changes(&workload).await?;
     assert_eq!((local, stored), (points, points));

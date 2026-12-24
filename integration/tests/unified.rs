@@ -2,7 +2,7 @@
 //!
 //!   1. One `.query` / `.order_by` / `.select` taking either an unadorned closure or `q!(..)`.
 //!   2. `order_by` law: stable stream precedence, no `.then_by()`.
-//!   3. Lazy `Exec` endpoints (`.await` and `.run()`).
+//!   3. Source-directed terminal answers.
 //!   4. `#[derive(Queryable)]`: a second entity with no hand-written proxy, field table, or row mapping.
 
 use linqr::prelude::*;
@@ -19,10 +19,10 @@ fn three_oracles<T: Queryable + PartialEq + Debug>(data: &[T], plan: &Plan<T>) -
             .unwrap();
     let fused = eval_fused_rows(&tpl, &params, data).unwrap();
     let art = SqliteCompiler::compile(&tpl).unwrap();
-    let sqlite_db = Sqlite::in_memory().unwrap();
+    let sqlite_db = Sqlite::in_memory().unwrap().blocking();
     let sqlite_table = sqlite_db.create_table::<T>().unwrap();
     sqlite_db.insert(data).unwrap();
-    let sqlite = (&sqlite_table).apply(plan).all().run().unwrap();
+    let sqlite = plan.on(&sqlite_table).all().unwrap();
     assert_eq!(unfused, fused, "unfused vs fused");
     assert_eq!(unfused, sqlite, "unfused vs SQLite: {}", art.sql);
     unfused
@@ -184,18 +184,15 @@ async fn both_frontends_in_every_position_without_annotations() -> anyhow::Resul
     let mem: Vec<Product> = data
         .query(|p| p.available)
         .query(q!(|p| p.price >= min))
-        .unless(|p| p.featured)
-        .or(q!(|p| p.id == 1))
+        .query(q!(|p| !p.featured || p.id == 1))
         .when(true, q!(|p| p.price < 800))
         .when_some(Some(2u64), |p, floor| p.id >= floor)
         .order_by(q!(|p| (p.category, (p.price, SortDir::Desc))))
-        .collect::<Vec<_>>()
-        .run()?;
+        .collect::<Vec<_>>()?;
     let sql: Vec<Product> = db
         .query(|p| p.available)
         .query(q!(|p| p.price >= min))
-        .unless(|p| p.featured)
-        .or(q!(|p| p.id == 1))
+        .query(q!(|p| !p.featured || p.id == 1))
         .when(true, q!(|p| p.price < 800))
         .when_some(Some(2u64), |p, floor| p.id >= floor)
         .order_by(q!(|p| (p.category, (p.price, SortDir::Desc))))
@@ -210,14 +207,13 @@ async fn both_frontends_in_every_position_without_annotations() -> anyhow::Resul
 
     let cheap = q!(|p: &ProductProxy| p.price < 300);
     assert_eq!(db.query(&cheap).count().await?, 2);
-    assert_eq!(data.query(&cheap).query(|p| p.available).count().run()?, 0);
+    assert_eq!(data.query(&cheap).query(|p| p.available).count()?, 0);
 
     let mut seen = Vec::new();
     for p in data
         .query(q!(|p| p.featured))
         .order_by(|p| (p.id, SortDir::Desc))
-        .all()
-        .run()?
+        .all()?
     {
         seen.push(p.id);
     }
@@ -288,8 +284,7 @@ async fn q_lowers_let_match_and_if_to_case_when() -> anyhow::Result<()> {
             };
             (p.id, final_price)
         }))
-        .collect::<HashMap<_, _>>()
-        .run()?;
+        .collect::<HashMap<_, _>>()?;
 
     assert_eq!(concolic, native);
     assert_eq!(explicit, native);
@@ -405,8 +400,8 @@ fn numbers(rows: &[Ticket]) -> Vec<u64> {
 macro_rules! ticket_case {
     ($db:expr, $data:expr, |$t:ident| $body:expr) => {{
         let native: Vec<u64> = $data.iter().filter(|$t| $body).map(|x| x.number).collect();
-        let mem_c: Vec<Ticket> = $data.query(|$t| $body).collect::<Vec<_>>().run()?;
-        let mem_q: Vec<Ticket> = $data.query(q!(|$t| $body)).collect::<Vec<_>>().run()?;
+        let mem_c: Vec<Ticket> = $data.query(|$t| $body).collect::<Vec<_>>()?;
+        let mem_q: Vec<Ticket> = $data.query(q!(|$t| $body)).collect::<Vec<_>>()?;
         let sql_c: Vec<Ticket> = $db.query(|$t| $body).all().await?;
         let sql_q: Vec<Ticket> = $db.query(q!(|$t| $body)).all().await?;
         let what = stringify!($body);
@@ -414,10 +409,10 @@ macro_rules! ticket_case {
         assert_eq!(numbers(&mem_q), native, "q!/memory: {what}");
         assert_eq!(numbers(&sql_c), native, "closure/sqlite: {what}");
         assert_eq!(numbers(&sql_q), native, "q!/sqlite: {what}");
-        assert_eq!($data.query(|$t| $body).count().run()?, native.len());
+        assert_eq!($data.query(|$t| $body).count()?, native.len());
         assert_eq!($db.query(q!(|$t| $body)).count().await?, native.len());
         assert_eq!(
-            $data.query(q!(|$t| $body)).exists().run()?,
+            $data.query(q!(|$t| $body)).exists()?,
             !native.is_empty()
         );
         assert_eq!($db.query(|$t| $body).exists().await?, !native.is_empty());

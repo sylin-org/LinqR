@@ -39,7 +39,7 @@ struct Ticket { id: i64, open: bool, assignee: Option<String> }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
+    let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
     let reviews = waiting.count();
     let feed = Feed::replay(vec![
         Ticket { id: 41, open: true, assignee: None },
@@ -78,7 +78,7 @@ struct Ticket {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rows = vec![Ticket { id: 42, open: true }];
-    let plan = Ticket::plan().query(|t| t.open);
+    let plan = Ticket::rule(|t| t.open);
     let changes = watch_keyed_on(&rows, &plan, |row: &&Ticket| row.id, stream::empty::<()>(), 16)
         .await?;
     assert_eq!(changes, vec![KeyedChange::Baseline(vec![(42, &rows[0])])]);

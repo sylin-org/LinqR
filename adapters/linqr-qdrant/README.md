@@ -8,9 +8,9 @@ cargo add linqr linqr-qdrant
 cargo add linqr-qdrant --features tls
 ```
 
-Minimum supported Rust version: `1.89` (no async runtime required; supports both `.run()?` and `.await?`).
+Minimum supported Rust version: `1.89` (synchronous terminals return a `Result`).
 
-`linqr-qdrant` pushes leading infallible metadata predicates (`==`, `!=`, `<`, `<=`, `>`, `>=`, `is_in`, `is_null`, `is_not_null`, `&&`, `||`) and Top-K `l2_distance`, `cosine_distance`, and `inner_product` rankings directly to Qdrant's `/points/query` endpoint. It defaults to `SearchMode::Exact` (passing all 43 capabilities in `linqr-conformance`, including zero-norm cosine guards) and supports opt-in `SearchMode::Approximate { hnsw_ef }` for approximate nearest-neighbor retrieval. You can join Qdrant results with SQLite, PostgreSQL, Parquet, or Redb via explicit cross-source [`.seam()`](https://github.com/sylin-org/LinqR/blob/main/docs/QUICKSHEET.md#compose-filters-joins-policies-proofs-and-routers) joins.
+`linqr-qdrant` pushes leading infallible metadata predicates (`==`, `!=`, `<`, `<=`, `>`, `>=`, `is_in`, `is_null`, `is_not_null`, `&&`, `||`) and Top-K `l2_distance`, `cosine_distance`, and `inner_product` rankings directly to Qdrant's `/points/query` endpoint. It defaults to `SearchMode::Exact` (passing all 43 capabilities in `linqr-conformance`, including zero-norm cosine guards) and supports opt-in `SearchMode::Approximate { hnsw_ef }` for approximate nearest-neighbor retrieval. You can join Qdrant results with SQLite, PostgreSQL, Parquet, or Redb via explicit cross-source [`.seam()`](https://github.com/sylin-org/LinqR/blob/main/docs/QUICKSHEET.md#compose-rules-joins-policies-proofs-and-routers) joins.
 
 A distance in `order_by` can drive native ranking. A distance in a filter
 requires checked evaluation. For example, `active && embedding.l2_distance(&q) <= 2.0`
@@ -58,8 +58,7 @@ fn search_docs() -> Result<Vec<(u64, f64)>, Box<dyn std::error::Error>> {
         .query(|d| d.tenant_id == 7)
         .order_by(|d| d.embedding.l2_distance(&probe))
         .take(1)
-        .select(|d| (d.id, d.embedding.l2_distance(&probe)))
-        .run()?;
+        .select(|d| (d.id, d.embedding.l2_distance(&probe))).all()?;
     Ok(top)
 }
 ```

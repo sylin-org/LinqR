@@ -21,7 +21,7 @@ The [rule change example](../examples/tickets/examples/rule_change.rs) finds a n
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --example rule_change --features rule-change
 ```
 
-To use a local `LinqR` checkout from a sibling project, point both crates at that tree (`linqr::prelude::*` re-exports the derive macros, `Exec`, `Rows`, and `Monitor`):
+To use a local `LinqR` checkout from a sibling project, point both crates at that tree (`linqr::prelude::*` re-exports the derive macros, `Question`, `Rows`, and `Monitor`):
 
 ```toml
 [dependencies]
@@ -34,7 +34,7 @@ linqr-sqlite = { path = "../LinqR/adapters/linqr-sqlite" }
 Start with `linqr` from crates.io (see [Run your first query](wiki/Run-the-example.md)). If you build from a local checkout or Git, pull every LinqR crate from the same source.
 
 - For collections, policies (`policy`, default), guards (`guard`, default), static filter proofs (`verify`), and standing-query routing (`router`), `linqr` depends only on the `linqr-macros` proc-macro crate at build time. Optional external type bridges (`uuid`, `chrono`, `time`, `rust_decimal`) pull in their own crates.
-- Add the [adapter for your data source](PROVIDERS.md) only in the crate that uses it. `linqr-sqlite` runs synchronously or asynchronously without Tokio. Streaming examples use `linqr-stream`, plus `futures-util` for `TryStreamExt` on open-ended feeds.
+- Add the [adapter for your data source](PROVIDERS.md) only in the crate that uses it. Managed SQLite runs on a worker by default. Use `db.blocking()` for synchronous queries. Neither mode requires Tokio. Streaming examples use `linqr-stream`, plus `futures-util` for `TryStreamExt` on open-ended feeds.
 - For text consoles or JSON endpoints, [`linqr-codec`](../adapters/linqr-codec/README.md) parses text into wire requests plus custom flags, and [`linqr-wire`](../adapters/linqr-wire/README.md) binds JSON requests to typed operations under explicit grants.
 - To write a [new database adapter](ADAPTERS.md), depend on `linqr-store` (`features = ["sql"]`, `["doc"]`, `["columnar"]`, `["kv"]`, or `["vector"]`) and add `linqr-conformance` under `[dev-dependencies]`. Because `linqr-conformance` is not published to crates.io, pull it from the same checkout or Git revision as `linqr` and `linqr-store` so Cargo does not link two separate copies of `linqr`.
 

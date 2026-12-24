@@ -192,7 +192,7 @@ impl<Item: ?Sized, M: Observe<Item> + ?Sized> Observe<Item> for &mut M {
     }
 }
 
-/// Internal wrapper forcing active timing and progress collection for `Exec::report()`.
+/// Internal wrapper forcing active timing and progress collection for observed and measured answers.
 #[doc(hidden)]
 pub struct Reporting<M>(pub M);
 

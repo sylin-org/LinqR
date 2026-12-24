@@ -407,11 +407,11 @@ impl Scope {
         }
     }
 
-    fn filter(self) -> Filter<Parcel> {
+    fn filter(self) -> linqr::Rule<Parcel> {
         match self {
-            Scope::All => Filter::empty(),
-            Scope::Tenant(t) => Parcel::filter(move |p| p.tenant == t),
-            Scope::Heavier(w) => Parcel::filter(move |p| p.weight > w),
+            Scope::All => linqr::Rule::empty(),
+            Scope::Tenant(t) => Parcel::rule(move |p| p.tenant == t),
+            Scope::Heavier(w) => Parcel::rule(move |p| p.weight > w),
         }
     }
 }

@@ -2,8 +2,8 @@
 //!
 //! Open a database with [`Sqlite::in_memory`], [`Sqlite::open`], or [`Sqlite::from_connection`] to
 //! get a [`Db<'static, SqliteDriver>`](linqr_store::Db), then create and query [`Table`] handles
-//! synchronously (`.run()`, `.rows().next_sync()`) or asynchronously (`.await`, `.rows().next().await`)
-//! via LinqR's [`AsyncAdapter`](linqr::AsyncAdapter) execution model.
+//! on a worker thread. For queries on the current thread call `db.blocking()`
+//! before obtaining a table. Both handles share the same connection.
 //!
 //! [`SqliteCompiler`] lowers a [`PhysicalTemplate`] into SQL and a
 //! binding recipe. Managed connections register `_linqr_*` scalar and aggregate UDFs for checked
@@ -25,7 +25,7 @@
 //! }
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let db = Sqlite::in_memory()?;
+//!     let db = Sqlite::in_memory()?.blocking();
 //!     let tickets = db.create_table::<Ticket>()?;
 //!     db.insert(&[
 //!         Ticket { id: 41, open: true, assignee: None, points: 3 },
@@ -33,9 +33,9 @@
 //!         Ticket { id: 43, open: true, assignee: None, points: 13 },
 //!     ])?;
 //!
-//!     let unassigned = Ticket::filter(|t| t.open && t.assignee.is_none());
-//!     let ids = tickets.apply(&unassigned).order_by(|t| t.id).select(|t| t.id).run()?;
-//!     let points = tickets.apply(&unassigned).sum(|t| t.points).run()?;
+//!     let unassigned = Ticket::rule(|t| t.open && t.assignee.is_none());
+//!     let ids = unassigned.on(&tickets).order_by(|t| t.id).select(|t| t.id).all()?;
+//!     let points = unassigned.on(&tickets).sum(|t| t.points)?;
 //!
 //!     assert_eq!((ids, points), (vec![41, 43], 16));
 //!     Ok(())
@@ -331,7 +331,7 @@ mod tests {
     #[test]
     fn out_of_range_stored_values_return_engine_error_instead_of_panicking() -> anyhow::Result<()> {
         let db = Sqlite::in_memory()?;
-        let sensors_tbl = db.create_table::<Sensor>()?;
+        let sensors_tbl = db.blocking().create_table::<Sensor>()?;
         let sensors = &sensors_tbl;
         db.insert_one(&Sensor {
             id: 1,
@@ -340,7 +340,7 @@ mod tests {
         })?;
         db.execute_batch("UPDATE sensors SET tiny = 300 WHERE id = 1;")?;
 
-        let err = sensors.query(|s| s.id == 1).all().run().unwrap_err();
+        let err = sensors.query(|s| s.id == 1).all().unwrap_err();
         assert!(matches!(err, StorageError::Engine(_)), "{err:?}");
         assert!(err.reason::<linqr::DecodeError>().is_some(), "{err:?}");
 
@@ -352,7 +352,7 @@ mod tests {
         assert!(row_err.reason::<linqr::DecodeError>().is_some(), "{row_err:?}");
 
         db.execute_batch("UPDATE sensors SET tiny = 10, grade = 'AB' WHERE id = 1;")?;
-        let char_err = block_on_waker(sensors.select(|s| s.grade).all()).unwrap_err();
+        let char_err = block_on_waker(db.table::<Sensor>().select(|s| s.grade).all()).unwrap_err();
         assert!(matches!(char_err, StorageError::Engine(_)), "{char_err:?}");
         assert!(char_err.reason::<linqr::DecodeError>().is_some(), "{char_err:?}");
         Ok(())

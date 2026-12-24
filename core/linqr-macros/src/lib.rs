@@ -1,6 +1,6 @@
 //! Build typed LinqR queries and domain rules from Rust structs, enums, and expressions.
 //!
-//! Import the derives, `q!`, `filter!`, `#[rules]`, and `#[guard]` through `linqr`.
+//! Import the derives, `q!`, `#[rules]`, and `#[guard]` through `linqr`.
 
 use proc_macro::TokenStream;
 use proc_macro2::{Ident, Span, TokenStream as Ts, TokenTree};
@@ -20,26 +20,7 @@ mod rules;
 #[proc_macro]
 pub fn q(input: TokenStream) -> TokenStream {
     let QInput { entity, closure } = parse_macro_input!(input as QInput);
-    match expand(entity.as_ref(), &closure, false) {
-        Ok(ts) => ts.into(),
-        Err(e) => e.to_compile_error().into(),
-    }
-}
-
-/// Builds a detached `Filter<Entity>` using single-pass `q!` syntax.
-/// `let urgent = filter!(Ticket => |t| t.open && t.points >= 8);`.
-#[proc_macro]
-pub fn filter(input: TokenStream) -> TokenStream {
-    let QInput { entity, closure } = parse_macro_input!(input as QInput);
-    let Some(ty) = entity.as_ref() else {
-        return Error::new(
-            closure.span(),
-            "filter! requires an entity type: `filter!(Entity => |x| ...)`",
-        )
-        .to_compile_error()
-        .into();
-    };
-    match expand(Some(ty), &closure, true) {
+    match expand(entity.as_ref(), &closure) {
         Ok(ts) => ts.into(),
         Err(e) => e.to_compile_error().into(),
     }
@@ -137,7 +118,7 @@ fn id(name: &str) -> Ident {
     Ident::new(name, Span::call_site())
 }
 
-fn expand(entity: Option<&syn::Type>, closure: &ExprClosure, into_filter: bool) -> Result<Ts> {
+fn expand(entity: Option<&syn::Type>, closure: &ExprClosure) -> Result<Ts> {
     let bad = || {
         Error::new(
             closure.inputs.span(),
@@ -270,13 +251,7 @@ fn expand(entity: Option<&syn::Type>, closure: &ExprClosure, into_filter: bool) 
         .flatten()
     {
         let capture = &closure.capture;
-        let pred = quote! { #capture |#param| { #body } };
-        return if into_filter {
-            let ty = entity.unwrap();
-            Ok(quote! { <#ty as ::linqr::entity::Queryable>::filter(#pred) })
-        } else {
-            Ok(pred)
-        };
+        return Ok(quote! { #capture |#param| { #body } });
     }
     let body = cx.tr(&closure.body)?;
     let root = cx.operand(&body);
@@ -305,16 +280,11 @@ fn expand(entity: Option<&syn::Type>, closure: &ExprClosure, into_filter: bool) 
         }
     };
     if names.is_empty() {
-        return if into_filter {
-            let ty = entity.unwrap();
-            Ok(quote! { <#ty as ::linqr::entity::Queryable>::filter(#predicate) })
-        } else {
-            Ok(predicate)
-        };
+        return Ok(predicate);
     }
     let template = Ident::new("__linqr_template", Span::mixed_site());
     Ok(quote! {{
-        let #template = <#entity as ::linqr::Queryable>::filter(#predicate);
+        let #template = <#entity as ::linqr::Queryable>::rule(#predicate);
         move |#(#names: #types),*| ::linqr::expression::bind_arguments(
             &#template, [#(::linqr::ColumnType::to_scalar(&#names)),*])
     }})

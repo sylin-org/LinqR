@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ticket { id: 43, tenant: 1, open: true, points: 13 },
         Ticket { id: 44, tenant: 2, open: true, points: 21 },
     ];
-    let permit = Permit::from_filter(Ticket::filter(|t| t.tenant == 1));
+    let permit = Permit::from_filter(Ticket::rule(|t| t.tenant == 1));
     let limits = WireLimits { default_take: 10, max_take: 50 };
     let answer = command.query.answer_sync(&rows, Some(&permit), limits)?;
     assert_eq!(answer, WireResponse::Rows(vec![

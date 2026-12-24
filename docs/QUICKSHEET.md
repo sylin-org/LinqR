@@ -1,6 +1,6 @@
 # LinqR operator cheat sheet
 
-[First query](wiki/Run-the-example.md) · [Build a query](#build-a-query) · [Execute it](#execute-a-terminal-exec) · [Read rows](QUERY.md#reading-rows-and-pages) · [Recipes](SCENARIOS.md)
+[First query](wiki/Run-the-example.md) · [Build a query](#build-a-query) · [Execute it](#execute-a-terminal) · [Read rows](QUERY.md#reading-rows-and-pages) · [Recipes](SCENARIOS.md)
 
 Import `linqr::prelude::*` and derive `Queryable` on your row type. The examples below assume `tickets: Vec<Ticket>` inside a function returning `Result`.
 
@@ -10,19 +10,21 @@ These snippets follow the [waiting queue](wiki/Home.md) from an in-memory list t
 
 | Goal | Example |
 | --- | --- |
-| List IDs | `let ids = tickets.select(\|t\| t.id).run()?;` |
-| Keep open tickets | `let open = tickets.query(\|t\| t.open).run()?;` |
-| Name a filter | `let waiting = Ticket::filter(\|t\| t.open && t.assignee.is_none());` |
-| Get the list | `let queue = tickets.apply(&waiting).run()?;` |
-| Count the same rows | `let count = tickets.apply(&waiting).count().run()?;` |
-| Save the count as a question | `let reviews = waiting.clone().count();` |
-| Ask a vector | `let count = tickets.ask(&reviews).run()?;` |
+| List IDs | `let ids = tickets.select(\|t\| t.id).all()?;` |
+| Keep open tickets | `let open = tickets.query(\|t\| t.open).all()?;` |
+| Name a rule | `let waiting = Ticket::rule(\|t\| t.open && t.assignee.is_none());` |
+| Check one row | `let qualifies = waiting.matches(&ticket)?;` |
+| Test every row | `let all_waiting = tickets.every(waiting.test())?;` |
+| Get the list | `let queue = waiting.on(&tickets).all()?;` |
+| Count the same rows | `let count = waiting.on(&tickets).count()?;` |
+| Save the count as a question | `let reviews = waiting.count();` |
+| Ask a vector | `let count = tickets.ask(&reviews)?;` |
 | Ask [a database](PROVIDERS.md#try-the-ticket-queries) | `let count = table.ask(&reviews).await?;` |
 | Follow [arrivals](wiki/Follow-a-count.md) | `let updates = feed.changes(&reviews);` |
 | Refresh after [an edit](wiki/Watch-a-queue.md) | `let counts = table.watch_on(&reviews, signals);` |
 | Classify the edit | `let change = waiting.classify(Some(&before), Some(&after))?;` |
 
-For an optional assignee, `None` means unassigned, while `Some("")` is still a present value. To [compare two filters](wiki/Test-a-rule.md), use `proposed.except(&current)` on data or `current.compare(&proposed)` with the `verify` feature to look for a counterexample.
+For an optional assignee, `None` means unassigned, while `Some("")` is still a present value. To [compare two rules](wiki/Test-a-rule.md), use `proposed.except(&current)` on data or `current.compare(&proposed)` with the `verify` feature to look for a counterexample.
 
 ## Build a query
 
@@ -30,9 +32,9 @@ In the remaining tables, `open` stands for `tickets.query(|t| t.open)` and each 
 
 | Operator | What it does | Example |
 | --- | --- | --- |
-| `query` | Keep rows that satisfy an inline closure, `q!`, or named predicate. Compare optional columns with `Some(...)` and check list membership with `is_in(&values)`. | `tickets.query(\|t\| t.open && t.id.is_in(&ids))` |
-| `or` / `try_or` | Add an alternative to the last filter. Use `query` to start a filter after a projection or window. | `open.or(\|t\| t.points >= 8)` |
-| `then` / `apply` | Compose two detached plans or bind a plan to a source. | `let work = backlog.then(&ranked);` then `tickets.apply(&work)` |
+| `query` | Keep rows that satisfy a closure, `q!` or `rule.test()`. Compare optional columns with `Some(...)` and check list membership with `is_in(&values)`. | `tickets.query(\|t\| t.open && t.id.is_in(&ids))` |
+| `and` / `or` | Require an additional condition or allow an alternative to a saved rule. | `waiting.and(\|t\| t.points >= 8)` |
+| `then` / `on` | Compose two detached plans or bind a plan to a source. | `let work = backlog.then(&ranked);` then `work.on(&tickets)` |
 | `contains_at_least` | Require a minimum number of matching search terms. | `tickets.query(\|t\| t.title.contains_at_least(terms, 2))` |
 | `l2_distance` / `cosine_distance` / `inner_product` | Compute exact `f64` similarity or distance on `Vector<N>` columns for pre-filtered Top-K ranking. | `docs.query(\|d\| d.tenant_id == 1).order_by(\|d\| (d.embedding.l2_distance(q), d.id)).take(5)` |
 | `unless` | Exclude rows that satisfy a predicate. | `open.unless(\|t\| t.points == 0)` |
@@ -46,51 +48,51 @@ In the remaining tables, `open` stands for `tickets.query(|t| t.open)` and each 
 | `permit` | Attach a sealed row filter and column rules at a base single-entity source boundary. | `table.permit(&permit)` |
 | `guarded` | Attach a column guard with borrowed context at a base single-entity source boundary. | `tickets.guarded(&guard, &ctx)` |
 
-## Execute a terminal (`Exec`)
+## Execute a terminal
 
-Every terminal on a bound query returns a lazy `Exec`. Call `.await?` on any source (collections, sync stores, async databases, or streams) or `.run()?` on synchronous sources (`Vec`, slices, `Sqlite`, `JsonDoc`, `MongoSync`, `Parquet`, `Redb`, `Qdrant`). A query with no terminal runs the same way and returns all matching rows.
+A terminal on a collection or a synchronous store returns a `Result` directly. For async sources, await the terminal. Use `all` for a vector of rows, `collect` for a chosen collection and `rows` for a cursor. A detached terminal builds a reusable question.
 
 Tables and collections are queried by borrow, so `table.query(..)` does not consume them. Handles created with `scoped`, `permit`, or `guarded` are values; borrow them (`(&tenant).query(..)`) when reusing them across queries.
 
 | Terminal | What it returns | Example |
 | --- | --- | --- |
-| `all` | All surviving rows (`Vec<&T>` on borrowed slices, `Vec<T>` on database `Dataset`s and `Feed`). The answer when no terminal is named. | `open.run()?`, `open.all().run()?` or `table.query(\|t\| t.open).await?` |
-| `one` | First surviving row as `Option`, or `None`. | `open.order_by(\|t\| t.id).one().run()?` |
-| `collect::<Dest>()` | Materialize into `Vec<T>`, `VecDeque<T>`, `HashSet`, `BTreeSet`, `HashMap<K, V>`, `BTreeMap<K, V>`, or `Groups`. | `open.collect::<Vec<Ticket>>().run()?` |
+| `all` | All surviving rows (`Vec<&T>` on borrowed slices, `Vec<T>` on database `Dataset`s and `Feed`). | `open.all()?` or `table.query(\|t\| t.open).all().await?` |
+| `first` | First surviving row as `Option`, or `None`. | `open.order_by(\|t\| t.id).first()?` |
+| `collect::<Dest>()` | Materialize into `Vec<T>`, `VecDeque<T>`, `HashSet`, `BTreeSet`, `HashMap<K, V>`, `BTreeMap<K, V>`, or `Groups`. | `open.collect::<Vec<Ticket>>()?` |
 | `find(key)` | First output row whose key (`#[linqr(key)]`, single or composite tuple, or `id`) matches, or `None`. | `table.find(42).await?` or `table.find((tenant, id)).await?` |
-| `exists` / `every` / `none` | Existential and universal Boolean quantifiers. | `open.every(\|t\| t.points > 0).run()?` |
-| `at_least(n)` / `is_unique` | Test whether at least `n` rows or exactly one row survives. Earlier sorts and groups still run. | `open.at_least(2).await?` |
-| `count` | Surviving row count after filters and windows. | `open.take(3).count().run()?` |
+| `exists` / `every` / `none` | Existential and universal Boolean quantifiers. | `open.every(\|t\| t.points > 0)?` |
+| `at_least(n)` / `exactly(n)` | Test whether at least `n` rows or exactly `n` rows survive. Earlier sorts and groups still run. | `open.at_least(2)?` |
+| `count` | Surviving row count after filters and windows. | `open.take(3).count()?` |
 | `top(n, key)` / `bottom(n, key)` | Highest or lowest `n` rows by `key`. | `table.top(5, \|t\| (t.points, t.id)).await?` |
-| `sum` / `avg` / `min` / `max` | Checked single-measure reductions (associative `i128`/`u128` for integer `sum`). | `open.sum(\|t\| t.points).await?` |
-| `summarize` | Fold multiple measures (`count`, `sum`, `min`, `max`, `avg`) in one pass or server query. | `open.summarize(\|g\| (g.count(), g.sum(\|t\| t.points))).await?` |
+| `sum` / `avg` / `min` / `max` | Checked single-measure reductions (associative `i128`/`u128` for integer `sum`). | `open.sum(\|t\| t.points)?` |
+| `summarize` | Fold multiple measures (`count`, `sum`, `min`, `max`, `avg`) in one pass or server query. | `open.summarize(\|g\| (g.count(), g.sum(\|t\| t.points)))?` |
 | `seek_after(cursor, n)` | Return `SeekPage<Out>`. The next cursor encodes order keys and requires unmasked fields. | `ranked.seek_after(cursor.as_ref(), 20).await?` |
-| `audit(&policy)` | Explain rows violating any rule (`Must` or `Warn`), pushed down to the source. Narrow with `policy.only(RuleSeverity::Must)`. | `tickets.audit(&policy).run()?` |
+| `audit(&policy)` | Explain rows violating any rule (`Must` or `Warn`), pushed down to the source. Narrow with `policy.only(RuleSeverity::Must)`. | `tickets.audit(&policy)?` |
 | `ask(&question)` | Ask any source a saved detached `Question`. | `table.ask(&workload).await?` |
-| `into_source` / `retain_query` | Move owned rows from `Vec`/`VecDeque` or filter collections in place. | `tickets.retain_query(\|t\| t.open)?` |
+| `into_source` / `retain_matching` | Move owned rows from `Vec`/`VecDeque` or filter collections in place. | `tickets.retain_matching(\|t\| t.open)?` |
 
-On vectors whose elements implement `Ord`, call `LinqSource::max(&tickets, |t| t.points)` and `LinqSource::min(&tickets, |t| t.points)` to disambiguate from `Iterator::max`/`min`.
+On vectors whose elements implement `Ord`, call `LinqSource::max(&tickets, |t| t.points)` and `LinqSource::min(&tickets, |t| t.points)` to disambiguate from `Ord::max`/`min`.
 
 ## Stream rows (`Rows` / `Pages`) and observe (`Monitor`)
 
 | Operator | What it does | Example |
 | --- | --- | --- |
-| `rows()` | Create a lazy `Rows` cursor over any source. Add `.uncounted()` on large database tables when you do not need exact totals (`COUNT(*) OVER ()`). | `let mut cursor = table.apply(&plan).rows().uncounted();` |
+| `rows()` | Create a lazy `Rows` cursor over any source. Add `.uncounted()` on large database tables when you do not need exact totals (`COUNT(*) OVER ()`). | `let mut cursor = plan.on(&table).rows().uncounted();` |
 | `next` / `pull` / `pull_sync` | Read one item or up to `n`. [Resume after a timeout](QUERY.md#reading-rows-and-pages). | `while let Some(page) = cursor.pull(20).await? { process(page); }` |
-| `pages(n)` | Adapt a `Rows` cursor into fixed-size `Pages` batches. | `let mut pages = table.apply(&plan).pages(20);` |
+| `pages(n)` | Adapt a `Rows` cursor into fixed-size `Pages` batches. | `let mut pages = plan.on(&table).pages(20);` |
 | `try_for_each` | Drain a `Rows` cursor through an async closure and return `RunReport`. | `cursor.try_for_each::<StorageError, _>(async \|row\| Ok(())).await?` |
 | `position` / `total` / `percent` | Read delivered count, exact output total (when known), and whole percentage synchronously. | `(cursor.position(), cursor.total(), cursor.percent())` |
 | `Monitor::new()` | Build a reusable observer with `on_start`, `on_item`, `on_progress`, `on_percent`, `on_finish`, `on_error`, `on_cancel`. | `Monitor::new().on_percent(\|p\| show_percent(p))` |
-| `.monitor(mon)` / `.report()` | Attach a `Monitor` to `Exec` or `Rows`, or return `(Output, RunReport)` from `Exec`. | `let (rows, report) = open.report().run()?;` |
+| `observe(mon)` / `measure()` | Return the answer with a report. Use `observe` to attach callbacks too. | `let (rows, report) = open.measure().all()?;` |
 | `feed.changes(&q)` / `watch_on` | Fold a stream's running answer or refresh a saved `Question` on explicit invalidation signals (`linqr-stream`). | `feed.changes(&points)` or `table.watch_on(&points, signals)` |
 
-## Compose filters, joins, policies, proofs, and routers
+## Compose rules, joins, policies, proofs, and routers
 
 | Operator | What it does | Example |
 | --- | --- | --- |
-| `filter!(T => \|x\| ..)` | Build a `Filter<T>` directly; combine with `&`, `\|`, `!`. | `let active = filter!(Ticket => \|t\| t.open) & !archived;` |
+| `T::value` | Give a calculation its row type and use it wherever a selector is accepted. | `let points = Ticket::value(\|t\| t.points);` |
 | `except(&other)` | Keep rows accepted by this filter and rejected by the other. | `let newly_eligible = after.except(&before).count();` |
-| `Filter::{matches, classify, transition}` | Evaluate a `Filter<T>` on one row or classify `(before, after)` into a `Delta`. | `active.transition(Some(&old), Some(&new))?` |
+| `Rule::{matches, classify, transition}` | Evaluate a `Rule<T>` on one row or classify `(before, after)` into a `Delta`. | `active.transition(Some(&old), Some(&new))?` |
 | `join` / `inner_join` / `left_join` | Inner and left outer joins within one database (`NullableRow<R>` on the right of `left_join`, multi-row `q!(\|a, b\| ..)` supported). | `orders.join(items.on(\|o, i\| o.id == i.order_id))` |
 | `seam` / `seam_async` | Explicit cross-source federated join across heterogeneous backends with sealed per-branch scopes, column pruning, and batched `IN` pushdown. | `pg_orders.seam_async().inner_join(mongo_tiers.seam_async(), \|o, t\| o.tier_id == t.id)` |
 | `verify` | Verify live SQLite or PostgreSQL table schema, nullability, unique keys, and `COLLATE "C"` (`SchemaDrift`). | `table.verify().await?` or `db.verify::<Ticket>().run()?` |
@@ -120,6 +122,6 @@ impl Ticket {
 }
 
 let policy = Ticket::policy();
-let plan = Ticket::plan().query(|t| t.estimated()).order_by(|t| t.id);
+let plan = Ticket::rule(|t| t.estimated()).order_by(|t| t.id);
 let advice = advise_indexes(IndexDialect::Postgres, [&*plan]);
 ```

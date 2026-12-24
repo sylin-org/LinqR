@@ -1,10 +1,9 @@
 //! Save a complete question and execute it against any compatible source.
 //!
 //! A [`Question`] combines a detached [`LogicalPlan`] over `T` with a terminal `K`
-//! (`all`, `one`, `count`, `exists`, `every`, `none`, `sum`, `summarize`, `seek_after`, etc.).
-//! Call `source.ask(&question)` to obtain a lazy [`Exec`](crate::Exec) handle, then `.await` or `.run()`.
+//! (`all`, `first`, `count`, `exists`, `every`, `none`, `sum`, `summarize`, `seek_after`, etc.).
+//! Call `source.ask(&question)` to get a result on sync sources or a future on async sources.
 
-use crate::cardinality::Cardinality;
 use crate::ir::{AggregateOp, LogicalPlan, Plan};
 use crate::seek::{Cursor, SeekError, SeekLayout};
 use crate::{Queryable, ScalarPresenter};
@@ -257,10 +256,17 @@ impl Terminal for NotExists {
     }
 }
 
+/// A question that can be answered from a bounded count of selected rows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Cardinality {
+    AtLeast(usize),
+    Exactly(usize),
+}
+
 impl Terminal for Cardinality {
     fn describe<T: Queryable>(&self, _: &LogicalPlan<T>) -> String {
         match self {
-            Self::ExactlyOne => "is_unique".into(),
+            Self::Exactly(n) => format!("exactly({n})"),
             Self::AtLeast(n) => format!("at_least({n})"),
         }
     }
@@ -304,10 +310,16 @@ impl CountAnswer for NotExists {
 impl CountAnswer for Cardinality {
     type Value = bool;
     fn limit(self) -> Option<usize> {
-        Some(self.bound())
+        match self {
+            Self::AtLeast(n) => Some(n),
+            Self::Exactly(n) => n.checked_add(1),
+        }
     }
-    fn finish(self, n: usize) -> bool {
-        self.finish(n)
+    fn finish(self, selected: usize) -> bool {
+        match self {
+            Self::AtLeast(n) => selected >= n,
+            Self::Exactly(n) => selected == n,
+        }
     }
 }
 
@@ -316,19 +328,19 @@ impl<T: Queryable, O, M> Plan<T, O, M> {
         Question::new(self.logical.counting(answer.limit()), answer)
     }
 
-    pub fn count(self) -> Question<T, RowCount> {
-        self.tally(RowCount)
+    pub fn count(&self) -> Question<T, RowCount> {
+        self.clone().tally(RowCount)
     }
 
-    pub fn exists(self) -> Question<T, Exists> {
-        self.tally(Exists)
+    pub fn exists(&self) -> Question<T, Exists> {
+        self.clone().tally(Exists)
     }
 
-    pub fn at_least(self, n: usize) -> Question<T, Cardinality> {
-        self.tally(Cardinality::AtLeast(n))
+    pub fn at_least(&self, n: usize) -> Question<T, Cardinality> {
+        self.clone().tally(Cardinality::AtLeast(n))
     }
 
-    pub fn is_unique(self) -> Question<T, Cardinality> {
-        self.tally(Cardinality::ExactlyOne)
+    pub fn exactly(&self, n: usize) -> Question<T, Cardinality> {
+        self.clone().tally(Cardinality::Exactly(n))
     }
 }

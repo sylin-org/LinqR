@@ -362,7 +362,7 @@ mod tests {
         let ticks = inputs.map(|i| TimedInput::tick(Timestamp::from_micros(i as i64)));
         check(
             Feed::new(stream::iter(ticks))
-                .sliding_window_count(&Tick::filter(|t| t.id >= 0), Duration::from_secs(1), 1)
+                .sliding_window_count(&Tick::rule(|t| t.id >= 0), Duration::from_secs(1), 1)
                 .into_future(),
         );
     }

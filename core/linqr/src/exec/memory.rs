@@ -47,7 +47,7 @@ where
     }
 }
 
-impl<S, Mode, Mon> QuestionSync<S, Mon, InMemory> for OneOp<S::Entity, Mode>
+impl<S, Mode, Mon> QuestionSync<S, Mon, InMemory> for FirstOp<S::Entity, Mode>
 where
     S: MemSource<Family = InMemory>,
     Mode: WholeRowMode,
@@ -68,7 +68,7 @@ where
     }
 }
 
-impl<S, Out, Mon> QuestionSync<S, Mon, InMemory> for OneOp<Out, Projected>
+impl<S, Out, Mon> QuestionSync<S, Mon, InMemory> for FirstOp<Out, Projected>
 where
     S: MemSource<Family = InMemory>,
     Out: FromRow,

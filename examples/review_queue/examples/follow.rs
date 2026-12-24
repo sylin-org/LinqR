@@ -24,7 +24,7 @@ struct Ticket {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let codec = Codec::builder().entity::<Ticket>("tickets").build()?;
     let permit = Permit::new(
-        Ticket::filter(|t| t.tenant == 1),
+        Ticket::rule(|t| t.tenant == 1),
         Guard::allow_unclassified(),
         (),
     );

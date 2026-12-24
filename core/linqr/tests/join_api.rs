@@ -73,7 +73,6 @@ fn paid_sum_and_ordinary_chaining() -> Result<(), EvalError> {
             .query(|o| o.status == Status::Paid)
             .join(items.on(|o, i| o.id == i.order_id))
             .sum(|_, i| i.item_value * i.item_count)
-            .run()
     };
     assert_eq!(total(&items)?, 35);
     items.push(items[0].duplicate());
@@ -89,8 +88,7 @@ fn paid_sum_and_ordinary_chaining() -> Result<(), EvalError> {
         .join(products.on(|_, i, p| i.item_value == p.id))
         .join(orders.on(|o, _, _, copy| o.id == copy.id))
         .query(|o, _, p, copy| o.status == Status::Paid && p.available && copy.id == o.id)
-        .sum(|_, i, p, _| p.id * i.item_count)
-        .run()?;
+        .sum(|_, i, p, _| p.id * i.item_count)?;
     assert_eq!(chained, 40);
     Ok(())
 }
@@ -113,13 +111,12 @@ fn checked_sum_follows_left_then_right_order() {
         orders
             .join(items.on(|o, i| o.id == i.order_id))
             .sum(|_, i| i.item_value * i.item_count)
-            .run()
     };
     assert_eq!(total([i64::MAX, 1, -1]), Ok(i64::MAX));
     assert_eq!(total([i64::MAX, -1, 1]), Ok(i64::MAX));
     assert_eq!(total([i64::MAX, 1, 1]), Err(EvalError::ArithmeticOverflow));
     assert!(matches!(
-        orders.join(orders.on(|o, r| o.id < r.id)).sum(|o, _| o.id).run(),
+        orders.join(orders.on(|o, r| o.id < r.id)).sum(|o, _| o.id),
         Err(EvalError::UnsupportedJoin(_))
     ));
 }
@@ -143,9 +140,9 @@ fn joined_sum_reads_only_the_selected_measure() -> Result<(), EvalError> {
         reading: f64::NAN,
     }];
     let joined = || orders.join(readings.on(|order, reading| order.id == reading.order_id));
-    assert_eq!(joined().sum(|_, reading| reading.amount).run()?, 7);
+    assert_eq!(joined().sum(|_, reading| reading.amount)?, 7);
     assert_eq!(
-        joined().sum(|_, reading| reading.reading).run(),
+        joined().sum(|_, reading| reading.reading),
         Err(EvalError::NonFiniteFloat)
     );
     Ok(())
@@ -228,22 +225,19 @@ fn composite_keys_inner_left_has_lacks_and_qualified() -> Result<(), EvalError> 
     let inner = orders
         .inner_join(&lines, |o, l| o.tenant == l.tenant && o.id == l.order_id)
         .select(|o, l| (o.tenant, o.id, l.qty))
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(inner, vec![(1, 10, 2), (1, 10, 4), (2, 10, 3)]);
 
     let with_lines = orders
         .has(&lines, |o, l| o.tenant == l.tenant && o.id == l.order_id)
         .select(|o| (o.tenant, o.id))
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(with_lines, vec![(1, 10), (2, 10)]);
 
     let without_lines = orders
         .lacks(&lines, |o, l| o.tenant == l.tenant && o.id == l.order_id)
         .select(|o| (o.tenant, o.id))
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(without_lines, vec![(1, 20)]);
 
     let multi_line = orders
@@ -252,8 +246,7 @@ fn composite_keys_inner_left_has_lacks_and_qualified() -> Result<(), EvalError> 
             |o, l| o.tenant == l.tenant && o.id == l.order_id,
         )
         .select(|o| (o.tenant, o.id))
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(multi_line, vec![(1, 10)]);
 
     let one_or_fewer = orders
@@ -262,8 +255,7 @@ fn composite_keys_inner_left_has_lacks_and_qualified() -> Result<(), EvalError> 
             |o, l| o.tenant == l.tenant && o.id == l.order_id,
         )
         .select(|o| (o.tenant, o.id))
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(one_or_fewer, vec![(1, 20), (2, 10)]);
 
     Ok(())
@@ -288,16 +280,14 @@ fn composite_f64_keys_keep_neg_zero_eq_and_reject_nan() {
     assert_eq!(
         left.left_join(&right, |l, r| l.bucket == r.bucket && l.k == r.k)
             .select(|_, r| r.v)
-            .all()
-            .run(),
+            .all(),
         Ok(vec![Some(42)])
     );
 
     let nan_right = vec![RightF { bucket: 1, k: f64::NAN, v: 1 }];
     assert_eq!(
         left.inner_join(&nan_right, |l, r| l.bucket == r.bucket && l.k == r.k)
-            .count()
-            .run(),
+            .count(),
         Err(EvalError::NonFiniteFloat)
     );
 }
@@ -316,8 +306,7 @@ fn left_join_pairs_filter_select_sum_and_empty_right() -> Result<(), EvalError> 
 
     let pairs = orders
         .left_join(&refunds, |o, r| o.tenant == r.tenant && o.id == r.order_id)
-        .pairs()
-        .run()?;
+        .pairs()?;
     assert_eq!(
         pairs,
         vec![
@@ -331,28 +320,24 @@ fn left_join_pairs_filter_select_sum_and_empty_right() -> Result<(), EvalError> 
         .left_join(&refunds, |o, r| o.tenant == r.tenant && o.id == r.order_id)
         .query(|_, r| r.is_none() || r.cents < Some(100))
         .select(|o, r| (o.id, r.cents))
-        .all()
-        .run()?;
+        .all()?;
     let explicit = orders
         .left_join(&refunds, q!(|o, r| o.tenant == r.tenant && o.id == r.order_id))
         .query(q!(|_, r| r.is_none() || r.cents < Some(100)))
         .select(q!(|o, r| (o.id, r.cents)))
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(plain, explicit);
     assert_eq!(plain, vec![(10, Some(50)), (20, None)]);
 
     let refund_sum = orders
         .left_join(&refunds, |o, r| o.tenant == r.tenant && o.id == r.order_id)
-        .sum(|_, r| r.cents)
-        .run()?;
+        .sum(|_, r| r.cents)?;
     assert_eq!(refund_sum, 300);
 
     let empty: Vec<TenantRefund> = Vec::new();
     let all_none = orders
         .left_join(&empty, |o, r| o.tenant == r.tenant && o.id == r.order_id)
-        .pairs()
-        .run()?;
+        .pairs()?;
     assert_eq!(
         all_none,
         vec![(&orders[0], None), (&orders[1], None), (&orders[2], None)]
@@ -382,8 +367,7 @@ fn multi_binding_q_and_rules_on_two_and_three_bindings() -> Result<(), EvalError
             order_id: o.id,
             subtotal: l.subtotal(),
         }))
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(
         via_q,
         vec![
@@ -396,8 +380,7 @@ fn multi_binding_q_and_rules_on_two_and_three_bindings() -> Result<(), EvalError
         .inner_join(&lines, q!(|o, l| o.tenant == l.tenant && o.id == l.order_id))
         .left_join(&refunds, q!(|o, _, r| o.tenant == r.tenant && o.id == r.order_id))
         .query(q!(|o, l, r| o.is_active() && l.subtotal() >= min_sub && r.is_some()))
-        .sum(q!(|_, l, _| l.subtotal()))
-        .run()?;
+        .sum(q!(|_, l, _| l.subtotal()))?;
     assert_eq!(sum_3way_q, 100);
     Ok(())
 }
@@ -417,14 +400,13 @@ fn flat_joins_capture_locals_and_declared_rel_related_to() -> Result<(), EvalErr
     let via_rel = orders
         .join(lines.via(TENANT_ORDER_LINES))
         .select(|o, l| (o.id, l.subtotal()))
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(via_rel, vec![(10, 60), (20, 40)]);
 
-    let with_refund = orders.has_rel(&refunds).select(|o| o.id).all().run()?;
+    let with_refund = orders.has_rel(&refunds).select(|o| o.id).all()?;
     assert_eq!(with_refund, vec![10]);
 
-    let no_refund = orders.lacks_rel(&refunds).select(|o| o.id).all().run()?;
+    let no_refund = orders.lacks_rel(&refunds).select(|o| o.id).all()?;
     assert_eq!(no_refund, vec![20]);
 
     let min_qty = 2_i64;
@@ -434,8 +416,7 @@ fn flat_joins_capture_locals_and_declared_rel_related_to() -> Result<(), EvalErr
             |o, l| o.tenant == l.tenant && o.id == l.order_id,
         )
         .select(|o, l| (o.id, l.qty))
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(filtered, vec![(10, 2)]);
     Ok(())
 }

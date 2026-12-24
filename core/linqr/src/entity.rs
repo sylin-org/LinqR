@@ -1261,22 +1261,24 @@ pub trait Queryable: FromRow + 'static {
     fn plan() -> crate::ir::Plan<Self> {
         crate::ir::Plan::new()
     }
-    /// Starts an empty, statically filter-only [`Filter<Self>`](crate::ir::Filter).
-    fn filter_plan() -> crate::ir::Filter<Self> {
-        crate::ir::Filter::empty()
+    /// Capture a reusable condition over a single row.
+    fn rule<R: crate::query::IntoFilter<Self>>(f: impl Fn(&Self::Proxy) -> R) -> crate::ir::Rule<Self> {
+        crate::ir::Rule::empty().query(f)
     }
-    /// Captures a statically filter-only [`Filter<Self>`](crate::ir::Filter) from a predicate closure.
-    fn filter<R: crate::query::IntoFilter<Self>, F: Fn(&Self::Proxy) -> R>(
-        f: F,
-    ) -> crate::ir::Filter<Self> {
-        crate::ir::Filter::empty().query(f)
+
+    /// Check capture immediately, before sharing the rule.
+    fn try_rule<R: crate::query::IntoFilter<Self>>(
+        f: impl Fn(&Self::Proxy) -> R,
+    ) -> Result<crate::ir::Rule<Self>, crate::ir::CaptureError> {
+        crate::ir::Rule::empty().try_query(f)
     }
-    /// Captures a reusable predicate, returning a typed refusal if capture cannot finish.
-    fn try_filter<R: crate::query::IntoFilter<Self>, F: Fn(&Self::Proxy) -> R>(
-        f: F,
-    ) -> Result<crate::ir::Filter<Self>, crate::ir::CaptureError> {
-        crate::ir::Filter::empty().try_query(f)
+
+    /// Give a calculation its row type. The original closure remains reusable
+    /// wherever a projection or measure can be written inline.
+    fn value<P: crate::query::IntoSelect<Self>, F: Fn(&Self::Proxy) -> P>(f: F) -> F {
+        f
     }
+
     fn leaf_scalars(&self) -> Vec<Scalar> {
         (0..Self::LEAVES).map(|i| self.field_scalar(FieldId(i as u16))).collect()
     }

@@ -87,7 +87,7 @@ fn check_case(case: Case, mongo: Option<&Database>) -> Result<(), TestCaseError>
             row
         })
         .collect();
-    let sqlite_db = Sqlite::in_memory().unwrap();
+    let sqlite_db = Sqlite::in_memory().unwrap().blocking();
     let sqlite_table = sqlite_db.create_table::<Entry>().unwrap();
     sqlite_db.insert(&rows).unwrap();
     let json_db = JsonDoc::new();
@@ -99,17 +99,16 @@ fn check_case(case: Case, mongo: Option<&Database>) -> Result<(), TestCaseError>
     let ceiling = FieldId(2);
     assert_eq!(Entry::schema().col(quantity).path, ["quantity"]);
     assert_eq!(Entry::schema().col(ceiling).path, ["ceiling"]);
-    let left = Plan::<Entry>::try_filter_expr(|arena| {
+    let left = Rule::<Entry>::try_from_expr(|arena| {
         let lhs = arena.intern(ExprNode::Field(quantity));
         let rhs = arena.intern(ExprNode::Field(ceiling));
         arena.intern(ExprNode::Cmp(cmp, lhs, rhs))
     })
     .unwrap();
-    let right = Entry::plan().query(q!(|p| {
+    let right = Entry::rule(q!(|p| {
         p.active && p.amount.between(lo, hi) && !p.quantity.is_in(&blocked)
     }));
-    let right_probed = Entry::plan()
-        .query(|p| p.active && p.amount.between(lo, hi) && !p.quantity.is_in(&blocked));
+    let right_probed = Entry::rule(|p| p.active && p.amount.between(lo, hi) && !p.quantity.is_in(&blocked));
 
     let where_ids = |accept: fn(bool, bool) -> bool| {
         rows.iter()
@@ -128,28 +127,28 @@ fn check_case(case: Case, mongo: Option<&Database>) -> Result<(), TestCaseError>
     let rhs = where_ids(|_, r| r);
     let neither = where_ids(|l, r| !(l || r));
     let not_both = where_ids(|l, r| !(l && r));
-    let not_left = left.clone().not();
-    let not_right = right.clone().not();
+    let not_left = !&left;
+    let not_right = !&right;
     for (name, plan, expected) in [
         ("nullable comparison", left.clone(), &lhs),
         ("nullable complement", not_left.clone(), &not_lhs),
-        ("double complement", not_left.clone().not(), &lhs),
+        ("double complement", !&not_left, &lhs),
         ("explicit membership and range", right.clone(), &rhs),
         ("probed membership and range", right_probed, &rhs),
         (
             "negated disjunction",
-            left.clone().or_plan(&right).not(),
+            !(&left | &right),
             &neither,
         ),
         (
             "conjoined complements",
-            not_left.clone().then(&not_right),
+            not_left.then(&not_right),
             &neither,
         ),
-        ("negated conjunction", left.then(&right).not(), &not_both),
+        ("negated conjunction", !(left & right), &not_both),
         (
             "disjoined complements",
-            not_left.or_plan(&not_right),
+            not_left | not_right,
             &not_both,
         ),
     ] {
@@ -160,10 +159,8 @@ fn check_case(case: Case, mongo: Option<&Database>) -> Result<(), TestCaseError>
             Fetch::All,
         )
         .unwrap();
-        let vec_rows: Vec<Entry> = rows
-            .apply(&plan)
+        let vec_rows: Vec<Entry> = plan.on(&rows)
             .all()
-            .run()
             .unwrap()
             .into_iter()
             .map(|r| Entry {
@@ -178,13 +175,13 @@ fn check_case(case: Case, mongo: Option<&Database>) -> Result<(), TestCaseError>
             ("Vec", vec_rows),
             ("unfused", eval_unfused_rows(None, &plan, &rows).unwrap()),
             ("fused", eval_fused_rows(&tpl, &params, &rows).unwrap()),
-            ("SQLite", (&sqlite_table).apply(&plan).all().run().unwrap()),
-            ("JSON documents", (&json_coll).apply(&plan).all().run().unwrap()),
+            ("SQLite", plan.on(&sqlite_table).all().unwrap()),
+            ("JSON documents", plan.on(&json_coll).all().unwrap()),
         ] {
             prop_assert_eq!(ids(&actual), &expected[..], "{} on {}", name, engine);
         }
         if let Some(mongo) = &mongo {
-            let actual = (&mongo.0).apply(&plan).all().run().unwrap();
+            let actual = plan.on(&mongo.0).all().unwrap();
             prop_assert_eq!(ids(&actual), &expected[..], "{} on MongoDB", name);
         }
     }

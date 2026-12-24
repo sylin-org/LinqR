@@ -37,8 +37,8 @@ fn validator_binds_the_filter_and_refuses_other_plan_shapes() {
 
     let projected = Product::plan().select(|p| p.name);
     for error in [
-        MongoArtifact::validator(&plan.clone().skip(0)),
-        MongoArtifact::validator(&plan.clone().take(1)),
+        MongoArtifact::validator(&plan.skip(0)),
+        MongoArtifact::validator(&plan.take(1)),
         MongoArtifact::validator(&plan.order_by(|p| p.id)),
         MongoArtifact::validator(&projected),
     ]

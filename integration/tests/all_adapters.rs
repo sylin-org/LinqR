@@ -296,7 +296,6 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
     let t1_orders: Vec<InvoiceOrder> = orders
         .query(|o| o.tenant_id == 1)
         .all()
-        .run()
         .unwrap()
         .into_iter()
         .cloned()
@@ -304,7 +303,6 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
     let t1_lines: Vec<InvoiceLine> = lines
         .query(|l| l.tenant_id == 1)
         .all()
-        .run()
         .unwrap()
         .into_iter()
         .cloned()
@@ -312,7 +310,6 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
     let t1_refunds: Vec<RefundClaim> = refunds
         .query(|r| r.tenant_id == 1)
         .all()
-        .run()
         .unwrap()
         .into_iter()
         .cloned()
@@ -326,7 +323,6 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
                 .on(|o, l| o.id == l.order_id),
         )
         .pairs()
-        .run()
         .unwrap();
     assert_eq!(borrowed_pairs.len(), 2);
     assert!(std::ptr::eq(borrowed_pairs[0].0, &orders[0]));
@@ -344,11 +340,11 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
         .order_by(q!(|r| *r));
     let expected_regions = vec!["EU".to_string(), "NA".to_string()];
     assert_eq!(
-        t1_orders.apply(&distinct_plan).all().run().unwrap(),
+        distinct_plan.on(&t1_orders).all().unwrap(),
         expected_regions
     );
     assert_eq!(
-        (&t1_orders[..]).apply(&distinct_plan_q).all().run().unwrap(),
+        distinct_plan_q.on(&t1_orders[..]).all().unwrap(),
         expected_regions
     );
 
@@ -358,7 +354,6 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
         .order_by(|o| o.id)
         .select(|o| o.id)
         .all()
-        .run()
         .unwrap();
     assert_eq!(expected_settled_ids, vec![1, 2, 3]);
 
@@ -372,7 +367,6 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
             .order_by(|o| o.id)
             .select(|o| o.id)
             .all()
-            .run()
             .unwrap(),
         expected_settled_ids
     );
@@ -386,7 +380,6 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
         .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
         .order_by(|r| r.0)
         .all()
-        .run()
         .unwrap();
     assert_eq!(
         expected_tier_rollup,
@@ -400,7 +393,7 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
 
     // 2. `linqr_stream::Feed`
     let (feed_distinct, distinct_polls) = counting_feed(&t1_orders);
-    let err = feed_distinct.apply(&distinct_plan).all().await.unwrap_err();
+    let err = distinct_plan.on(feed_distinct).all().await.unwrap_err();
     assert_eq!(err, FeedError::UnsupportedDistinct);
     assert_eq!(distinct_polls.load(Ordering::SeqCst), 0);
 
@@ -455,7 +448,7 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
     let sq_refunds = &sq_refunds_owned;
 
     assert_eq!(
-        sq_orders.apply(&distinct_plan).all().await.unwrap(),
+        distinct_plan.on(sq_orders).all().await.unwrap(),
         expected_regions
     );
     assert_eq!(
@@ -514,7 +507,7 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
     let jd_refunds = &jd_refunds_owned;
 
     assert_eq!(
-        jd_orders.apply(&distinct_plan_q).all().run().unwrap(),
+        distinct_plan_q.on(jd_orders).all().unwrap(),
         expected_regions
     );
     assert_eq!(
@@ -524,7 +517,6 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
             .order_by(|o| o.id)
             .select(|o| o.id)
             .all()
-            .run()
             .unwrap(),
         expected_settled_ids
     );
@@ -537,7 +529,6 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
             .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
             .order_by(|r| r.0)
             .all()
-            .run()
             .unwrap(),
         expected_tier_rollup
     );
@@ -546,7 +537,6 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
             .without(jd_refunds.on(|o, r| o.id == r.order_id))
             .join(jd_lines.on(|o, l| o.id == l.order_id))
             .sum(|_, l| l.qty * l.unit_price - l.rebate.unwrap_or(zero))
-            .run()
             .unwrap(),
         expected_net_total
     );
@@ -570,7 +560,7 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
         let pg_refunds = &pg_refunds_owned;
 
         assert_eq!(
-            pg_orders.apply(&distinct_plan).all().await.unwrap(),
+            distinct_plan.on(pg_orders).all().await.unwrap(),
             expected_regions
         );
         assert_eq!(
@@ -643,11 +633,11 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
         let m_refunds = &m_refunds_owned;
 
         assert_eq!(
-            m_orders.apply(&distinct_plan).all().run().unwrap(),
+            distinct_plan.on(m_orders).all().unwrap(),
             expected_regions
         );
-        assert_eq!(m_orders.apply(&distinct_plan).count().run().unwrap(), 2);
-        assert!(m_orders.apply(&distinct_plan).exists().run().unwrap());
+        assert_eq!(distinct_plan.on(m_orders).count().unwrap(), 2);
+        assert!(distinct_plan.on(m_orders).exists().unwrap());
         assert_eq!(
             m_orders
                 .with(m_lines.on(|o, l| o.id == l.order_id))
@@ -655,7 +645,6 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
                 .order_by(|o| o.id)
                 .select(|o| o.id)
                 .all()
-                .run()
                 .unwrap(),
             expected_settled_ids
         );
@@ -668,7 +657,6 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
                 .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
                 .order_by(|r| r.0)
                 .all()
-                .run()
                 .unwrap(),
             expected_tier_rollup
         );
@@ -677,7 +665,6 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
                 .without(m_refunds.on(|o, r| o.id == r.order_id))
                 .join(m_lines.on(|o, l| o.id == l.order_id))
                 .sum(|_, l| l.qty * l.unit_price - l.rebate.unwrap_or(zero))
-                .run()
                 .unwrap(),
             expected_net_total
         );
@@ -813,7 +800,7 @@ async fn satellites_rules_garde_cedar_and_multi_relation_guard_join_work_togethe
     assert_eq!(reported_paths, vec!["customer", "tax_rate"]);
 
     let contains_filter =
-        InvoiceOrder::filter(|o| o.customer.contains("Acme.") && o.region == "NA");
+        InvoiceOrder::rule(|o| o.customer.contains("Acme.") && o.region == "NA");
     let cedar_when = linqr_cedar::emit_when(&contains_filter).unwrap();
     let cedar_rendered = cedar_when.to_string();
     assert!(
@@ -905,7 +892,6 @@ async fn satellites_rules_garde_cedar_and_multi_relation_guard_join_work_togethe
     let jd_denied = (&jd_lines)
         .guarded(&line_guard, &analyst)
         .select(|l| l.secret_cost)
-        .all()
-        .run();
+        .all();
     assert!(matches!(jd_denied, Err(GuardedError::Denied(_))));
 }

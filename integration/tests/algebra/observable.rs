@@ -82,30 +82,30 @@ fn proptest_observable_compositions_match_rust() {
     let coll = mongo.as_ref().map(|f| f.load(&lines).unwrap());
 
     macro_rules! check {
-        ($plan:expr, $terminal:ident, $expected:expr) => {{
+        ($plan:expr, $terminal:ident $(($n:expr))?, $expected:expr) => {{
             let plan = $plan;
             let expected = $expected;
             assert_eq!(
-                lines.apply(&plan).$terminal().run(),
+                plan.on(&lines).$terminal($($n)?),
                 expected,
                 "Vec {}",
                 plan.describe()
             );
             assert_eq!(
-                evaluated(js.apply(&plan).$terminal().run()),
+                evaluated(plan.on(js).$terminal($($n)?)),
                 expected,
                 "JsonDoc {}",
                 plan.describe()
             );
             assert_eq!(
-                evaluated(rt.block_on(async { sq.apply(&plan).$terminal().await })),
+                evaluated(rt.block_on(async { plan.on(sq).$terminal($($n)?).await })),
                 expected,
                 "SQLite {}",
                 plan.describe()
             );
             if let Some(pg) = &table {
                 assert_eq!(
-                    evaluated(rt.block_on(async { pg.apply(&plan).$terminal().await })),
+                    evaluated(rt.block_on(async { plan.on(pg).$terminal($($n)?).await })),
                     expected,
                     "PostgreSQL {}",
                     plan.describe()
@@ -113,7 +113,7 @@ fn proptest_observable_compositions_match_rust() {
             }
             if let Some(mongo) = &coll {
                 assert_eq!(
-                    evaluated(mongo.apply(&plan).$terminal().run()),
+                    evaluated(plan.on(mongo).$terminal($($n)?)),
                     expected,
                     "MongoDB {}",
                     plan.describe()
@@ -122,22 +122,22 @@ fn proptest_observable_compositions_match_rust() {
         }};
     }
     macro_rules! both {
-        ($inline:expr, $explicit:expr, $terminal:ident, $expected:expr) => {{
+        ($inline:expr, $explicit:expr, $terminal:ident $(($n:expr))?, $expected:expr) => {{
             let answer = $expected;
-            check!($inline, $terminal, answer.clone());
-            check!($explicit, $terminal, answer);
+            check!($inline, $terminal $(($n))?, answer.clone());
+            check!($explicit, $terminal $(($n))?, answer);
         }};
     }
 
     for (plain, explicit, equal) in [
         (
-            Line::filter(|l| l.owner == l.reviewer),
-            Line::filter(q!(|l| l.owner == l.reviewer)),
+            Line::rule(|l| l.owner == l.reviewer),
+            Line::rule(q!(|l| l.owner == l.reviewer)),
             true,
         ),
         (
-            Line::filter(|l| l.owner != l.reviewer),
-            Line::filter(q!(|l| l.owner != l.reviewer)),
+            Line::rule(|l| l.owner != l.reviewer),
+            Line::rule(q!(|l| l.owner != l.reviewer)),
             false,
         ),
     ] {
@@ -152,8 +152,8 @@ fn proptest_observable_compositions_match_rust() {
     }
 
     both!(
-        Line::filter(|l| l.priority > Priority::Low),
-        Line::filter(q!(|l| l.priority > Priority::Low)),
+        Line::rule(|l| l.priority > Priority::Low),
+        Line::rule(q!(|l| l.priority > Priority::Low)),
         count,
         Ok(2)
     );
@@ -167,8 +167,8 @@ fn proptest_observable_compositions_match_rust() {
     let first = Line::plan().select(|l| (l.price / l.units, l.units));
     let second = Line::plan().select(|l| (l.units, l.price / l.units));
     both!(
-        first.clone().query(|p| p.1 != 0 && p.0 > 0),
-        second.clone().query(q!(|p| p.0 != 0 && p.1 > 0)),
+        first.query(|p| p.1 != 0 && p.0 > 0),
+        second.query(q!(|p| p.0 != 0 && p.1 > 0)),
         count,
         Ok(guarded)
     );
@@ -184,45 +184,44 @@ fn proptest_observable_compositions_match_rust() {
     ] {
         let query = Line::plan().order_by(|l| l.id).then(&suffix);
         check!(query.clone(), exists, Ok(true));
-        check!(query.clone().take(1), count, Ok(1));
-        check!(query.clone().take(0), count, Ok(0));
-        check!(query.clone().select(|l| l.price + 2), exists, Ok(true));
+        check!(query.take(1), count, Ok(1));
+        check!(query.take(0), count, Ok(0));
+        check!(query.select(|l| l.price + 2), exists, Ok(true));
         check!(
-            query.clone().take(2).query(|l| l.id > 0).select(|l| l.price + 2),
+            query.take(2).query(|l| l.id > 0).select(|l| l.price + 2),
             exists,
             Ok(true)
         );
         check!(
-            suffix.clone().take(2).query(|l| l.id > 0).select(|l| l.price + 2),
+            suffix.take(2).query(|l| l.id > 0).select(|l| l.price + 2),
             exists,
             Ok(true)
         );
         check!(
-            query.clone().take(2).query(|l| l.id > 1).select(|l| l.price + 2),
+            query.take(2).query(|l| l.id > 1).select(|l| l.price + 2),
             exists,
             Err(overflow.clone())
         );
-        check!(query.clone(), is_unique, Err(overflow.clone()));
-        check!(query.clone().skip(1), exists, Err(overflow.clone()));
+        check!(query.clone(), exactly(1), Err(overflow.clone()));
+        check!(query.skip(1), exists, Err(overflow.clone()));
         check!(query, count, Err(overflow.clone()));
     }
-    let filter = Line::plan()
-        .query(|l| l.price + 1 > 0)
-        .query(|l| l.price / l.units > 0);
-    for suffix in [filter.clone(), filter.not().not()] {
+    let filter = Line::rule(|l| l.price + 1 > 0)
+        .and(|l| l.price / l.units > 0);
+    for suffix in [filter.clone(), !!filter] {
         let query = Line::plan().order_by(|l| l.id).then(&suffix);
         check!(query.clone(), exists, Err(zero.clone()));
         check!(query, count, Err(zero.clone()));
     }
     let members = lines.iter().filter(|l| [2, 5].contains(&(l.id + 1))).count();
     both!(
-        Line::filter(|l| (l.id + 1).is_in([2, 5])),
-        Line::filter(q!(|l| (l.id + 1).is_in([2, 5]))),
+        Line::rule(|l| (l.id + 1).is_in([2, 5])),
+        Line::rule(q!(|l| (l.id + 1).is_in([2, 5]))),
         count,
         Ok(members)
     );
     check!(
-        Line::filter(|l| (l.price / l.units).is_in(&[])),
+        Line::rule(|l| (l.price / l.units).is_in(&[])),
         count,
         Err(zero.clone())
     );
@@ -234,11 +233,11 @@ fn proptest_observable_compositions_match_rust() {
         Ok(0)
     );
     for (plan, error) in [
-        (checked.clone().take(0), zero.clone()),
-        (checked.clone().query(|_| false), zero.clone()),
-        (checked.clone().query(|l| include && l.id > 0), zero.clone()),
+        (checked.take(0), zero.clone()),
+        (checked.query(|_| false), zero.clone()),
+        (checked.query(|l| include && l.id > 0), zero.clone()),
         (
-            checked.clone().query(|l| l.id > 1).query(|l| l.id == 0),
+            checked.query(|l| l.id > 1).query(|l| l.id == 0),
             zero.clone(),
         ),
         (checked.query(q!(|l| l.id > 1 && l.id == 0)), zero.clone()),
@@ -301,7 +300,7 @@ fn proptest_observable_compositions_match_rust() {
             .take(n)
             .map(|l| l.price.checked_add(1).ok_or(EvalError::ArithmeticOverflow))
             .collect::<Result<Vec<_>, _>>();
-        let p = ordered.clone().take(n).select(|l| l.price + 1);
+        let p = ordered.take(n).select(|l| l.price + 1);
         check!(p.clone(), all, expected.clone());
         check!(p.clone(), count, expected.map(|v| v.len()));
         check!(p, exists, Ok(n != 0));
@@ -320,19 +319,19 @@ fn proptest_observable_compositions_match_rust() {
     check!(ranked.clone(), count, Err(EvalError::ArithmeticOverflow));
     check!(ranked.clone(), exists, Err(EvalError::ArithmeticOverflow));
     check!(
-        ranked.clone().query(|l| l.id == 3),
+        ranked.query(|l| l.id == 3),
         count,
         Err(EvalError::ArithmeticOverflow)
     );
     check!(
-        ranked.clone().query(|l| l.id == 3).take(0),
+        ranked.query(|l| l.id == 3).take(0),
         count,
         Err(EvalError::ArithmeticOverflow)
     );
     check!(ranked.take(0), count, Err(EvalError::ArithmeticOverflow));
     let checked = Line::plan().query(|l| l.price + 1 > 0);
     check!(checked.clone(), exists, Ok(true));
-    check!(checked.clone().take(1), count, Ok(1));
+    check!(checked.take(1), count, Ok(1));
     check!(checked.take(0), count, Ok(0));
     check!(
         Line::plan().take(0).query(|l| l.price + 1 > 0),
@@ -393,7 +392,7 @@ fn proptest_observable_compositions_match_rust() {
     );
     check!(
         Line::plan().order_by(|l| l.id).select(|l| l.price + 1),
-        is_unique,
+        exactly(1),
         Err(EvalError::ArithmeticOverflow)
     );
     check!(
@@ -416,7 +415,7 @@ fn proptest_observable_compositions_match_rust() {
         .select(|g| (g.key, g.sum(|l| l.price)));
     check!(totals.clone(), count, Err(EvalError::ArithmeticOverflow));
     check!(
-        totals.clone().take(0),
+        totals.take(0),
         exists,
         Err(EvalError::ArithmeticOverflow)
     );
@@ -431,12 +430,12 @@ fn proptest_observable_compositions_match_rust() {
         .select(|g| (g.key, g.sum(|l| l.price / l.units)));
     check!(by_id.clone(), exists, Err(EvalError::DivisionByZero));
     check!(
-        by_id.clone().query(|g| g.0 == 3),
+        by_id.query(|g| g.0 == 3),
         all,
         Err(EvalError::DivisionByZero)
     );
     check!(
-        by_id.clone().order_by(|g| g.0.desc()).take(1),
+        by_id.order_by(|g| g.0.desc()).take(1),
         exists,
         Err(EvalError::DivisionByZero)
     );
@@ -446,7 +445,7 @@ fn proptest_observable_compositions_match_rust() {
         Err(EvalError::DivisionByZero)
     );
 
-    let range = filter!(Line => |l, lo: i64, hi: i64| l.id >= lo && l.id <= hi);
+    let range = q!(Line => |l, lo: i64, hi: i64| l.id >= lo && l.id <= hi);
     proptest!(algebra_config(), |(
         lo in 0i64..=7, hi in 1i64..=8, delta in -2i64..=4,
         owner in prop_oneof![Just(None), Just(Some(7_i64)), (-2_i64..=10).prop_map(Some)],
@@ -489,11 +488,11 @@ fn proptest_observable_compositions_match_rust() {
             12 => {
                 let q = range(lo, hi).into_plan().sum(|l| l.units);
                 let expected = population.map(|l| l.units).sum::<i64>();
-                assert_eq!(lines.ask(&q).run().unwrap(), expected);
-                assert_eq!(js.ask(&q).run().unwrap(), expected);
+                assert_eq!(lines.ask(&q).unwrap(), expected);
+                assert_eq!(js.ask(&q).unwrap(), expected);
                 assert_eq!(rt.block_on(async { sq.ask(&q).await }).unwrap(), expected);
                 if let Some(pg) = &table { assert_eq!(rt.block_on(async { pg.ask(&q).await }).unwrap(), expected); }
-                if let Some(coll) = &coll { assert_eq!(coll.ask(&q).run().unwrap(), expected); }
+                if let Some(coll) = &coll { assert_eq!(coll.ask(&q).unwrap(), expected); }
             }
             13..=15 => {
                 let expected = lines.iter().filter(|left| {
@@ -503,17 +502,17 @@ fn proptest_observable_compositions_match_rust() {
                     } else if shape == 14 { peers.map(|r| r.id).sum::<i64>() > delta }
                     else { peers.all(|r| !r.exempt) }
                 }).map(|l| l.id).collect::<Vec<_>>();
-                let peers = lines.apply(&range(lo, hi)).having(|g| if shape == 13 {
+                let peers = range(lo, hi).on(&lines).having(|g| if shape == 13 {
                     g.at_least(take)
                 } else if shape == 14 { g.sum(|r| r.id).above(delta) }
                 else { g.every(q!(|r| !r.exempt)) });
                 let query = lines.with(peers.on(|l, r| l.units == r.units)).order_by(|l| l.id).select(|l| l.id);
                 let plan = query.plan();
-                assert_eq!(query.all().run().unwrap(), expected);
-                assert_eq!(plan.bind((js, js)).all().run().unwrap(), expected);
+                assert_eq!(query.all().unwrap(), expected);
+                assert_eq!(plan.bind((js, js)).all().unwrap(), expected);
                 assert_eq!(rt.block_on(async { plan.bind((sq, sq)).all().await }).unwrap(), expected);
                 if let Some(pg) = &table { assert_eq!(rt.block_on(async { plan.bind((pg, pg)).all().await }).unwrap(), expected); }
-                if let Some(coll) = &coll { assert_eq!(plan.bind((coll, coll)).all().run().unwrap(), expected); }
+                if let Some(coll) = &coll { assert_eq!(plan.bind((coll, coll)).all().unwrap(), expected); }
             }
             0 => {
                 let distinct = population.map(|l| l.owner).collect::<BTreeSet<_>>();
@@ -610,7 +609,7 @@ fn proptest_observable_compositions_match_rust() {
                             }
                             1 => both!($a, $b, count, rows.map(|r| r.len())),
                             2 => both!($a, $b, exists, rows.map(|r| !r.is_empty())),
-                            _ => both!($a, $b, is_unique, rows.map(|r| r.len() == 1)),
+                            _ => both!($a, $b, exactly(1), rows.map(|r| r.len() == 1)),
                         }
                     }}
                 }

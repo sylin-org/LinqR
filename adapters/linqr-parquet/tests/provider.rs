@@ -198,8 +198,7 @@ fn column_projection_and_row_group_pruning_skip_unused_columns_and_row_groups() 
     store.reset_scan_stats();
     let hits: Vec<i64> = ds
         .query(|m| m.latency_ms == 800)
-        .select(|m| m.id)
-        .run()
+        .select(|m| m.id).all()
         .unwrap();
     assert_eq!(hits, vec![8]);
     let st = store.scan_stats();
@@ -214,8 +213,7 @@ fn column_projection_and_row_group_pruning_skip_unused_columns_and_row_groups() 
     let noted: Vec<i64> = ds
         .query(|m| m.note.is_some())
         .order_by(|m| m.id)
-        .select(|m| m.id)
-        .run()
+        .select(|m| m.id).all()
         .unwrap();
     assert_eq!(noted, vec![8, 9]);
     let st = store.scan_stats();
@@ -224,16 +222,16 @@ fn column_projection_and_row_group_pruning_skip_unused_columns_and_row_groups() 
 
     // 3. Unfiltered count reads 0 columns!
     store.reset_scan_stats();
-    assert_eq!(ds.count().run().unwrap(), 10);
+    assert_eq!(ds.count().unwrap(), 10);
     let st = store.scan_stats();
     assert_eq!(st.columns_read, 0);
 
     store.reset_scan_stats();
-    assert!(ds.query(|m| m.latency_ms >= 0).exists().run().unwrap());
+    assert!(ds.query(|m| m.latency_ms >= 0).exists().unwrap());
     assert_eq!(store.scan_stats().row_groups_read, 1);
 
     store.reset_scan_stats();
-    let ids = ds.skip(1).take(3).select(|m| m.id).run().unwrap();
+    let ids = ds.skip(1).take(3).select(|m| m.id).all().unwrap();
     assert_eq!(ids, [1, 2, 3]);
     assert_eq!(store.scan_stats().row_groups_read, 2);
 
@@ -270,10 +268,10 @@ fn row_group_pruning_never_suppresses_fallible_arithmetic_errors() {
 
     // Count must check a fallible projection, but only for rows inside its window.
     store.reset_scan_stats();
-    assert_eq!(ds.take(1).select(|r| r.num / (r.id - 2)).count().run().unwrap(), 1);
+    assert_eq!(ds.take(1).select(|r| r.num / (r.id - 2)).count().unwrap(), 1);
     assert_eq!(store.scan_stats().row_groups_read, 1);
     assert!(matches!(
-        ds.select(|r| r.num / (r.id - 2)).count().run(),
+        ds.select(|r| r.num / (r.id - 2)).count(),
         Err(StorageError::Eval(linqr::ir::EvalError::DivisionByZero))
     ));
 
@@ -281,7 +279,6 @@ fn row_group_pruning_never_suppresses_fallible_arithmetic_errors() {
     let err = ds
         .query(|r| (r.num / r.den) > 5 && r.id == 2)
         .all()
-        .run()
         .unwrap_err();
     assert!(matches!(err, StorageError::Eval(linqr::ir::EvalError::DivisionByZero)));
 
@@ -289,8 +286,7 @@ fn row_group_pruning_never_suppresses_fallible_arithmetic_errors() {
     store.reset_scan_stats();
     let ok: Vec<i64> = ds
         .query(|r| r.id == 2 && (r.num / r.den) > 5)
-        .select(|r| r.id)
-        .run()
+        .select(|r| r.id).all()
         .unwrap();
     assert_eq!(ok, vec![2]);
     assert_eq!(store.scan_stats().row_groups_skipped, 1);
@@ -321,8 +317,7 @@ fn directory_persistence_external_parquet_files_and_record_batches_work() {
         .dataset::<Item>()
         .query(|i| i.id >= 2)
         .order_by(|i| i.id)
-        .select(|i| i.label)
-        .run()
+        .select(|i| i.label).all()
         .unwrap();
     assert_eq!(labels, vec!["beta", "gamma"]);
 
@@ -333,7 +328,6 @@ fn directory_persistence_external_parquet_files_and_record_batches_work() {
         .dataset_named::<Item>("ext_items")
         .query(|i| i.label.starts_with("a"))
         .count()
-        .run()
         .unwrap();
     assert_eq!(count, 1);
 
@@ -364,8 +358,7 @@ fn directory_persistence_external_parquet_files_and_record_batches_work() {
         .dataset_named::<Item>("live_batch")
         .query(|i| i.id >= 20)
         .order_by(|i| i.id)
-        .select(|i| (i.id, i.label))
-        .run()
+        .select(|i| (i.id, i.label)).all()
         .unwrap();
     assert_eq!(batch_hits, vec![(20, "y".into()), (30, "z".into())]);
 }
@@ -385,8 +378,7 @@ fn pruning_and_limits_stop_before_unreached_decode_errors() {
     assert!(
         partial
             .query(|i| i.id == 100)
-            .select(|i| i.label)
-            .run()
+            .select(|i| i.label).all()
             .unwrap()
             .is_empty()
     );
@@ -395,16 +387,15 @@ fn pruning_and_limits_stop_before_unreached_decode_errors() {
     assert!(
         partial
             .query(|i| i.id == 7)
-            .select(|i| i.label)
-            .run()
+            .select(|i| i.label).all()
             .is_err()
     );
 
     // One Arrow batch, with an invalid value after the requested prefix.
     mem.register_record_batches("nullable_ids", vec![batch]);
     let items = mem.dataset_named::<Item>("nullable_ids");
-    assert_eq!(items.take(1).select(|i| i.id).run().unwrap(), vec![7]);
-    assert!(items.select(|i| i.id).run().is_err());
+    assert_eq!(items.take(1).select(|i| i.id).all().unwrap(), vec![7]);
+    assert!(items.select(|i| i.id).all().is_err());
 }
 
 #[test]
@@ -426,18 +417,16 @@ fn rejected_skipped_and_unselected_cells_in_one_batch_are_not_converted() {
     assert_eq!(
         items
             .query(|i| i.id == 1)
-            .select(|i| i.label)
-            .run()
+            .select(|i| i.label).all()
             .unwrap(),
         ["ok"]
     );
-    assert_eq!(items.skip(1).select(|i| i.label).run().unwrap(), ["ok"]);
+    assert_eq!(items.skip(1).select(|i| i.label).all().unwrap(), ["ok"]);
     assert_eq!(
         items
             .order_by(|i| i.id)
             .take(1)
-            .select(|i| i.label)
-            .run()
+            .select(|i| i.label).all()
             .unwrap(),
         ["ok"]
     );
@@ -445,7 +434,6 @@ fn rejected_skipped_and_unselected_cells_in_one_batch_are_not_converted() {
         items
             .query(|i| i.id == 2 || i.label == "ok")
             .count()
-            .run()
             .unwrap(),
         2
     );
@@ -453,12 +441,11 @@ fn rejected_skipped_and_unselected_cells_in_one_batch_are_not_converted() {
         items
             .query(|i| i.id != 2 && i.label == "ok")
             .count()
-            .run()
             .unwrap(),
         1
     );
     assert!(matches!(
-        items.query(|i| i.id == 1 || i.label == "ok").count().run(),
+        items.query(|i| i.id == 1 || i.label == "ok").count(),
         Err(StorageError::Engine(_))
     ));
     // Both sides can contain bad payloads. An unmatched row must never
@@ -482,33 +469,30 @@ fn rejected_skipped_and_unselected_cells_in_one_batch_are_not_converted() {
     assert_eq!(
         wanted
             .left_join(items, |a, b| a.id == b.id)
-            .select(|a, b| (a.id, b.label))
-            .run()
+            .select(|a, b| (a.id, b.label)).all()
             .unwrap(),
         [(1, Some("ok".into())), (3, None)]
     );
     assert_eq!(
         items
             .with(wanted.on(|a, b| a.id == b.id))
-            .select(|i| i.label)
-            .run()
+            .select(|i| i.label).all()
             .unwrap(),
         ["ok"]
     );
     assert!(matches!(
         items
             .inner_join(items, |a, b| a.id == b.id)
-            .select(|_, b| b.label)
-            .run(),
+            .select(|_, b| b.label).all(),
         Err(StorageError::Engine(_))
     ));
     // First error follows expression order even within the same row.
     assert!(matches!(
-        items.select(|i| (i.id / (i.id - 2), i.label)).run(),
+        items.select(|i| (i.id / (i.id - 2), i.label)).all(),
         Err(StorageError::Eval(linqr::ir::EvalError::DivisionByZero))
     ));
     assert!(matches!(
-        items.select(|i| (i.label, i.id / (i.id - 2))).run(),
+        items.select(|i| (i.label, i.id / (i.id - 2))).all(),
         Err(StorageError::Engine(_))
     ));
 }
@@ -559,7 +543,6 @@ fn parquet_joins_across_engines_with_sqlite_via_seam_and_enforces_scopes() {
         .select(|c, e| (c.name, e.ms))
         .order_by(|row| row.1)
         .all()
-        .run()
         .unwrap();
     assert_eq!(
         joined,

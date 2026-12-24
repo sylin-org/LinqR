@@ -22,14 +22,14 @@ fn flat_right_columns_follow_the_left_schema() {
     let ids = vec![2i64];
     let expected = vec![(2, "right 2".to_string())];
     let plain = tickets.inner_join(&labels, |t, p| t.id == p.0)
-        .select(|t, p| (t.id, p.1)).all().run();
+        .select(|t, p| (t.id, p.1)).all();
     let explicit = tickets.inner_join(&labels, q!(|t, p| t.id == p.0))
-        .select(q!(|t, p| (t.id, p.1))).all().run();
+        .select(q!(|t, p| (t.id, p.1))).all();
     assert_eq!(plain, Ok(expected));
     assert_eq!(explicit, plain);
-    assert_eq!(tickets.has(&labels, q!(|t, p| t.id == p.0)).count().run(), Ok(1));
-    assert_eq!(tickets.has(&ids, q!(|t, id| t.id == *id)).count().run(), Ok(1));
-    let unmatched = tickets.lacks(&ids, q!(|t, id| t.id == *id)).select(|t| t.id).all().run();
+    assert_eq!(tickets.has(&labels, q!(|t, p| t.id == p.0)).count(), Ok(1));
+    assert_eq!(tickets.has(&ids, q!(|t, id| t.id == *id)).count(), Ok(1));
+    let unmatched = tickets.lacks(&ids, q!(|t, id| t.id == *id)).select(|t| t.id).all();
     assert_eq!(unmatched, Ok(vec![1]));
 }
 
@@ -40,18 +40,18 @@ fn flat_left_and_right_share_the_join_capture() {
     let ids = vec![2i64];
     let left = labels.as_slice().query(|p| p.0 > 0);
     let result = left.inner_join(&tickets, q!(|p, t| p.0 == t.id))
-        .select(q!(|p, t| (p.1, t.title))).all().run();
+        .select(q!(|p, t| (p.1, t.title))).all();
     assert_eq!(result, Ok(vec![("right 2".to_string(), "left 2".to_string())]));
     let both = labels.as_slice().query(|p| p.0 > 0)
         .inner_join(&ids, q!(|p, id| p.0 == *id))
-        .select(q!(|p, id| (p.1, *id))).all().run();
+        .select(q!(|p, id| (p.1, *id))).all();
     assert_eq!(both, Ok(vec![("right 2".to_string(), 2)]));
 }
 
 #[test]
 fn every_explicit_input_belongs_to_the_same_capture() {
-    let valid = Ticket::filter(|outer| {
-        let inner = Ticket::filter(|local| {
+    let valid = Ticket::rule(|outer| {
+        let inner = Ticket::rule(|local| {
             (q!(|a: &TicketProxy, b: &TicketProxy| a.id < b.points))(local, outer)
         });
         assert_eq!(inner.capture_error(), Some(CaptureError::ForeignCapture));
@@ -70,16 +70,16 @@ fn a_measure_cannot_alias_a_local_expression_or_a_missing_slot() {
     let valid = Ticket::plan().summarize(|outer| {
         let sum = outer.sum(|t| t.id + 1);
         let other = Ticket::plan().query(|t| t.points + 500 > 0).summarize(|_| sum);
-        foreign(data.ask(&other).run());
+        foreign(data.ask(&other));
         let sum = outer.sum(|t| t.id + 1);
         let missing = Ticket::plan().summarize(|_| sum);
-        foreign(data.ask(&missing).run());
-        foreign(Vec::<Ticket>::new().ask(&missing).run());
+        foreign(data.ask(&missing));
+        foreign(Vec::<Ticket>::new().ask(&missing));
         let nested = Ticket::plan().summarize(|s| (s.count(), outer.avg(|t| t.id + 1)));
-        foreign(data.ask(&nested).run());
+        foreign(data.ask(&nested));
         outer.sum(|t| t.id + 1)
     });
-    assert_eq!(data.ask(&valid).run(), Ok(5));
+    assert_eq!(data.ask(&valid), Ok(5));
 }
 
 #[test]
@@ -90,7 +90,7 @@ fn a_direct_measure_cannot_alias_the_same_field_number_on_another_type() {
     let _ = Ticket::plan().summarize(|outer| {
         let sum = outer.sum(|t| t.id);
         let inner = Swapped::plan().summarize(|_| sum);
-        foreign(other.ask(&inner).run());
+        foreign(other.ask(&inner));
         outer.sum(|t| t.id + 1)
     });
 }
@@ -99,12 +99,12 @@ fn a_direct_measure_cannot_alias_the_same_field_number_on_another_type() {
 fn group_keys_cannot_change_identity_or_width() {
     let data = tickets();
     let _ = Ticket::plan().group_by(|t| (t.id, t.points)).select(|outer| {
-        foreign(data.group_by(|t| t.id).select(|_| outer.key).all().run());
+        foreign(data.group_by(|t| t.id).select(|_| outer.key).all());
         outer.key
     });
     let _ = Ticket::plan().group_by(|t| t.points).select(|outer| {
         let inner = Ticket::plan().group_by(|t| t.id).select(|_| outer.key);
-        foreign(data.apply(&inner).all().run());
+        foreign(inner.on(&data).all());
         outer.key
     });
 }
@@ -115,9 +115,9 @@ fn portable_and_member_retaining_groups_reject_foreign_measures() {
     let _ = Ticket::plan().group_by(|t| t.id).select(|outer| {
         let max = outer.max(|t| t.id + 1);
         let groups = || data.query(|t| t.points + 500 > 0).group_by(|t| t.id);
-        foreign(groups().select(|g| (g.key, max)).all().run());
+        foreign(groups().select(|g| (g.key, max)).all());
         let max = outer.max(|t| t.id + 1);
-        foreign(groups().select(|g| (g.key, max, g.rows())).all().run());
+        foreign(groups().select(|g| (g.key, max, g.rows())).all());
         outer.count()
     });
 }
@@ -127,10 +127,10 @@ fn valid_summary_and_group_measures_agree_with_rust_arithmetic() {
     let data = tickets();
     let sum: i64 = data.iter().map(|t| t.points + 1).sum();
     let mean = sum as f64 / data.len() as f64;
-    let totals = data.summarize(|s| (s.sum(|t| t.points + 1), s.avg(q!(|t| t.points + 1)))).run();
+    let totals = data.summarize(|s| (s.sum(|t| t.points + 1), s.avg(q!(|t| t.points + 1))));
     assert_eq!(totals, Ok((sum, Some(mean))));
     let groups = data.group_by(|t| t.id > 0)
-        .select(|g| (g.key, g.sum(q!(|t| t.points + 1)), g.avg(|t| t.points + 1))).all().run();
+        .select(|g| (g.key, g.sum(q!(|t| t.points + 1)), g.avg(|t| t.points + 1))).all();
     assert_eq!(groups, Ok(vec![(true, sum, Some(mean))]));
 }
 
@@ -141,7 +141,7 @@ fn a_nested_flat_input_keeps_its_offset_before_an_optional_join() {
     let other = vec![Ticket { id: 11, title: "match".into(), points: 901 }];
     let joined = data.inner_join(&tags, q!(|t, p| t.id == p.0))
         .left_join(&other, q!(|_, p, u| p.1.0 == u.id))
-        .select(q!(|t, p, u| (t.id, p.1.1, u.points))).all().run();
+        .select(q!(|t, p, u| (t.id, p.1.1, u.points))).all();
     assert_eq!(joined, Ok(vec![(1, 101, Some(901)), (2, 202, None)]));
 }
 
@@ -149,8 +149,8 @@ fn a_nested_flat_input_keeps_its_offset_before_an_optional_join() {
 fn a_foreign_input_is_refused_even_if_its_field_number_is_out_of_range() {
     #[derive(Queryable)]
     struct Small { id: i64 }
-    let _ = Ticket::filter(|outer| {
-        let bad = Small::filter(|local| {
+    let _ = Ticket::rule(|outer| {
+        let bad = Small::rule(|local| {
             (q!(|a: &SmallProxy, b: &TicketProxy| a.id < b.points))(local, outer)
         });
         assert_eq!(bad.capture_error(), Some(CaptureError::ForeignCapture));
@@ -161,7 +161,7 @@ fn a_foreign_input_is_refused_even_if_its_field_number_is_out_of_range() {
 #[test]
 fn reassembled_flat_inputs_must_represent_one_contiguous_row() {
     type Pair = <(i64, i64) as Queryable>::Proxy;
-    let invalid = <(i64, i64)>::filter(|pair| {
+    let invalid = <(i64, i64)>::rule(|pair| {
         (q!(|p: &Pair| p.0 < p.1))(&(pair.1, pair.0))
     });
     assert_eq!(invalid.capture_error(), Some(CaptureError::InvalidReference));
@@ -179,15 +179,15 @@ fn derived_shapes_validate_every_leaf_before_projection_mapping() {
     let valid = Ticket::plan().summarize(|s| {
         let invalid = Ticket::plan().select(|t| t.points)
             .summarize(|local| Totals(local.count(), s.sum(|t| t.id)));
-        foreign(data.ask(&invalid).run());
+        foreign(data.ask(&invalid));
         let by_points = Ticket::plan().select(|t| t.points).group_by(|p| *p)
             .select(|g| Totals(g.count(), s.sum(|t| t.id)));
-        foreign(data.apply(&by_points).all().run());
+        foreign(by_points.on(&data).all());
         foreign(data.select(|t| t.points).group_by(|p| *p)
-            .select(|g| (g.key, (s.count(), g.rows()))).all().run());
+            .select(|g| (g.key, (s.count(), g.rows()))).all());
         Totals(s.count(), s.sum(|t| t.points))
     });
-    assert_eq!(data.ask(&valid).run(), Ok(Totals { count: 2, sum: 30 }));
+    assert_eq!(data.ask(&valid), Ok(Totals { count: 2, sum: 30 }));
 }
 
 #[test]
@@ -206,15 +206,15 @@ fn slots_remain_distinct_across_builders_and_threads() {
     }).join().unwrap();
     let invalid = Ticket::plan().summarize(|_| slot);
     send_sync(&invalid);
-    foreign(data.ask(&invalid).run());
+    foreign(data.ask(&invalid));
 }
 
 #[test]
 fn optional_presence_uses_the_owner_of_its_row() {
     #[derive(Queryable)]
     struct Envelope { ticket: Option<Ticket> }
-    let good = Envelope::filter(|outer| {
-        let inner = Envelope::filter(|_| outer.ticket.is_some());
+    let good = Envelope::rule(|outer| {
+        let inner = Envelope::rule(|_| outer.ticket.is_some());
         assert_eq!(inner.capture_error(), Some(CaptureError::ForeignCapture));
         outer.ticket.is_none()
     });
@@ -227,7 +227,7 @@ fn unwinding_a_nested_flat_capture_restores_the_pending_outer_expression() {
     let plan = Ticket::plan().query(|outer| {
         let pending = (q!(|t: &TicketProxy| t.points > 12))(outer);
         let failure = std::panic::catch_unwind(|| {
-            let _ = <(i64, i64)>::filter(|pair| -> linqr::explicit::Pred {
+            let _ = <(i64, i64)>::rule(|pair| -> linqr::explicit::Pred {
                 let _ = (q!(|p: &Pair| p.1 > 0))(pair);
                 std::panic::panic_any(41u32)
             });
@@ -236,5 +236,5 @@ fn unwinding_a_nested_flat_capture_restores_the_pending_outer_expression() {
         pending
     });
     let data = tickets();
-    assert_eq!(data.apply(&plan).select(|t| t.id).all().run(), Ok(vec![2]));
+    assert_eq!(plan.on(&data).select(|t| t.id).all(), Ok(vec![2]));
 }

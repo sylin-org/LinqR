@@ -8,7 +8,8 @@ type PageOp = SeekOp<ScalarRow>;
 /// Bound execution keeps the result and the exact presentation rules together.
 #[must_use = "a BoundSelection does nothing unless `.await`ed or `.run()` is called"]
 pub struct BoundSelection<'g, S: NarrowScope, K> {
-    exec: linqr::Exec<OwnedRestricted<'g, S>, Question<S::Entity, K>>,
+    source: OwnedRestricted<'g, S>,
+    question: Question<S::Entity, K>,
     columns: Vec<&'static ColumnDef>,
     presenter: Columns<'g, S::Entity>,
     nested: bool,
@@ -96,7 +97,7 @@ macro_rules! bound_output {
             where
                 Question<S::Entity, $op>: ExecSync<OwnedRestricted<'g, S>, Output = $rows, Error = E>,
             {
-                let rows = self.exec.run()?;
+                let (rows, _) = self.question.exec_sync(self.source, ())?;
                 Ok(Self::finish_output(
                     &self.columns,
                     &self.presenter,
@@ -117,14 +118,14 @@ macro_rules! bound_output {
             type IntoFuture = BoundSelectionFuture<
                 'g,
                 S::Entity,
-                <linqr::Exec<OwnedRestricted<'g, S>, Question<S::Entity, $op>> as std::future::IntoFuture>::IntoFuture,
+                linqr::exec::Dispatch<OwnedRestricted<'g, S>, Question<S::Entity, $op>>,
                 $rows,
                 $output,
             >;
 
             fn into_future(self) -> Self::IntoFuture {
                 BoundSelectionFuture {
-                    fut: std::future::IntoFuture::into_future(self.exec),
+                    fut: linqr::exec::Dispatch::new(self.source, self.question, ()),
                     columns: self.columns,
                     presenter: self.presenter,
                     nested: self.nested,
@@ -210,7 +211,7 @@ impl<T: Queryable> Compiled<T, Window<T>> {
         let source = restrict(source, self.permit.as_ref());
         check_wire_demands(&self.demands, source.columns())?;
         let plan = self.operation.bind(&source, |p| p.into_windowed_plan())?;
-        Ok(source.apply(&plan))
+        Ok(plan.on(source))
     }
 
     pub fn plan(&self) -> &linqr::ir::LogicalPlan<T> {
@@ -218,13 +219,13 @@ impl<T: Queryable> Compiled<T, Window<T>> {
     }
 }
 
-impl<T: Queryable> Compiled<T, Filter<T>> {
+impl<T: Queryable> Compiled<T, Rule<T>> {
     pub fn bind<'g, S: IntoRestricted<Entity = T> + 'g>(
         &self, source: S,
     ) -> Result<linqr::Query<Checked<'g, S>, T, linqr::ir::Predicate>, WireError> {
         let source = restrict(source, self.permit.as_ref());
         check_wire_demands(&self.demands, source.columns())?;
-        Ok(source.apply(&self.operation))
+        Ok(self.operation.on(source))
     }
 
     pub fn plan(&self) -> &linqr::ir::LogicalPlan<T> {
@@ -315,7 +316,7 @@ impl<T: Queryable, K> Selection<T, K> {
                 .map_err(WireError::AccessDenied)?;
         }
         Ok(BoundSelection {
-            columns, presenter, nested: false, exec: linqr::Exec::new(source, question),
+            columns, presenter, nested: false, source, question,
         })
     }
 }
@@ -393,7 +394,7 @@ impl WireQuery {
     pub fn compile_filter<T: Queryable>(
         &self,
         permit: Option<&Permit<T>>,
-    ) -> Result<Compiled<T, Filter<T>>, WireError> {
+    ) -> Result<Compiled<T, Rule<T>>, WireError> {
         let grants = permit.map(|p| p.presenter() as &dyn ColumnAccess);
         let mut rec = DemandRecorder::new(grants);
         let filter = compile_user_filter(self, &mut rec)?;
@@ -883,15 +884,13 @@ impl<T: Queryable> PreparedAnswer<T> {
         match &self.kind {
             PreparedAnswerKind::Count(q) => {
                 source.validate_rows(q.plan()).map_err(WireError::AccessDenied)?;
-                let n = linqr::Exec::new(source, q.clone())
-                    .run()
+                let (n, _) = q.clone().exec_sync(source, ())
                     .map_err(WireExecError::Source)?;
                 Ok(WireResponse::Count(n as u64))
             }
             PreparedAnswerKind::Exists(q) => {
                 source.validate_rows(q.plan()).map_err(WireError::AccessDenied)?;
-                let b = linqr::Exec::new(source, q.clone())
-                    .run()
+                let (b, _) = q.clone().exec_sync(source, ())
                     .map_err(WireExecError::Source)?;
                 Ok(WireResponse::Exists(b))
             }
@@ -899,8 +898,7 @@ impl<T: Queryable> PreparedAnswer<T> {
                 source
                     .validate_rows(question.plan())
                     .map_err(WireError::AccessDenied)?;
-                let row = linqr::Exec::new(source, question.clone())
-                    .run()
+                let (row, _) = question.clone().exec_sync(source, ())
                     .map_err(WireExecError::Source)?;
                 Ok(encode_summary_row(names.clone(), &row))
             }
@@ -911,8 +909,7 @@ impl<T: Queryable> PreparedAnswer<T> {
                 source
                     .validate_rows(question.plan())
                     .map_err(WireError::AccessDenied)?;
-                let rows = linqr::Exec::new(source, question.clone())
-                    .run()
+                let (rows, _) = question.clone().exec_sync(source, ())
                     .map_err(WireExecError::Source)?;
                 Ok(encode_group_rows(out_names, rows))
             }
@@ -943,15 +940,13 @@ impl<T: Queryable> PreparedAnswer<T> {
         match &self.kind {
             PreparedAnswerKind::Count(q) => {
                 source.validate_rows(q.plan()).map_err(WireError::AccessDenied)?;
-                let n = linqr::Exec::new(source, q.clone())
-                    .await
+                let (n, _) = q.clone().exec_async(source, ()).await
                     .map_err(WireExecError::Source)?;
                 Ok(WireResponse::Count(n as u64))
             }
             PreparedAnswerKind::Exists(q) => {
                 source.validate_rows(q.plan()).map_err(WireError::AccessDenied)?;
-                let b = linqr::Exec::new(source, q.clone())
-                    .await
+                let (b, _) = q.clone().exec_async(source, ()).await
                     .map_err(WireExecError::Source)?;
                 Ok(WireResponse::Exists(b))
             }
@@ -959,8 +954,7 @@ impl<T: Queryable> PreparedAnswer<T> {
                 source
                     .validate_rows(question.plan())
                     .map_err(WireError::AccessDenied)?;
-                let row = linqr::Exec::new(source, question.clone())
-                    .await
+                let (row, _) = question.clone().exec_async(source, ()).await
                     .map_err(WireExecError::Source)?;
                 Ok(encode_summary_row(names.clone(), &row))
             }
@@ -971,8 +965,7 @@ impl<T: Queryable> PreparedAnswer<T> {
                 source
                     .validate_rows(question.plan())
                     .map_err(WireError::AccessDenied)?;
-                let rows = linqr::Exec::new(source, question.clone())
-                    .await
+                let (rows, _) = question.clone().exec_async(source, ()).await
                     .map_err(WireExecError::Source)?;
                 Ok(encode_group_rows(out_names, rows))
             }
@@ -999,7 +992,7 @@ pub struct KeyedRow {
 /// projected rows with visible unmasked identity keys and completeness overflow detection.
 pub struct KeyedSelection<T: Queryable> {
     question: Question<T, RowOp>,
-    filter: Filter<T>,
+    filter: Rule<T>,
     field_ids: Vec<FieldId>,
     columns: Vec<&'static ColumnDef>,
     key_positions: Vec<usize>,
@@ -1053,7 +1046,7 @@ impl<T: Queryable> KeyedSelection<T> {
             .validate_rows(question.plan())
             .map_err(WireError::AccessDenied)?;
         Ok(BoundKeyedSelection {
-            exec: linqr::Exec::new(source, question),
+            source, question,
             columns,
             key_positions,
             presenter,
@@ -1162,7 +1155,8 @@ impl<T: Queryable> KeyedRowPresenter<T> {
 /// Bound completeness-checked keyed selection ready for `.run()` or `.await`.
 #[must_use = "a BoundKeyedSelection does nothing unless `.await`ed or `.run()` is called"]
 pub struct BoundKeyedSelection<'g, S: NarrowScope> {
-    exec: linqr::Exec<OwnedRestricted<'g, S>, Question<S::Entity, RowOp>>,
+    source: OwnedRestricted<'g, S>,
+    question: Question<S::Entity, RowOp>,
     columns: Vec<&'static ColumnDef>,
     key_positions: Vec<usize>,
     presenter: Columns<'g, S::Entity>,
@@ -1218,7 +1212,7 @@ impl<'g, S: NarrowScope> BoundKeyedSelection<'g, S> {
     where
         Question<S::Entity, RowOp>: ExecSync<OwnedRestricted<'g, S>, Output = Vec<ScalarRow>, Error = E>,
     {
-        let rows = self.exec.run().map_err(WireExecError::Source)?;
+        let (rows, _) = self.question.exec_sync(self.source, ()).map_err(WireExecError::Source)?;
         finish_keyed(
             &self.columns,
             &self.key_positions,
@@ -1279,12 +1273,12 @@ where
     type IntoFuture = BoundKeyedSelectionFuture<
         'g,
         S::Entity,
-        <linqr::Exec<OwnedRestricted<'g, S>, Question<S::Entity, RowOp>> as std::future::IntoFuture>::IntoFuture,
+        linqr::exec::Dispatch<OwnedRestricted<'g, S>, Question<S::Entity, RowOp>>,
     >;
 
     fn into_future(self) -> Self::IntoFuture {
         BoundKeyedSelectionFuture {
-            fut: std::future::IntoFuture::into_future(self.exec),
+            fut: linqr::exec::Dispatch::new(self.source, self.question, ()),
             columns: self.columns,
             key_positions: self.key_positions,
             presenter: self.presenter,

@@ -6,8 +6,8 @@
 //! destination asks for owned values. `vec.into_source()` is an owned source: surviving elements
 //! are moved into the result.
 //!
-//! Destinations. `Vec`, `VecDeque`, `Option`, `HashSet`, `BTreeSet`, `HashMap` and `BTreeMap`,
-//! chosen by type. A borrowed source also materializes `Vec<&T>`, `VecDeque<&T>`, `Option<&T>`,
+//! Destinations. `Vec`, `VecDeque`, `HashSet`, `BTreeSet`, `HashMap` and `BTreeMap`,
+//! chosen by type. A borrowed source also materializes `Vec<&T>`, `VecDeque<&T>`,
 //! `HashSet<&T>` and `BTreeSet<&T>` without cloning any row. Terminals return
 //! `Result` so expression and decoding errors can reach the caller.
 
@@ -692,7 +692,7 @@ impl<S: MemSource, O: Queryable> MemSource for ProjectedMembers<S, O> {
     }
 }
 
-/// Destination collection adapter for in-memory queries executed via [`Exec`](crate::Exec).
+/// Destination collection adapter for in-memory queries.
 pub trait MemCollect<S: MemSource, Out, Mode>: Sized {
     type Item;
     fn collect_mem<Mon: Observe<Self::Item>>(
@@ -709,12 +709,9 @@ macro_rules! owned_dest {
             type Item = $out;
             fn collect_mem<Mon: Observe<$out>>(
                 source: S,
-                mut plan: LogicalPlan<S::Entity>,
+                plan: LogicalPlan<S::Entity>,
                 monitor: Mon,
             ) -> Result<(Self, RunReport), EvalError> {
-                if let Fetch::First = <Self as Collect<$out>>::FETCH {
-                    limit_to_first(&mut plan);
-                }
                 exec_mem_projected_all(source, &plan, monitor)
                     .map(|(rows, rep)| (<Self as Collect<$out>>::from_vec(rows), rep))
             }
@@ -723,7 +720,6 @@ macro_rules! owned_dest {
 }
 owned_dest! {
     impl[Out: FromRow] Out => Vec<Out>;
-    impl[Out: FromRow] Out => Option<Out>;
     impl[Out: FromRow] Out => VecDeque<Out>;
     impl[Out: FromRow + Eq + Hash, H: BuildHasher + Default] Out => HashSet<Out, H>;
     impl[Out: FromRow + Ord] Out => BTreeSet<Out>;
@@ -741,12 +737,9 @@ macro_rules! borrowed_dest {
             type Item = &'a T;
             fn collect_mem<Mon: Observe<&'a T>>(
                 source: S,
-                mut plan: LogicalPlan<S::Entity>,
+                plan: LogicalPlan<S::Entity>,
                 monitor: Mon,
             ) -> Result<(Self, RunReport), EvalError> {
-                if let Fetch::First = <Self as Collect<&'a T>>::FETCH {
-                    limit_to_first(&mut plan);
-                }
                 exec_mem_whole_all(source, &plan, monitor)
                     .map(|(rows, rep)| (<Self as Collect<&'a T>>::from_vec(rows), rep))
             }
@@ -755,7 +748,6 @@ macro_rules! borrowed_dest {
 }
 borrowed_dest! {
     impl[] Vec<&'a T>;
-    impl[] Option<&'a T>;
     impl[] VecDeque<&'a T>;
     impl[H: BuildHasher + Default] HashSet<&'a T, H> [where T: Eq + Hash];
     impl[] BTreeSet<&'a T> [where T: Ord];
@@ -1015,11 +1007,11 @@ where
     }
 }
 
-/// In-place filtering with a query predicate: `tickets.retain_query(|t| t.open)`.
-pub trait RetainQuery<T: Queryable> {
+/// In-place filtering with a query predicate: `tickets.retain_matching(|t| t.open)`.
+pub trait RetainMatching<T: Queryable> {
     /// Keeps the elements the predicate accepts and returns how many were removed.
     /// If evaluating any element fails, the collection is left intact.
-    fn retain_query<R: IntoFilter<T>, F: Fn(&T::Proxy) -> R>(
+    fn retain_matching<R: IntoFilter<T>, F: Fn(&T::Proxy) -> R>(
         &mut self,
         f: F,
     ) -> Result<usize, EvalError>;
@@ -1034,8 +1026,8 @@ pub(crate) fn keeper<T: Queryable>(
 
 macro_rules! retain_sequence {
     ($($coll:ident),+ $(,)?) => {$(
-        impl<T: Queryable> RetainQuery<T> for $coll<T> {
-            fn retain_query<R: IntoFilter<T>, F: Fn(&T::Proxy) -> R>(
+        impl<T: Queryable> RetainMatching<T> for $coll<T> {
+            fn retain_matching<R: IntoFilter<T>, F: Fn(&T::Proxy) -> R>(
                 &mut self,
                 f: F,
             ) -> Result<usize, EvalError> {
@@ -1051,8 +1043,8 @@ macro_rules! retain_sequence {
 }
 retain_sequence!(Vec, VecDeque);
 
-impl<T: Queryable + Eq + Hash, H: BuildHasher> RetainQuery<T> for HashSet<T, H> {
-    fn retain_query<R: IntoFilter<T>, F: Fn(&T::Proxy) -> R>(
+impl<T: Queryable + Eq + Hash, H: BuildHasher> RetainMatching<T> for HashSet<T, H> {
+    fn retain_matching<R: IntoFilter<T>, F: Fn(&T::Proxy) -> R>(
         &mut self,
         f: F,
     ) -> Result<usize, EvalError> {

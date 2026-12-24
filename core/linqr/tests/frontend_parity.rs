@@ -112,13 +112,12 @@ fn wide_150_column_entity_compiles_and_queries_in_both_frontends() {
     assert_eq!(plain.describe(), explicit.describe());
 
     let expected = vec![(1u64, "alpha".to_owned(), Some(42i64))];
-    assert_eq!(rows.apply(&plain).all().run().unwrap(), expected);
-    assert_eq!(rows.apply(&explicit).all().run().unwrap(), expected);
+    assert_eq!(plain.on(&rows).all().unwrap(), expected);
+    assert_eq!(explicit.on(&rows).all().unwrap(), expected);
     assert_eq!(
         rows.query(|r| r.f105.starts_with("be") && r.f085 > 1.0 && r.f030 == 30)
             .select(|r| r.f000)
             .all()
-            .run()
             .unwrap(),
         vec![2]
     );
@@ -126,14 +125,13 @@ fn wide_150_column_entity_compiles_and_queries_in_both_frontends() {
         rows.query(q!(|r| r.f105.starts_with("be") && r.f085 > 1.0 && r.f030 == 30))
             .select(q!(|r| r.f000))
             .all()
-            .run()
             .unwrap(),
         vec![2]
     );
 }
 
 // ============================================================================
-// 2. Filter algebra & filter! (DX1)
+// 2. Rule algebra and explicit capture (DX1)
 // ============================================================================
 
 #[derive(Queryable, Debug, PartialEq)]
@@ -144,7 +142,63 @@ struct Ticket {
 }
 
 #[test]
-fn filter_macro_and_boolean_algebra_compose_cleanly() {
+fn a_rule_keeps_its_inputs_and_a_calculation_captures_them_per_question() -> Result<(), EvalError> {
+    let rows = vec![Ticket { id: 1, open: true, points: 5 }];
+    let n = std::rc::Rc::new(std::cell::Cell::new(5));
+    let eligible = Ticket::rule(|t| t.points >= n.get());
+    // Owning the input makes this selector non-Copy. Both questions borrow it.
+    let input = std::rc::Rc::clone(&n);
+    let adjusted = Ticket::value(move |t| t.points + input.get());
+    let initial = eligible.sum(&adjusted);
+
+    n.set(6);
+    assert!(eligible.matches(&rows[0])?);
+    assert!(rows.every(eligible.test())?);
+    assert!(!rows.query(|t| t.points >= n.get()).exists()?);
+    assert_eq!(rows.ask(&initial)?, 10);
+    assert_eq!(rows.ask(&eligible.sum(&adjusted))?, 11);
+    assert_eq!(eligible.on(&rows).select(&adjusted).all()?, [11]);
+    Ok(())
+}
+
+#[test]
+fn one_condition_works_in_predicate_positions_and_keeps_the_right_join_role() -> Result<(), EvalError> {
+    let mut tickets = vec![
+        Ticket { id: 1, open: true, points: 5 },
+        Ticket { id: 2, open: true, points: 8 },
+        Ticket { id: 3, open: false, points: 13 },
+    ];
+    let open = Ticket::rule(|t| t.open);
+    let urgent = open.and(|t| t.points >= 8);
+    assert!(urgent.matches(&tickets[1])?);
+    assert!(!urgent.matches(&tickets[2])?);
+    assert_eq!(open.on(&tickets).count()?, 2);
+    assert!(!tickets.every(urgent.test())?);
+    assert!(tickets.take(1).none(urgent.test())?);
+    assert_eq!(tickets.unless(urgent.test()).count()?, 2);
+    assert_eq!(tickets.scoped(urgent.test()).query(|_| true).count()?, 1);
+    let right = urgent.test();
+    let other = vec![Ticket { id: 2, open: false, points: 0 }];
+    let peers = other.inner_join(&tickets, |l, r| l.id == r.id)
+        .query(q!(|_, r| right(r)))
+        .select(|l, _| l.id)
+        .all()?;
+    assert_eq!(peers, [2]);
+    let hidden = Ticket::rule(|t| !t.open);
+    assert_eq!(urgent.or(hidden.test()).on(&tickets).count()?, 2);
+    let window = open.order_by(|t| t.id).take(2);
+    let amounts = window.select(|t| t.points);
+    let high = i64::rule(|p| *p >= 8);
+    assert_eq!(amounts.on(&tickets).then(&high).all()?, [8]);
+    assert_eq!(amounts.on(&tickets).query(high.test()).all()?, [8]);
+    assert_eq!(tickets.ask(&window.count())?, 2);
+    assert_eq!(tickets.retain_matching(urgent.test())?, 2);
+    assert_eq!(tickets[0].id, 2);
+    Ok(())
+}
+
+#[test]
+fn named_rules_and_boolean_algebra_compose_cleanly() {
     let rows = vec![
         Ticket { id: 1, open: true, points: 2 },
         Ticket { id: 2, open: true, points: 8 },
@@ -152,37 +206,35 @@ fn filter_macro_and_boolean_algebra_compose_cleanly() {
         Ticket { id: 4, open: false, points: 1 },
     ];
 
-    let a = filter!(Ticket => |t| t.open);
-    let b = Ticket::filter(|t| t.points >= 5);
+    let a = Ticket::rule(q!(|t| t.open));
+    let b = Ticket::rule(|t| t.points >= 5);
 
     let both = &a & &b;
     let either = &a | &b;
     let closed = !&a;
-    for eligible in [b.clone(), Ticket::filter(q!(|t| t.points >= 5))] {
+    for eligible in [b.clone(), Ticket::rule(q!(|t| t.points >= 5))] {
         assert_eq!(
-            rows.apply(&eligible.except(&a))
+            eligible.except(&a).on(&rows)
                 .select(|t| t.id)
-                .all()
-                .run(),
+                .all(),
             Ok(vec![3])
         );
         assert_eq!(
-            rows.apply(&a.except(&eligible))
+            a.except(&eligible).on(&rows)
                 .select(|t| t.id)
-                .all()
-                .run(),
+                .all(),
             Ok(vec![1])
         );
-        assert_eq!(rows.apply(&a.except(&a)).count().run(), Ok(0));
+        assert_eq!(a.except(&a).on(&rows).count(), Ok(0));
     }
 
-    assert_eq!(rows.apply(&both).select(|t| t.id).all().run().unwrap(), vec![2]);
-    assert_eq!(rows.apply(&either).select(|t| t.id).all().run().unwrap(), vec![1, 2, 3]);
-    assert_eq!(rows.apply(&closed).select(|t| t.id).all().run().unwrap(), vec![3, 4]);
+    assert_eq!(both.on(&rows).select(|t| t.id).all().unwrap(), vec![2]);
+    assert_eq!(either.on(&rows).select(|t| t.id).all().unwrap(), vec![1, 2, 3]);
+    assert_eq!(closed.on(&rows).select(|t| t.id).all().unwrap(), vec![3, 4]);
 }
 
 // ============================================================================
-// 3. Filter::matches & Filter::transition (A7 / S4) without PartialEq on entity
+// 3. Rule::matches & Rule::transition (A7 / S4) without PartialEq on entity
 // ============================================================================
 
 // Intentionally does NOT derive PartialEq: transition compares column scalars.
@@ -196,7 +248,7 @@ struct AlertRow {
 
 #[test]
 fn filter_matches_and_transition_classify_deltas_without_partial_eq() {
-    let urgent = filter!(AlertRow => |a| a.active && a.severity >= 5);
+    let urgent = AlertRow::rule(q!(|a| a.active && a.severity >= 5));
 
     let cold = AlertRow { id: 1, active: false, severity: 2, note: None };
     let cold_2 = AlertRow { id: 1, active: false, severity: 4, note: Some("ignored".into()) };
@@ -314,7 +366,7 @@ mod policy_tests {
             Order { id: 2, total: 25_000 },
             Order { id: 3, total: -15 },
         ];
-        let audited = orders.audit(&policy).run().unwrap();
+        let audited = orders.audit(&policy).unwrap();
         assert_eq!(audited.len(), 2);
         assert_eq!(audited[0].0.id, 2);
         assert_eq!(audited[0].1.len(), 1);
@@ -332,14 +384,14 @@ mod policy_tests {
 
         // `Policy::only` narrows audits (and pushdown filters) to a single severity.
         let must_only = policy.only(RuleSeverity::Must);
-        let must_audited = orders.audit(&must_only).run().unwrap();
+        let must_audited = orders.audit(&must_only).unwrap();
         assert_eq!(must_audited.len(), 1);
         assert_eq!(must_audited[0].0.id, 3);
         assert_eq!(must_audited[0].1[0].code, "ORD_POS");
         assert_eq!(must_audited[0].1[0].severity, RuleSeverity::Must);
 
         let warn_only = policy.only(RuleSeverity::Warn);
-        let warn_audited = orders.audit(&warn_only).run().unwrap();
+        let warn_audited = orders.audit(&warn_only).unwrap();
         assert_eq!(warn_audited.len(), 1);
         assert_eq!(warn_audited[0].0.id, 2);
         assert_eq!(warn_audited[0].1[0].code, "ORD_LARGE");
@@ -394,8 +446,8 @@ fn i32_u32_and_f64_arithmetic_and_lhs_literals_agree_across_frontends() {
             let explicit = Metrics::plan().select(q!(|$r| $body));
             assert_eq!(plain.describe(), explicit.describe());
             assert_eq!(plain.params_unredacted(), explicit.params_unredacted());
-            let lhs = rows.apply(&plain).all().run().unwrap();
-            let rhs = rows.apply(&explicit).all().run().unwrap();
+            let lhs = plain.on(&rows).all().unwrap();
+            let rhs = explicit.on(&rows).all().unwrap();
             assert_eq!(lhs, rhs);
             lhs
         }};
@@ -432,8 +484,8 @@ fn i32_u32_and_f64_arithmetic_and_lhs_literals_agree_across_frontends() {
     let plain_div = Metrics::plan().select(|r| 10.0f64 / r.rate);
     let explicit_div = Metrics::plan().select(q!(|r| 10.0f64 / r.rate));
     assert_eq!(plain_div.describe(), explicit_div.describe());
-    assert_eq!(zero_rows.apply(&plain_div).all().run(), Err(EvalError::DivisionByZero));
-    assert_eq!(zero_rows.apply(&explicit_div).all().run(), Err(EvalError::DivisionByZero));
+    assert_eq!(plain_div.on(&zero_rows).all(), Err(EvalError::DivisionByZero));
+    assert_eq!(explicit_div.on(&zero_rows).all(), Err(EvalError::DivisionByZero));
 }
 
 #[test]
@@ -475,8 +527,8 @@ fn option_ordered_comparisons_and_string_methods_agree_across_frontends() {
             assert_eq!(plain.describe(), explicit.describe());
             assert_eq!(plain.params_unredacted(), explicit.params_unredacted());
             let expected: Vec<u64> = $expected;
-            assert_eq!(rows.apply(&plain).select(|r| r.id).all().run().unwrap(), expected);
-            assert_eq!(rows.apply(&explicit).select(q!(|r| r.id)).all().run().unwrap(), expected);
+            assert_eq!(plain.on(&rows).select(|r| r.id).all().unwrap(), expected);
+            assert_eq!(explicit.on(&rows).select(q!(|r| r.id)).all().unwrap(), expected);
         }};
     }
 
@@ -497,11 +549,11 @@ fn option_ordered_comparisons_and_string_methods_agree_across_frontends() {
     let lower_q = Metrics::plan().select(q!(|r| r.label.to_lowercase()));
     assert_eq!(lower_plain.describe(), lower_q.describe());
     assert_eq!(
-        rows.apply(&lower_plain).all().run().unwrap(),
+        lower_plain.on(&rows).all().unwrap(),
         vec!["pre_linq_fix.rs", "pre-linq-fix", "hello"]
     );
     assert_eq!(
-        rows.apply(&lower_q).all().run().unwrap(),
+        lower_q.on(&rows).all().unwrap(),
         vec!["pre_linq_fix.rs", "pre-linq-fix", "hello"]
     );
 
@@ -509,11 +561,11 @@ fn option_ordered_comparisons_and_string_methods_agree_across_frontends() {
     let upper_q = Metrics::plan().select(q!(|r| r.label.to_uppercase()));
     assert_eq!(upper_plain.describe(), upper_q.describe());
     assert_eq!(
-        rows.apply(&upper_plain).all().run().unwrap(),
+        upper_plain.on(&rows).all().unwrap(),
         vec!["PRE_LINQ_FIX.RS", "PRE-LINQ-FIX", "HELLO"]
     );
     assert_eq!(
-        rows.apply(&upper_q).all().run().unwrap(),
+        upper_q.on(&rows).all().unwrap(),
         vec!["PRE_LINQ_FIX.RS", "PRE-LINQ-FIX", "HELLO"]
     );
 }
@@ -560,8 +612,8 @@ fn option_nested_struct_predicates_and_round_trip_decoding() {
             assert_eq!(plain.describe(), explicit.describe());
             assert_eq!(plain.params_unredacted(), explicit.params_unredacted());
             let expected: Vec<u64> = $expected;
-            assert_eq!(docs.apply(&plain).select(|d| d.id).all().run().unwrap(), expected);
-            assert_eq!(docs.apply(&explicit).select(q!(|d| d.id)).all().run().unwrap(), expected);
+            assert_eq!(plain.on(&docs).select(|d| d.id).all().unwrap(), expected);
+            assert_eq!(explicit.on(&docs).select(q!(|d| d.id)).all().unwrap(), expected);
         }};
     }
 
@@ -571,19 +623,17 @@ fn option_nested_struct_predicates_and_round_trip_decoding() {
     check_doc!(d, d.audit.actor == Some("leo"), vec![1]);
     check_doc!(d, d.audit.note == None, vec![1, 3]);
 
-    // Round-trip decoding of Some(Audit { .. }) and None via FromRow / all().run()
-    let decoded_refs = docs.query(|d| d.id >= 1).all().run().unwrap();
+    // Round-trip decoding of Some(Audit { .. }) and None via FromRow / all()
+    let decoded_refs = docs.query(|d| d.id >= 1).all().unwrap();
     assert_eq!(decoded_refs, vec![&docs[0], &docs[1], &docs[2]]);
 
     let projected_plain = docs
         .select(|d| (d.id, d.audit.actor, d.audit.score, d.audit.note))
         .all()
-        .run()
         .unwrap();
     let projected_q = docs
         .select(q!(|d| (d.id, d.audit.actor, d.audit.score, d.audit.note)))
         .all()
-        .run()
         .unwrap();
     assert_eq!(projected_plain, projected_q);
     assert_eq!(
@@ -619,14 +669,13 @@ fn clean_projection_syntax_agrees_between_frontends() {
         Ticket { id: 2, open: false, points: 7 },
     ];
 
-    let plain = rows.select(|r| Summary(r.id, r.points * 2)).all().run().unwrap();
+    let plain = rows.select(|r| Summary(r.id, r.points * 2)).all().unwrap();
     let explicit = rows
         .select(q!(|r| Summary {
             id: r.id,
             doubled: r.points * 2
         }))
         .all()
-        .run()
         .unwrap();
 
     assert_eq!(plain, explicit);
@@ -692,7 +741,7 @@ mod guard_tests {
             User { id: 3, tenant_id: 1, email: "c@t1.example".into() },
         ];
 
-        let tenant_filter = filter!(User => |u| u.tenant_id == 1);
+        let tenant_filter = User::rule(q!(|u| u.tenant_id == 1));
         let guard = Guard::allow_unclassified().with(EmailGuard);
         let permit = Permit::new(tenant_filter.clone(), guard.clone(), Role::Viewer);
 
@@ -700,12 +749,10 @@ mod guard_tests {
         let allowed = rows
             .as_slice()
             .permit(&permit)
-            .query(|u| u.id == 1)
-            .or(|u| u.tenant_id == 2)
+            .query(|u| u.id == 1 || u.tenant_id == 2)
             .take(10)
             .select(|u| u.id)
             .all()
-            .run()
             .unwrap();
         assert_eq!(allowed, vec![1]);
 
@@ -715,7 +762,6 @@ mod guard_tests {
             .take(10)
             .select(|u| u.id)
             .all()
-            .run()
             .unwrap();
         assert_eq!(all_tenant_ids, vec![1, 3]);
 
@@ -724,14 +770,13 @@ mod guard_tests {
             .as_slice()
             .permit(&permit)
             .select(|u| u.email)
-            .all()
-            .run();
+            .all();
         assert!(matches!(
             denied_proj,
             Err(GuardedError::Denied(ref d)) if d.field == "email" && d.usage == ColumnUsage::Project
         ));
 
-        let denied_whole = rows.as_slice().permit(&permit).query(|_| true).all().run();
+        let denied_whole = rows.as_slice().permit(&permit).query(|_| true).all();
         assert!(matches!(denied_whole, Err(GuardedError::Denied(_))));
 
         // Privileged role can project email, still isolated to tenant 1.
@@ -739,11 +784,9 @@ mod guard_tests {
         let emails = rows
             .as_slice()
             .permit(&admin_permit)
-            .query(|u| u.id >= 1)
-            .or(|u| u.tenant_id == 2)
+            .query(|u| u.id >= 1 || u.tenant_id == 2)
             .select(|u| u.email)
             .all()
-            .run()
             .unwrap();
         assert_eq!(emails, vec!["a@t1.example", "c@t1.example"]);
     }
@@ -760,10 +803,10 @@ mod verify_tests {
 
     #[test]
     fn verify_checks_equivalence_implication_and_satisfiability() {
-        let a = filter!(Ticket => |t| t.open && t.points > 4);
-        let b = Ticket::filter(|t| t.points >= 5 && t.open);
-        let wider = filter!(Ticket => |t| t.open);
-        let impossible = filter!(Ticket => |t| t.points > 10 && t.points < 11);
+        let a = Ticket::rule(q!(|t| t.open && t.points > 4));
+        let b = Ticket::rule(|t| t.points >= 5 && t.open);
+        let wider = Ticket::rule(q!(|t| t.open));
+        let impossible = Ticket::rule(q!(|t| t.points > 10 && t.points < 11));
 
         assert_eq!(verify::are_equivalent(&a, &b), Proof::Proven);
         assert!(matches!(verify::are_equivalent(&a, &wider), Proof::Counterexample(_)));
@@ -806,18 +849,15 @@ fn q_captured_expressions_may_share_row_variable_identifier() {
     // share the closure parameter name without being mistaken for row references.
     let by_field: Vec<u64> = rows
         .query(q!(|order| order.id == req.order && order.points >= order::LIMIT))
-        .select(|t| t.id)
-        .run()
+        .select(|t| t.id).all()
         .unwrap();
     let by_method: Vec<u64> = rows
         .query(q!(|id| id.id == req.id()))
-        .select(|t| t.id)
-        .run()
+        .select(|t| t.id).all()
         .unwrap();
     let by_shadowed_closure: Vec<u64> = rows
         .query(q!(|order| order.id == [1u64, 2].into_iter().find(|&order| order == 2).unwrap()))
-        .select(|t| t.id)
-        .run()
+        .select(|t| t.id).all()
         .unwrap();
 
     assert_eq!(by_field, vec![2]);
@@ -877,47 +917,47 @@ fn epic_2_1_closed_frontend_parity_gaps() {
     ];
 
     // 1. Reversed comparison for u64 & usize
-    let f_rev_closure = ParityRow::filter(|r| 5u64 < r.id && 2usize < r.count);
-    let f_rev_q = filter!(ParityRow => |r| 5u64 < r.id && 2usize < r.count);
+    let f_rev_closure = ParityRow::rule(|r| 5u64 < r.id && 2usize < r.count);
+    let f_rev_q = ParityRow::rule(q!(|r| 5u64 < r.id && 2usize < r.count));
     assert_eq!(
-        rows.apply(&f_rev_closure).select(|r| r.id).run().unwrap(),
-        rows.apply(&f_rev_q).select(|r| r.id).run().unwrap()
+        f_rev_closure.on(&rows).select(|r| r.id).all().unwrap(),
+        f_rev_q.on(&rows).select(|r| r.id).all().unwrap()
     );
-    assert_eq!(rows.apply(&f_rev_closure).count().run().unwrap(), 1);
+    assert_eq!(f_rev_closure.on(&rows).count().unwrap(), 1);
 
     // 2. bool ordering in both frontends
-    let f_bool_closure = ParityRow::filter(|r| r.flag_a < r.flag_b);
-    let f_bool_q = filter!(ParityRow => |r| r.flag_a < r.flag_b);
+    let f_bool_closure = ParityRow::rule(|r| r.flag_a < r.flag_b);
+    let f_bool_q = ParityRow::rule(q!(|r| r.flag_a < r.flag_b));
     assert_eq!(
-        rows.apply(&f_bool_closure).select(|r| r.id).run().unwrap(),
+        f_bool_closure.on(&rows).select(|r| r.id).all().unwrap(),
         vec![10]
     );
-    assert_eq!(rows.apply(&f_bool_q).select(|r| r.id).run().unwrap(), vec![10]);
+    assert_eq!(f_bool_q.on(&rows).select(|r| r.id).all().unwrap(), vec![10]);
 
     // 3. &Option<String> equality without breaking bare `== None`
     let target: Option<String> = Some("alpha".into());
-    assert_eq!(rows.query(|r| r.label == &target).count().run().unwrap(), 1);
-    assert_eq!(rows.query(|r| r.label == None).count().run().unwrap(), 1);
+    assert_eq!(rows.query(|r| r.label == &target).count().unwrap(), 1);
+    assert_eq!(rows.query(|r| r.label == None).count().unwrap(), 1);
 
     // 4. .is_some_and(|v| ...) parity in closures and q!
-    let f_some_closure = ParityRow::filter(|r| r.label.is_some_and(|s| s.starts_with("al")));
-    let f_some_q = filter!(ParityRow => |r| r.label.is_some_and(|s| s.starts_with("al")));
+    let f_some_closure = ParityRow::rule(|r| r.label.is_some_and(|s| s.starts_with("al")));
+    let f_some_q = ParityRow::rule(q!(|r| r.label.is_some_and(|s| s.starts_with("al"))));
     assert_eq!(format!("{f_some_closure}"), format!("{f_some_q}"));
-    assert_eq!(rows.apply(&f_some_q).select(|r| r.id).run().unwrap(), vec![10]);
+    assert_eq!(f_some_q.on(&rows).select(|r| r.id).all().unwrap(), vec![10]);
 
     // 5. usize in Measure, Summable, and VecElement; QueryableEnum VecElement::as_rows
-    assert_eq!(rows.sum(|r| r.count).run().unwrap(), 10u64);
+    assert_eq!(rows.sum(|r| r.count).unwrap(), 10u64);
     let counts: Vec<usize> = vec![3, 7, 11];
-    assert_eq!(counts.query(|c| *c > 5).count().run().unwrap(), 2);
+    assert_eq!(counts.query(|c| *c > 5).count().unwrap(), 2);
     let statuses: Vec<Status> = vec![Status::Open, Status::Closed, Status::Open];
-    assert_eq!(statuses.query(|s| *s == Status::Open).count().run().unwrap(), 2);
+    assert_eq!(statuses.query(|s| *s == Status::Open).count().unwrap(), 2);
 
     // 6. q! typed arguments for Date, Timestamp, Uuid, Decimal, usize
     let by_date = q!(ParityRow => |r, d: linqr::Date, min_c: usize| r.created >= d && r.count >= min_c);
-    assert_eq!(rows.apply(&by_date(d2, 5)).select(|r| r.id).run().unwrap(), vec![2]);
+    assert_eq!(by_date(d2, 5).on(&rows).select(|r| r.id).all().unwrap(), vec![2]);
     let by_dec = q!(ParityRow => |r, amt: linqr::Decimal| r.amount >= amt);
     assert_eq!(
-        rows.apply(&by_dec(linqr::Decimal::try_new(150, 1).unwrap())).count().run().unwrap(),
+        by_dec(linqr::Decimal::try_new(150, 1).unwrap()).on(&rows).count().unwrap(),
         1
     );
 }
@@ -936,13 +976,13 @@ fn rust_decimal_reversed_division_and_argument_parity() {
     ];
     let ten = rust_decimal::Decimal::new(10, 0);
     let three = rust_decimal::Decimal::new(3, 0);
-    let by_closure = rows.query(|r| ten / r.price > three).select(|r| r.id).run().unwrap();
-    let by_q = rows.query(q!(|r| ten / r.price > three)).select(|r| r.id).run().unwrap();
+    let by_closure = rows.query(|r| ten / r.price > three).select(|r| r.id).all().unwrap();
+    let by_q = rows.query(q!(|r| ten / r.price > three)).select(|r| r.id).all().unwrap();
     assert_eq!(by_closure, vec![1]);
     assert_eq!(by_q, vec![1]);
 
     let parameterized = q!(PriceRow => |r, min_p: rust_decimal::Decimal| r.price >= min_p);
-    assert_eq!(rows.apply(&parameterized(three)).select(|r| r.id).run().unwrap(), vec![2]);
+    assert_eq!(parameterized(three).on(&rows).select(|r| r.id).all().unwrap(), vec![2]);
 }
 
 #[test]
@@ -967,13 +1007,11 @@ fn epic_2_2_uniform_tuple_arities_up_to_eight() {
     // 8-key order_by in both frontends
     let sorted_closure: Vec<i64> = rows
         .order_by(|w| (w.a, w.b, w.c, w.d, w.e, w.f, w.g, w.h))
-        .select(|w| w.h)
-        .run()
+        .select(|w| w.h).all()
         .unwrap();
     let sorted_q: Vec<i64> = rows
         .order_by(q!(|w| (w.a, w.b, w.c, w.d, w.e, w.f, w.g, w.h)))
-        .select(q!(|w| w.h))
-        .run()
+        .select(q!(|w| w.h)).all()
         .unwrap();
     assert_eq!(sorted_closure, vec![8, 9]);
     assert_eq!(sorted_q, vec![8, 9]);
@@ -981,13 +1019,11 @@ fn epic_2_2_uniform_tuple_arities_up_to_eight() {
     // 8-column select in both frontends
     let proj_c = rows
         .order_by(|w| (w.h,))
-        .select(|w| (w.a, w.b, w.c, w.d, w.e, w.f, w.g, w.h))
-        .run()
+        .select(|w| (w.a, w.b, w.c, w.d, w.e, w.f, w.g, w.h)).all()
         .unwrap();
     let proj_q = rows
         .order_by(q!(|w| (w.h,)))
-        .select(q!(|w| (w.a, w.b, w.c, w.d, w.e, w.f, w.g, w.h)))
-        .run()
+        .select(q!(|w| (w.a, w.b, w.c, w.d, w.e, w.f, w.g, w.h))).all()
         .unwrap();
     assert_eq!(proj_c, proj_q);
     assert_eq!(proj_c[0], (1, 2, 3, 4, 5, 6, 7, 8));
@@ -995,16 +1031,14 @@ fn epic_2_2_uniform_tuple_arities_up_to_eight() {
     // 4-column and 8-column group_by into Groups
     let groups4 = rows
         .group_by(|w| (w.a, w.b, w.c, w.d))
-        .select(|g| (g.key, g.count()))
-        .run()
+        .select(|g| (g.key, g.count())).all()
         .unwrap();
     assert_eq!(groups4.len(), 1);
     assert_eq!(groups4[0], ((1, 2, 3, 4), 2));
 
     let groups8 = rows
         .group_by(|w| (w.a, w.b, w.c, w.d, w.e, w.f, w.g, w.h))
-        .select(|g| (g.key, g.count()))
-        .run()
+        .select(|g| (g.key, g.count())).all()
         .unwrap();
     assert_eq!(groups8.len(), 2);
 }
@@ -1084,8 +1118,8 @@ fn enum_rename_all_and_per_variant_rename_preserve_declaration_order() {
     ];
     // Declaration order (LinkUp < UsbC < Wildcard), even though "link_up" < "usb-c" < "wildcard"
     // or if renamed out of alphabetical order:
-    let by_closure: Vec<u64> = ports.order_by(|p| p.kind).select(|p| p.id).run().unwrap();
-    let by_q: Vec<u64> = ports.order_by(q!(|p| p.kind)).select(q!(|p| p.id)).run().unwrap();
+    let by_closure: Vec<u64> = ports.order_by(|p| p.kind).select(|p| p.id).all().unwrap();
+    let by_q: Vec<u64> = ports.order_by(q!(|p| p.kind)).select(q!(|p| p.id)).all().unwrap();
     assert_eq!(by_closure, vec![2, 3, 1]);
     assert_eq!(by_q, vec![2, 3, 1]);
 }

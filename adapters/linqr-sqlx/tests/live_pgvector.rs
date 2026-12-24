@@ -259,12 +259,12 @@ async fn pgvector_verify_schema_and_hnsw_advised_indexes_execute_live() -> anyho
         .execute(&pool)
         .await?;
 
-    let top2 = table.apply(&l2_plan).all().await?;
+    let top2 = l2_plan.on(&table).all().await?;
     assert_eq!(top2.len(), 2);
     assert_eq!(top2[0].0, 1);
     assert_eq!(top2[1].0, 3);
 
-    let explained = table.apply(&l2_plan).explain().await?;
+    let explained = l2_plan.on(&table).explain().await?;
     assert_eq!(explained.engine, "PostgreSQL");
 
     db.drop_table(&table_name).await?;

@@ -112,7 +112,7 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
     ];
 
     let guard = Guard::allow_unclassified().with(DenySecretVeilAssignee);
-    let tenant1_permit = Permit::new(Ticket::filter(|t| t.tenant_id == 1), guard, ());
+    let tenant1_permit = Permit::new(Ticket::rule(|t| t.tenant_id == 1), guard, ());
     let codec = build_codec();
 
     // 1. Unadorned Rust closure
@@ -142,34 +142,25 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
     .unwrap();
 
     // Load the exact same rows into SQLite so both in-memory and relational SQL engines agree.
-    let sqlite = Sqlite::in_memory().unwrap();
+    let sqlite = Sqlite::in_memory().unwrap().blocking();
     let sql_table = sqlite.create_table::<Ticket>().unwrap();
     sqlite.insert(&tickets).unwrap();
 
     let expected = vec![(42u64, 8i64), (43u64, 13i64)];
 
     let mem_closure = canonical_sorted_pairs(
-        (&tickets)
-            .permit(&tenant1_permit)
-            .apply(&plan_closure)
+        plan_closure.on(&(&tickets).permit(&tenant1_permit))
             .all()
-            .run()
             .unwrap(),
     );
     let mem_q = canonical_sorted_pairs(
-        (&tickets)
-            .permit(&tenant1_permit)
-            .apply(&plan_q)
+        plan_q.on(&(&tickets).permit(&tenant1_permit))
             .all()
-            .run()
             .unwrap(),
     );
     let sql_closure = canonical_sorted_pairs(
-        (&sql_table)
-            .permit(&tenant1_permit)
-            .apply(&plan_closure)
+        plan_closure.on(&(&sql_table).permit(&tenant1_permit))
             .all()
-            .run()
             .unwrap(),
     );
 
@@ -227,7 +218,6 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
             .permit(&tenant1_permit)
             .select(|t| (t.id, t.secret_note))
             .all()
-            .run()
             .is_err()
     );
     let secret_wire = WireQuery::from_json_value(json!({
@@ -345,7 +335,7 @@ async fn revocation_mid_subscription_and_zero_reads_on_refused_queries() {
         let rev = rev_c.clone();
         let prep = prep_c.clone();
         async move {
-            let tenant = Permit::from_filter(Ticket::filter(|t| t.tenant_id == 1));
+            let tenant = Permit::from_filter(Ticket::rule(|t| t.tenant_id == 1));
             let rows_owned = {
                 let idx = step.load(Ordering::SeqCst);
                 snaps.lock().unwrap()[idx].clone()
@@ -633,7 +623,7 @@ async fn deterministic_revocation_races_mid_pending_read_and_in_hand_delivery() 
     #[derive(Clone)]
     struct BarrierAsyncProvider {
         rows: Vec<Ticket>,
-        scope: linqr::Filter<Ticket>,
+        scope: linqr::Rule<Ticket>,
         entries: Arc<AtomicUsize>,
         completions: Arc<AtomicUsize>,
         gate: Arc<Mutex<Option<ProviderGate>>>,
@@ -646,7 +636,7 @@ async fn deterministic_revocation_races_mid_pending_read_and_in_hand_delivery() 
 
     impl linqr::ScopeExt for BarrierAsyncProvider {
         type Scoped = Self;
-        fn scoped_filter(self, filter: &linqr::Filter<Ticket>) -> Self {
+        fn scoped_filter(self, filter: &linqr::Rule<Ticket>) -> Self {
             linqr::scoped::NarrowScope::narrow(self, filter)
         }
     }
@@ -654,7 +644,7 @@ async fn deterministic_revocation_races_mid_pending_read_and_in_hand_delivery() 
     impl linqr::scoped::NarrowScope for BarrierAsyncProvider {
         type Entity = Ticket;
         type OwnedSource = Self;
-        fn narrow(mut self, filter: &linqr::Filter<Ticket>) -> Self {
+        fn narrow(mut self, filter: &linqr::Rule<Ticket>) -> Self {
             self.scope = self.scope.then(filter);
             self
         }
@@ -809,7 +799,7 @@ async fn deterministic_revocation_races_mid_pending_read_and_in_hand_delivery() 
         let prep = prep_c.clone();
         let provider = BarrierAsyncProvider {
             rows: if n == 0 { s0.clone() } else { s1.clone() },
-            scope: linqr::Filter::empty(),
+            scope: linqr::Rule::empty(),
             entries: entries_c.clone(),
             completions: comp_c.clone(),
             gate: if n == 1 {
@@ -873,7 +863,7 @@ async fn deterministic_revocation_races_mid_pending_read_and_in_hand_delivery() 
         let prep = prep_b.clone();
         let provider = BarrierAsyncProvider {
             rows: s0_b.clone(),
-            scope: linqr::Filter::empty(),
+            scope: linqr::Rule::empty(),
             entries: entries_b.clone(),
             completions: comp_b.clone(),
             gate: Arc::new(Mutex::new(None)),
@@ -959,7 +949,7 @@ proptest! {
             .unwrap();
 
         rt.block_on(async move {
-            let permit = Permit::from_filter(Ticket::filter(|t| t.tenant_id == 1));
+            let permit = Permit::from_filter(Ticket::rule(|t| t.tenant_id == 1));
             let codec = build_codec();
             let text_cmd = format!("tickets where open = true and points >= {threshold} select id, points");
             let decoded = codec.decode(&text_cmd).unwrap();
@@ -1004,11 +994,9 @@ proptest! {
                 history
                     .iter()
                     .map(|snap| {
-                        snap.permit(&permit)
-                            .apply(&typed_plan)
+                        typed_plan.on(&snap.permit(&permit))
                             .take(max_rows.saturating_add(1))
                             .all()
-                            .run()
                             .map(CompleteSnapshot::new)
                     })
                     .collect();
@@ -1178,11 +1166,11 @@ async fn m4_shared_sample_hub_reduces_reads_isolates_grants_and_tears_down_on_la
     .unwrap();
 
     // Subscriber A: tenant 1, assignee unveiled.
-    let permit_a = Permit::from_filter(Ticket::filter(|t| t.tenant_id == 1));
+    let permit_a = Permit::from_filter(Ticket::rule(|t| t.tenant_id == 1));
     let sel_a = Arc::new(wq.compile_keyed_selection(Some(&permit_a), 16).unwrap());
     // Subscriber B: tenant 2, assignee veiled (`redacted`).
     let guard_b = Guard::allow_unclassified().with(DenySecretVeilAssignee);
-    let permit_b = Permit::new(Ticket::filter(|t| t.tenant_id == 2), guard_b, ());
+    let permit_b = Permit::new(Ticket::rule(|t| t.tenant_id == 2), guard_b, ());
     let sel_b = Arc::new(wq.compile_keyed_selection(Some(&permit_b), 16).unwrap());
 
     let sig_a = Arc::new(Mutex::new(std::collections::VecDeque::<()>::new()));
@@ -1299,7 +1287,7 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
     }))
     .unwrap();
     let guard = Guard::allow_unclassified().with(DenySecretVeilAssignee);
-    let permit = Permit::new(Ticket::filter(|t| t.tenant_id == 1), guard, ());
+    let permit = Permit::new(Ticket::rule(|t| t.tenant_id == 1), guard, ());
     let sel = wq.compile_keyed_selection(Some(&permit), 64).unwrap();
 
     // Narrower extra permit denying `points` is refused before touching the router.

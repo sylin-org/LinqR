@@ -205,13 +205,13 @@ fn main() -> anyhow::Result<()> {
     let t = Instant::now();
     for i in 0..E2E_ITERS {
         let min = black_box(i as i64 % 1000);
-        check += docs.query(|p| p.available && !p.featured && p.price >= min && p.category == cat).count().run()?;
+        check += docs.query(|p| p.available && !p.featured && p.price >= min && p.category == cat).count()?;
     }
     let concolic = t.elapsed();
     let t = Instant::now();
     for i in 0..E2E_ITERS {
         let min = black_box(i as i64 % 1000);
-        check_q += docs.query(q!(|p| p.available && !p.featured && p.price >= min && p.category == cat)).count().run()?;
+        check_q += docs.query(q!(|p| p.available && !p.featured && p.price >= min && p.category == cat)).count()?;
     }
     let explicit = t.elapsed();
     assert_eq!(check, check_q, "both frontends must count the same documents");

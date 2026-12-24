@@ -64,7 +64,7 @@ fn append_top_order<T: Queryable, O: Queryable, M: StagedMode, K: IntoOrder<O>, 
     f: F,
 ) -> Plan<T, O, M::Staged> {
     let had_error = plan.capture_error().is_some();
-    let mut ordered = plan.order_by(f);
+    let mut ordered = plan.sort(f);
     if !had_error && ordered.capture_error().is_none() {
         if let Some(LogicalStage::Sort(keys)) = ordered.logical.data_mut().stages.last_mut() {
             for spec in keys {
@@ -92,32 +92,32 @@ impl<T: Queryable, Out, M> Plan<T, Out, M> {
     }
 
     /// Detached question fetching all selected rows.
-    pub fn all(self) -> Question<T, AllOp<Out, M>> {
-        Question::new(self.logical, AllOp::new())
+    pub fn all(&self) -> Question<T, AllOp<Out, M>> {
+        Question::new(self.logical.clone(), AllOp::new())
     }
 
     /// Detached question fetching at most the first selected row.
-    pub fn one(self) -> Question<T, OneOp<Out, M>> {
-        Question::new(self.logical, OneOp::new())
+    pub fn first(&self) -> Question<T, FirstOp<Out, M>> {
+        Question::new(self.logical.clone(), FirstOp::new())
     }
 
     /// Detached question collecting selected rows into `Dest`.
-    pub fn collect<Dest>(self) -> Question<T, CollectOp<Out, Dest, M>> {
-        Question::new(self.logical, CollectOp::new())
+    pub fn collect<Dest>(&self) -> Question<T, CollectOp<Out, Dest, M>> {
+        Question::new(self.logical.clone(), CollectOp::new())
     }
 
     /// Detached question performing stateless keyset pagination.
-    pub fn seek_after(self, cursor: Option<&Cursor>, limit: usize) -> Question<T, SeekOp<Out>>
+    pub fn seek_after(&self, cursor: Option<&Cursor>, limit: usize) -> Question<T, SeekOp<Out>>
     where
         Out: FromRow,
     {
-        Question::page(self.logical, cursor.cloned(), limit, SeekOp(PhantomData))
+        Question::page(self.logical.clone(), cursor.cloned(), limit, SeekOp(PhantomData))
     }
 }
 
 impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
     /// Detached question fetching a single row by its primary key (`O::KEY_FIELDS`).
-    pub fn find<K: KeyArg<O::Key>>(self, key: K) -> Question<T, OneOp<O, M>>
+    pub fn find<K: KeyArg<O::Key>>(self, key: K) -> Question<T, FirstOp<O, M>>
     where
         O: HasKey,
     {
@@ -128,13 +128,13 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
                     crate::ir::CmpOp::Eq,
                     &val,
                 ) {
-                    return Plan::from_logical(LogicalPlan::from_known_filter(known)).one();
+                    return Plan::from_logical(LogicalPlan::from_known_filter(known)).first();
                 }
             }
         }
         let mut values = Vec::with_capacity(O::KEY_FIELDS.len());
         key.push_key_scalars(&mut values);
-        self.filter_key(values).one()
+        self.filter_key(values).first()
     }
 
     /// Detached universal quantifier: `true` iff every surviving row satisfies `f` (vacuously `true` on empty).
@@ -172,7 +172,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         K: IntoOrder<O>,
         F: Fn(&O::Proxy) -> K,
     {
-        self.order_by(f).take(n).all()
+        self.sort(f).take(n).all()
     }
 
 }
@@ -190,10 +190,10 @@ impl<M, Out, N: crate::query::ComposeMode<M>> After<M> for AllOp<Out, N> {
         AllOp::new()
     }
 }
-impl<M, Out, N: crate::query::ComposeMode<M>> After<M> for OneOp<Out, N> {
-    type Decoder = OneOp<Out, N::Output>;
+impl<M, Out, N: crate::query::ComposeMode<M>> After<M> for FirstOp<Out, N> {
+    type Decoder = FirstOp<Out, N::Output>;
     fn after(&self) -> Self::Decoder {
-        OneOp::new()
+        FirstOp::new()
     }
 }
 impl<M, Out, Dest, N: crate::query::ComposeMode<M>> After<M> for CollectOp<Out, Dest, N> {
@@ -226,121 +226,226 @@ impl<M: WholeRowMode, T: Queryable> After<M> for AuditOp<T> {
     }
 }
 
-impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>> Query<S, O, M, I> {
+impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>, D> Query<S, O, M, I, D> {
     /// Compose the saved question with the current output before opening the source.
     pub fn ask<K: After<M>>(
         self,
         suffix: &Question<O, K>,
-    ) -> Exec<S, Question<S::Entity, K::Decoder>> {
-        let (source, prefix) = self.into_parts();
-        Exec::new(source, suffix.prepend(prefix))
-    }
-}
-
-/// The question a query asks when it is run without a terminal: all of its rows.
-type AllRows<S, Out, M> = Question<<S as LinqSource>::Entity, AllOp<Out, M>>;
-
-impl<S: LinqSource, Out, M, I: crate::join::QueryInput<S>> Query<S, Out, M, I> {
-    /// Fetches all selected rows on a synchronous source. Shorthand for `.all().run()`.
-    #[allow(clippy::type_complexity)]
-    pub fn run(
-        self,
-    ) -> Result<
-        <AllRows<S, Out, M> as ExecSync<S>>::Output,
-        <AllRows<S, Out, M> as ExecSync<S>>::Error,
-    >
+    ) -> AnswerOf<S, Question<S::Entity, K::Decoder>, D>
     where
-        AllRows<S, Out, M>: ExecSync<S>,
+        D: Answer<S, Question<S::Entity, K::Decoder>>,
     {
-        self.all().run()
+        self.delivery.answer(self.source.resolve(), suffix.prepend(self.plan))
     }
+}
 
-    /// Observes the fetch of all selected rows. Shorthand for `.all().monitor(monitor)`.
-    pub fn monitor<Mon>(self, monitor: Mon) -> Exec<S, AllRows<S, Out, M>, Mon>
+impl<S: LinqSource, Out, M, I: crate::join::QueryInput<S>, D> Query<S, Out, M, I, D> {
+    /// Fetches all selected rows.
+    pub fn all(self) -> AnswerOf<S, Question<S::Entity, AllOp<Out, M>>, D>
     where
-        AllRows<S, Out, M>: ExecAsync<S, ()>,
-        Mon: Observe<<AllRows<S, Out, M> as ExecAsync<S, ()>>::Item>,
+        D: Answer<S, Question<S::Entity, AllOp<Out, M>>>,
     {
-        self.all().monitor(monitor)
+        self.delivery.answer(self.source.resolve(), self.plan.all())
     }
 
-    /// Requests the [`RunReport`] beside all selected rows. Shorthand for `.all().report()`.
-    pub fn report(self) -> ExecReport<S, AllRows<S, Out, M>, ()> {
-        self.all().report()
-    }
-}
-
-/// Awaiting a query fetches all selected rows. Shorthand for `.all().await`.
-impl<S, Out, M, I> IntoFuture for Query<S, Out, M, I>
-where
-    S: LinqSource,
-    I: crate::join::QueryInput<S>,
-    AllRows<S, Out, M>: ExecAsync<S>,
-{
-    type Output = <Exec<S, AllRows<S, Out, M>> as IntoFuture>::Output;
-    type IntoFuture = <Exec<S, AllRows<S, Out, M>> as IntoFuture>::IntoFuture;
-
-    fn into_future(self) -> Self::IntoFuture {
-        self.all().into_future()
-    }
-}
-
-impl<S: LinqSource, Out, M, I: crate::join::QueryInput<S>> Query<S, Out, M, I> {
-    /// Lazily fetches all selected rows. Call `.await` or `.run()`.
-    pub fn all(self) -> Exec<S, Question<S::Entity, AllOp<Out, M>>> {
-        let (source, plan) = self.into_parts();
-        Exec::new(source, plan.all())
+    /// Fetches at most the first selected row.
+    pub fn first(self) -> AnswerOf<S, Question<S::Entity, FirstOp<Out, M>>, D>
+    where
+        D: Answer<S, Question<S::Entity, FirstOp<Out, M>>>,
+    {
+        self.delivery.answer(self.source.resolve(), self.plan.first())
     }
 
-    /// Lazily fetches at most the first selected row. Call `.await` or `.run()`.
-    pub fn one(self) -> Exec<S, Question<S::Entity, OneOp<Out, M>>> {
-        let (source, plan) = self.into_parts();
-        Exec::new(source, plan.one())
+    /// Collects selected rows into `Dest` (`HashSet`, `BTreeSet`, `HashMap`, `BTreeMap`, `VecDeque`, `Vec`).
+    pub fn collect<Dest>(self) -> AnswerOf<S, Question<S::Entity, CollectOp<Out, Dest, M>>, D>
+    where
+        D: Answer<S, Question<S::Entity, CollectOp<Out, Dest, M>>>,
+    {
+        self.delivery.answer(self.source.resolve(), self.plan.collect())
     }
 
-    /// Lazily collects selected rows into `Dest` (`HashSet`, `BTreeSet`, `HashMap`, `BTreeMap`, `VecDeque`, `Vec`, `Option`).
-    pub fn collect<Dest>(self) -> Exec<S, Question<S::Entity, CollectOp<Out, Dest, M>>> {
-        let (source, plan) = self.into_parts();
-        Exec::new(source, plan.collect())
+    /// Counts the surviving rows (after `skip` / `take` windows).
+    pub fn count(self) -> AnswerOf<S, Question<S::Entity, RowCount>, D>
+    where
+        D: Answer<S, Question<S::Entity, RowCount>>,
+    {
+        self.delivery.answer(self.source.resolve(), self.plan.count())
     }
 
-    /// Lazily counts the surviving rows (after `skip` / `take` windows).
-    pub fn count(self) -> Exec<S, Question<S::Entity, RowCount>> {
-        let (source, plan) = self.into_parts();
-        Exec::new(source, plan.count())
+    /// Tests whether at least one row survives.
+    pub fn exists(self) -> AnswerOf<S, Question<S::Entity, Exists>, D>
+    where
+        D: Answer<S, Question<S::Entity, Exists>>,
+    {
+        self.delivery.answer(self.source.resolve(), self.plan.exists())
     }
 
-    /// Lazily tests whether at least one row survives.
-    pub fn exists(self) -> Exec<S, Question<S::Entity, Exists>> {
-        let (source, plan) = self.into_parts();
-        Exec::new(source, plan.exists())
+    /// Tests whether at least `n` rows survive.
+    pub fn at_least(self, n: usize) -> AnswerOf<S, Question<S::Entity, Cardinality>, D>
+    where
+        D: Answer<S, Question<S::Entity, Cardinality>>,
+    {
+        self.delivery.answer(self.source.resolve(), self.plan.at_least(n))
     }
 
-    /// Lazily tests whether at least `n` rows survive.
-    pub fn at_least(self, n: usize) -> Exec<S, Question<S::Entity, Cardinality>> {
-        let (source, plan) = self.into_parts();
-        Exec::new(source, plan.at_least(n))
+    /// Tests whether exactly `n` rows survive.
+    pub fn exactly(self, n: usize) -> AnswerOf<S, Question<S::Entity, Cardinality>, D>
+    where
+        D: Answer<S, Question<S::Entity, Cardinality>>,
+    {
+        self.delivery.answer(self.source.resolve(), self.plan.exactly(n))
     }
 
-    /// Lazily tests whether exactly one row survives.
-    pub fn is_unique(self) -> Exec<S, Question<S::Entity, Cardinality>> {
-        let (source, plan) = self.into_parts();
-        Exec::new(source, plan.is_unique())
-    }
-
-    /// Lazily executes stateless keyset pagination after `cursor` for up to `limit` items.
+    /// Executes stateless keyset pagination after `cursor` for up to `limit` items.
     pub fn seek_after(
         self,
         cursor: Option<&Cursor>,
         limit: usize,
-    ) -> Exec<S, Question<S::Entity, SeekOp<Out>>>
+    ) -> AnswerOf<S, Question<S::Entity, SeekOp<Out>>, D>
     where
         Out: FromRow,
+        D: Answer<S, Question<S::Entity, SeekOp<Out>>>,
     {
-        let (source, plan) = self.into_parts();
-        Exec::new(source, plan.seek_after(cursor, limit))
+        self.delivery.answer(self.source.resolve(), self.plan.seek_after(cursor, limit))
+    }
+}
+
+impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>, D> Query<S, O, M, I, D> {
+    /// Fetches a single entity by its primary key (`O::KEY_FIELDS`).
+    pub fn find<K: KeyArg<O::Key>>(self, key: K) -> AnswerOf<S, Question<S::Entity, FirstOp<O, M>>, D>
+    where
+        O: HasKey,
+        D: Answer<S, Question<S::Entity, FirstOp<O, M>>>,
+    {
+        self.delivery.answer(self.source.resolve(), self.plan.find(key))
     }
 
+    /// Universal quantifier: `true` iff every surviving row satisfies `f`.
+    pub fn every<R, F>(self, f: F) -> AnswerOf<S, Question<S::Entity, NotExists>, D>
+    where
+        R: IntoFilter<O>,
+        F: Fn(&O::Proxy) -> R,
+        D: Answer<S, Question<S::Entity, NotExists>>,
+    {
+        self.delivery.answer(self.source.resolve(), self.plan.every(f))
+    }
+
+    /// Negated existential quantifier: `true` iff zero surviving rows satisfy `f`.
+    pub fn none<R, F>(self, f: F) -> AnswerOf<S, Question<S::Entity, NotExists>, D>
+    where
+        R: IntoFilter<O>,
+        F: Fn(&O::Proxy) -> R,
+        D: Answer<S, Question<S::Entity, NotExists>>,
+    {
+        self.delivery.answer(self.source.resolve(), self.plan.none(f))
+    }
+
+    /// Top-`n` rows ordered descending by `f`.
+    pub fn top<K, F>(self, n: usize, f: F) -> AnswerOf<S, Question<S::Entity, AllOp<O, M::Staged>>, D>
+    where
+        M: StagedMode,
+        K: IntoOrder<O>,
+        F: Fn(&O::Proxy) -> K,
+        D: Answer<S, Question<S::Entity, AllOp<O, M::Staged>>>,
+    {
+        self.delivery.answer(self.source.resolve(), self.plan.top(n, f))
+    }
+
+    /// Bottom-`n` rows ordered ascending by `f`.
+    pub fn bottom<K, F>(self, n: usize, f: F) -> AnswerOf<S, Question<S::Entity, AllOp<O, M::Staged>>, D>
+    where
+        M: StagedMode,
+        K: IntoOrder<O>,
+        F: Fn(&O::Proxy) -> K,
+        D: Answer<S, Question<S::Entity, AllOp<O, M::Staged>>>,
+    {
+        self.delivery.answer(self.source.resolve(), self.plan.bottom(n, f))
+    }
+
+    /// Sums `f` with checked associative accumulation.
+    pub fn sum<P, F>(
+        self,
+        f: F,
+    ) -> AnswerOf<S, Question<S::Entity, Measures<crate::group::TotalOf<P::Out>>>, D>
+    where
+        P: IntoSelect<O>,
+        P::Out: crate::group::Measure,
+        <P::Out as crate::group::Measure>::Base: crate::group::Summable,
+        F: Fn(&O::Proxy) -> P,
+        D: Answer<S, Question<S::Entity, Measures<crate::group::TotalOf<P::Out>>>>,
+    {
+        self.delivery.answer(self.source.resolve(), self.plan.reduce(|g| g.sum(f)))
+    }
+
+    /// Computes the arithmetic mean of `f` (`None` on empty or all-null input).
+    pub fn avg<P, F>(self, f: F) -> AnswerOf<S, Question<S::Entity, Measures<Option<f64>>>, D>
+    where
+        P: IntoSelect<O>,
+        P::Out: crate::group::Measure,
+        <P::Out as crate::group::Measure>::Base: crate::group::Summable,
+        F: Fn(&O::Proxy) -> P,
+        D: Answer<S, Question<S::Entity, Measures<Option<f64>>>>,
+    {
+        self.delivery.answer(self.source.resolve(), self.plan.reduce(|g| g.avg(f)))
+    }
+
+    /// Computes the minimum non-null value of `f`.
+    pub fn min<P, F>(
+        self,
+        f: F,
+    ) -> AnswerOf<S, Question<S::Entity, Measures<Option<<P::Out as crate::group::Measure>::Base>>>, D>
+    where
+        P: IntoSelect<O>,
+        P::Out: crate::group::Measure,
+        F: Fn(&O::Proxy) -> P,
+        D: Answer<S, Question<S::Entity, Measures<Option<<P::Out as crate::group::Measure>::Base>>>>,
+    {
+        self.delivery.answer(self.source.resolve(), self.plan.reduce(|g| g.min(f)))
+    }
+
+    /// Computes the maximum non-null value of `f`.
+    pub fn max<P, F>(
+        self,
+        f: F,
+    ) -> AnswerOf<S, Question<S::Entity, Measures<Option<<P::Out as crate::group::Measure>::Base>>>, D>
+    where
+        P: IntoSelect<O>,
+        P::Out: crate::group::Measure,
+        F: Fn(&O::Proxy) -> P,
+        D: Answer<S, Question<S::Entity, Measures<Option<<P::Out as crate::group::Measure>::Base>>>>,
+    {
+        self.delivery.answer(self.source.resolve(), self.plan.reduce(|g| g.max(f)))
+    }
+
+    /// Computes multiple aggregate measures in a single pass.
+    pub fn summarize<Sh: crate::group::SummaryShape>(
+        self,
+        build: impl FnOnce(&Summary<'_, S::Entity, O, M>) -> Sh,
+    ) -> AnswerOf<S, Question<S::Entity, Measures<Sh::Out>>, D>
+    where
+        D: Answer<S, Question<S::Entity, Measures<Sh::Out>>>,
+    {
+        self.delivery.answer(self.source.resolve(), self.plan.reduce(build))
+    }
+
+    /// Pushes a [`Policy`](crate::policy::Policy)'s negated rules (`Must` and `Warn`) down to
+    /// the source and attaches [`Policy::explain`](crate::policy::Policy::explain) diagnostics
+    /// to every row with at least one violation. Narrow with
+    /// [`Policy::only`](crate::policy::Policy::only) to audit a single severity.
+    #[cfg(feature = "policy")]
+    pub fn audit(
+        self,
+        policy: &crate::policy::Policy<S::Entity>,
+    ) -> AnswerOf<S, Question<S::Entity, AuditOp<S::Entity>>, D>
+    where
+        M: WholeRowMode,
+        D: Answer<S, Question<S::Entity, AuditOp<S::Entity>>>,
+    {
+        self.delivery.answer(self.source.resolve(), self.plan.audit(policy))
+    }
+}
+
+impl<S: LinqSource, Out, M, I: crate::join::QueryInput<S>> Query<S, Out, M, I> {
     /// Opens a pull-first [`Rows`](crate::Rows) cursor over the selected rows.
     pub fn rows<'a>(self) -> crate::rows::Rows<'a, S, Out, M>
     where
@@ -353,145 +458,11 @@ impl<S: LinqSource, Out, M, I: crate::join::QueryInput<S>> Query<S, Out, M, I> {
     }
 }
 
-impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>> Query<S, O, M, I> {
-    /// Fetches a single entity by its primary key (`O::KEY_FIELDS`).
-    pub fn find<K: KeyArg<O::Key>>(self, key: K) -> Exec<S, Question<S::Entity, OneOp<O, M>>>
-    where
-        O: HasKey,
-    {
-        let (source, plan) = self.into_parts();
-        Exec::new(source, plan.find(key))
-    }
-
-    /// Universal quantifier: `true` iff every surviving row satisfies `f`.
-    pub fn every<R, F>(self, f: F) -> Exec<S, Question<S::Entity, NotExists>>
-    where
-        R: IntoFilter<O>,
-        F: Fn(&O::Proxy) -> R,
-    {
-        let (source, plan) = self.into_parts();
-        Exec::new(source, plan.every(f))
-    }
-
-    /// Negated existential quantifier: `true` iff zero surviving rows satisfy `f`.
-    pub fn none<R, F>(self, f: F) -> Exec<S, Question<S::Entity, NotExists>>
-    where
-        R: IntoFilter<O>,
-        F: Fn(&O::Proxy) -> R,
-    {
-        let (source, plan) = self.into_parts();
-        Exec::new(source, plan.none(f))
-    }
-
-    /// Top-`n` rows ordered descending by `f`.
-    pub fn top<K, F>(self, n: usize, f: F) -> Exec<S, Question<S::Entity, AllOp<O, M::Staged>>>
-    where
-        M: StagedMode,
-        K: IntoOrder<O>,
-        F: Fn(&O::Proxy) -> K,
-    {
-        let (source, plan) = self.into_parts();
-        Exec::new(source, plan.top(n, f))
-    }
-
-    /// Bottom-`n` rows ordered ascending by `f`.
-    pub fn bottom<K, F>(self, n: usize, f: F) -> Exec<S, Question<S::Entity, AllOp<O, M::Staged>>>
-    where
-        M: StagedMode,
-        K: IntoOrder<O>,
-        F: Fn(&O::Proxy) -> K,
-    {
-        let (source, plan) = self.into_parts();
-        Exec::new(source, plan.bottom(n, f))
-    }
-
-    /// Sums `f` with checked associative accumulation.
-    pub fn sum<P, F>(
-        self,
-        f: F,
-    ) -> Exec<S, Question<S::Entity, Measures<crate::group::TotalOf<P::Out>>>>
-    where
-        P: IntoSelect<O>,
-        P::Out: crate::group::Measure,
-        <P::Out as crate::group::Measure>::Base: crate::group::Summable,
-        F: Fn(&O::Proxy) -> P,
-    {
-        let (source, plan) = self.into_parts();
-        Exec::new(source, plan.sum(f))
-    }
-
-    /// Computes the arithmetic mean of `f` (`None` on empty or all-null input).
-    pub fn avg<P, F>(self, f: F) -> Exec<S, Question<S::Entity, Measures<Option<f64>>>>
-    where
-        P: IntoSelect<O>,
-        P::Out: crate::group::Measure,
-        <P::Out as crate::group::Measure>::Base: crate::group::Summable,
-        F: Fn(&O::Proxy) -> P,
-    {
-        let (source, plan) = self.into_parts();
-        Exec::new(source, plan.avg(f))
-    }
-
-    /// Computes the minimum non-null value of `f`.
-    pub fn min<P, F>(
-        self,
-        f: F,
-    ) -> Exec<S, Question<S::Entity, Measures<Option<<P::Out as crate::group::Measure>::Base>>>>
-    where
-        P: IntoSelect<O>,
-        P::Out: crate::group::Measure,
-        F: Fn(&O::Proxy) -> P,
-    {
-        let (source, plan) = self.into_parts();
-        Exec::new(source, plan.min(f))
-    }
-
-    /// Computes the maximum non-null value of `f`.
-    pub fn max<P, F>(
-        self,
-        f: F,
-    ) -> Exec<S, Question<S::Entity, Measures<Option<<P::Out as crate::group::Measure>::Base>>>>
-    where
-        P: IntoSelect<O>,
-        P::Out: crate::group::Measure,
-        F: Fn(&O::Proxy) -> P,
-    {
-        let (source, plan) = self.into_parts();
-        Exec::new(source, plan.max(f))
-    }
-
-    /// Computes multiple aggregate measures in a single pass.
-    pub fn summarize<Sh: crate::group::SummaryShape>(
-        self,
-        build: impl FnOnce(&Summary<'_, S::Entity, O, M>) -> Sh,
-    ) -> Exec<S, Question<S::Entity, Measures<Sh::Out>>> {
-        let (source, plan) = self.into_parts();
-        Exec::new(source, plan.summarize(build))
-    }
-
-    /// Pushes a [`Policy`](crate::policy::Policy)'s negated rules (`Must` and `Warn`) down to
-    /// the source and attaches [`Policy::explain`](crate::policy::Policy::explain) diagnostics
-    /// to every row with at least one violation. Narrow with
-    /// [`Policy::only`](crate::policy::Policy::only) to audit a single severity.
-    #[cfg(feature = "policy")]
-    pub fn audit(
-        self,
-        policy: &crate::policy::Policy<S::Entity>,
-    ) -> Exec<S, Question<S::Entity, AuditOp<S::Entity>>>
-    where
-        M: WholeRowMode,
-    {
-        let (source, plan) = self.into_parts();
-        Exec::new(source, plan.audit(policy))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::futures::run_sync_scalar;
     use super::*;
     use std::cell::Cell;
-    use std::task::Waker;
 
     #[derive(crate::Queryable)]
     struct Row {
@@ -521,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sync_only_question_is_lazy_and_awaitable_on_both_ready_families() {
+    fn a_sync_question_answers_directly_on_both_ready_families() {
         struct Source;
         impl LinqSource for Source {
             type Entity = Row;
@@ -530,11 +501,7 @@ mod tests {
         let calls = Cell::new(0);
         let question = Question::new(Plan::<Row>::new().logical, Probe(&calls));
         let rows = vec![Row { id: 1 }];
-        let mut memory = std::pin::pin!((&rows).ask(&question).into_future());
-        let mut adapter = std::pin::pin!(Source.ask(&question).into_future());
-        assert_eq!(calls.get(), 0);
-        let mut cx = Context::from_waker(Waker::noop());
-        assert_eq!(memory.as_mut().poll(&mut cx), Poll::Ready(Ok(1)));
-        assert_eq!(adapter.as_mut().poll(&mut cx), Poll::Ready(Ok(2)));
+        assert_eq!(rows.ask(&question), Ok(1));
+        assert_eq!(Source.ask(&question), Ok(2));
     }
 }

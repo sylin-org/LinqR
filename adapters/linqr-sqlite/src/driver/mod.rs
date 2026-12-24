@@ -51,15 +51,21 @@ impl Drop for SqliteInner {
 /// Managed SQLite driver implementing [`DriverBase`], [`SyncDriver`], and
 /// [`AsyncDriver<'static>`] (`AsyncAdapter`).
 ///
-/// Synchronous `.run()` executions run directly on the guarded connection without a thread hop,
+/// Synchronous `db.blocking()` executions run directly on the guarded connection without a thread hop,
 /// while `.await` executions dispatch work onto a dedicated background `std::thread` owned by
 /// this driver instance and cleanly joined when the last handle drops.
-#[derive(Clone)]
-pub struct SqliteDriver {
+pub struct SqliteDriver<F = AsyncAdapter> {
+    family: std::marker::PhantomData<fn() -> F>,
     inner: Arc<SqliteInner>,
 }
 
-impl std::fmt::Debug for SqliteDriver {
+impl<F> Clone for SqliteDriver<F> {
+    fn clone(&self) -> Self {
+        Self { inner: self.inner.clone(), family: std::marker::PhantomData }
+    }
+}
+
+impl<F> std::fmt::Debug for SqliteDriver<F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SqliteDriver").finish_non_exhaustive()
     }
@@ -70,6 +76,7 @@ impl SqliteDriver {
     pub fn from_connection(conn: Connection) -> Result<Self, StorageError> {
         register_checked_functions(&conn)?;
         Ok(Self {
+            family: std::marker::PhantomData,
             inner: Arc::new(SqliteInner {
                 conn: Arc::new(Mutex::new(Session::new(conn))),
                 worker: Mutex::new(None),
@@ -77,6 +84,13 @@ impl SqliteDriver {
         })
     }
 
+    /// Use the calling thread for queries against this same connection.
+    pub fn blocking(&self) -> linqr_store::Db<'static, SqliteDriver<linqr::SyncAdapter>> {
+        linqr_store::Db::new(SqliteDriver { inner: self.inner.clone(), family: std::marker::PhantomData })
+    }
+}
+
+impl<F: 'static> SqliteDriver<F> {
     /// A caller that panicked while holding the connection, in its own
     /// [`with_connection`](Self::with_connection) closure for example, leaves the lock
     /// poisoned. SQLite keeps the connection consistent, so later callers proceed, as the
@@ -241,7 +255,8 @@ pub struct SqliteCursor {
 }
 
 impl SqliteCursor {
-    fn new(driver: SqliteDriver) -> Self {
+    fn new<F>(driver: SqliteDriver<F>) -> Self {
+        let driver = SqliteDriver { inner: driver.inner, family: std::marker::PhantomData };
         Self {
             driver,
             token: Some(Arc::new(())),
@@ -356,8 +371,8 @@ fn prepare_reader(
     })
 }
 
-impl DriverBase for SqliteDriver {
-    type Family = AsyncAdapter;
+impl<F: 'static> DriverBase for SqliteDriver<F> {
+    type Family = F;
     type Explanation = Result<ExecutionPlan, StorageError>;
 
     fn default_relation_name(&self, schema: &'static Schema) -> String {
@@ -434,7 +449,7 @@ impl DriverBase for SqliteDriver {
     }
 }
 
-impl SyncDriver for SqliteDriver {
+impl<F: 'static> SyncDriver for SqliteDriver<F> {
     type Cursor<'a> = SqliteCursor;
 
     fn query_rows_sync(&self, req: PhysicalRequest<'_>) -> Result<Vec<Vec<Scalar>>, StorageError> {
@@ -561,7 +576,7 @@ impl AsyncDriver<'static> for SqliteDriver {
 }
 
 
-impl linqr_store::SyncVerifySchema for SqliteDriver {
+impl<F: 'static> linqr_store::SyncVerifySchema for SqliteDriver<F> {
     fn verify_schema_sync(
         &self,
         schema: &'static Schema,
@@ -674,12 +689,12 @@ mod tests {
         let table = driver.create_table::<Sample>()?;
         driver.insert(&(1..=64).map(|id| Sample { id }).collect::<Vec<_>>())?;
         let monitor = || Monitor::lifecycle().on_start(|_| panic!("unpolled execution started"));
-        drop(table.count().monitor(monitor()).into_future());
-        drop(table.count().report().monitor(monitor()).into_future());
+        drop(table.observe(monitor()).count().into_future());
+        drop(table.measure().count());
         drop(
             table
+                .observe(monitor())
                 .seek_after(None, 0)
-                .monitor(monitor())
                 .into_future(),
         );
         assert!(driver.inner.worker.lock().unwrap().is_none());

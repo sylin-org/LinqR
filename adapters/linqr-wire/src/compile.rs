@@ -175,7 +175,7 @@ impl<'a> DemandRecorder<'a> {
 
 
 // ============================================================================
-// Filter, Sort, Window & Plan Compilation
+// Rule, Sort, Window & Plan Compilation
 // ============================================================================
 
 /// `list_values` counts the `in` values of the whole filter so far.
@@ -447,12 +447,12 @@ pub(crate) fn map_seek_error<E: fmt::Display>(err: SeekError<E>) -> WireError {
 pub(crate) fn compile_user_filter<T: Queryable>(
     wire: &WireQuery,
     rec: &mut DemandRecorder<'_>,
-) -> Result<Filter<T>, WireError> {
+) -> Result<Rule<T>, WireError> {
     let Some(ref root) = wire.filter else {
-        return Ok(Filter::empty());
+        return Ok(Rule::empty());
     };
     let mut list_values = 0;
-    Filter::try_build(|arena| compile_filter_node(T::schema(), arena, rec, &mut list_values, root))
+    Rule::try_build(|arena| compile_filter_node(T::schema(), arena, rec, &mut list_values, root))
 }
 
 impl From<PlanAlgebraError> for WireError {

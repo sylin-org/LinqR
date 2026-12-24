@@ -44,7 +44,7 @@ mod window;
 pub use window::{SlidingWindowCount, TimeWindowError, TimedInput, WindowCount};
 use futures_core::Stream;
 use linqr::exec::AsyncAdapter;
-use linqr::ir::{Filter, LogicalPlan};
+use linqr::ir::{Rule, LogicalPlan};
 use linqr::question::Measures;
 use linqr::join::{
     JoinBackend, JoinExpression, JoinSource, JoinStart, JoinTree, JoinedTreeSource,
@@ -215,7 +215,7 @@ where
 {
     type Scoped = ScopedFeed<S>;
 
-    fn scoped_filter(self, filter: &Filter<S::Item>) -> Self::Scoped {
+    fn scoped_filter(self, filter: &Rule<S::Item>) -> Self::Scoped {
         ScopedFeed {
             stream: self.stream,
             mandatory_scope: filter.clone(),
@@ -229,7 +229,7 @@ where
     S::Item: Queryable,
 {
     stream: S,
-    mandatory_scope: Filter<S::Item>,
+    mandatory_scope: Rule<S::Item>,
 }
 
 impl<S: RowStream> ScopeExt for ScopedFeed<S>
@@ -238,7 +238,7 @@ where
 {
     type Scoped = Self;
 
-    fn scoped_filter(self, filter: &Filter<S::Item>) -> Self {
+    fn scoped_filter(self, filter: &Rule<S::Item>) -> Self {
         self.narrow(filter)
     }
 }
@@ -250,7 +250,7 @@ where
     type Entity = S::Item;
     type OwnedSource = Self;
 
-    fn narrow(mut self, filter: &Filter<S::Item>) -> Self {
+    fn narrow(mut self, filter: &Rule<S::Item>) -> Self {
         self.mandatory_scope = self.mandatory_scope.then(filter);
         self
     }
@@ -678,13 +678,13 @@ impl_feed_sources!(
     Feed,
     |this, plan| plan,
     plan,
-    |this: Self| -> (S, Option<Filter<S::Item>>) { (this.stream, None) }
+    |this: Self| -> (S, Option<Rule<S::Item>>) { (this.stream, None) }
 );
 impl_feed_sources!(
     ScopedFeed,
     |this, plan| prepend_scope_logical(&this.mandatory_scope, &plan),
     prepend_scope_plan(&this.mandatory_scope, &plan),
-    |this: Self| -> (S, Option<Filter<S::Item>>) { (this.stream, Some(this.mandatory_scope)) }
+    |this: Self| -> (S, Option<Rule<S::Item>>) { (this.stream, Some(this.mandatory_scope)) }
 );
 
 // ============================================================================

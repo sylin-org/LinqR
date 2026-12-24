@@ -105,11 +105,9 @@ async fn roadmap_worked_trace_keyed_reconciliation_vs_scalar_count() {
         let plan = plan_ref.clone();
         async move {
             let rows = store.current()?;
-            let projected: Vec<(u64, i64)> = rows
-                .apply(&plan)
+            let projected: Vec<(u64, i64)> = plan.on(&rows)
                 .take(17)
                 .all()
-                .run()
                 .map_err(|_| "eval error")?;
             Ok::<_, &'static str>(CompleteSnapshot::new(
                 projected.into_iter().map(|(id, pts)| (id, (id, pts))).collect(),
@@ -122,7 +120,7 @@ async fn roadmap_worked_trace_keyed_reconciliation_vs_scalar_count() {
     let mut scalar_counts = Vec::new();
     for idx in 0..4 {
         let rows = store.snapshots.lock().unwrap()[idx].as_ref().unwrap().clone();
-        let c = rows.ask(&count_question).run().unwrap();
+        let c = rows.ask(&count_question).unwrap();
         if scalar_counts.last() != Some(&c) {
             scalar_counts.push(c);
         }

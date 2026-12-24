@@ -9,7 +9,7 @@ use linqr::prelude::{LinqSource, ScopeExt};
 use linqr::scoped::prepend_scope_logical;
 use linqr::streaming::{StreamingSelection, StreamingStages};
 use linqr::{
-    Executor, Fetch, Filter, FromRow, Plan, ReadyCursor, RowSource,
+    Executor, Fetch, Rule, FromRow, Plan, ReadyCursor, RowSource,
     RunFacts, SyncCursor, SyncRowSource,
 };
 use linqr_stream::FeedError;
@@ -18,7 +18,7 @@ use std::future::{ready, Ready};
 type Result<T> = std::result::Result<T, FeedError>;
 type Selection = LogicalPlan<FileEntry>;
 
-fn validate_inputs(scope: Option<&Filter<FileEntry>>, plan: &Selection) -> Result<()> {
+fn validate_inputs(scope: Option<&Rule<FileEntry>>, plan: &Selection) -> Result<()> {
     if let Some(s) = scope {
         s.validate()?;
     }
@@ -26,7 +26,7 @@ fn validate_inputs(scope: Option<&Filter<FileEntry>>, plan: &Selection) -> Resul
     Ok(())
 }
 
-fn effective_plan(scope: Option<&Filter<FileEntry>>, plan: &Selection) -> Selection {
+fn effective_plan(scope: Option<&Rule<FileEntry>>, plan: &Selection) -> Selection {
     match scope {
         Some(s) => prepend_scope_logical(s, plan),
         None => plan.clone(),
@@ -48,7 +48,7 @@ impl Entries {
 
     fn exec_fetch_with<Out: FromRow>(
         &self,
-        scope: Option<&Filter<FileEntry>>,
+        scope: Option<&Rule<FileEntry>>,
         plan: &Selection,
         fetch: Fetch,
     ) -> Result<Vec<Out>> {
@@ -74,7 +74,7 @@ impl Entries {
         Ok(out)
     }
 
-    fn exec_count_with(&self, scope: Option<&Filter<FileEntry>>, plan: &Selection) -> Result<usize> {
+    fn exec_count_with(&self, scope: Option<&Rule<FileEntry>>, plan: &Selection) -> Result<usize> {
         validate_inputs(scope, plan)?;
         let effective = effective_plan(scope, plan).into_count_input();
         let Ok(mut stages) = StreamingStages::new(effective.clone()) else {
@@ -96,7 +96,7 @@ impl Entries {
 
     fn exec_aggregate_with<Out: FromRow>(
         &self,
-        scope: Option<&Filter<FileEntry>>,
+        scope: Option<&Rule<FileEntry>>,
         question: &Question<FileEntry, Measures<Out>>,
     ) -> Result<Out> {
         let plan = question.plan();
@@ -104,7 +104,7 @@ impl Entries {
         let Ok(mut stages) = StreamingStages::new(effective_plan(scope, plan)) else {
             let rows = self.inventory()?;
             return Ok(match scope {
-                Some(scope) => rows.scoped_filter(scope).ask(question).run()?,
+                Some(scope) => rows.scoped_filter(scope).ask(question)?,
                 None => rows.as_slice().exec_aggregate(question)?,
             });
         };
@@ -123,7 +123,7 @@ impl Entries {
 
     fn open_rows_with<Out: FromRow>(
         &self,
-        scope: Option<&Filter<FileEntry>>,
+        scope: Option<&Rule<FileEntry>>,
         plan: &Selection,
     ) -> Result<(RunFacts, ReadyCursor<FsCursor<Out>>)> {
         validate_inputs(scope, plan)?;

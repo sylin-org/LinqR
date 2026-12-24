@@ -85,17 +85,16 @@ fn scroll_and_search_request_only_the_pages_and_fields_they_need() {
         }
     });
     let points = db.collection_named::<Point>("points");
-    assert_eq!(points.take(0).count().run().unwrap(), 0);
+    assert_eq!(points.take(0).count().unwrap(), 0);
     assert_eq!(db.scan_stats().scrolls, 0);
-    assert!(points.exists().run().unwrap());
+    assert!(points.exists().unwrap());
     assert_eq!(db.scan_stats().scrolls, 1);
     db.reset_scan_stats();
     assert_eq!(
         points
             .skip(1)
             .take(1)
-            .select(|p| (p.id, p.ratio))
-            .run()
+            .select(|p| (p.id, p.ratio)).all()
             .unwrap(),
         vec![(u64::MAX, 1.25)]
     );
@@ -105,8 +104,7 @@ fn scroll_and_search_request_only_the_pages_and_fields_they_need() {
     let top = points
         .order_by(|p| p.embedding.l2_distance(probe))
         .take(1)
-        .select(|p| (p.id, if p.id == 3 { 0.0.into() } else { p.ratio }))
-        .run()
+        .select(|p| (p.id, if p.id == 3 { 0.0.into() } else { p.ratio })).all()
         .unwrap();
     assert_eq!(top, [(3, 0.0)]);
     assert_eq!(db.scan_stats().vector_searches, 1);

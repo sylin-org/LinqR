@@ -70,7 +70,7 @@
     struct AsyncMockSource<T: Queryable> {
         rows: Vec<T>,
         invocations: Arc<AtomicUsize>,
-        scope: Filter<T>,
+        scope: Rule<T>,
     }
 
     impl<T: Queryable> AsyncMockSource<T> {
@@ -78,7 +78,7 @@
             Self {
                 rows,
                 invocations,
-                scope: Filter::empty(),
+                scope: Rule::empty(),
             }
         }
     }
@@ -91,7 +91,7 @@
     impl<T: Queryable> ScopeExt for AsyncMockSource<T> {
         type Scoped = Self;
 
-        fn scoped_filter(self, filter: &Filter<T>) -> Self {
+        fn scoped_filter(self, filter: &Rule<T>) -> Self {
             self.narrow(filter)
         }
     }
@@ -100,7 +100,7 @@
         type Entity = T;
         type OwnedSource = Self;
 
-        fn narrow(mut self, filter: &Filter<T>) -> Self {
+        fn narrow(mut self, filter: &Rule<T>) -> Self {
             self.scope = self.scope.then(filter);
             self
         }
@@ -153,7 +153,7 @@
     }
 
     struct MockAggregateFuture<T: Queryable, Out>(
-        Option<(Vec<T>, Filter<T>, Question<T, Measures<Out>>)>,
+        Option<(Vec<T>, Rule<T>, Question<T, Measures<Out>>)>,
     );
 
     impl<T: Queryable, Out> Unpin for MockAggregateFuture<T, Out> {}
@@ -163,7 +163,7 @@
 
         fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
             let (rows, scope, question) = self.0.take().expect("polled after completion");
-            Poll::Ready(rows.scoped_filter(&scope).ask(&question).run())
+            Poll::Ready(rows.scoped_filter(&scope).ask(&question))
         }
     }
 
@@ -252,13 +252,12 @@
             ..Ctx::default()
         };
 
-        let id_sum = (&orders).guarded(&guard, &low).sum(|o| o.id).run().unwrap();
+        let id_sum = (&orders).guarded(&guard, &low).sum(|o| o.id).unwrap();
         assert_eq!(id_sum, 3);
 
         let denied = (&orders)
             .guarded(&guard, &low)
             .sum(|o| o.budget)
-            .run()
             .unwrap_err();
         assert!(matches!(
             denied,
@@ -275,7 +274,6 @@
                 g.max(|o| o.budget),
                 g.avg(|o| o.budget),
             ))
-            .run()
             .unwrap();
         assert_eq!(
             summary,
@@ -335,10 +333,10 @@
 
         let guarded = (&orders).guarded(&guard, &low);
         let classified = || guarded.select(|o| o.budget);
-        assert_eq!(classified().count().run().unwrap(), 2);
-        assert!(classified().exists().run().unwrap());
+        assert_eq!(classified().count().unwrap(), 2);
+        assert!(classified().exists().unwrap());
         assert!(matches!(
-            classified().all().run(),
+            classified().all(),
             Err(GuardedError::Denied(ref denial)) if denial.field == "budget"
         ));
 
@@ -347,8 +345,7 @@
             (&signed)
                 .guarded(&guard, &low)
                 .select(|value| *value / 0)
-                .all()
-                .run(),
+                .all(),
             Err(GuardedError::Source(EvalError::DivisionByZero))
         ));
     }
@@ -365,19 +362,19 @@
         let grouped = Order::plan()
             .group_by(|o| o.region)
             .select(|g| (g.key, g.sum(|o| o.budget / Decimal::ZERO)));
-        let keys = grouped.clone().select(|r| r.0);
+        let keys = grouped.select(|r| r.0);
         let denied = || (&orders).guarded(&guard, &low);
         assert!(matches!(
-            denied().apply(&grouped).count().run(),
+            grouped.on(&denied()).count(),
             Err(GuardedError::Denied(d)) if d.field == "budget" && d.usage == ColumnUsage::Project
         ));
         assert!(matches!(
-            denied().apply(&keys).all().run(),
+            keys.on(&denied()).all(),
             Err(GuardedError::Denied(d)) if d.field == "budget"
         ));
         assert_eq!(low.order_audits.load(Ordering::SeqCst), 0);
         assert!(matches!(
-            (&orders).guarded(&guard, &finance).apply(&keys).count().run(),
+            keys.on(&(&orders).guarded(&guard, &finance)).count(),
             Err(GuardedError::Source(EvalError::DivisionByZero))
         ));
         assert_eq!(finance.order_audits.load(Ordering::SeqCst), 1);
@@ -394,7 +391,7 @@
         };
         let checked = Order::plan().select(|o| (o.budget / Decimal::new(0, 0), o.customer_note));
         let low_orders = (&orders).guarded(&guard, &low);
-        let guarded = || low_orders.apply(&checked);
+        let guarded = || checked.on(&low_orders);
         let projected_budget = |denial: Denied| {
             assert_eq!(
                 (denial.field.as_str(), denial.usage),
@@ -403,31 +400,29 @@
         };
         projected_budget(
             guard
-                .check(checked.clone().count().plan(), &low)
+                .check(checked.count().plan(), &low)
                 .unwrap_err(),
         );
         assert!(matches!(
-            guarded().count().run(),
+            guarded().count(),
             Err(GuardedError::Denied(d)) if d.field == "budget"
         ));
         assert!(matches!(
-            guarded().exists().run(),
+            guarded().exists(),
             Err(GuardedError::Denied(d)) if d.field == "budget"
         ));
         assert!(matches!(
-            (&orders).guarded(&guard, &finance).apply(&checked).count().run(),
+            checked.on(&(&orders).guarded(&guard, &finance)).count(),
             Err(GuardedError::Source(EvalError::DivisionByZero))
         ));
         assert_eq!(finance.order_audits.load(Ordering::SeqCst), 1);
 
         let invocations = Arc::new(AtomicUsize::new(0));
         let bounded = || {
-            AsyncMockSource::new(orders.clone(), Arc::clone(&invocations))
-                .guarded(&guard, &low)
-                .apply(&checked)
+            checked.on(AsyncMockSource::new(orders.clone(), Arc::clone(&invocations)).guarded(&guard, &low))
         };
         assert!(matches!(
-            block_on_ready(bounded().is_unique().into_future()),
+            block_on_ready(bounded().exactly(1).into_future()),
             Err(GuardedError::Denied(d)) if d.field == "budget"
         ));
         assert!(matches!(
@@ -505,7 +500,7 @@
         assert!(deny_all_classified.is_column_allowed(id_col, ColumnUsage::Project));
 
         let finance_permit = Permit::new(
-            Order::filter(|o| o.region == "NA"),
+            Order::rule(|o| o.region == "NA"),
             guard,
             Ctx {
                 allow_budget: true,
@@ -526,21 +521,18 @@
             "0"
         );
 
-        let narrowed = finance_permit.and_filter(&Order::filter(|o| o.id == 1));
+        let narrowed = finance_permit.and_filter(&Order::rule(|o| o.id == 1));
         let rows = (&orders)
             .permit(&narrowed)
-            .query(|o| o.id == 2)
-            .or(|o| o.region == "EU")
+            .query(|o| o.id == 2 || o.region == "EU")
             .select(|o| o.id)
             .all()
-            .run()
             .unwrap();
         assert!(rows.is_empty());
 
         let sum = (&orders)
             .permit(&finance_permit)
             .sum(|o| o.budget)
-            .run()
             .unwrap();
         assert_eq!(sum, Decimal::new(15050, 2));
 
@@ -548,7 +540,6 @@
             .permit(&finance_permit)
             .select(|o| o.customer_note)
             .all()
-            .run()
             .unwrap_err();
         assert!(matches!(
             denied,
@@ -557,8 +548,7 @@
 
         let is_one = (&orders)
             .permit(&finance_permit)
-            .is_unique()
-            .run()
+            .exactly(1)
             .unwrap();
         assert!(is_one);
 
@@ -597,7 +587,7 @@
         // The guard is asked about `Explain`, and a permitted caller reads the value.
         let guard = Guard::allow_unclassified().with(OrderPolicy);
         let ctx = cleared();
-        let audited = orders.as_slice().guarded(&guard, &ctx).audit(&budget).run().unwrap();
+        let audited = orders.as_slice().guarded(&guard, &ctx).audit(&budget).unwrap();
         assert_eq!(audited.len(), 1);
         assert_eq!(audited[0].1[0].clauses[0].actual, [("budget".to_owned(), "249.5".to_owned())]);
         // Two classified columns are read into the row, and `budget` is filtered and explained.
@@ -605,24 +595,22 @@
 
         // A caller without the clearance is refused before any row is read.
         let low = Ctx::default();
-        let denied = orders.as_slice().guarded(&guard, &low).audit(&budget).run().unwrap_err();
+        let denied = orders.as_slice().guarded(&guard, &low).audit(&budget).unwrap_err();
         assert!(matches!(denied, GuardedError::Denied(_)));
 
-        // A masked column cannot be explained in clear, on the synchronous and awaited paths.
+        // A masked column cannot be explained in clear.
         let masked = Guard::allow_unclassified().with(OrderPolicy).with(Mask);
         let ctx = cleared();
         let refusal = |denied: GuardedError<EvalError>| match denied {
             GuardedError::Denied(d) => (d.field, d.usage),
             other => panic!("{other}"),
         };
-        let sync = orders.as_slice().guarded(&masked, &ctx).audit(&budget).run().unwrap_err();
+        let sync = orders.as_slice().guarded(&masked, &ctx).audit(&budget).unwrap_err();
         assert_eq!(refusal(sync), ("budget".to_owned(), ColumnUsage::Explain));
-        let awaited = block_on_ready(orders.as_slice().guarded(&masked, &ctx).audit(&budget).into_future());
-        assert_eq!(refusal(awaited.unwrap_err()), ("budget".to_owned(), ColumnUsage::Explain));
         assert_eq!(ctx.order_audits.load(Ordering::SeqCst), 0);
 
         // Rules over other columns are still audited, and the masked value stays out of the text.
-        let audited = orders.as_slice().guarded(&masked, &ctx).audit(&region).run().unwrap();
+        let audited = orders.as_slice().guarded(&masked, &ctx).audit(&region).unwrap();
         assert_eq!(audited.len(), 1);
         assert!(!format!("{:?}", audited[0].1).contains("249.5"));
         // The explanation of a masked column is written through the handle's presentation.

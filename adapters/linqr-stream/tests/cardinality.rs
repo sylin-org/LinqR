@@ -31,7 +31,7 @@ fn an_open_feed_resolves_at_the_second_match_and_disconnects() {
             if threshold {
                 query.at_least(2)
             } else {
-                query.is_unique()
+                query.exactly(1)
             }
             .into_future(),
         );
@@ -67,7 +67,7 @@ fn cardinality_checks_only_the_projected_arrivals_it_consumes() {
     );
     assert_eq!(open().exists().into_future().now_or_never(), Some(Ok(true)));
     assert_eq!(
-        open().is_unique().into_future().now_or_never(),
+        open().exactly(1).into_future().now_or_never(),
         Some(Err(overflow.clone()))
     );
     assert_eq!(
@@ -98,7 +98,7 @@ fn cardinality_checks_only_the_projected_arrivals_it_consumes() {
 #[test]
 fn uniqueness_waits_for_a_second_match_or_exhaustion() {
     let (mut tx, rx) = mpsc::channel::<Event>(1);
-    let mut run = Box::pin(Feed::new(rx).query(|event| event.visible).is_unique().into_future());
+    let mut run = Box::pin(Feed::new(rx).query(|event| event.visible).exactly(1).into_future());
     let mut cx = Context::from_waker(noop_waker_ref());
     tx.try_send(matching_event(1)).unwrap();
     assert!(run.as_mut().poll(&mut cx).is_pending());
@@ -112,7 +112,7 @@ fn a_window_can_exhaust_the_feed_and_zero_needs_no_input() {
     assert!(matches!(
         feed.take(1)
             .query(|event| event.visible)
-            .is_unique()
+            .exactly(1)
             .into_future()
             .now_or_never(),
         Some(Ok(true))
@@ -138,7 +138,7 @@ fn a_checked_filter_error_releases_the_input() {
     tx.try_send(matching_event(1)).unwrap();
     let run = Feed::new(rx)
         .query(|event| event.value > 0.0)
-        .is_unique()
+        .exactly(1)
         .into_future();
     assert!(matches!(
         run.now_or_never(),

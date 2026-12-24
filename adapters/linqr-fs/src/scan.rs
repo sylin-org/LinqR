@@ -1,7 +1,7 @@
 use super::{Change, ChangeKind, Entries, EntryKind, FileEntry};
 use futures_core::Stream;
 use linqr::ir::{Delta, Plan};
-use linqr::Filter;
+use linqr::Rule;
 use linqr_stream::{FeedError, RowStream};
 use notify::{EventKind, RecursiveMode, Watcher};
 use std::collections::BTreeMap;
@@ -392,7 +392,7 @@ fn selected_inventory(
     start: &Path,
     include_start: bool,
     is_closed: &dyn Fn() -> bool,
-    filter: &Filter<FileEntry>,
+    filter: &Rule<FileEntry>,
 ) -> Result<Inventory, FeedError> {
     let mut inventory = Inventory::new();
     entries.walk_sync(start, include_start, |file| {
@@ -408,7 +408,7 @@ fn selected_inventory(
 }
 
 fn merge_delta(
-    filter: &Filter<FileEntry>,
+    filter: &Rule<FileEntry>,
     remaining: &mut Inventory,
     mut old: Inventory,
     current: Inventory,
@@ -433,7 +433,7 @@ fn merge_delta(
 fn reconcile(
     entries: &Entries,
     is_closed: &dyn Fn() -> bool,
-    filter: &Filter<FileEntry>,
+    filter: &Rule<FileEntry>,
     previous: &mut Inventory,
     affected: Vec<PathBuf>,
     full_rescan: bool,
@@ -704,7 +704,7 @@ fn watch_deltas<T: Send + 'static, M: linqr::ir::WholeRowMode + Send + 'static>(
 ) -> Input<T> {
     Input::new(Box::new(move |tx, wake, signals| {
         plan.validate().map_err(FeedError::Evaluation)?;
-        let filter = Filter::try_from_plan(plan).map_err(|_| {
+        let filter = Rule::try_from_plan(plan).map_err(|_| {
             error(
                 ErrorKind::InvalidInput,
                 "changes requires a filter-only selection; put event windows after changes()",

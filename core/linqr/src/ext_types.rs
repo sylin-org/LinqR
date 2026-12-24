@@ -381,7 +381,7 @@ mod tests {
         assert_eq!(rt_none, absent);
 
         // `profile.is_none()` compiles to a single witness `IsNull(Field(..))` rather than an N-way `And`.
-        let is_none_filter = Account::filter(|a| a.profile.is_none());
+        let is_none_filter = Account::rule(|a| a.profile.is_none());
         let &[LogicalStage::Filter(root)] = is_none_filter.stages() else {
             panic!("expected single filter stage");
         };

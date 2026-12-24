@@ -42,7 +42,7 @@ fn plan_reuse() {
     let mut tickets = tickets(100_000);
     let threshold = black_box(0i64);
     let filter = Ticket::plan().query(|t| t.points < threshold);
-    let search = filter.clone().exists();
+    let search = filter.exists();
     for (name, first_points, expected, reps) in [("first", -1, 1, 100_000), ("miss", 0, 0, 100)] {
         tickets[0].points = first_points;
         println!("Search {name}");
@@ -54,7 +54,6 @@ fn plan_reuse() {
                 black_box(&tickets)
                     .query(|t| t.points < threshold)
                     .exists()
-                    .run()
                     .unwrap(),
             )
         });
@@ -63,15 +62,14 @@ fn plan_reuse() {
                 black_box(&tickets)
                     .query(q!(|t| t.points < threshold))
                     .exists()
-                    .run()
                     .unwrap(),
             )
         });
         measure("LinqR saved", reps, expected, || {
-            i64::from(black_box(&tickets).apply(&filter).exists().run().unwrap())
+            i64::from(filter.on(black_box(&tickets)).exists().unwrap())
         });
         measure("LinqR saved question", reps, expected, || {
-            i64::from(black_box(&tickets).ask(&search).run().unwrap())
+            i64::from(black_box(&tickets).ask(&search).unwrap())
         });
     }
 
@@ -91,21 +89,17 @@ fn plan_reuse() {
         black_box(&tickets)
             .query(|t| t.open)
             .sum(|t| t.points)
-            .run()
             .unwrap()
     });
     measure("LinqR q!", 50, total, || {
         black_box(&tickets)
             .query(q!(|t| t.open))
             .sum(q!(|t| t.points))
-            .run()
             .unwrap()
     });
     measure("LinqR saved", 50, total, || {
-        black_box(&tickets)
-            .apply(&open)
+        open.on(black_box(&tickets))
             .sum(|t| t.points)
-            .run()
             .unwrap()
     });
 }
@@ -135,12 +129,11 @@ fn hit_positions() {
                 black_box(&tickets)
                     .query(|t| t.points < threshold)
                     .exists()
-                    .run()
                     .unwrap(),
             )
         });
         measure("LinqR saved filter and exists", reps, expected, || {
-            i64::from(black_box(&tickets).apply(&filter).exists().run().unwrap())
+            i64::from(filter.on(black_box(&tickets)).exists().unwrap())
         });
         if let Some(i) = hit {
             tickets[i].points = 1;
@@ -155,7 +148,7 @@ fn hit_positions() {
     let accepted = Ticket::plan().query(|t| t.open).query(|t| 10 / t.points > 0);
     for size in [2, n] {
         let rows = &tickets[..size];
-        assert_eq!(rows.apply(&accepted).count().run(), Err(EvalError::DivisionByZero));
+        assert_eq!(accepted.on(rows).count(), Err(EvalError::DivisionByZero));
         println!("Checked first match, {size} tickets");
         measure("Rust any", 10_000, 1, || {
             i64::from(black_box(rows).iter().any(|t| t.open && 10 / t.points > 0))
@@ -166,12 +159,11 @@ fn hit_positions() {
                     .query(|t| t.open)
                     .query(|t| 10 / t.points > 0)
                     .exists()
-                    .run()
                     .unwrap(),
             )
         });
         measure("LinqR saved filter and exists", 10_000, 1, || {
-            i64::from(black_box(rows).apply(&accepted).exists().run().unwrap())
+            i64::from(accepted.on(black_box(rows)).exists().unwrap())
         });
     }
 }
@@ -195,7 +187,7 @@ fn density() {
         println!("Open {percent}%");
         measure("Rust wide iterator", 50, expected, native);
         measure("LinqR saved question", 50, expected, || {
-            black_box(&rows).ask(&total).run().unwrap()
+            black_box(&rows).ask(&total).unwrap()
         });
     }
 }
@@ -264,14 +256,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             black_box(&tickets)
                 .query(|t| t.open)
                 .sum(|t| t.points)
-                .run()
                 .unwrap()
         });
         measure("LinqR q! query and sum", reps, expected, || {
             black_box(&tickets)
                 .query(q!(|t| t.open))
                 .sum(q!(|t| t.points))
-                .run()
                 .unwrap()
         });
         let threshold = 8;
@@ -291,7 +281,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             black_box(&tickets)
                 .query(|t| t.open && t.points >= threshold)
                 .sum(|t| t.points)
-                .run()
                 .unwrap()
         });
         measure("Rust compound filter and count", reps, expected_count, || {
@@ -304,22 +293,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             black_box(&tickets)
                 .query(|t| t.open && t.points >= threshold)
                 .count()
-                .run()
                 .unwrap() as i64
         });
         let open_filter = Ticket::plan().query(|t| t.open);
         measure("LinqR saved filter and sum", reps, expected, || {
-            black_box(&tickets)
-                .apply(&open_filter)
+            open_filter.on(black_box(&tickets))
                 .sum(|t| t.points)
-                .run()
                 .unwrap()
         });
         measure("Rust any, first row matches", 100_000, 1, || {
             black_box(&tickets).iter().any(|t| t.open) as i64
         });
         measure("LinqR exists, first row matches", reps, 1, || {
-            black_box(&tickets).query(|t| t.open).exists().run().unwrap() as i64
+            black_box(&tickets).query(|t| t.open).exists().unwrap() as i64
         });
         measure("Rust any, no negative points", reps, 0, || {
             black_box(&tickets).iter().any(|t| t.points < 0) as i64
@@ -328,12 +314,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             black_box(&tickets)
                 .query(|t| t.points < 0)
                 .exists()
-                .run()
                 .unwrap() as i64
         });
         let negative = Ticket::plan().query(|t| t.points < 0);
         measure("LinqR saved filter exists, no negative points", reps, 0, || {
-            black_box(&tickets).apply(&negative).exists().run().unwrap() as i64
+            negative.on(black_box(&tickets)).exists().unwrap() as i64
         });
         let [linqr::ir::LogicalStage::Filter(id)] = negative.stages() else {
             unreachable!()
@@ -360,7 +345,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let c = &scratch.0;
             let raw_coll = db.collection::<Document>(c.name());
             measure("MongoDB checked LinqR sum", 3, expected, || {
-                c.query(|t| t.open).sum(|t| t.points).run().unwrap()
+                c.query(|t| t.open).sum(|t| t.points).unwrap()
             });
             let selected = Ticket::plan().query(|t| t.open).sum(|t| t.points);
             let (template, params) = lower_to_physical(None, selected.plan(), Fetch::All).unwrap();
@@ -413,7 +398,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn questions() {
     let rows = tickets(100_000);
-    let lower = filter!(Ticket => |t, min: i64| t.points >= min);
+    let lower = q!(Ticket => |t, min: i64| t.points >= min);
     let q = Ticket::plan().query(|t| t.open).sum(|t| t.points);
     println!("Bound question");
     measure("Rust checked", 50, 412_899, || {
@@ -424,10 +409,10 @@ fn questions() {
             .unwrap()
     });
     measure("Saved sum", 50, 412_899, || {
-        black_box(&rows).ask(&q).run().unwrap()
+        black_box(&rows).ask(&q).unwrap()
     });
     measure("Bind and first", 100_000, 1, || {
-        i64::from(black_box(&rows).ask(&lower(black_box(0)).exists()).run().unwrap())
+        i64::from(black_box(&rows).ask(&lower(black_box(0)).exists()).unwrap())
     });
 
     #[derive(Queryable)]
@@ -444,14 +429,14 @@ fn questions() {
             text: if t.open { "open".into() } else { "closed".into() },
         })
         .collect();
-    let pair = Work::filter(q!(|t| t.points >= t.limit));
-    let text = Work::filter(q!(|t| t.text.starts_with("op")));
+    let pair = Work::rule(q!(|t| t.points >= t.limit));
+    let text = Work::rule(q!(|t| t.text.starts_with("op")));
     let expected = data.iter().filter(|t| t.points >= t.limit).count() as i64;
     measure("Rust field pair", 50, expected, || {
         black_box(&data).iter().filter(|t| t.points >= t.limit).count() as i64
     });
     measure("Saved field pair", 20, expected, || {
-        black_box(&data).apply(&pair).count().run().unwrap() as i64
+        pair.on(black_box(&data)).count().unwrap() as i64
     });
     let expected = data.iter().filter(|t| t.text.starts_with("op")).count() as i64;
     measure("Rust prefix", 50, expected, || {
@@ -461,7 +446,7 @@ fn questions() {
             .count() as i64
     });
     measure("Saved prefix", 20, expected, || {
-        black_box(&data).apply(&text).count().run().unwrap() as i64
+        text.on(black_box(&data)).count().unwrap() as i64
     });
 }
 
@@ -474,12 +459,12 @@ fn local_pipeline() -> Result<(), Box<dyn std::error::Error>> {
     let rows = tickets(100_000);
     let expected: i64 = rows.iter().filter(|t| t.open).map(|t| t.points).sum();
     let total = Ticket::plan().query(|t| t.open).sum(|t| t.points);
-    let db = Sqlite::in_memory()?;
+    let db = Sqlite::in_memory()?.blocking();
     let table = db.create_table_named::<Ticket>("tickets")?;
     db.insert_named("tickets", &rows)?;
     let before = sqlite_cache_stats();
     let start = Instant::now();
-    let value = table.ask(&total).run()?;
+    let value = table.ask(&total)?;
     let elapsed = start.elapsed();
     assert_eq!(value, expected);
     let cold = sqlite_cache_stats();
@@ -490,7 +475,7 @@ fn local_pipeline() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     measure("SQLite saved warm", 10, expected, || {
-        table.ask(&total).run().unwrap()
+        table.ask(&total).unwrap()
     });
     assert!(sqlite_cache_stats().hits > cold.hits);
     for (label, sql) in [
@@ -571,7 +556,7 @@ fn local_pipeline() -> Result<(), Box<dyn std::error::Error>> {
             .is_none() as i64
     });
     measure("Saved complete question", 50, expected, || {
-        black_box(&rows).ask(&total).run().unwrap()
+        black_box(&rows).ask(&total).unwrap()
     });
     Ok(())
 }
@@ -595,32 +580,12 @@ fn polling() -> Result<(), Box<dyn std::error::Error>> {
     let batch_sum = batch.iter().filter(|t| t.open).map(|t| t.points).sum();
     let rt = tokio::runtime::Builder::new_current_thread().build()?;
 
-    println!(
-        "Future bytes (Vec exists / Vec sum / SQLite sum): {} / {} / {}",
-        size_of_val(&tiny.ask(&search).into_future()),
-        size_of_val(&data.ask(&sum).into_future()),
-        size_of_val(&table.ask(&sum).into_future())
-    );
-    measure("Vec first hit, first poll", 100_000, 1, || {
-        i64::from(
-            black_box(&tiny)
-                .ask(&search)
-                .into_future()
-                .now_or_never()
-                .unwrap()
-                .unwrap(),
-        )
+    println!("SQLite sum future bytes: {}", size_of_val(&table.ask(&sum)));
+    measure("Vec first hit", 100_000, 1, || {
+        i64::from(black_box(&tiny).ask(&search).unwrap())
     });
-    measure("Vec sum, first poll", 100, expected, || {
-        black_box(&data)
-            .ask(&sum)
-            .into_future()
-            .now_or_never()
-            .unwrap()
-            .unwrap()
-    });
-    measure("Vec sum, run", 100, expected, || {
-        black_box(&data).ask(&sum).run().unwrap()
+    measure("Vec sum", 100, expected, || {
+        black_box(&data).ask(&sum).unwrap()
     });
     measure("Watch initial + 32 signals", 2_000, 1, || {
         let answers = watch_on(black_box(&tiny), &search, stream::iter(0..32))
@@ -632,10 +597,10 @@ fn polling() -> Result<(), Box<dyn std::error::Error>> {
         answers.len() as i64
     });
     measure("SQLite sum, await", 300, batch_sum, || {
-        rt.block_on(table.ask(&sum).into_future()).unwrap()
+        rt.block_on(table.ask(&sum)).unwrap()
     });
     measure("SQLite fetch 65, await", 100, 65, || {
-        rt.block_on(table.all().into_future()).unwrap().len() as i64
+        rt.block_on(table.all()).unwrap().len() as i64
     });
     measure("SQLite cursor 65, await", 100, batch_sum, || {
         rt.block_on(async {

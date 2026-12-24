@@ -705,7 +705,7 @@ where
 ///     idx += 1;
 ///     let plan = plan.clone();
 ///     async move {
-///         let rows: Vec<(u64, i64)> = owned.apply(&plan).take(17).all().run()?;
+///         let rows: Vec<(u64, i64)> = plan.on(&owned).take(17).all()?;
 ///         Ok::<_, EvalError>(CompleteSnapshot::new(
 ///             rows.into_iter().map(|r| (r.0, r)).collect(),
 ///         ))
@@ -811,7 +811,7 @@ where
         drop(signals);
         return KeyedChanges::refused(stage, max_rows);
     }
-    let question = plan.clone().take(max_rows.saturating_add(1)).all();
+    let question = plan.take(max_rows.saturating_add(1)).all();
     KeyedChanges::new(
         refresh_on(signals, RefreshPolicy::CoalescePending, move || {
             let key_fn = key_fn.clone();

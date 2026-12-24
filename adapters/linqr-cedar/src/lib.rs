@@ -20,7 +20,7 @@
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     // LinqR to Cedar: a filter becomes a `when` clause.
-//!     let urgent = Ticket::filter(|t| t.open && t.points >= 8);
+//!     let urgent = Ticket::rule(|t| t.open && t.points >= 8);
 //!     let clause = emit_when(&urgent)?;
 //!     let policies: PolicySet = format!("permit (principal, action, resource) {clause};").parse()?;
 //!
@@ -31,13 +31,13 @@
 //!         .context(Context::empty())
 //!         .build();
 //!     let partial = Authorizer::new().is_authorized_partial(&request, &policies, &Entities::empty());
-//!     let allowed: Filter<Ticket> = lift_authorization(&partial)?;
+//!     let allowed: Rule<Ticket> = lift_authorization(&partial)?;
 //!
 //!     let tickets = vec![
 //!         Ticket { id: 41, open: true, points: 3 },
 //!         Ticket { id: 42, open: true, points: 8 },
 //!     ];
-//!     assert_eq!(tickets.apply(&allowed).select(|t| t.id).run()?, [42]);
+//!     assert_eq!(allowed.on(&tickets).select(|t| t.id).all()?, [42]);
 //!     Ok(())
 //! }
 //! ```
@@ -171,14 +171,14 @@ mod tests {
         // Literal `*`, `\`, `"`, `\n`, and Unicode `café` inside `.contains(..)` must NOT act as wildcards:
         let tricky = "a*beta\\gamma\"delta\ncafé";
         let filters = [
-            Item::filter(|p| p.label.contains(tricky)),
-            Item::filter(q!(|p| p.label.contains(tricky))),
-            Item::filter(|p| p.label.contains("")),
-            Item::filter(q!(|p| p.note.is_some() && p.label.contains("alpha"))),
+            Item::rule(|p| p.label.contains(tricky)),
+            Item::rule(q!(|p| p.label.contains(tricky))),
+            Item::rule(|p| p.label.contains("")),
+            Item::rule(q!(|p| p.note.is_some() && p.label.contains("alpha"))),
         ];
 
         for filter in &filters {
-            let expected: Vec<i64> = (&rows).apply(filter).select(|p| p.id).all().run().unwrap();
+            let expected: Vec<i64> = filter.on(&rows).select(|p| p.id).all().unwrap();
             let clause = emit_when(filter).unwrap();
             let cedar: PolicySet =
                 format!("permit (principal, action, resource) {clause};")
@@ -186,14 +186,14 @@ mod tests {
                     .unwrap();
             assert_eq!(allowed_ids(&cedar, &entities, &rows), expected);
 
-            // Round-trip lift back to LinqR Filter<Item> and verify identical selection:
+            // Round-trip lift back to LinqR Rule<Item> and verify identical selection:
             let partial = Authorizer::new().is_authorized_partial(
                 &partial_request(),
                 &cedar,
                 &Entities::empty(),
             );
             let lifted = lift_authorization::<Item>(&partial).unwrap();
-            let actual: Vec<i64> = (&rows).apply(&lifted).select(|p| p.id).all().run().unwrap();
+            let actual: Vec<i64> = lifted.on(&rows).select(|p| p.id).all().unwrap();
             assert_eq!(actual, expected);
         }
 
@@ -209,7 +209,7 @@ mod tests {
             &Entities::empty(),
         );
         let lifted = lift_authorization::<Item>(&partial).unwrap();
-        let actual: Vec<i64> = (&rows).apply(&lifted).select(|p| p.id).all().run().unwrap();
+        let actual: Vec<i64> = lifted.on(&rows).select(|p| p.id).all().unwrap();
         assert_eq!(actual, vec![1]);
 
         // Unsupported `like` patterns (suffix, prefix, multi-wildcard, exact) cleanly refuse to lift:
@@ -249,19 +249,19 @@ mod tests {
     fn decimal_columns_and_literals_refuse_cleanly_without_affecting_other_columns() {
         // 1. Emit refusals for Decimal fields (comparisons, nullable checks, in-set, arithmetic):
         assert_eq!(
-            emit_when(&Item::filter(|p| p.price == Decimal::new(10, 0))),
+            emit_when(&Item::rule(|p| p.price == Decimal::new(10, 0))),
             Err(CedarEmitRefusal::UnsupportedAttribute("price".into()))
         );
         assert_eq!(
-            emit_when(&Item::filter(q!(|p| p.price >= Decimal::new(1050, 2)))),
+            emit_when(&Item::rule(q!(|p| p.price >= Decimal::new(1050, 2)))),
             Err(CedarEmitRefusal::UnsupportedAttribute("price".into()))
         );
         assert_eq!(
-            emit_when(&Item::filter(|p| p.discount.is_some())),
+            emit_when(&Item::rule(|p| p.discount.is_some())),
             Err(CedarEmitRefusal::UnsupportedAttribute("discount".into()))
         );
         assert_eq!(
-            emit_when(&Item::filter(|p| p.price.is_in([
+            emit_when(&Item::rule(|p| p.price.is_in([
                 Decimal::new(10, 0),
                 Decimal::new(20, 0)
             ]))),
@@ -292,7 +292,7 @@ mod tests {
         }
 
         // 3. Supported columns on an entity that also carries Decimal fields still emit & lift cleanly:
-        let clause = emit_when(&Item::filter(|p| p.id >= 2 && p.label.contains("plain"))).unwrap();
+        let clause = emit_when(&Item::rule(|p| p.id >= 2 && p.label.contains("plain"))).unwrap();
         let cedar: PolicySet = format!("permit (principal, action, resource) {clause};")
             .parse()
             .unwrap();
@@ -357,7 +357,6 @@ mod tests {
                 .permit(&row_only)
                 .select(|p| p.id)
                 .all()
-                .run()
                 .unwrap(),
             vec![1]
         );
@@ -367,11 +366,9 @@ mod tests {
         assert_eq!(
             (&rows)
                 .permit(&guarded)
-                .query(|p| p.id == 2)
-                .or(|p| p.id == 3)
+                .query(|p| p.id == 2 || p.id == 3)
                 .select(|p| p.id)
                 .all()
-                .run()
                 .unwrap(),
             Vec::<i64>::new()
         );
@@ -379,7 +376,6 @@ mod tests {
             .permit(&guarded)
             .select(|p| p.note)
             .all()
-            .run()
             .unwrap_err();
         assert!(matches!(
             denied,
@@ -390,15 +386,15 @@ mod tests {
     #[test]
     fn emit_when_refuses_unsupported_string_transforms_and_suffix() {
         assert_eq!(
-            emit_when(&Item::filter(|p| p.label.ends_with("x"))),
+            emit_when(&Item::rule(|p| p.label.ends_with("x"))),
             Err(CedarEmitRefusal::UnsupportedExpression)
         );
         assert_eq!(
-            emit_when(&Item::filter(|p| p.label.to_lowercase() == "plain")),
+            emit_when(&Item::rule(|p| p.label.to_lowercase() == "plain")),
             Err(CedarEmitRefusal::UnsupportedExpression)
         );
         assert_eq!(
-            emit_when(&Item::filter(|p| p.label.to_uppercase() == "PLAIN")),
+            emit_when(&Item::rule(|p| p.label.to_uppercase() == "PLAIN")),
             Err(CedarEmitRefusal::UnsupportedExpression)
         );
     }

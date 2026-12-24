@@ -1,0 +1,19 @@
+error[E0599]: no method named `matches` found for struct `Plan<i64>` in the current scope
+ --> tests/ui/window_is_not_a_rule.rs:6:23
+  |
+6 |     let _ = first_two.matches(&1);
+  |                       ^^^^^^^ method not found in `Plan<i64>`
+  |
+  = note: the method was found for `Plan<T, T, Predicate>`
+
+error[E0599]: no method named `or` found for struct `Plan<i64>` in the current scope
+ --> tests/ui/window_is_not_a_rule.rs:7:23
+  |
+7 |     let _ = first_two.or(|n| *n == 0);
+  |                       ^^
+  |
+help: there is a method `on` with a similar name
+  |
+7 -     let _ = first_two.or(|n| *n == 0);
+7 +     let _ = first_two.on(|n| *n == 0);
+  |

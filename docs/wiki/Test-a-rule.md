@@ -8,13 +8,13 @@ Add these lines before `Ok(())` in [the first program](Run-the-example.md):
 
 <!-- example: wiki_rules -->
 ```rust
-let current = Ticket::filter(|t| t.open && t.assignee.is_none());
-let proposed = Ticket::filter(|t| t.open && t.points >= 8);
+let current = Ticket::rule(|t| t.open && t.assignee.is_none());
+let proposed = Ticket::rule(|t| t.open && t.points >= 8);
 
-let today = tickets.apply(&current).count().run()?;
+let today = current.on(&tickets).count()?;
 // result: 2
 
-let tomorrow = tickets.apply(&proposed).count().run()?;
+let tomorrow = proposed.on(&tickets).count()?;
 // result: 2
 
 println!("Current {today}, proposed {tomorrow}");
@@ -30,14 +30,14 @@ let entering = proposed.except(&current);
 let leaving = current.except(&proposed);
 ```
 
-`proposed.except(&current)` matches rows that satisfy `proposed` and fail `current`. Both values are ordinary filters that you can run against the backlog:
+`proposed.except(&current)` matches rows that satisfy `proposed` and fail `current`. Both values are rules that you can run against the backlog:
 
 <!-- example: wiki_ids -->
 ```rust
-let added = tickets.apply(&entering).select(|t| t.id).run()?;
+let added = entering.on(&tickets).select(|t| t.id).all()?;
 // result: [42]
 
-let removed = tickets.apply(&leaving).select(|t| t.id).run()?;
+let removed = leaving.on(&tickets).select(|t| t.id).all()?;
 // result: [41]
 
 println!("Entering {added:?}, leaving {removed:?}");
@@ -49,7 +49,7 @@ If you change `>= 8` to `> 8`, ticket 42 drops out because it sits right on the 
 
 ## Generating a witness without data
 
-Diffing two filters against an empty table tells you nothing about future rows. For supported expressions, LinqR's verifier can synthesize a ticket that satisfies one rule and not the other without needing sample data.
+Diffing two rules against an empty table tells you nothing about future rows. For supported expressions, LinqR's verifier can synthesize a ticket that satisfies one rule and not the other without needing sample data.
 
 ## Asking for a counterexample
 
@@ -64,11 +64,11 @@ if let Some(t) = change.added.materialize()? {
 }
 ```
 
-Running `cargo run` prints a ticket admitted only by `proposed`, such as an open, assigned ticket worth 8 points. The assertion verifies the generated value against both filters.
+Running `cargo run` prints a ticket admitted only by `proposed`, such as an open, assigned ticket worth 8 points. The assertion verifies the generated value against both rules.
 
 ## Interpreting `None` from `materialize`
 
-Check `change.added` before assuming two filters are equivalent:
+Check `change.added` before assuming two rules are equivalent:
 
 | Result | Meaning |
 | --- | --- |
@@ -78,4 +78,4 @@ Check `change.added` before assuming two filters are equivalent:
 
 Both `Unsatisfiable` and `Unknown` yield `None` from `materialize()`. Check `change.removed` for the opposite direction.
 
-See [verification limits](../QUERY.md#bind-and-compare-filters), or continue to [Build a query language](Build-a-query-language.md).
+See [verification limits](../QUERY.md#bind-and-compare-rules), or continue to [Build a query language](Build-a-query-language.md).

@@ -31,15 +31,21 @@ async fn bounded_count_applies_to_the_final_scoped_selection() -> Result<(), Sto
         .take(4)
         .query(q!(|r| r.active));
 
-    // AsyncAdapter: both `.run()` and `.await` agree.
-    assert!(tenant.query(|r| r.active).take(1).is_unique().run()?);
-    assert!(tenant.query(|r| r.active).take(1).is_unique().await?);
-    assert!(!tenant.order_by(|r| r.id).take(1).query(|r| r.active).is_unique().run()?);
-    assert!(tenant.order_by(|r| r.id).take(2).query(|r| r.active).is_unique().await?);
-    assert!(tenant.apply(&plan).at_least(2).run()?);
-    assert!(!tenant.apply(&plan).select(|r| r.active).is_unique().await?);
-    assert!(tenant.apply(&plan).at_least(0).run()?);
-    assert!(!tenant.apply(&plan).at_least(usize::MAX).await?);
+    let direct = db.blocking().table::<Reading>().scoped(|r| r.tenant == 1u64);
+    for n in [0, 1, 2, 3, 4, 5, usize::MAX] {
+        let question = plan.exactly(n);
+        // Row 1 is outside the scope and row 2 fails the last filter.
+        assert_eq!((&direct).ask(&question)?, n == 3);
+        assert_eq!(tenant.ask(&question).await?, n == 3);
+    }
+    assert!((&direct).query(|r| r.active).take(1).exactly(1)?);
+    assert!(tenant.query(|r| r.active).take(1).exactly(1).await?);
+    assert!(!(&direct).order_by(|r| r.id).take(1).query(|r| r.active).exactly(1)?);
+    assert!(tenant.order_by(|r| r.id).take(2).query(|r| r.active).exactly(1).await?);
+    assert!(plan.on(&direct).at_least(2)?);
+    assert!(!plan.on(tenant).select(|r| r.active).exactly(1).await?);
+    assert!(plan.on(&direct).at_least(0)?);
+    assert!(!plan.on(tenant).at_least(usize::MAX).await?);
 
     let scope = Reading::plan().query(|r| r.tenant == 1u64);
     let (template, params) = lower_to_physical(Some(&scope), plan.at_least(2).plan(), Fetch::All).unwrap();

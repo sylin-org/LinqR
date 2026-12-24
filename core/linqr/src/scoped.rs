@@ -1,12 +1,12 @@
 //! Sealed mandatory row scoping for in-memory and streaming sources.
 //!
-//! [`Scoped`] keeps its [`Filter`] private so user query stages — including `.or(..)` and
+//! [`Scoped`] keeps its [`Rule`] private so user query stages — including alternatives and
 //! leading `.take(..)` / `.skip(..)` windows — can never inspect, widen, or bypass it.
 //! Storage enforces mandatory row filters on each relation before lowering its user stages.
 
 use crate::collections::{try_run, MemSource, Owned};
 use crate::entity::{FromRow, Queryable};
-use crate::ir::{EvalError, Filter, LogicalPlan, OrderState, Plan};
+use crate::ir::{EvalError, Rule, LogicalPlan, OrderState, Plan};
 use crate::query::{Executor, Fetch, IntoFilter, LinqSource, PlanAlgebraError};
 use crate::question::{Measures, Question};
 use std::borrow::Borrow;
@@ -19,7 +19,7 @@ use std::borrow::Borrow;
 /// implements [`LinqSource`] by value and moves surviving elements out on execution.
 pub struct Scoped<S: LinqSource> {
     source: S,
-    filter: Filter<S::Entity>,
+    filter: Rule<S::Entity>,
 }
 
 /// Internal by-value runnable wrapper around [`Scoped`] used for owned query execution and inline
@@ -58,14 +58,14 @@ impl<S: LinqSource + Clone> LinqSource for &Scoped<S> {
 }
 
 impl<S: LinqSource> Scoped<S> {
-    pub(crate) fn new(source: S, mandatory_scope: Filter<S::Entity>) -> Self {
+    pub(crate) fn new(source: S, mandatory_scope: Rule<S::Entity>) -> Self {
         Self {
             source,
             filter: mandatory_scope,
         }
     }
 
-    pub(crate) fn into_scoped_parts(self) -> (S, Filter<S::Entity>) {
+    pub(crate) fn into_scoped_parts(self) -> (S, Rule<S::Entity>) {
         (self.source, self.filter)
     }
 }
@@ -82,7 +82,7 @@ pub trait NarrowScope {
     #[doc(hidden)]
     type OwnedSource: LinqSource<Entity = Self::Entity>;
 
-    fn narrow(self, filter: &Filter<Self::Entity>) -> Self;
+    fn narrow(self, filter: &Rule<Self::Entity>) -> Self;
 
     #[doc(hidden)]
     fn into_owned_source(self) -> Self::OwnedSource;
@@ -107,7 +107,7 @@ impl<S: LinqSource> NarrowScope for Scoped<S> {
     type Entity = S::Entity;
     type OwnedSource = OwnedScoped<S>;
 
-    fn narrow(self, filter: &Filter<Self::Entity>) -> Self {
+    fn narrow(self, filter: &Rule<Self::Entity>) -> Self {
         Self::new(self.source, self.filter.then(filter))
     }
 
@@ -120,7 +120,7 @@ impl<S: LinqSource> NarrowScope for OwnedScoped<S> {
     type Entity = S::Entity;
     type OwnedSource = Self;
 
-    fn narrow(self, filter: &Filter<Self::Entity>) -> Self {
+    fn narrow(self, filter: &Rule<Self::Entity>) -> Self {
         Self(self.0.narrow(filter))
     }
 
@@ -153,21 +153,21 @@ pub trait ScopeExt: LinqSource {
         R: IntoFilter<Self::Entity>,
         F: Fn(&<Self::Entity as Queryable>::Proxy) -> R,
     {
-        self.scoped_filter(&Self::Entity::filter(f))
+        self.scoped_filter(&Self::Entity::rule(f))
     }
 
     /// Apply this restriction before the first user stage. Existing restrictions remain.
-    fn scoped_filter(self, filter: &Filter<Self::Entity>) -> Self::Scoped;
+    fn scoped_filter(self, filter: &Rule<Self::Entity>) -> Self::Scoped;
 
     fn try_scoped_plan(self, plan: &Plan<Self::Entity>) -> Result<Self::Scoped, PlanAlgebraError> {
-        Ok(self.scoped_filter(&Filter::try_from(plan.clone())?))
+        Ok(self.scoped_filter(&Rule::try_from(plan.clone())?))
     }
 }
 
 impl<S: BaseMemSource> ScopeExt for S {
     type Scoped = Scoped<S>;
 
-    fn scoped_filter(self, filter: &Filter<S::Entity>) -> Self::Scoped {
+    fn scoped_filter(self, filter: &Rule<S::Entity>) -> Self::Scoped {
         Scoped::new(self, filter.clone())
     }
 }
@@ -175,7 +175,7 @@ impl<S: BaseMemSource> ScopeExt for S {
 impl<S: LinqSource + Clone> ScopeExt for &Scoped<S> {
     type Scoped = Scoped<S>;
 
-    fn scoped_filter(self, filter: &Filter<S::Entity>) -> Self::Scoped {
+    fn scoped_filter(self, filter: &Rule<S::Entity>) -> Self::Scoped {
         self.clone().narrow(filter)
     }
 }
@@ -187,7 +187,7 @@ where
 {
     type Scoped = Self;
 
-    fn scoped_filter(self, filter: &Filter<Self::Entity>) -> Self {
+    fn scoped_filter(self, filter: &Rule<Self::Entity>) -> Self {
         self.narrow(filter)
     }
 }
@@ -434,11 +434,10 @@ impl<S: Executor + Clone> Executor for &Scoped<S> {
     }
 }
 
-/// Prepends `scope`'s filter stages ahead of stage 0 of `user_plan`, shifting `projection_start`
-/// so downstream stages and projections remain aligned. Used by scoped sources.
+/// Prepends the mandatory rule ahead of every caller stage.
 #[doc(hidden)]
 pub fn prepend_scope_logical<T: Queryable>(
-    scope: &Filter<T>,
+    scope: &Rule<T>,
     user_plan: &LogicalPlan<T>,
 ) -> LogicalPlan<T> {
     scope.clone().append_logical(user_plan)
@@ -447,7 +446,7 @@ pub fn prepend_scope_logical<T: Queryable>(
 /// Typed [`Plan`] form of [`prepend_scope_logical`].
 #[doc(hidden)]
 pub fn prepend_scope_plan<T: Queryable, Out, M>(
-    scope: &Filter<T>,
+    scope: &Rule<T>,
     user_plan: &Plan<T, Out, M>,
 ) -> Plan<T, Out, M> {
     Plan::from_logical(prepend_scope_logical(scope, user_plan))

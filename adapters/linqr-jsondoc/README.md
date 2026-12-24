@@ -6,7 +6,7 @@ Run [`linqr`](https://crates.io/crates/linqr) queries over in-process JSON docum
 cargo add linqr linqr-jsondoc
 ```
 
-Minimum supported Rust version: `1.89` (no async runtime required; supports both `.run()?` and `.await?`).
+Minimum supported Rust version: `1.89` (synchronous terminals return a `Result`).
 
 `JsonDoc::new` opens an in-memory store of `serde_json::Value` documents and evaluates compiled document pipelines from `linqr-store`. It shares `linqr_store::doc` with `linqr-mongodb`, but it is not a MongoDB emulator: certify production queries on the engine that will run them. Nested structs map to nested JSON objects and enums store their canonical variant names.
 
@@ -38,8 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .query(|t| t.open)
         .order_by(|t| t.points.desc())
         .take(1)
-        .select(|t| t.id)
-        .run()?;
+        .select(|t| t.id).all()?;
 
     assert_eq!(biggest_open, [43]);
     Ok(())

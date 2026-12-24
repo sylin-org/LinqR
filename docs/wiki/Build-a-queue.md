@@ -6,8 +6,8 @@ To pick the largest unassigned ticket first, add these lines before `Ok(())` in 
 
 <!-- example: wiki_first -->
 ```rust
-let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
-let first = tickets.apply(&waiting).order_by(|t| t.points.desc()).take(1).run()?;
+let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
+let first = waiting.on(&tickets).order_by(|t| t.points.desc()).take(1).all()?;
 println!("Next ticket: {}", first[0].id);
 ```
 
@@ -30,11 +30,11 @@ Suppose you have room to review two tickets. Taking the top two first and then f
 
 <!-- example: wiki_windows -->
 ```rust
-let biggest = tickets.apply(&ranked).take(2);
-let open_in_top_two = biggest.query(|t| t.open).select(|t| t.id).run()?;
+let biggest = ranked.on(&tickets).take(2);
+let open_in_top_two = biggest.query(|t| t.open).select(|t| t.id).all()?;
 
-let open = tickets.apply(&ranked).query(|t| t.open);
-let top_two_open = open.take(2).select(|t| t.id).run()?;
+let open = ranked.on(&tickets).query(|t| t.open);
+let top_two_open = open.take(2).select(|t| t.id).all()?;
 println!("{open_in_top_two:?} versus {top_two_open:?}");
 ```
 
@@ -50,8 +50,8 @@ Ticket 44 has the highest point value (21) and is closed, so it consumes one of 
 
 <!-- example: wiki_workload -->
 ```rust
-let next_two = tickets.apply(&ranked).query(|t| t.open).take(2);
-let (jobs, points) = next_two.summarize(|g| (g.count(), g.sum(|t| t.points))).run()?;
+let next_two = ranked.on(&tickets).query(|t| t.open).take(2);
+let (jobs, points) = next_two.summarize(|g| (g.count(), g.sum(|t| t.points)))?;
 println!("{jobs} tickets, {points} points");
 ```
 

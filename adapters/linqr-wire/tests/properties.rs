@@ -1435,7 +1435,7 @@ fn a_byte_literal_without_a_prefix_is_hex() {
 
 /// A key column that may be sorted, projected and used as a cursor, and not filtered.
 fn no_filter_on_the_key() -> Policy {
-    let mut rules = vec![Rule::OPEN; COLS.len()];
+    let mut rules = vec![model::Rule::OPEN; COLS.len()];
     rules[ID].filter = Decision::Deny;
     Policy { scope: Scope::All, rules: Some(rules), strict: false, beside: None }
 }
@@ -1457,7 +1457,7 @@ fn a_page_that_was_served_can_be_followed() {
 
 /// A column whose values are enum variants, refused for filtering.
 fn no_filter_on_the_gem() -> Policy {
-    let mut rules = vec![Rule::OPEN; COLS.len()];
+    let mut rules = vec![model::Rule::OPEN; COLS.len()];
     rules[col_named("gem").unwrap()].filter = Decision::Deny;
     Policy { scope: Scope::All, rules: Some(rules), strict: false, beside: None }
 }

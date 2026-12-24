@@ -157,13 +157,13 @@ where
         // Materialize candidates only in this test oracle, at the terminal. Use
         // LinqR's captured filter and sum to test binding, cardinality and overflow.
         let mut pairs = Vec::new();
-        for left in self.left.all().run()? {
+        for left in self.left.all()? {
             pairs.extend(self.right.iter().map(|right| left.pair(right)));
         }
-        pairs.as_slice().apply(&self.relationship).sum(|pair| {
+        self.relationship.on(pairs.as_slice()).sum(|pair| {
             let (left, right) = L::bindings(pair);
             selector(left, right)
-        }).run()
+        })
     }
 }
 

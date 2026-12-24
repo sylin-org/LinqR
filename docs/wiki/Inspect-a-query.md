@@ -10,7 +10,7 @@ In [the three-source program](Follow-a-count.md), add this line after `db.insert
 
 <!-- example: wiki_explain -->
 ```rust
-println!("{}", table.ask(&reviews).explain()?);
+println!("{}", table.explain(&reviews)?);
 ```
 
 The output shows the compiled request alongside SQLite's query plan, confirming that SQLite computes the count and returns a single value to Rust (a table scan inside SQLite still transfers only the aggregate).
@@ -26,7 +26,7 @@ Back in [the first program](Run-the-example.md), suppose ticket 45 arrives with 
 let mut queue = backlog();
 queue.push(Ticket { id: 45, open: true, assignee: None, points: 0 });
 
-let shares = queue.select(|t| 120 / t.points).count().run();
+let shares = queue.select(|t| 120 / t.points).count();
 assert_eq!(shares, Err(EvalError::DivisionByZero));
 ```
 
@@ -34,7 +34,7 @@ Even `count()` propagates errors from the projection it consumes. If you want to
 
 <!-- example: wiki_guard -->
 ```rust
-let estimated = queue.query(|t| t.points > 0).select(|t| 120 / t.points).count().run()?;
+let estimated = queue.query(|t| t.points > 0).select(|t| 120 / t.points).count()?;
 assert_eq!(estimated, 4);
 ```
 

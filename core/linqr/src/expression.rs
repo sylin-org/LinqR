@@ -487,7 +487,7 @@ for_all_column_types!(primitives => argument);
 
 /// Called only by the typed q! factory. Never mutate a previously issued plan.
 #[doc(hidden)]
-pub fn bind_arguments<T: Queryable, const N: usize>(template: &Filter<T>, args: [Scalar; N]) -> Filter<T> {
+pub fn bind_arguments<T: Queryable, const N: usize>(template: &Rule<T>, args: [Scalar; N]) -> Rule<T> {
     if template.capture_error().is_some() { return template.clone(); }
     if let [LogicalStage::Filter(id)] = template.stages() {
         let a = template.arena();

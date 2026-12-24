@@ -9,50 +9,36 @@ use super::*;
 /// Spell out Fut so auto traits depend on the stored values without having to
 /// resolve an associated type for every lifetime of a borrowed source.
 #[doc(hidden)]
-pub enum Dispatch<S, K, Mon, Fut> {
-    Waiting(Option<Exec<S, K, Mon>>),
+pub enum Dispatch<S, K, Mon = (), Fut = <K as ExecAsync<S, Mon>>::Fut> {
+    #[non_exhaustive]
+    Waiting(Option<(S, K, Mon)>),
+    #[non_exhaustive]
     Running(Fut),
+}
+
+impl<S, K: ExecAsync<S, Mon>, Mon> Dispatch<S, K, Mon> {
+    pub fn new(source: S, question: K, monitor: Mon) -> Self {
+        Self::Waiting(Some((source, question, monitor)))
+    }
 }
 
 // Only the future handle needs to support polling after a move. Bindings,
 // observers and completed values are ordinary data, never pinned fields.
 impl<S, K, Mon, Fut: Unpin> Unpin for Dispatch<S, K, Mon, Fut> {}
 
-impl<S, K: ExecAsync<S, Mon>, Mon: Observe<K::Item>> Future for Dispatch<S, K, Mon, K::Fut> {
-    type Output = Result<(K::Output, RunReport), K::Error>;
+impl<S, K: ExecAsync<S, Mon>, Mon: Delivery + Observe<K::Item>> Future for Dispatch<S, K, Mon, K::Fut> {
+    type Output = Result<Mon::Value<K::Output>, K::Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         if let Self::Waiting(slot) = this {
-            let Exec {
-                op,
-                source,
-                monitor,
-            } = slot.take().expect("dispatch re-entered");
+            let (source, op, monitor) = slot.take().expect("dispatch re-entered");
             *this = Self::Running(op.exec_async(source, monitor));
         }
         let Self::Running(fut) = this else {
             unreachable!()
         };
-        Pin::new(fut).poll(cx)
-    }
-}
-
-/// Strips [`RunReport`] from an `ExecAsync` future without heap allocation.
-pub struct StripReportFuture<Fut> {
-    pub(super) fut: Fut,
-}
-
-impl<Fut, Out, Err> Future for StripReportFuture<Fut>
-where
-    Fut: Future<Output = Result<(Out, RunReport), Err>> + Unpin,
-{
-    type Output = Result<Out, Err>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.get_mut().fut)
-            .poll(cx)
-            .map_ok(|(out, _)| out)
+        Pin::new(fut).poll(cx).map_ok(Mon::finish)
     }
 }
 

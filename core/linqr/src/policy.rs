@@ -5,7 +5,7 @@
 //! Application code supplies the rules and chooses how to handle violations.
 
 use crate::entity::{ColumnDef, Schema};
-use crate::ir::{eval_expr, ExprId, ExprNode, Filter, LogicalStage, PlanArena, Scalar};
+use crate::ir::{eval_expr, ExprId, ExprNode, Rule, LogicalStage, PlanArena, Scalar};
 use crate::query::IntoFilter;
 use crate::{CaptureError, EvalError, Plan, PlanAlgebraError, Queryable};
 use std::collections::VecDeque;
@@ -118,9 +118,9 @@ impl std::error::Error for RuleError {
 pub struct Policy<T: Queryable> {
     arena: PlanArena,
     entries: Vec<RuleEntry>,
-    compliant: OnceLock<Filter<T>>,
-    violating: OnceLock<Filter<T>>,
-    any_violating: OnceLock<Filter<T>>,
+    compliant: OnceLock<Rule<T>>,
+    violating: OnceLock<Rule<T>>,
+    any_violating: OnceLock<Rule<T>>,
     _entity: PhantomData<fn() -> T>,
 }
 
@@ -223,7 +223,7 @@ impl<T: Queryable> Policy<T> {
         R: IntoFilter<T>,
         F: Fn(&T::Proxy) -> R,
     {
-        self.with_rule(code, RuleSeverity::Must, description, T::filter(predicate))
+        self.with_rule(code, RuleSeverity::Must, description, T::rule(predicate))
     }
 
     /// Appends an advisory warning rule directly from an inline or `q!` predicate closure.
@@ -237,47 +237,7 @@ impl<T: Queryable> Policy<T> {
         R: IntoFilter<T>,
         F: Fn(&T::Proxy) -> R,
     {
-        self.with_rule(code, RuleSeverity::Warn, description, T::filter(predicate))
-    }
-
-    /// Appends a required rule from a saved filter-only plan or [`Filter`].
-    pub fn must_plan<M>(
-        self,
-        code: impl Into<String>,
-        description: impl Into<String>,
-        plan: Plan<T, T, M>,
-    ) -> Result<Self, RuleError> {
-        self.with_rule(code, RuleSeverity::Must, description, plan)
-    }
-
-    /// Appends an advisory warning rule from a saved filter-only plan or [`Filter`].
-    pub fn warn_plan<M>(
-        self,
-        code: impl Into<String>,
-        description: impl Into<String>,
-        plan: Plan<T, T, M>,
-    ) -> Result<Self, RuleError> {
-        self.with_rule(code, RuleSeverity::Warn, description, plan)
-    }
-
-    /// Appends a required rule from a borrowed [`Filter`].
-    pub fn must_filter(
-        self,
-        code: impl Into<String>,
-        description: impl Into<String>,
-        filter: &Filter<T>,
-    ) -> Result<Self, RuleError> {
-        self.with_rule(code, RuleSeverity::Must, description, filter.clone())
-    }
-
-    /// Appends an advisory warning rule from a borrowed [`Filter`].
-    pub fn warn_filter(
-        self,
-        code: impl Into<String>,
-        description: impl Into<String>,
-        filter: &Filter<T>,
-    ) -> Result<Self, RuleError> {
-        self.with_rule(code, RuleSeverity::Warn, description, filter.clone())
+        self.with_rule(code, RuleSeverity::Warn, description, T::rule(predicate))
     }
 
     pub fn add_rule<M>(
@@ -287,9 +247,7 @@ impl<T: Queryable> Policy<T> {
         description: impl Into<String>,
         plan: Plan<T, T, M>,
     ) -> Result<(), RuleError> {
-        if let Some(error) = plan.capture_error() {
-            return Err(RuleError::Capture(error));
-        }
+        let prepared = plan.prepare().map_err(RuleError::Capture)?;
         if !plan.is_filter_only() {
             return Err(RuleError::ExpectedFilterOnly);
         }
@@ -299,7 +257,7 @@ impl<T: Queryable> Policy<T> {
         }
         // Check canonical duplicate inside a scratch clone only on failure, or intern directly:
         let mut candidate_arena = self.arena.clone();
-        let candidate = merge_filters(&plan, &mut candidate_arena);
+        let candidate = prepared.import_predicate(&mut candidate_arena, 0);
         if let Some(error) = candidate_arena.capture_error() {
             return Err(RuleError::Capture(error));
         }
@@ -395,11 +353,11 @@ impl<T: Queryable> Policy<T> {
     fn build_conjunction(
         source: &PlanArena,
         mut exprs: impl Iterator<Item = ExprId>,
-    ) -> Filter<T> {
+    ) -> Rule<T> {
         let Some(first) = exprs.next() else {
-            return Filter::empty();
+            return Rule::empty();
         };
-        let mut result = Filter::empty();
+        let mut result = Rule::empty();
         let data = result.logical.data_mut();
         let mut acc = data.arena.import_expr(source, first);
         for next in exprs {
@@ -410,7 +368,7 @@ impl<T: Queryable> Policy<T> {
         result
     }
 
-    fn compliant(&self) -> &Filter<T> {
+    fn compliant(&self) -> &Rule<T> {
         self.compliant.get_or_init(|| {
             Self::build_conjunction(
                 &self.arena,
@@ -422,33 +380,33 @@ impl<T: Queryable> Policy<T> {
         })
     }
 
-    fn violating(&self) -> &Filter<T> {
+    fn violating(&self) -> &Rule<T> {
         self.violating
-            .get_or_init(|| self.compliant().clone().not())
+            .get_or_init(|| !self.compliant())
     }
 
-    fn any_violating(&self) -> &Filter<T> {
+    fn any_violating(&self) -> &Rule<T> {
         self.any_violating.get_or_init(|| {
             if self.entries.iter().all(|rule| rule.severity == RuleSeverity::Must) {
                 return self.violating().clone();
             }
-            Self::build_conjunction(&self.arena, self.entries.iter().map(|rule| rule.expr)).not()
+            !Self::build_conjunction(&self.arena, self.entries.iter().map(|rule| rule.expr))
         })
     }
 
-    /// Statically filter-only [`Filter<T>`] selecting rows that satisfy every `Must` rule.
-    pub fn compliant_filter(&self) -> Filter<T> {
+    /// Statically filter-only [`Rule<T>`] selecting rows that satisfy every `Must` rule.
+    pub fn compliant_filter(&self) -> Rule<T> {
         self.compliant().clone()
     }
 
-    /// Statically filter-only [`Filter<T>`] selecting rows that violate at least one `Must` rule.
-    pub fn violating_filter(&self) -> Filter<T> {
+    /// Statically filter-only [`Rule<T>`] selecting rows that violate at least one `Must` rule.
+    pub fn violating_filter(&self) -> Rule<T> {
         self.violating().clone()
     }
 
-    /// Statically filter-only [`Filter<T>`] selecting rows that violate at least one rule of any
+    /// Statically filter-only [`Rule<T>`] selecting rows that violate at least one rule of any
     /// severity (`Must` or `Warn`).
-    pub fn any_violating_filter(&self) -> Filter<T> {
+    pub fn any_violating_filter(&self) -> Rule<T> {
         self.any_violating().clone()
     }
 
@@ -550,7 +508,7 @@ impl<T: Queryable> Policy<T> {
 
     fn visit_failures(
         &self,
-        filter: &Filter<T>,
+        filter: &Rule<T>,
         rows: &[T],
         mut visit: impl FnMut(usize, Vec<Violation>),
     ) -> Result<(), EvalError> {
@@ -569,21 +527,6 @@ impl<T: Queryable> Policy<T> {
         }
         Ok(())
     }
-}
-
-fn merge_filters<T: Queryable, M>(plan: &Plan<T, T, M>, arena: &mut PlanArena) -> ExprId {
-    let parts = plan
-        .stages()
-        .iter()
-        .filter_map(|stage| match stage {
-            LogicalStage::Filter(expr) => Some(arena.import_expr(plan.arena(), *expr)),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    parts
-        .into_iter()
-        .reduce(|lhs, rhs| arena.mk_and(lhs, rhs))
-        .unwrap_or_else(|| arena.intern(ExprNode::ConstBool(true)))
 }
 
 fn trace<T: Queryable>(

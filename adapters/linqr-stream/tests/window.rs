@@ -36,7 +36,7 @@ fn ev(id: u64, open: bool, points: i64) -> Event {
 
 #[tokio::test]
 async fn preceding_minute_boundaries_equal_timestamps_and_tick_only_expiry() {
-    let filter = Event::filter(|e| e.open && e.points >= 8);
+    let filter = Event::rule(|e| e.open && e.points >= 8);
     let one_min = Duration::from_secs(60);
 
     let inputs = vec![
@@ -84,7 +84,7 @@ async fn preceding_minute_boundaries_equal_timestamps_and_tick_only_expiry() {
 
 #[tokio::test]
 async fn refuses_late_arrivals_clock_regression_capacity_and_missing_final_tick() {
-    let filter = Event::filter(|e| e.open);
+    let filter = Event::rule(|e| e.open);
     let one_min = Duration::from_secs(60);
 
     // 1. Late arrival strictly behind completed tick (arrival < completed_tick).
@@ -242,7 +242,7 @@ async fn startup_refusals_take_zero_input_order_errors_fairness_and_cancellation
         })
     };
 
-    let valid_filter = Event::filter(|e| e.open);
+    let valid_filter = Event::rule(|e| e.open);
 
     // Zero duration & sub-microsecond duration fail with zero upstream polls.
     assert_eq!(
@@ -272,7 +272,7 @@ async fn startup_refusals_take_zero_input_order_errors_fairness_and_cancellation
     assert_eq!(polls.load(Ordering::SeqCst), 0);
 
     // Equal timestamps preserve input order for checked evaluation errors.
-    let div_filter = Event::filter(|e| 100 / e.divisor > 0);
+    let div_filter = Event::rule(|e| 100 / e.divisor > 0);
     let err = Feed::replay(vec![
         TimedInput::arrival(
             ts(10),

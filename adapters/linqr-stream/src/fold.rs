@@ -174,7 +174,7 @@ pub trait RollingQuestion<T: Queryable>: Sized {
 // and uses the same expression IDs for final and incremental answers.
 pub(super) fn start_question<S, K>(
     stream: S,
-    scope: Option<&Filter<S::Item>>,
+    scope: Option<&Rule<S::Item>>,
     question: Question<S::Item, K>,
 ) -> FeedFold<S, K::Reducer>
 where

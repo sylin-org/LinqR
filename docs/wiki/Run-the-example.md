@@ -37,9 +37,9 @@ fn backlog() -> Vec<Ticket> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tickets = backlog();
-    let ids = tickets.select(|t| t.id).run()?;
-    let open = tickets.query(|t| t.open).run()?;
-    let waiting = tickets.query(|t| t.open && t.assignee.is_none()).run()?;
+    let ids = tickets.select(|t| t.id).all()?;
+    let open = tickets.query(|t| t.open).all()?;
+    let waiting = tickets.query(|t| t.open && t.assignee.is_none()).all()?;
 
     println!("All tickets: {ids:?}");
     println!("Open: {}", open.len());
@@ -61,18 +61,18 @@ Waiting: 43
 
 `select` chooses what to return from each row, and `query` filters which rows match. Ticket 44 is closed, and ticket 42 is already assigned to Jo.
 
-## Reusing the filter for a count and a list
+## Reusing the rule for a count and a list
 
 Remove the line that defines `waiting` and replace the `for` loop with the block below:
 
 <!-- example: wiki_reuse -->
 ```rust
-let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
+let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
 
-let count = tickets.apply(&waiting).count().run()?;
+let count = waiting.on(&tickets).count()?;
 // result: 2
 
-let queue = tickets.apply(&waiting).run()?;
+let queue = waiting.on(&tickets).all()?;
 // result: tickets 41 and 43
 
 println!("{count} tickets need owners");
@@ -81,17 +81,17 @@ for ticket in queue {
 }
 ```
 
-If you change the filter to `|t| t.open` and run again, the count becomes 3 and ticket 42 appears in the queue.
+If you change the rule to `|t| t.open` and run again, the count becomes 3 and ticket 42 appears in the queue.
 
 ## Is the queue ready for handoff?
 
-At shift change, every open ticket needs an owner. Restore the original `waiting` filter and add an audit after the loop:
+At shift change, every open ticket needs an owner. Restore the original `waiting` rule and add an audit after the loop:
 
 <!-- example: wiki_handoff -->
 ```rust
 let ready = !&waiting;
-let handoff = Ticket::policy().must_filter("owner", "Assign an owner", &ready)?;
-let findings = tickets.audit(&handoff).run()?;
+let handoff = Ticket::policy().must("owner", "Assign an owner", ready.test())?;
+let findings = tickets.audit(&handoff)?;
 for (ticket, issues) in &findings {
     println!("Ticket {}: {}", ticket.id, issues[0].description);
 }
@@ -108,7 +108,7 @@ Ticket 44 also has no owner, so it passes only because it is closed.
 
 ## When a query executes
 
-`Ticket::filter` builds a filter, `apply` attaches it to a source, and `count()` selects the return shape. Nothing reads `tickets` until `run()` is called, so the count and the list above run as two separate scans.
+`Ticket::rule` captures a condition. `waiting.on(&tickets)` chooses the source. The terminals `count()?` and `all()?` each read the collection once. A later read sees any changes made in between.
 
 Keep filter and projection closures pure. LinqR may invoke a closure more than once while recording its branches, so logging, metrics, or side effects belong in the code that consumes the results.
 

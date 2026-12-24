@@ -66,12 +66,9 @@ async fn one_monitored_plan_runs_on_vec_live_channel_and_databases() -> anyhow::
     let plan = NewsArticle::plan().query(|a| a.pinned).select(|a| a.id);
     let data = articles();
     let local_ids = Mutex::new(Vec::new());
-    let (_, local_report) = data
-        .apply(&plan)
-        .all()
-        .monitor(Monitor::new().on_item(|id: &u64, _| local_ids.lock().unwrap().push(*id)))
-        .report()
-        .run()?;
+    let (_, local_report) = plan.on(&data)
+        .observe(Monitor::new().on_item(|id: &u64, _| local_ids.lock().unwrap().push(*id)))
+        .all()?;
     let local_ids = local_ids.into_inner().unwrap();
     assert_eq!(local_ids, [2, 4]);
     assert_eq!(local_report.progress.facts, RunFacts::input(4));
@@ -81,7 +78,7 @@ async fn one_monitored_plan_runs_on_vec_live_channel_and_databases() -> anyhow::
         rx.recv().await.map(|row| (row, rx))
     }));
     let live_ids = Mutex::new(Vec::new());
-    let rows_cursor = feed.apply(&plan).rows().monitor(
+    let rows_cursor = plan.on(feed).rows().monitor(
         Monitor::new()
             .on_item(|id: &u64, _| live_ids.lock().unwrap().push(*id))
             .on_percent(|_| panic!("an open channel has no output total")),
@@ -111,8 +108,7 @@ async fn one_monitored_plan_runs_on_vec_live_channel_and_databases() -> anyhow::
     sqlite_db.insert(&data)?;
     let cursor_ids = Mutex::new(Vec::new());
     let percent = Mutex::new(Vec::new());
-    let sqlite_report = (&sqlite_table)
-        .apply(&plan)
+    let sqlite_report = plan.on(&sqlite_table)
         .rows()
         .monitor(
             Monitor::new()
@@ -132,8 +128,7 @@ async fn one_monitored_plan_runs_on_vec_live_channel_and_databases() -> anyhow::
         let source = mongo_db.collection_named::<NewsArticle>(scratch.0.name());
         let cursor_ids = Mutex::new(Vec::new());
         let percent = Mutex::new(Vec::new());
-        let remote = (&source)
-            .apply(&plan)
+        let remote = plan.on(&source)
             .rows()
             .monitor(
                 Monitor::new()
@@ -157,7 +152,7 @@ async fn one_ordered_plan_pulls_the_same_pages_from_vec_and_databases() -> anyho
         .take(3)
         .select(|a| a.id);
     let data = articles();
-    let mut local = data.apply(&plan).rows();
+    let mut local = plan.on(&data).rows();
     let first = local.pull_sync(1)?;
     let rest = local.pull_sync(4)?;
     assert_eq!(
@@ -172,7 +167,7 @@ async fn one_ordered_plan_pulls_the_same_pages_from_vec_and_databases() -> anyho
     let sqlite_db = Sqlite::in_memory()?;
     let sql = sqlite_db.create_table::<NewsArticle>()?;
     sqlite_db.insert(&data)?;
-    let mut cursor = (&sql).apply(&plan).rows();
+    let mut cursor = plan.on(&sql).rows();
     assert_eq!((cursor.position(), cursor.total()), (0, None));
     assert_eq!(cursor.pull(1).await?, first);
     assert_eq!(
@@ -191,7 +186,7 @@ async fn one_ordered_plan_pulls_the_same_pages_from_vec_and_databases() -> anyho
         let uri = live::discover_uri().expect("scratch database is available");
         let mongo_db = Mongo::connect(&uri, db.name()).await?;
         let mongo = mongo_db.collection_named::<NewsArticle>(scratch.0.name());
-        let mut cursor = (&mongo).apply(&plan).rows();
+        let mut cursor = plan.on(&mongo).rows();
         assert_eq!(cursor.pull(1).await?, first);
         assert_eq!(cursor.pull(4).await?, rest);
         assert_eq!(cursor.pull(1).await?, None);
@@ -317,7 +312,7 @@ async fn bare_entities_run_on_every_provider() -> Result<(), Box<dyn std::error:
         .query(q!(|a| a.stage >= Stage::Review && a.words > 500))
         .order_by(q!(|a| ((a.stage, SortDir::Desc), a.id)));
 
-    let in_memory: Vec<&NewsArticle> = data.apply(&plan).all().run()?;
+    let in_memory: Vec<&NewsArticle> = plan.on(&data).all()?;
     assert_eq!(
         in_memory.iter().map(|a| a.id).collect::<Vec<_>>(),
         [1, 4, 2]
@@ -326,13 +321,13 @@ async fn bare_entities_run_on_every_provider() -> Result<(), Box<dyn std::error:
     let sqlite_db = Sqlite::in_memory()?;
     let sqlite_table = sqlite_db.create_table::<NewsArticle>()?;
     sqlite_db.insert(&data)?;
-    let from_sqlite: Vec<NewsArticle> = (&sqlite_table).apply(&plan).all().await?;
+    let from_sqlite: Vec<NewsArticle> = plan.on(&sqlite_table).all().await?;
     assert_eq!(ids(&from_sqlite), [1, 4, 2]);
 
     let json_db = JsonDoc::new();
     json_db.replace(&data)?;
     let docs = json_db.collection::<NewsArticle>();
-    let from_docs: Vec<NewsArticle> = (&docs).apply(&plan).all().run()?;
+    let from_docs: Vec<NewsArticle> = plan.on(&docs).all()?;
     assert_eq!(ids(&from_docs), [1, 4, 2]);
 
     for rows in [&from_sqlite, &from_docs] {
@@ -351,21 +346,19 @@ async fn bare_entities_run_on_every_provider() -> Result<(), Box<dyn std::error:
         .query(|a| a.byline.editor == None::<&str>)
         .order_by(|a| a.id)
         .select(|a| (a.id, a.byline.author))
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(authors, [(2, "bo".to_string()), (3, "ana".to_string())]);
 
     if let Some(db) = live::database() {
         let mongo = live::Scratch::seeded(db, &data)?;
-        let from_mongo: Vec<NewsArticle> = (&mongo.0).apply(&plan).all().run()?;
+        let from_mongo: Vec<NewsArticle> = plan.on(&mongo.0).all()?;
         assert_eq!(ids(&from_mongo), [1, 4, 2]);
         assert_eq!(from_mongo[2].byline.editor, None);
         assert!(matches!(from_mongo[0].stage, Stage::Published));
         assert_eq!(
             (&mongo.0.scoped(|a| a.byline.author == "ana"))
                 .query(|_| true)
-                .count()
-                .run()?,
+                .count()?,
             2
         );
     }

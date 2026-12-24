@@ -47,7 +47,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }))?;
 
     // The caller sees tenant 42 only, whatever the request asks for.
-    let permit = Permit::from_filter(Ticket::filter(|t| t.tenant_id == 42));
+    let permit = Permit::from_filter(Ticket::rule(|t| t.tenant_id == 42));
     let limits = WireLimits { default_take: 10, max_take: 50 };
     let rows = request.execute_sync(&tickets, Some(&permit), limits)?;
 
@@ -101,7 +101,7 @@ impl GuardContributor<()> for SupportGuard {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let permit = Permit::new(
-        Ticket::filter(|t| t.tenant_id == 42),
+        Ticket::rule(|t| t.tenant_id == 42),
         Guard::allow_unclassified().with(SupportGuard),
         (),
     );

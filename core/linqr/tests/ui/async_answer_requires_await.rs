@@ -42,7 +42,7 @@ impl AsyncExecutor for AsyncTickets {
     }
 }
 
-fn main() {
-    // A query with no terminal asks for all rows, which this source cannot fetch synchronously.
-    let _ = AsyncTickets.query(|t| t.open).run();
+fn main() -> Result<(), EvalError> {
+    let _ = AsyncTickets.query(|t| t.open).all()?;
+    Ok(())
 }

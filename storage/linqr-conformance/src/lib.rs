@@ -1380,7 +1380,7 @@ fn check_bounded_count<D: ConformanceTarget>(
     bound: usize,
 ) -> TckOutcome {
     let expected = eval_unfused_rows(scope, plan, seed).unwrap().len().min(bound);
-    let question = plan.clone().at_least(bound);
+    let question = plan.at_least(bound);
     let (template, params) = lower_to_physical(scope.map(|v| &**v), question.plan(), Fetch::All).unwrap();
     match driver.execute_count(seed, &template, &params) {
         Ok(actual) if actual == expected => TckOutcome::Verified(CapabilityTag::BoundedCount),
@@ -1744,7 +1744,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             by_composite.order_state(OrderState::UnorderedBag),
         );
         let expected_group_cnt = eval_unfused_projected(None, &by_composite, &work).unwrap().len();
-        let (cnt_tpl, cnt_params) = lower_to_physical(None, by_composite.clone().count().plan(), Fetch::All).unwrap();
+        let (cnt_tpl, cnt_params) = lower_to_physical(None, by_composite.count().plan(), Fetch::All).unwrap();
         outcomes.push(match driver.execute_count(&work, &cnt_tpl, &cnt_params) {
             Ok(c) if c == expected_group_cnt => TckOutcome::Verified(CapabilityTag::GroupByAggregate),
             Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::GroupByAggregate),
@@ -1779,7 +1779,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         ("failure_in_prefix", WorkItem::plan().order_by(|w| w.id.desc()), Err(EvalError::DivisionByZero)),
     ] {
         let plan = plan.query(|w| 10 / w.points > 0);
-        let (tpl, params) = lower_to_physical(None, plan.clone().exists().plan(), Fetch::All).unwrap();
+        let (tpl, params) = lower_to_physical(None, plan.exists().plan(), Fetch::All).unwrap();
         outcomes.push(match driver.execute_exists(&pair, &tpl, &params) {
             Ok(v) if expected == Ok(v) => TckOutcome::Verified(capability),
             Err(StorageError::Eval(e)) if expected.as_ref().err() == Some(&e) => TckOutcome::Verified(capability),
@@ -1901,7 +1901,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     {
         let plan = Product::plan().query(|p| p.available).order_by(|p| p.id).skip(3).take(2);
         let expected_cnt = eval_unfused_rows(None, &plan, &seed).unwrap().len();
-        let (tpl, params) = lower_to_physical(None, plan.clone().count().plan(), Fetch::All).unwrap();
+        let (tpl, params) = lower_to_physical(None, plan.count().plan(), Fetch::All).unwrap();
         match driver.execute_count(&seed, &tpl, &params) {
             Ok(actual_cnt) if actual_cnt == expected_cnt => {
                 outcomes.push(TckOutcome::Verified(CapabilityTag::WindowedCount));
@@ -1926,7 +1926,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     {
         let plan = Product::plan().query(|p| p.available).order_by(|p| p.id).skip(10);
         let expected_exists = !eval_unfused_rows(None, &plan, &seed).unwrap().is_empty();
-        let (tpl, params) = lower_to_physical(None, plan.clone().exists().plan(), Fetch::All).unwrap();
+        let (tpl, params) = lower_to_physical(None, plan.exists().plan(), Fetch::All).unwrap();
         match driver.execute_exists(&seed, &tpl, &params) {
             Ok(actual) if actual == expected_exists => {
                 outcomes.push(TckOutcome::Verified(CapabilityTag::WindowedExists));
@@ -2883,7 +2883,6 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let mem: Vec<&LedgerOrder> = (&orders_seed)
                 .with((&lines_seed).on(|o, l| o.id == l.order_id))
                 .all()
-                .run()
                 .expect("valid conformance fixture");
             run_semi(
                 &mut outcomes,
@@ -2903,7 +2902,6 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .with((&lines_seed).on(|o, l| o.id == l.order_id))
                 .order_by(|o| o.id)
                 .all()
-                .run()
                 .expect("valid conformance fixture");
             run_semi(
                 &mut outcomes,
@@ -2940,7 +2938,6 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .without((&lines_seed).on(|o, l| o.id == l.order_id))
                 .order_by(|o| o.id)
                 .all()
-                .run()
                 .expect("valid conformance fixture");
             run_semi(
                 &mut outcomes,
@@ -2970,7 +2967,6 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 )
                 .order_by(|o| o.id)
                 .all()
-                .run()
                 .expect("valid conformance fixture");
             run_semi(
                 &mut outcomes,
@@ -2998,7 +2994,6 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 )
                 .order_by(|o| o.id)
                 .all()
-                .run()
                 .expect("valid conformance fixture");
             run_semi(
                 &mut outcomes,
@@ -3019,8 +3014,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let q = left_scoped
                 .clone()
                 .with(
-                    right_scoped
-                        .clone()
+                    right_scoped.clone()
                         .query(|l| l.line_no >= 2)
                         .on(|o, l| o.id == l.order_id),
                 )
@@ -3032,7 +3026,6 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .with(mem_right.query(|l| l.line_no >= 2).on(|o, l| o.id == l.order_id))
                 .order_by(|o| o.id)
                 .all()
-                .run()
                 .expect("valid conformance fixture");
             assert!(
                 mem.is_empty(),
@@ -3061,7 +3054,6 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .with(mem_right2.query(|l| l.line_no >= 1).on(|o, l| o.id == l.order_id))
                 .order_by(|o| o.id)
                 .all()
-                .run()
                 .expect("valid conformance fixture");
             run_semi(
                 &mut outcomes,
@@ -3085,7 +3077,6 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .take(2)
                 .with((&lines_seed).on(|o, l| o.id == l.order_id))
                 .all()
-                .run()
                 .expect("valid conformance fixture");
             assert_eq!(mem.len(), 1, "take(2) keeps [1, 2], then .with keeps [1]");
             run_semi(
@@ -3126,7 +3117,6 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 )
                 .order_by(|o| o.id)
                 .all()
-                .run()
                 .expect("valid conformance fixture");
             assert_eq!(mem.len(), 1);
             assert_eq!(mem[0].id, 3);
@@ -3167,7 +3157,6 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .select(|o, l| (o.customer.clone(), l.sku.clone(), l.unit_price * l.qty))
                 .order_by(|r| (r.0.clone(), r.1.clone(), r.2))
                 .all()
-                .run()
                 .expect("valid conformance fixture");
             let mem1_scalars: Vec<Vec<Scalar>> =
                 mem1.iter().map(Queryable::leaf_scalars).collect();
@@ -3220,7 +3209,6 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .query(|g| g.1 >= 2)
                 .order_by(|g| g.0.clone())
                 .all()
-                .run()
                 .expect("valid conformance fixture");
             assert_eq!(
                 mem2,
@@ -3274,7 +3262,6 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .select(|o, l| (o.id, l.id))
                 .order_by(|r| r.1)
                 .all()
-                .run()
                 .expect("the scope hides the line the filter fails on");
             assert_eq!(mem3.len(), 7);
             let mem3_scalars: Vec<Vec<Scalar>> =
@@ -3588,10 +3575,8 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         ) {
             let mut cursor: Option<linqr::Cursor> = None;
             loop {
-                let mem_page = seed
-                    .apply(&plan)
+                let mem_page = plan.on(seed)
                     .seek_after(cursor.as_ref(), page_size)
-                    .run()
                     .expect("reference seek_after succeeded");
                 let prepared = plan
                     .prepare_seek(cursor.as_ref(), page_size)
@@ -3737,7 +3722,6 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .select(|o, l| (o.id, l.id, l.sku.clone()))
                 .order_by(|r| r.0)
                 .all()
-                .run()
                 .expect("valid conformance fixture");
             assert_eq!(mem, vec![(1, 10, "GPU-1".to_owned())]);
             let mem_scalars: Vec<Vec<Scalar>> =
@@ -3773,7 +3757,6 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .select(|o, l| (o.id, l.id, l.sku.clone()))
                 .order_by(|r| r.0)
                 .all()
-                .run()
                 .expect("valid conformance fixture");
             assert_eq!(
                 mem,
@@ -3815,7 +3798,6 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .select(q!(|o, l| (o.id, l.id, l.sku)))
                 .order_by(|r| r.0)
                 .all()
-                .run()
                 .expect("valid conformance fixture");
             let mem_scalars: Vec<Vec<Scalar>> =
                 mem.iter().map(Queryable::leaf_scalars).collect();
@@ -3857,7 +3839,6 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .select(|o, l| (o.id, l.id))
                 .order_by(|r| r.0)
                 .all()
-                .run()
                 .expect("valid conformance fixture");
             assert_eq!(mem, vec![(1, None), (2, None)]);
             let mem_scalars: Vec<Vec<Scalar>> =

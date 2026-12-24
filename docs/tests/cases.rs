@@ -96,7 +96,7 @@ mod readme {
         );
 
         example!(net_diff);
-        assert_eq!(tickets.apply(&proposed).count().run()?, count);
+        assert_eq!(proposed.on(&tickets).count()?, count);
         example!(net_moves);
         assert_eq!((added, removed), (vec![42], vec![41]));
         example!(net_witness);
@@ -233,7 +233,7 @@ mod readme {
         example!(provider_filter);
         assert_eq!(local, 2);
         example!(ticket_table);
-        assert_eq!(stored, 2);
+        assert_eq!((stored, direct), (2, 2));
         example!(readme_database);
         answers("readme_database", &[&format!("result: {count}")]);
         assert_eq!(count, 2);
@@ -293,19 +293,17 @@ mod readme {
             example!(provider_scope);
             // Nothing written after the scope takes it off.
             let widened = (&tenant_table)
-                .query(|t| t.open)
-                .or(|_| true)
+                .query(|_| true)
                 .count()
                 .await?;
             assert_eq!(widened, 1);
         }
 
         // Three tickets are worth eight points or more.
-        assert_eq!(tickets.query(|t| t.points >= 8).count().run()?, 3);
+        assert_eq!(tickets.query(|t| t.points >= 8).count()?, 3);
         let widened = table
             .scoped_filter(&waiting)
-            .query(|t| t.points >= 8)
-            .or(|_| true)
+            .query(|_| true)
             .count()
             .await?;
         assert_eq!(widened, 2);
@@ -325,7 +323,7 @@ mod readme {
         let too_large = db.create_table_named::<Ticket>("oversized")?;
         db.insert_named("oversized", &overflow)?;
         assert_eq!(
-            overflow.ask(&workload).run(),
+            overflow.ask(&workload),
             Err(EvalError::ArithmeticOverflow)
         );
         assert!(matches!(
@@ -462,7 +460,7 @@ mod wiki {
         example!(wiki_sources);
         main().unwrap();
         let tickets = backlog();
-        let reviews = Ticket::filter(|t| t.open && t.assignee.is_none()).count();
+        let reviews = Ticket::rule(|t| t.open && t.assignee.is_none()).count();
         let db = Sqlite::in_memory()?;
         let table = db.create_table::<Ticket>()?;
         db.insert(&tickets)?;
@@ -570,17 +568,15 @@ mod reference {
         assert_eq!(ids(&from_docs), [5, 4, 1]);
         assert_eq!(sqlite.query(|t| t.open).count().await?, 4);
         assert!(
-            docs.query(q!(|t| t.meta.priority == Priority::Low))
-                .exists()
-                .await?
+            docs.query(q!(|t| t.meta.priority == Priority::Low)).exists()?
         );
-        let backlog_in_sqlite: Vec<Ticket> = sqlite.apply(&backlog).all().await?;
+        let backlog_in_sqlite: Vec<Ticket> = backlog.on(sqlite).all().await?;
         assert_eq!(ids(&backlog_in_sqlite), [2, 5, 4]);
         example!(scope);
         assert_eq!(ids(&widened), [1, 2, 3, 4]);
         assert_eq!(ids(&first_two), [2, 1]);
         let tenant99 = docs.scoped(|t| t.tenant_id == 99);
-        assert_eq!((&tenant99).query(|_| true).count().await?, 1);
+        assert_eq!((&tenant99).query(|_| true).count()?, 1);
         Ok(())
     }
 }
@@ -715,6 +711,14 @@ mod scenarios {
         let store = Sqlite::in_memory()?;
         let db = store.create_table::<Ticket>()?;
         store.insert(&tickets)?;
+        {
+            let table = db.clone();
+            let ticket = backlog_rows().remove(2);
+            example!(named_rule_answers);
+            assert!(qualifies);
+            assert_eq!((here, there), (2, 2));
+            assert_eq!(next.iter().map(|t| t.id).collect::<Vec<_>>(), [3, 4]);
+        }
         example!(backlog);
         example!(totals);
         assert_eq!(totals, (3, 21));
@@ -739,6 +743,22 @@ mod scenarios {
         let mut render = |page: Vec<i64>| rendered.extend(page);
         example!(draw);
         assert_eq!(rendered, [1, 2, 3, 4]);
+
+        {
+            let signals = stream::iter([(), ()]);
+            example!(rule_question_answers);
+            assert_eq!((now, first), (2, Some(2)));
+
+            let mut rows = backlog_rows();
+            rows[1].points = 8;
+            store.replace_rows(&rows)?;
+            assert_eq!(updates.try_next().await?, Some(3));
+
+            rows[2].open = false;
+            rows[0].open = true;
+            store.replace_rows(&rows)?;
+            assert_eq!(updates.try_next().await?, None);
+        }
         Ok(())
     }
 
@@ -816,8 +836,8 @@ mod scenarios {
         assert_eq!(values, [20, 15, 100]);
         assert_eq!(total, 135);
         example!(having);
-        assert_eq!(large.select(|o| o.id).all().run()?, [1]);
-        assert_eq!(ready.select(|o| o.id).all().run()?, [1]);
+        assert_eq!(large.select(|o| o.id).all()?, [1]);
+        assert_eq!(ready.select(|o| o.id).all()?, [1]);
         Ok(())
     }
 
@@ -995,7 +1015,7 @@ async fn compiler_and_scope() -> anyhow::Result<()> {
         });
     let plan = Row::plan().query(|r| r.tenant_id == 7);
     let (_, params) =
-        prepare::<Row, linqr_sqlite::SqliteCompiler>(None, plan.clone().count().plan(), Fetch::All)?;
+        prepare::<Row, linqr_sqlite::SqliteCompiler>(None, plan.count().plan(), Fetch::All)?;
     assert!(!params.is_empty());
     let sqlite = linqr_sqlite::Sqlite::in_memory()?;
     let db = sqlite.create_table::<Row>()?;
@@ -1024,7 +1044,7 @@ fn nullable_equality() -> anyhow::Result<()> {
         },
     ];
     example!(nullable);
-    assert_eq!((plain.count().run()?, explicit.count().run()?), (1, 1));
+    assert_eq!((plain.count()?, explicit.count()?), (1, 1));
     Ok(())
 }
 
@@ -1108,7 +1128,7 @@ mod diagnostics {
             assert!(quoted > 0, "{case} quotes nothing");
             cases += 1;
         }
-        assert_eq!(cases, 13);
+        assert_eq!(cases, 15);
     }
 
     #[tokio::test]
@@ -1116,8 +1136,11 @@ mod diagnostics {
         let products: Vec<Product> = [(1, true, false, 50), (2, true, false, 250), (3, false, true, 900)]
             .map(|(id, available, adult_only, price)| Product { id, available, adult_only, price })
             .into();
-        let matching = |rule: &Plan<Product>| products.apply(rule).count().run();
+        let matching = |rule: &Rule<Product>| rule.on(&products).count();
 
+        example!(diagnostic_terminal);
+        assert_eq!(count, 3);
+        example!(diagnostic_window);
         example!(diagnostic_bool);
         assert_eq!(matching(&priced)?, 3);
         example!(diagnostic_named);
@@ -1143,7 +1166,7 @@ mod diagnostics {
         struct Record { tag: OpaqueId }
         let records = vec![Record { tag: OpaqueId(1) }, Record { tag: OpaqueId(2) }];
         example!(diagnostic_flag);
-        assert_eq!(records.apply(&exact).count().run()?, 1);
+        assert_eq!(exact.on(&records).count()?, 1);
         example!(diagnostic_inline);
         assert_eq!((matching(&half_price)?, matching(&above_five)?), (2, 3));
         example!(diagnostic_projection);

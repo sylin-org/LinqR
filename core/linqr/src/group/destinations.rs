@@ -9,40 +9,14 @@ impl<S: MemSource, K: FromRow, I: QueryInput<S>> Grouped<S, K, I> {
         self.with_members().eval_vec()
     }
 
-    /// Lazily materializes groups and their members in order of first appearance.
-    pub fn all(
-        self,
-    ) -> Exec<
-        Self,
-        MemClosureOp<
-            (K, Vec<S::Item>),
-            Vec<(K, Vec<S::Item>)>,
-            fn(Self) -> Result<Vec<(K, Vec<S::Item>)>, EvalError>,
-            fn(Vec<(K, Vec<S::Item>)>) -> Vec<(K, Vec<S::Item>)>,
-        >,
-    > {
-        Exec::new(self, MemClosureOp::new(Self::eval_vec, std::convert::identity))
+    /// Materializes groups and their members in order of first appearance.
+    pub fn all(self) -> Result<Vec<(K, Vec<S::Item>)>, EvalError> {
+        self.eval_vec()
     }
 
-    /// Materializes groups and their members. Shorthand for `.all().run()`.
-    #[allow(clippy::type_complexity)]
-    pub fn run(self) -> Result<Vec<(K, Vec<S::Item>)>, EvalError> {
-        self.all().run()
-    }
-
-    /// Lazily collects groups and their members into `Dest` (such as `Groups`, `HashMap`, or `BTreeMap`).
-    pub fn collect<Dest: Collect<(K, Vec<S::Item>)>>(
-        self,
-    ) -> Exec<
-        Self,
-        MemClosureOp<
-            (K, Vec<S::Item>),
-            Dest,
-            fn(Self) -> Result<Vec<(K, Vec<S::Item>)>, EvalError>,
-            fn(Vec<(K, Vec<S::Item>)>) -> Dest,
-        >,
-    > {
-        Exec::new(self, MemClosureOp::new(Self::eval_vec, Dest::from_vec))
+    /// Collects groups and their members into `Dest` (such as `Groups`, `HashMap`, or `BTreeMap`).
+    pub fn collect<Dest: Collect<(K, Vec<S::Item>)>>(self) -> Result<Dest, EvalError> {
+        self.all().map(Dest::from_vec)
     }
 }
 
@@ -62,78 +36,14 @@ impl<S: MemSource, O: Queryable, K: FromRow, I: QueryInput<S>> ProjectedGrouped<
         self.into_mem_grouped().eval_vec()
     }
 
-    /// Lazily materializes groups and their projected members in order of first appearance.
-    pub fn all(
-        self,
-    ) -> Exec<
-        Self,
-        MemClosureOp<
-            (K, Vec<O>),
-            Vec<(K, Vec<O>)>,
-            fn(Self) -> Result<Vec<(K, Vec<O>)>, EvalError>,
-            fn(Vec<(K, Vec<O>)>) -> Vec<(K, Vec<O>)>,
-        >,
-    > {
-        Exec::new(self, MemClosureOp::new(Self::eval_vec, std::convert::identity))
+    /// Materializes groups and their projected members in order of first appearance.
+    pub fn all(self) -> Result<Vec<(K, Vec<O>)>, EvalError> {
+        self.eval_vec()
     }
 
-    /// Materializes groups and their projected members. Shorthand for `.all().run()`.
-    #[allow(clippy::type_complexity)]
-    pub fn run(self) -> Result<Vec<(K, Vec<O>)>, EvalError> {
-        self.all().run()
-    }
-
-    /// Lazily collects groups and their projected members into `Dest`.
-    pub fn collect<Dest: Collect<(K, Vec<O>)>>(
-        self,
-    ) -> Exec<
-        Self,
-        MemClosureOp<
-            (K, Vec<O>),
-            Dest,
-            fn(Self) -> Result<Vec<(K, Vec<O>)>, EvalError>,
-            fn(Vec<(K, Vec<O>)>) -> Dest,
-        >,
-    > {
-        Exec::new(self, MemClosureOp::new(Self::eval_vec, Dest::from_vec))
-    }
-}
-
-/// The lazy handle an in-memory group query returns from `.all()`.
-type GroupRows<H, Row> = Exec<
-    H,
-    MemClosureOp<Row, Vec<Row>, fn(H) -> Result<Vec<Row>, EvalError>, fn(Vec<Row>) -> Vec<Row>>,
->;
-
-/// Awaiting a group projection materializes its rows. Shorthand for `.all().await`.
-impl<S: MemSource, Sh: GroupShape<S::Entity, S::Item>> IntoFuture for Aggregated<S, Sh> {
-    type Output = <GroupRows<Self, Sh::Out> as IntoFuture>::Output;
-    type IntoFuture = <GroupRows<Self, Sh::Out> as IntoFuture>::IntoFuture;
-
-    fn into_future(self) -> Self::IntoFuture {
-        self.all().into_future()
-    }
-}
-
-/// Awaiting a grouped query materializes its groups. Shorthand for `.all().await`.
-impl<S: MemSource, K: FromRow, I: QueryInput<S>> IntoFuture for Grouped<S, K, I> {
-    type Output = <GroupRows<Self, (K, Vec<S::Item>)> as IntoFuture>::Output;
-    type IntoFuture = <GroupRows<Self, (K, Vec<S::Item>)> as IntoFuture>::IntoFuture;
-
-    fn into_future(self) -> Self::IntoFuture {
-        self.all().into_future()
-    }
-}
-
-/// Awaiting a projected grouped query materializes its groups. Shorthand for `.all().await`.
-impl<S: MemSource, O: Queryable, K: FromRow, I: QueryInput<S>> IntoFuture
-    for ProjectedGrouped<S, O, K, I>
-{
-    type Output = <GroupRows<Self, (K, Vec<O>)> as IntoFuture>::Output;
-    type IntoFuture = <GroupRows<Self, (K, Vec<O>)> as IntoFuture>::IntoFuture;
-
-    fn into_future(self) -> Self::IntoFuture {
-        self.all().into_future()
+    /// Collects groups and their projected members into `Dest`.
+    pub fn collect<Dest: Collect<(K, Vec<O>)>>(self) -> Result<Dest, EvalError> {
+        self.all().map(Dest::from_vec)
     }
 }
 

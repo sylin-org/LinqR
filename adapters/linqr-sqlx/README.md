@@ -10,7 +10,7 @@ Minimum supported Rust version: `1.94` (required by `sqlx`; async execution on `
 
 ## Example
 
-Share one `Ticket::filter` between a LinqR count and a handwritten SQLx `SELECT`:
+Share one `Ticket::rule` between a LinqR count and a handwritten SQLx `SELECT`:
 
 ```rust
 use linqr::prelude::*;
@@ -26,12 +26,12 @@ struct Ticket {
 }
 
 async fn waiting(pool: &PgPool) -> Result<(usize, Vec<i64>), Box<dyn std::error::Error>> {
-    let unassigned = Ticket::filter(|t| t.open && t.assignee.is_none());
+    let unassigned = Ticket::rule(|t| t.open && t.assignee.is_none());
 
     // Ask the pool through LinqR.
     let db = Postgres::pool(pool);
     let tickets = db.table_named::<Ticket>("tickets");
-    let count = tickets.apply(&unassigned).count().await?;
+    let count = unassigned.on(&tickets).count().await?;
 
     // Or add the same rule to a statement of your own.
     let predicate = compile_postgres_where(&unassigned)?;

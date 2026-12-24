@@ -158,7 +158,7 @@ macro_rules! probes {
 
 macro_rules! run_sync {
     ($q:expr) => {
-        $q.run()
+        $q
     };
 }
 
@@ -182,7 +182,7 @@ fn an_expression_that_fails_never_runs_on_a_row_outside_the_scope() {
         assert!(outcome.starts_with("ok"), "a Rust collection failed {probe}: {outcome}");
     }
 
-    let db = Sqlite::in_memory().unwrap();
+    let db = Sqlite::in_memory().unwrap().blocking();
     let order_table = db.create_table::<Order>().unwrap();
     let line_table = db.create_table::<Line>().unwrap();
     db.insert(&orders).unwrap();

@@ -68,7 +68,7 @@ fn membership_reuses_one_template_and_rebinds_each_list() {
             row
         })
         .collect();
-    let sqlite_db = Sqlite::in_memory().unwrap();
+    let sqlite_db = Sqlite::in_memory().unwrap().blocking();
     let sql_table = sqlite_db.create_table::<Sample>().unwrap();
     sqlite_db.insert(&rows).unwrap();
     let json_db = JsonDoc::new();
@@ -156,7 +156,7 @@ proptest! {
         }).collect();
         let expected: Vec<_> = rows.iter()
             .filter(|row| values.contains(&row.quantity) != negate).map(|row| row.id).collect();
-        let sqlite_db = Sqlite::in_memory().unwrap();
+        let sqlite_db = Sqlite::in_memory().unwrap().blocking();
         let sql_table = sqlite_db.create_table::<Sample>().unwrap();
         sqlite_db.insert(&rows).unwrap();
         let json_db = JsonDoc::new();
@@ -170,8 +170,8 @@ proptest! {
             let (tpl, params) = lower_to_physical(None, &plan, Fetch::All).unwrap();
             prop_assert_eq!(ids(&eval_unfused_rows(None, &plan, &rows).unwrap()), &expected[..]);
             prop_assert_eq!(ids(&eval_fused_rows(&tpl, &params, &rows).unwrap()), &expected[..]);
-            prop_assert_eq!(ids(&(&sql_table).apply(&plan).all().run().unwrap()), &expected[..]);
-            prop_assert_eq!(ids(&(&json_coll).apply(&plan).all().run().unwrap()), &expected[..]);
+            prop_assert_eq!(ids(&plan.on(&sql_table).all().unwrap()), &expected[..]);
+            prop_assert_eq!(ids(&plan.on(&json_coll).all().unwrap()), &expected[..]);
         }
     }
 }

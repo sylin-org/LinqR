@@ -6,11 +6,11 @@ Use when an application asks several questions over the same rows. Start with `l
 
 | If the caller changes... | Save | Bind |
 | --- | --- | --- |
-| The answer (count, list, audit) | `Ticket::filter(...)` | `source.apply(&filter)` |
-| The source of an ordered or projected list | `Ticket::plan()` followed by stages | `source.apply(&plan)` |
-| The source of a total or summary | A terminal on a detached filter or plan | `source.ask(&question)` |
+| The answer (count, list, audit) | `Ticket::rule(...)` | `rule.on(source)` |
+| The source of an ordered or projected list | `Ticket::plan()` followed by stages | `plan.on(source)` |
+| The source of a total or summary | A terminal on a detached rule or plan | `source.ask(&question)` |
 
-For a one-off list, `tickets.query(|t| t.open).run()?` suffices. Save
+For a one-off list, `tickets.query(|t| t.open).all()?` suffices. Save
 the definition when another caller needs it. A saved question holds
 no results. Each execution reads the source again.
 
@@ -56,38 +56,34 @@ fn main() -> Result<(), linqr::EvalError> {
     ];
 
     // Name reusable predicates and combine them with &, |, !, or .except(..).
-    let unassigned = Ticket::filter(|t| t.open && t.assignee.is_none());
-    let urgent = Ticket::filter(|t| t.open && t.priority >= Priority::High);
+    let open = Ticket::rule(|t| t.open);
+    let unassigned = open.and(|t| t.assignee.is_none());
+    let urgent = open.and(|t| t.priority >= Priority::High);
     let newly_included = urgent.except(&unassigned);
 
-    // Ask the same question on different sources.
-    let workload = Ticket::plan()
-        .query(|t| t.open)
-        .summarize(|g| (g.count(), g.sum(|t| t.points)));
+    // Borrow a rule wherever a predicate is expected.
+    assert!(tickets.every(open.test())?);
+    let workload = open.summarize(|g| (g.count(), g.sum(|t| t.points)));
 
     // Apply the tenant scope before any caller stages.
     let tenant = (&tickets).scoped(|t| t.tenant_id == 42);
-    assert_eq!((&tenant).ask(&workload).run()?, (3, 24));
+    assert_eq!((&tenant).ask(&workload)?, (3, 24));
 
-    let summaries = (&tenant)
-        .apply(&unassigned)
+    let summaries = unassigned.on(&tenant)
         .order_by(|t| t.points.desc())
-        .select(|t| Summary(t.id, t.points))
-        .run()?;
+        .select(|t| Summary(t.id, t.points)).all()?;
     assert_eq!(summaries, vec![Summary { id: 3, points: 13 }, Summary { id: 1, points: 3 }]);
 
     // q! captures multi-branch expressions and struct literals in one AST pass.
-    let added = (&tenant)
-        .apply(&newly_included)
+    let added = newly_included.on(&tenant)
         .select(q!(|t| Summary {
             id: t.id,
             points: if t.priority == Priority::Critical { t.points * 2 } else { t.points },
-        }))
-        .run()?;
+        })).all()?;
     assert_eq!(added, vec![Summary { id: 2, points: 8 }]);
 
     assert!(tickets[0].non_negative());
-    assert!((&tenant).audit(&Ticket::policy()).run()?.is_empty());
+    assert!((&tenant).audit(&Ticket::policy())?.is_empty());
     Ok(())
 }
 ```
@@ -110,7 +106,7 @@ fn main() -> Result<(), linqr::EvalError> {
 - Unprojected rows from a borrowed vector or slice are references. Use
   `into_source()` for owned items. Borrow a scoped handle as `(&tenant)`
   when running several queries.
-- `one()` gives the first match if present. `is_unique()` asks whether
+- `first()` gives the first match if present. `exactly(1)` asks whether
   exactly one row qualifies. `None == None` is true. Ordered comparisons
   with either operand missing are false. Enum ordering follows declaration
   order even when canonical symbols use `#[linqr(rename_all = "snake_case")]`.

@@ -10,7 +10,7 @@ Add these lines before `Ok(())` in the [first program](Run-the-example.md), wher
 
 <!-- example: wiki_edit -->
 ```rust
-let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
+let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
 let before = &tickets[0];
 let after = Ticket { id: 41, open: true, assignee: Some("Jo".into()), points: 3 };
 
@@ -22,7 +22,7 @@ Ticket 41 is still open, so it leaves the waiting queue because it gained an ass
 
 ## Routing one edit to multiple subscribers
 
-Suppose the review team tracks unassigned tickets and Jo tracks tickets assigned to her. `Router` evaluates one edit against all registered filters in a single call.
+Suppose the review team tracks unassigned tickets and Jo tracks tickets assigned to her. `Router` evaluates one edit against all registered rules in a single call.
 
 Enable the `router` feature with `cargo add linqr --features router` and continue in the same function:
 
@@ -30,7 +30,7 @@ Enable the `router` feature with `cargo add linqr --features router` and continu
 ```rust
 let mut router = Router::new();
 let queue = router.subscribe(waiting)?;
-let jo = router.subscribe(Ticket::filter(|t| t.assignee == Some("Jo")))?;
+let jo = router.subscribe(Ticket::rule(|t| t.assignee == Some("Jo")))?;
 
 let changes = router.route_cdc(Some(before), Some(&after))?;
 assert!(matches!(changes[0], (id, Delta::Exited(_)) if id == queue));

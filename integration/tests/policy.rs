@@ -65,15 +65,15 @@ fn billing_policy() -> anyhow::Result<Policy<Invoice>> {
         )?)
 }
 
-fn visible_to(tenant: i64) -> Plan<Invoice> {
-    Invoice::plan().query(|invoice| invoice.tenant_id == tenant)
+fn visible_to(tenant: i64) -> Rule<Invoice> {
+    Invoice::rule(|invoice| invoice.tenant_id == tenant)
 }
 
-fn visibility_policy(plan: &Plan<Invoice>) -> anyhow::Result<Policy<Invoice>> {
-    Ok(Invoice::policy().must_plan(
+fn visibility_policy(visible: &Rule<Invoice>) -> anyhow::Result<Policy<Invoice>> {
+    Ok(Invoice::policy().must(
         "tenant",
         "Invoice belongs to the active tenant",
-        plan.clone(),
+        visible.test(),
     )?)
 }
 
@@ -94,15 +94,12 @@ async fn rules_partition_vec_feed_and_sqlite_and_seal_the_scope() -> anyhow::Res
     let explicit = Invoice::plan().query(q!(|invoice| invoice.is_billable(MINIMUM_CHARGE)));
     for filter in [&plain, &explicit] {
         assert_eq!(
-            invoices
-                .apply(filter)
-                .summarize(|group| (group.count(), group.sum(|invoice| invoice.charge())))
-                .run()?,
+            filter.on(&invoices)
+                .summarize(|group| (group.count(), group.sum(|invoice| invoice.charge())))?,
             (2, 350)
         );
         assert_eq!(
-            sqlite
-                .apply(filter)
+            filter.on(sqlite)
                 .summarize(|group| (group.count(), group.sum(q!(|invoice| invoice.charge()))))
                 .await?,
             (2, 350)
@@ -139,7 +136,7 @@ async fn rules_partition_vec_feed_and_sqlite_and_seal_the_scope() -> anyhow::Res
     assert_eq!(violating, [2, 4]);
 
     // Multi-severity audits select both `Must` and `Warn` findings across Vec and SQLite.
-    let vec_audited = invoices.audit(&policy).run()?;
+    let vec_audited = invoices.audit(&policy)?;
     let sql_audited = sqlite.order_by(|i| i.id).audit(&policy).await?;
     let ids = |rows: &[(Invoice, Vec<linqr::policy::Violation>)]| {
         rows.iter().map(|(inv, _)| inv.id).collect::<Vec<_>>()
@@ -155,21 +152,17 @@ async fn rules_partition_vec_feed_and_sqlite_and_seal_the_scope() -> anyhow::Res
         (policy.compliant_plan(), compliant),
         (policy.violating_plan(), violating),
     ] {
-        let local: Vec<i64> = invoices
-            .apply(&plan)
+        let local: Vec<i64> = plan.on(&invoices)
             .select(|invoice| invoice.id)
-            .all()
-            .run()?;
-        let database: Vec<i64> = sqlite
-            .apply(&plan)
+            .all()?;
+        let database: Vec<i64> = plan.on(sqlite)
             .order_by(|invoice| invoice.id)
             .select(|invoice| invoice.id)
             .all()
             .await?;
         let mut streamed = Vec::new();
         let projection = plan.select(|invoice| invoice.id);
-        let mut cursor = Feed::new(futures_util::stream::iter(invoices.clone()))
-            .apply(&projection)
+        let mut cursor = projection.on(Feed::new(futures_util::stream::iter(invoices.clone())))
             .rows();
         while let Some(id) = cursor.next().await? {
             streamed.push(id);
@@ -181,7 +174,7 @@ async fn rules_partition_vec_feed_and_sqlite_and_seal_the_scope() -> anyhow::Res
 
     let visibility = visible_to(7);
     let authorization = visibility_policy(&visibility)?;
-    let scoped = sqlite.try_scoped_plan(&visibility)?;
+    let scoped = sqlite.scoped(visibility.test());
     let expected = invoices
         .iter()
         .filter(|invoice| invoice.validate(&authorization).is_ok())
@@ -233,8 +226,7 @@ async fn live_mongo_matches_policy_audits_and_enforces_validator_and_scope() -> 
     let explicit = Invoice::plan().query(q!(|invoice| invoice.is_billable(MINIMUM_CHARGE)));
     for filter in [&plain, &explicit] {
         assert_eq!(
-            mongo
-                .apply(filter)
+            filter.on(mongo)
                 .summarize(|group| (group.count(), group.sum(q!(|invoice| invoice.charge()))))
                 .await?,
             (2, 350)
@@ -256,8 +248,7 @@ async fn live_mongo_matches_policy_audits_and_enforces_validator_and_scope() -> 
         (policy.compliant_plan(), &expected_compliant),
         (policy.violating_plan(), &expected_violating),
     ] {
-        let selected: Vec<i64> = mongo
-            .apply(&plan)
+        let selected: Vec<i64> = plan.on(mongo)
             .order_by(|invoice| invoice.id)
             .select(|invoice| invoice.id)
             .all()
@@ -283,7 +274,7 @@ async fn live_mongo_matches_policy_audits_and_enforces_validator_and_scope() -> 
 
     let visibility = visible_to(7);
     let authorization = visibility_policy(&visibility)?;
-    let scope = mongo.try_scoped_plan(&visibility)?;
+    let scope = mongo.scoped(visibility.test());
     let expected = invoices
         .iter()
         .filter(|invoice| invoice.validate(&authorization).is_ok())

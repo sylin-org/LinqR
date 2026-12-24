@@ -10,9 +10,9 @@ Starting from the [four tickets](wiki/Run-the-example.md) inside an async functi
 
 <!-- example: provider_filter -->
 ```rust
-let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
-let reviews = waiting.clone().count();
-let local = tickets.ask(&reviews).run()?; // 2
+let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
+let reviews = waiting.count();
+let local = tickets.ask(&reviews)?; // 2
 ```
 
 Add `linqr-sqlite`. Copy the rows into a temporary table and ask it the same question.
@@ -23,7 +23,14 @@ let db = linqr_sqlite::Sqlite::in_memory()?;
 let table = db.create_table::<Ticket>()?;
 db.insert(&tickets)?;
 let stored = table.ask(&reviews).await?; // 2
+let direct = db.blocking().table::<Ticket>().ask(&reviews)?; // 2
 ```
+
+Both handles share one SQLite connection. Pick direct reads when the caller
+can block. Inside an async function, `.await` belongs on the final answer.
+A synchronous function using an async-only store needs the application's
+executor at that boundary, for example `runtime.block_on(table.ask(&reviews))?`.
+LinqR never creates a runtime for a query.
 
 For a feed, add `linqr-stream`. This finite feed replays the same tickets in
 order and stands in for arrivals. Each subscription starts with its own empty input.
@@ -75,14 +82,14 @@ For column permissions, see [the wire adapter](../adapters/linqr-wire/README.md)
 
 ## Choose an adapter
 
-Use `apply` to bind a [saved plan](QUERY.md#plans-filters-and-questions) or `ask` to answer a saved question. Call `.await?` on any source or `.run()?` on a synchronous source. Unsupported operations return a typed [`StorageError`](#errors).
+Use `plan.on(source)` to bind a [saved plan](QUERY.md#rules-plans-and-questions) or `ask` to answer a saved question. Use `?` on a synchronous answer and `.await?` on an asynchronous answer. Unsupported operations return a typed [`StorageError`](#errors).
 
 ### Core collections and relational databases
 
 | Source | Dependency | MSRV / runtime | Execution |
 | --- | --- | --- | --- |
-| Rust collections | `linqr` | `1.89` / none | Borrow, move, or collect rows synchronously (`.run()?`) or via `.await?`. |
-| SQLite (managed) | `linqr-sqlite` | `1.89` / none (bundled SQLite) | `Sqlite::in_memory()` and `Sqlite::open(path)` run sync (`.run()?`) or async (`.await?`, offloading onto one worker per active async connection with zero Tokio dependency). |
+| Rust collections | `linqr` | `1.89` / none | Borrow, move, or collect rows synchronously. |
+| SQLite (managed) | `linqr-sqlite` | `1.89` / none (bundled SQLite) | `Sqlite::in_memory()` and `Sqlite::open(path)` return worker-backed handles. Use `db.blocking()` for direct reads on the same connection. |
 | SQLite through SQLx | `linqr-sqlx` | `1.94` / `tokio` | `SqlxSqlite::pool(pool)` and `SqlxSqlite::tx(&mut tx)` use an existing connection without LinqR's custom SQLite functions. See [headless limits](#storage-types). |
 | PostgreSQL (+ `pgvector`) | `linqr-sqlx` | `1.94` / `tokio` | `Postgres::pool(pool)` and `Postgres::tx(&mut tx)` run async queries through SQLx; call `.with_pgvector()` for `vector(N)` columns and native `<->`/`<=>`/`<#>` pushdown. |
 
@@ -90,8 +97,8 @@ Use `apply` to bind a [saved plan](QUERY.md#plans-filters-and-questions) or `ask
 
 | Source | Dependency | MSRV / runtime | Execution |
 | --- | --- | --- | --- |
-| JSON documents | `linqr-jsondoc` | `1.89` / none | `JsonDoc::new()` runs document pipelines in process with `serde_json` (`.run()?` or `.await?`). |
-| MongoDB | `linqr-mongodb` | `1.94.1` / `tokio` | `MongoSync::db(&db)` runs sync (`.run()?`); `Mongo::db(&db)` and `Mongo::connect(..)` use the async driver (`.await?`). |
+| JSON documents | `linqr-jsondoc` | `1.89` / none | `JsonDoc::new()` runs document pipelines in process with `serde_json`. |
+| MongoDB | `linqr-mongodb` | `1.94.1` / `tokio` | `MongoSync::db(&db)` runs synchronously; `Mongo::db(&db)` and `Mongo::connect(..)` use the async driver (`.await?`). |
 | Apache Parquet | `linqr-parquet` | `1.89` / none | `Parquet::in_memory()` and `Parquet::open_dir(path)` query Parquet files and Arrow `RecordBatch`es in process with `ProjectionMask` column pruning and sound row-group statistics skipping. |
 | redb | `linqr-redb` | `1.89` / none | `Redb::in_memory()` and `Redb::open(path)` query single-file or in-memory pure-Rust key-value tables with B-tree `PointGet`, `MultiPointGet`, and `KeyRange` pushdown. |
 | Qdrant | `linqr-qdrant` | `1.89` / none (`tls` optional) | `Qdrant::connect(url)` queries live Qdrant collections over REST with pre-filtered `/points/query` pushdown, `SearchMode::Exact` default, and opt-in `SearchMode::Approximate { hnsw_ef }`. |
@@ -104,7 +111,7 @@ Use `apply` to bind a [saved plan](QUERY.md#plans-filters-and-questions) or `ask
 | Filesystem | `linqr-fs` | `1.91` / `tokio` | [List entries or follow live changes](SCENARIOS.md#16-which-rust-files-change) from a directory. |
 | JSON queries & MCP | `linqr-wire` | `1.89` / none | [Check fields, permits, veiling, and limits](../adapters/linqr-wire/README.md) and emit JSON Schema / MCP tool descriptors. |
 | Text console & codecs | `linqr-codec` | `1.89` / none | [Decode console commands](../adapters/linqr-codec/README.md) into `WireQuery` + host clauses, and encode rows to JSON/NDJSON/CBOR/Protobuf. |
-| Cedar / Garde bridges | `linqr-cedar`, `linqr-garde` | `1.89` / none | Emit Cedar `when` clauses / lift partial auth into `Filter<T>`, or run `Policy<T>` inside Garde validation. |
+| Cedar / Garde bridges | `linqr-cedar`, `linqr-garde` | `1.89` / none | Emit Cedar `when` clauses / lift partial auth into `Rule<T>`, or run `Policy<T>` inside Garde validation. |
 
 ### JSON request limits
 
@@ -127,7 +134,7 @@ PostgreSQL `create_table` and `create_table_named` create regular logged tables 
 
 PostgreSQL reports evaluation errors such as overflow or division by zero as statement failures. Inside `Postgres::tx(&mut tx)`, a failed statement aborts the transaction until you roll back, and LinqR does not create savepoints automatically; wrap fallible queries in `tx.begin()` if you want to roll back only the savepoint.
 
-For caller-owned connections, `linqr_store::sql` compiles plans into dialect-aware SQL chunks and recommends covering indexes (`advise_indexes`), `linqr-sqlx` binds chunks into `sqlx::QueryBuilder<Sqlite>` or `sqlx::QueryBuilder<Postgres>` without `rusqlite`, and `MongoArtifact` binds a BSON pipeline or emits a filter-only collection validator. The Garde bridge maps `Policy<T>` clause columns onto `garde::Report` field paths. The Cedar bridge emits `when` clauses and lifts partial authorization responses for unknown resources into typed `Filter<T>` values; for nested optional fields, test presence from the resource (`resource has address.city`) rather than evaluating a potentially absent parent attribute first, which LinqR declines to lift. See [SQLx transactions](SCENARIOS.md#14-add-a-rule-audit-to-a-caller-owned-sqlx-transaction) and [Cedar policies](SCENARIOS.md#15-reuse-a-filter-at-a-policy-boundary).
+For caller-owned connections, `linqr_store::sql` compiles plans into dialect-aware SQL chunks and recommends covering indexes (`advise_indexes`), `linqr-sqlx` binds chunks into `sqlx::QueryBuilder<Sqlite>` or `sqlx::QueryBuilder<Postgres>` without `rusqlite`, and `MongoArtifact` binds a BSON pipeline or emits a filter-only collection validator. The Garde bridge maps `Policy<T>` clause columns onto `garde::Report` field paths. The Cedar bridge emits `when` clauses and lifts partial authorization responses for unknown resources into typed `Rule<T>` values; for nested optional fields, test presence from the resource (`resource has address.city`) rather than evaluating a potentially absent parent attribute first, which LinqR declines to lift. See [SQLx transactions](SCENARIOS.md#14-add-a-rule-audit-to-a-caller-owned-sqlx-transaction) and [Cedar policies](SCENARIOS.md#15-reuse-a-rule-at-a-policy-boundary).
 
 ## Map existing data
 
@@ -247,7 +254,7 @@ and joins before polling upstream with `FeedError::UnsupportedSort`, `Unsupporte
 rows already in memory and then ends. `changes` is a stream, and awaiting it on a feed that
 ends collects every answer in order.
 
-A running count over arrivals can only grow. To track the current matching count in a table that also allows updates or deletions, use [`watch_on`](SCENARIOS.md#19-render-a-total-and-follow-updates), which evaluates the question on the first poll and after each signal while suppressing unchanged answers. Because a refresh can miss a change that reverses between signals, use `Filter::transition` with before/after row pairs when every edit matters.
+A running count over arrivals can only grow. To track the current matching count in a table that also allows updates or deletions, use [`watch_on`](SCENARIOS.md#19-render-a-total-and-follow-updates), which evaluates the question on the first poll and after each signal while suppressing unchanged answers. Because a refresh can miss a change that reverses between signals, use `Rule::transition` with before/after row pairs when every edit matters.
 
 ### MongoDB execution
 
@@ -264,10 +271,9 @@ let tenant = tickets.scoped(|t| t.tenant_id == 42);
 let urgent: Vec<Ticket> = (&tenant)
     .query(|t| t.open && t.assignee != Some("bot") && t.title.contains("fix"))
     .order_by(|t| ((t.points, SortDir::Desc), t.id))
-    .take(10)
-    .run()?;
-let points = (&tenant).query(|t| t.open).sum(|t| t.points).run()?;
-let open = (&tenant).query(|t| t.open).count().run()?;
+    .take(10).all()?;
+let points = (&tenant).query(|t| t.open).sum(|t| t.points)?;
+let open = (&tenant).query(|t| t.open).count()?;
 ```
 
 `linqr_store::doc` compiles the aggregation pipeline so MongoDB applies the tenant scope, filters, and windows on the server. Empty and all-null inputs sum to zero. Integer `.sum()` accumulates associatively in `Decimal128` and range-checks `i64`/`u64` at completion, while `Decimal` binds as native BSON `Decimal128` with 96-bit scale-28 bounds. Floating-point sums and checked arithmetic selectors use an ordered server-side fold to preserve rounding and report the first arithmetic error; because ordered folds buffer the referenced values per group on the server, memory grows with the largest group, so test representative group sizes against MongoDB's aggregation limits.
@@ -278,22 +284,20 @@ MongoDB generates missing `_id` values on insert (`insert_ordered` sends rows in
 
 | Source | Open a cursor or terminal | Facts at startup |
 | --- | --- | --- |
-| Vec / slices | `.run()?` or `.await?` | Exact input length. A projection, sort or window can also preserve a known output count. |
+| Vec / slices | `?` | Exact input length. A projection, sort or window can also preserve a known output count. |
 | `linqr_mongodb::Mongo` (`Dataset`) | `.await?` | `rows()` cursors compute the exact post-query count in the same aggregation (`RunFacts::output(n)`), or skip counting with `.rows().uncounted()`. |
-| `linqr_sqlite::Sqlite` (`Dataset`) | `.run()?` or `.await?` | Streams rows on demand through a 32-row bounded cursor (`COUNT(*) OVER ()` for `rows()`, omitted on `.rows().uncounted()`). Each refill releases the connection before delivering the batch. |
+| `linqr_sqlite::Sqlite` (`Dataset`) | `.await?` or `?` via `db.blocking()` | Streams rows on demand through a 32-row bounded cursor (`COUNT(*) OVER ()` for `rows()`, omitted on `.rows().uncounted()`). Each refill releases the connection before delivering the batch. |
 | `linqr_sqlx::Postgres` / `SqlxSqlite` (`Dataset`) | `.await?` | Streams rows from SQLx pool cursors with `COUNT(*) OVER ()` exact post-query totals (omitted on `.rows().uncounted()`); active transaction cursors materialize on `&mut Transaction`. |
-| `linqr-jsondoc`, `linqr-parquet`, `linqr-redb`, `linqr-qdrant` (`Dataset`) | `.run()?` or `.await?` | Computes exact output totals after filtering/windowing (`RunFacts::output(n)`) and exposes compiled pushdown plans (`ProjectionMask`, row-group pruning, B-tree key ranges, or Qdrant `/points/query` filters) via `explain()`. |
+| `linqr-jsondoc`, `linqr-parquet`, `linqr-redb`, `linqr-qdrant` (`Dataset`) | `?` | Computes exact output totals after filtering/windowing (`RunFacts::output(n)`) and exposes compiled pushdown plans (`ProjectionMask`, row-group pruning, B-tree key ranges, or Qdrant `/points/query` filters) via `explain()`. |
 | `linqr_stream::Feed::new(stream)` | `.await?` | An open stream counts arrivals and yielded rows (`RunFacts::stream()`). Its total stays unknown. |
 
-Attach a `Monitor::new()` via `.monitor(mon)` to any `Exec` or `Rows` cursor to observe startup
-facts, delivered items, deduplicated integer percentages, completion reports, errors or cancellation.
-Use `.report()` on `Exec` when you want `(Output, RunReport)` directly.
+Use `.observe(mon)` before a terminal or `.monitor(mon)` on a cursor to observe progress, delivery and cancellation. Use `.measure()` before a terminal for the answer and report alone.
 
 ## Inspect a run
 
 `plan.describe()` explains intent locally. On any `Dataset` handle (`Sqlite`, `Postgres`, `SqlxSqlite`, `Mongo`, `MongoSync`, `JsonDoc`, `Parquet`, `Redb`, `Qdrant`), `let evidence = ranked.explain().await?;` (or `.explain()` synchronously on sync drivers) returns the compiled pushdown strategy or native engine query plan while keeping `ranked` reusable. The report omits predicate values, command text, and rejected alternatives.
 
-Use `ranked.report().await?` (or `.monitor(Monitor::new().on_finish(..))`) to measure
+Use `ranked.measure().all().await?` on an async source to measure
 `opened_after`, `first_row_after` and `elapsed` wall-clock delivery times without issuing an extra query.
 
 ## Errors

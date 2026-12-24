@@ -89,7 +89,7 @@ impl<T: Queryable, O: Queryable, M> Summary<'_, T, O, M> {
 }
 
 impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
-    pub fn sum<P, F>(self, f: F) -> Question<T, Measures<TotalOf<P::Out>>>
+    pub fn sum<P, F>(&self, f: F) -> Question<T, Measures<TotalOf<P::Out>>>
     where
         P: IntoSelect<O>,
         P::Out: Measure,
@@ -99,7 +99,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         self.summarize(|g| g.sum(f))
     }
 
-    pub fn avg<P, F>(self, f: F) -> Question<T, Measures<Option<f64>>>
+    pub fn avg<P, F>(&self, f: F) -> Question<T, Measures<Option<f64>>>
     where
         P: IntoSelect<O>,
         P::Out: Measure,
@@ -109,7 +109,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         self.summarize(|g| g.avg(f))
     }
 
-    pub fn min<P, F>(self, f: F) -> Question<T, Measures<Option<<P::Out as Measure>::Base>>>
+    pub fn min<P, F>(&self, f: F) -> Question<T, Measures<Option<<P::Out as Measure>::Base>>>
     where
         P: IntoSelect<O>,
         P::Out: Measure,
@@ -118,7 +118,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         self.summarize(|g| g.min(f))
     }
 
-    pub fn max<P, F>(self, f: F) -> Question<T, Measures<Option<<P::Out as Measure>::Base>>>
+    pub fn max<P, F>(&self, f: F) -> Question<T, Measures<Option<<P::Out as Measure>::Base>>>
     where
         P: IntoSelect<O>,
         P::Out: Measure,
@@ -128,6 +128,13 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
     }
 
     pub fn summarize<Sh: SummaryShape>(
+        &self,
+        build: impl FnOnce(&Summary<'_, T, O, M>) -> Sh,
+    ) -> Question<T, Measures<Sh::Out>> {
+        self.clone().reduce(build)
+    }
+
+    pub(crate) fn reduce<Sh: SummaryShape>(
         mut self,
         build: impl FnOnce(&Summary<'_, T, O, M>) -> Sh,
     ) -> Question<T, Measures<Sh::Out>> {

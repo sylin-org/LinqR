@@ -1,0 +1,14 @@
+error[E0277]: the `?` operator can only be applied to values that implement `Try`
+  --> tests/ui/async_answer_requires_await.rs:46:13
+   |
+46 |     let _ = AsyncTickets.query(|t| t.open).all()?;
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `?` operator cannot be applied to type `linqr::exec::Dispatch<AsyncTickets, Question<Ticket, AllOp<Ticket, WholeRow>>, (), ObserveRowsFuture<std::future::Ready<Result<Vec<Ticket>, EvalError>>, Ticket, Vec<Ticket>, (), fn(Vec<Ticket>) -> Result<Vec<Ticket>, EvalError>>>`
+   |
+   = help: the nightly-only, unstable trait `Try` is not implemented for `linqr::exec::Dispatch<AsyncTickets, Question<Ticket, AllOp<Ticket, WholeRow>>, (), ObserveRowsFuture<std::future::Ready<Result<Vec<Ticket>, EvalError>>, Ticket, Vec<Ticket>, (), fn(Vec<Ticket>) -> Result<Vec<Ticket>, EvalError>>>`
+note: this implements `Future` and its output type supports `?`, but the future cannot be awaited in a synchronous function
+  --> tests/ui/async_answer_requires_await.rs:46:49
+   |
+45 | fn main() -> Result<(), EvalError> {
+   | ---------------------------------- this is not `async`
+46 |     let _ = AsyncTickets.query(|t| t.open).all()?;
+   |                                                 ^

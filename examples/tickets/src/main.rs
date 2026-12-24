@@ -29,16 +29,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             open: false,
         },
     ];
-    let urgent = Ticket::filter(|t| t.points >= 8);
-    let open = q!(Ticket => |t| t.open);
-    assert_eq!(tickets.query(&open).apply(&urgent).count().run()?, 1);
+    let open = Ticket::rule(|t| t.open);
+    let urgent = open.and(|t| t.points >= 8);
+    assert_eq!(urgent.on(&tickets).count()?, 1);
 
-    let search = Ticket::plan()
-        .query(|t| t.open && t.title.contains_at_least(["Fix", "login"], 2))
+    let search = open.and(|t| t.title.contains_at_least(["Fix", "login"], 2))
         .order_by(|t| (t.points.desc(), t.id))
         .take(20);
-    let workload = search.clone().sum(|t| t.points);
-    let total = tickets.ask(&workload).run()?;
+    let workload = search.sum(|t| t.points);
+    let total = tickets.ask(&workload)?;
     let expected: i64 = tickets
         .iter()
         .filter(|t| t.open && t.title.contains("Fix") && t.title.contains("login"))
@@ -66,21 +65,21 @@ async fn inspect(
     let sqlite = Sqlite::in_memory()?;
     let db = sqlite.create_table::<Ticket>()?;
     sqlite.insert(tickets)?;
-    let ranked = db.apply(search);
+    let ranked = search.on(&db);
     println!("{}", ranked.explain()?);
     assert_eq!(db.ask(workload).await?, expected);
     let mut delivered = Vec::new();
-    let ids = db
-        .apply(search)
+    let ids = search.on(&db)
         .select(|t| t.id)
-        .monitor(
+        .observe(
             Monitor::new()
                 .on_item(|id: &i64, _| delivered.push(*id))
                 .on_finish(|r| {
                     println!("Rows delivered = {} in {:?}", r.progress.yielded, r.elapsed)
                 }),
         )
-        .await?;
+        .all()
+        .await?.0;
     assert_eq!(ids, [1]);
     assert_eq!(ids, delivered);
     Ok(())

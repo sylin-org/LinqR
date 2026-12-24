@@ -1,5 +1,5 @@
 //! Certifies the JSON document provider across every capability and mutant
-//! and exercises `JsonDoc::new()`, `Db` / `Collection`, `Exec`, `Rows`, `Monitor`,
+//! and exercises `JsonDoc::new()`, `Db` / `Collection`, `Rows`, `Monitor`,
 //! `Permit`, `inner_join` / `left_join` / semi-joins, `seek_after`, and the expression operators.
 
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError};
@@ -10,19 +10,6 @@ use linqr_conformance::fixture::{LedgerLine, LedgerOrder, Tier};
 use linqr_conformance::*;
 use linqr_jsondoc::*;
 use linqr_store::{decode_rows, PhysicalRequest, PhysicalTemplate, Scalar, StorageError, SyncDriver};
-use std::future::{Future, IntoFuture};
-use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
-
-fn block_on_ready<F: IntoFuture>(fut: F) -> F::Output {
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut pinned = Box::pin(fut.into_future());
-    match Pin::as_mut(&mut pinned).poll(&mut cx) {
-        Poll::Ready(out) => out,
-        Poll::Pending => panic!("sync JsonDoc future did not resolve immediately"),
-    }
-}
-
 /// The adapter the conformance kit drives via `JsonDoc` and `SyncDriver`.
 #[derive(Clone)]
 struct JsonDocTarget;
@@ -277,10 +264,7 @@ fn jsondoc_db_collection_exec_rows_monitor_scoped_permit_and_seek(
     let col_owned = db.collection::<Item>();
     let col = &col_owned;
 
-    // `.all().run()` and `.all().await` agree.
-    let sync_rows = col.query(|i| i.tenant_id == 7).order_by(|i| i.id).all().run()?;
-    let async_rows = block_on_ready(col.query(|i| i.tenant_id == 7).order_by(|i| i.id).all())?;
-    assert_eq!(sync_rows, async_rows);
+    let sync_rows = col.query(|i| i.tenant_id == 7).order_by(|i| i.id).all()?;
     assert_eq!(sync_rows.len(), 3);
 
     // `.rows()` pull cursor + `Monitor` + exact `output_total`.
@@ -309,19 +293,18 @@ fn jsondoc_db_collection_exec_rows_monitor_scoped_permit_and_seek(
 
     // `.scoped(..)` pushes mandatory scope ahead of stage 0 even with `.take(1)`.
     let scoped = col.scoped(|i| i.tenant_id == 9);
-    let scoped_ids: Vec<u64> = scoped.take(1).select(|i| i.id).all().run()?;
+    let scoped_ids: Vec<u64> = scoped.take(1).select(|i| i.id).all()?;
     assert_eq!(scoped_ids, vec![4]);
 
     // `.permit(&permit)` enforces column denial and pushes row scope.
     let guard = Guard::allow_unclassified().with(DenySecret);
-    let permit = Permit::new(Item::filter(|i| i.tenant_id == 7), guard, false);
-    assert!(matches!(col.permit(&permit).all().run(), Err(GuardedError::Denied(_))));
+    let permit = Permit::new(Item::rule(|i| i.tenant_id == 7), guard, false);
+    assert!(matches!(col.permit(&permit).all(), Err(GuardedError::Denied(_))));
     let permitted: Vec<(u64, String)> = col
         .permit(&permit)
         .query(|i| i.id >= 2)
         .order_by(|i| i.id)
-        .select(|i| (i.id, i.label))
-        .run()
+        .select(|i| (i.id, i.label)).all()
         .unwrap();
     assert_eq!(
         permitted,
@@ -336,14 +319,12 @@ fn jsondoc_db_collection_exec_rows_monitor_scoped_permit_and_seek(
         .query(|i| i.tenant_id == 7)
         .order_by(|i| i.points.desc())
         .seek_after(None, 2)
-        .run()
         .unwrap();
     assert_eq!(page1.items.iter().map(|i| i.id).collect::<Vec<_>>(), vec![1, 3]);
     let page2: SeekPage<Item> = col
         .query(|i| i.tenant_id == 7)
         .order_by(|i| i.points.desc())
         .seek_after(page1.next_cursor.as_ref(), 2)
-        .run()
         .unwrap();
     assert_eq!(page2.items.iter().map(|i| i.id).collect::<Vec<_>>(), vec![2]);
     assert!(page2.next_cursor.is_none());
@@ -355,9 +336,9 @@ fn jsondoc_db_collection_exec_rows_monitor_scoped_permit_and_seek(
 
     // `replace` and `clear` mutate the collection.
     db.replace(&items[..1])?;
-    assert_eq!(col.count().run()?, 1);
+    assert_eq!(col.count()?, 1);
     db.clear::<Item>();
-    assert_eq!(col.count().run()?, 0);
+    assert_eq!(col.count()?, 0);
     Ok(())
 }
 
@@ -412,22 +393,19 @@ fn jsondoc_supports_the_expression_operators() -> Result<(), StorageError> {
         .query(|i| i.label.ends_with(".rs"))
         .order_by(|i| i.id)
         .select(|i| i.id)
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(rs_ids, vec![1, 2]);
 
     let pre_ids: Vec<u64> = col
         .query(|i| i.label.istarts_with("pre") && i.label.iends_with("fix"))
         .select(|i| i.id)
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(pre_ids, vec![3]);
 
     let folded: Vec<(String, String)> = col
         .query(|i| i.label.ieq("hello"))
         .select(|i| (i.label.to_lowercase(), i.label.to_uppercase()))
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(folded, vec![("hello".to_owned(), "HELLO".to_owned())]);
 
     // Checked `u64` and `f64` arithmetic.
@@ -435,15 +413,13 @@ fn jsondoc_supports_the_expression_operators() -> Result<(), StorageError> {
         .query(|i| i.id <= 2)
         .order_by(|i| i.id)
         .select(|i| (i.units / 3u64, 10.0f64 / i.rate))
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(arith, vec![(3, 5.0), (1, 2.5)]);
 
     let div_zero_err = col
         .query(|i| i.id == 3)
         .select(|i| 10.0f64 / i.rate)
         .all()
-        .run()
         .unwrap_err();
     assert!(matches!(div_zero_err, StorageError::Eval(EvalError::DivisionByZero)));
 
@@ -451,7 +427,6 @@ fn jsondoc_supports_the_expression_operators() -> Result<(), StorageError> {
         .query(|i| i.id == 4)
         .select(|i| i.units + 1u64)
         .all()
-        .run()
         .unwrap_err();
     assert!(matches!(
         u64_overflow,
@@ -463,8 +438,7 @@ fn jsondoc_supports_the_expression_operators() -> Result<(), StorageError> {
         .query(|i| i.tenant_id == 1)
         .group_by(|i| i.tenant_id)
         .select(|g| (g.key, g.sum(|i| i.points.unwrap_or(0))))
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(sums, vec![(1, i64::MAX)]);
     Ok(())
 }
@@ -545,37 +519,32 @@ fn jsondoc_supports_composite_inner_left_semi_joins_and_refuses_cross_database_j
         .has(&lines, |o, l| o.id == l.order_id)
         .order_by(|o| o.id)
         .select(|o| o.id)
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(has_ids, [1]);
 
     let lacks_ids: Vec<u64> = tenant
         .lacks(&lines, |o, l| o.id == l.order_id)
         .order_by(|o| o.id)
         .select(|o| o.id)
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(lacks_ids, [2]);
 
     // Joined `.sum`, `.count`, `.exists`, and `.select(..).group_by(..)`
     let sum: Decimal = tenant
         .inner_join(&lines, |o, l| o.id == l.order_id)
-        .sum(|_, l| l.unit_price * l.qty)
-        .run()?;
+        .sum(|_, l| l.unit_price * l.qty)?;
     assert_eq!(sum, dec("450"));
 
     assert_eq!(
         tenant
             .inner_join(&lines, |o, l| o.id == l.order_id)
-            .count()
-            .run()?,
+            .count()?,
         2
     );
     assert!(
         tenant
             .inner_join(&lines, |o, l| o.id == l.order_id)
-            .exists()
-            .run()?
+            .exists()?
     );
 
     let rollup: Vec<(String, u64, Decimal)> = tenant
@@ -584,8 +553,7 @@ fn jsondoc_supports_composite_inner_left_semi_joins_and_refuses_cross_database_j
         .group_by(|r| r.0.clone())
         .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
         .order_by(|g| g.0.clone())
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(rollup, vec![("NA".to_owned(), 2, dec("450"))]);
 
     // Filtered right branch + `.left_join(..)`
@@ -593,8 +561,7 @@ fn jsondoc_supports_composite_inner_left_semi_joins_and_refuses_cross_database_j
         .left_join(lines.query(|l| l.line_no >= 1), |o, l| o.id == l.order_id)
         .select(|o, l| (o.id, l.sku))
         .order_by(|r| (r.0, r.1.clone()))
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(
         left_rows,
         vec![
@@ -611,7 +578,6 @@ fn jsondoc_supports_composite_inner_left_semi_joins_and_refuses_cross_database_j
     let err = tenant
         .inner_join(&other_lines, |o, l| o.id == l.order_id)
         .count()
-        .run()
         .unwrap_err();
     assert!(matches!(err, StorageError::Unsupported(_)), "{err:?}");
     assert_eq!(

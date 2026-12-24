@@ -10,7 +10,7 @@
 
 use crate::{Feed, FeedError, PollBudgetGuard, RowStream};
 use futures_core::Stream;
-use linqr::ir::Filter;
+use linqr::ir::Rule;
 use linqr::value::Timestamp;
 use linqr::Queryable;
 use std::collections::VecDeque;
@@ -159,7 +159,7 @@ where
     /// struct Ticket { id: u64, open: bool, points: i64 }
     ///
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// let filter = Ticket::filter(|t| t.open && t.points >= 8);
+    /// let filter = Ticket::rule(|t| t.open && t.points >= 8);
     /// let t = |secs| Timestamp::from_secs(secs).unwrap();
     /// let inputs = vec![
     ///     TimedInput::arrival(t(10), Ticket { id: 1, open: true, points: 8 }),
@@ -181,7 +181,7 @@ where
     /// ```
     pub fn sliding_window_count(
         self,
-        filter: &Filter<T>,
+        filter: &Rule<T>,
         window: Duration,
         max_rows: usize,
     ) -> SlidingWindowCount<S, T> {
@@ -228,7 +228,7 @@ pub struct SlidingWindowCount<S, T: Queryable> {
     stream: Option<Pin<Box<S>>>,
     opened: bool,
     startup_error: Option<TimeWindowError>,
-    filter: Filter<T>,
+    filter: Rule<T>,
     window_micros: i64,
     max_rows: usize,
     active: VecDeque<Timestamp>,

@@ -1,17 +1,17 @@
 //! Sub-linear standing-query event and CDC router (`Router<T>`).
 //!
-//! Register thousands of [`Filter<T>`] subscriptions once with [`Router::subscribe`], then match
+//! Register thousands of [`Rule<T>`] subscriptions once with [`Router::subscribe`], then match
 //! incoming domain events in sub-linear time via [`Router::route`] / [`Router::route_into`], or
 //! classify `(before, after)` change-data-capture pairs into per-subscription [`Delta`] transitions
 //! via [`Router::route_cdc`].
 //!
 //! Indexing is 100% sound with respect to LinqR's two-valued null and checked-arithmetic semantics:
 //! selective equality, `InSet`, nullness, range (`<`, `<=`, `>`, `>=`), and string prefix
-//! (`starts_with`) guards narrow candidates before exact [`Filter::matches`] /
-//! [`Filter::transition`] verification, while unindexable or fallible predicates fall back cleanly
+//! (`starts_with`) guards narrow candidates before exact [`Rule::matches`] /
+//! [`Rule::transition`] verification, while unindexable or fallible predicates fall back cleanly
 //! to the candidate baseline.
 
-use crate::ir::{CmpOp, Delta, EvalError, ExprId, ExprNode, FieldId, Filter, KnownExpr, LogicalStage, PlanArena, Scalar};
+use crate::ir::{CmpOp, Delta, EvalError, ExprId, ExprNode, FieldId, Rule, KnownExpr, LogicalStage, PlanArena, Scalar};
 use crate::Queryable;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -66,7 +66,7 @@ fn update_ids(ids: &mut Vec<SubId>, id: SubId, add: bool) {
 }
 
 struct SubEntry<T: Queryable> {
-    filter: Filter<T>,
+    filter: Rule<T>,
     plan: IndexPlan,
 }
 
@@ -288,7 +288,7 @@ impl<T: Queryable> Router<T> {
     }
 
     /// Validates and indexes `filter`, returning its assigned [`SubId`].
-    pub fn subscribe(&mut self, filter: Filter<T>) -> Result<SubId, EvalError> {
+    pub fn subscribe(&mut self, filter: Rule<T>) -> Result<SubId, EvalError> {
         filter.validate()?;
         let id = SubId(self.next_id);
         self.next_id += 1;
@@ -311,9 +311,9 @@ impl<T: Queryable> Router<T> {
     pub fn subscribe_permitted(
         &mut self,
         permit: &crate::guard::Permit<T>,
-        filter: Filter<T>,
+        filter: Rule<T>,
     ) -> Result<SubId, crate::guard::GuardedError<EvalError>> {
-        permit.check(filter.clone().exists().plan())?;
+        permit.check(filter.exists().plan())?;
         let effective = permit.scoped_filter(&filter);
         self.subscribe(effective)
             .map_err(crate::guard::GuardedError::Source)
@@ -461,7 +461,7 @@ enum IndexPlan {
     Triggers(Vec<TriggerAtom>),
 }
 
-fn analyze_subscription<T: Queryable>(filter: &Filter<T>) -> IndexPlan {
+fn analyze_subscription<T: Queryable>(filter: &Rule<T>) -> IndexPlan {
     if let Some(known) = filter.known_filter() {
         return match known {
             KnownExpr::Field(fid) => IndexPlan::Triggers(vec![TriggerAtom::Eq(fid, Scalar::Bool(true))]),
@@ -719,7 +719,7 @@ mod tests {
         ] {
             assert_eq!(op.reversed(), reverse);
             for swapped in [false, true] {
-                let filter = Filter::<Row>::try_from_expr(|b| {
+                let filter = Rule::<Row>::try_from_expr(|b| {
                     let f = b.intern(ExprNode::Field(FieldId(0)));
                     let p = b.bind_param(Scalar::I64(5));
                     b.intern(if swapped {
@@ -731,7 +731,7 @@ mod tests {
                 .unwrap();
                 let mut router = Router::new();
                 let sub = router.subscribe(filter.clone()).unwrap();
-                let selected = rows.apply(&filter).all().run().unwrap();
+                let selected = filter.on(&rows).all().unwrap();
                 for (row, hit) in rows.iter().zip(expected) {
                     assert_eq!(filter.matches(row), Ok(hit));
                     assert_eq!(selected.contains(&row), hit);
@@ -744,16 +744,16 @@ mod tests {
     #[test]
     fn removing_overlapping_plans_clears_every_posting_and_leaves_clones_intact() {
         let filters = [
-            TradeEvent::filter(|e| e.urgent),
-            TradeEvent::filter(|e| e.price > 9),
-            TradeEvent::filter(|e| e.price >= 10),
-            TradeEvent::filter(|e| e.price < 11),
-            TradeEvent::filter(|e| e.price <= 10),
-            TradeEvent::filter(|e| e.symbol.starts_with("ETH")),
-            TradeEvent::filter(|e| e.tag.is_some()),
-            TradeEvent::filter(|e| e.tag.is_none()),
-            TradeEvent::filter(|e| e.id.is_in([1, 1, 2]) || e.id == 1),
-            TradeEvent::filter(|e| e.price != 42),
+            TradeEvent::rule(|e| e.urgent),
+            TradeEvent::rule(|e| e.price > 9),
+            TradeEvent::rule(|e| e.price >= 10),
+            TradeEvent::rule(|e| e.price < 11),
+            TradeEvent::rule(|e| e.price <= 10),
+            TradeEvent::rule(|e| e.symbol.starts_with("ETH")),
+            TradeEvent::rule(|e| e.tag.is_some()),
+            TradeEvent::rule(|e| e.tag.is_none()),
+            TradeEvent::rule(|e| e.id.is_in([1, 1, 2]) || e.id == 1),
+            TradeEvent::rule(|e| e.price != 42),
         ];
         let mut router = Router::new();
         let ids: Vec<_> = filters
@@ -801,11 +801,11 @@ mod tests {
             detail: f64,
         }
         let mut router = Router::new();
-        let first = router.subscribe(Sample::filter(|s| s.id == 1)).unwrap();
+        let first = router.subscribe(Sample::rule(|s| s.id == 1)).unwrap();
         router
-            .subscribe(Sample::filter(|s| s.detail > 0.0))
+            .subscribe(Sample::rule(|s| s.detail > 0.0))
             .unwrap();
-        router.subscribe(Sample::filter(|s| s.id == 1)).unwrap();
+        router.subscribe(Sample::rule(|s| s.id == 1)).unwrap();
         let bad = Sample {
             id: 1,
             detail: f64::NAN,
@@ -828,7 +828,7 @@ mod tests {
         let mut tenant_subs = Vec::with_capacity(10_000);
         for tid in 0..10_000u64 {
             let sub = router
-                .subscribe(TradeEvent::filter(move |e| {
+                .subscribe(TradeEvent::rule(move |e| {
                     e.tenant_id == tid && e.symbol.starts_with("BTC-") && e.price >= 50_000
                 }))
                 .unwrap();
@@ -836,7 +836,7 @@ mod tests {
         }
 
         let prefix_sub = router
-            .subscribe(TradeEvent::filter(|e| {
+            .subscribe(TradeEvent::rule(|e| {
                 e.symbol.starts_with("BTC-USD") && (e.tag.is_none() || e.urgent)
             }))
             .unwrap();
@@ -861,10 +861,10 @@ mod tests {
     fn route_cdc_emits_entered_modified_and_exited_deltas_across_subscriptions() {
         let mut router = Router::<TradeEvent>::new();
         let whale_sub = router
-            .subscribe(TradeEvent::filter(|e| e.tenant_id == 7 && e.price >= 1_000))
+            .subscribe(TradeEvent::rule(|e| e.tenant_id == 7 && e.price >= 1_000))
             .unwrap();
         let small_sub = router
-            .subscribe(TradeEvent::filter(|e| e.tenant_id == 7 && e.price < 1_000))
+            .subscribe(TradeEvent::rule(|e| e.tenant_id == 7 && e.price < 1_000))
             .unwrap();
 
         let before = TradeEvent {
@@ -923,9 +923,9 @@ mod tests {
         let mut router = Router::<Telemetry>::new();
         let filters = vec![
             // Short-circuits BEFORE `active_metric` when `tenant != 1`!
-            Telemetry::filter(|t| t.tenant == 1 && t.active_metric > 10.0),
+            Telemetry::rule(|t| t.tenant == 1 && t.active_metric > 10.0),
             // Does not mention `active_metric` or `unrelated_metric` at all!
-            Telemetry::filter(|t| t.tenant == 2),
+            Telemetry::rule(|t| t.tenant == 2),
         ];
         let ids: Vec<SubId> = filters
             .iter()
@@ -980,8 +980,8 @@ mod tests {
         ));
 
         // 4. Even when `active_metric` is on the LEFT of `&&` (not chosen as primary Eq trigger),
-        //    reaching `active_metric = NAN` on `tenant = 2` still fails identically to `Filter::matches`!
-        let left_nan_filter = Telemetry::filter(|t| t.active_metric > 10.0 && t.tenant == 1);
+        //    reaching `active_metric = NAN` on `tenant = 2` still fails identically to `Rule::matches`!
+        let left_nan_filter = Telemetry::rule(|t| t.active_metric > 10.0 && t.tenant == 1);
         let left_id = router.subscribe(left_nan_filter.clone()).unwrap();
         assert_eq!(
             router.route(&ev_short_circuited_nan),
@@ -1005,10 +1005,10 @@ mod tests {
         let signal = |id, tag: Option<&str>| Signal { id, tag: tag.map(str::to_owned) };
 
         let filters = [
-            Signal::filter(|s| s.tag.is_in([None, Some("vip".to_owned())])),
-            Signal::filter(|s| s.tag.is_in([None::<String>])),
-            Signal::filter(|s| s.tag.is_in([Some("vip".to_owned()), Some("staff".to_owned())])),
-            Signal::filter(|s| s.id > 0 && s.tag.is_in([None, Some("staff".to_owned())])),
+            Signal::rule(|s| s.tag.is_in([None, Some("vip".to_owned())])),
+            Signal::rule(|s| s.tag.is_in([None::<String>])),
+            Signal::rule(|s| s.tag.is_in([Some("vip".to_owned()), Some("staff".to_owned())])),
+            Signal::rule(|s| s.id > 0 && s.tag.is_in([None, Some("staff".to_owned())])),
         ];
         let mut router = Router::<Signal>::new();
         let ids: Vec<SubId> = filters.iter().map(|f| router.subscribe(f.clone()).unwrap()).collect();
@@ -1042,7 +1042,7 @@ mod tests {
         for i in 0..1_000 {
             let threshold = f64::from(i);
             router
-                .subscribe(Sensor::filter(|s| s.temp >= threshold && s.temp < threshold + 1.0))
+                .subscribe(Sensor::rule(|s| s.temp >= threshold && s.temp < threshold + 1.0))
                 .unwrap();
         }
         assert!(
@@ -1082,19 +1082,19 @@ mod tests {
         }
 
         let guard = Guard::allow_unclassified().with(DenySecret);
-        let permit_a = Permit::new(Item::filter(|i| i.tenant == 1), guard, ());
-        let permit_b = Permit::from_filter(Item::filter(|i| i.divisor >= 0));
+        let permit_a = Permit::new(Item::rule(|i| i.tenant == 1), guard, ());
+        let permit_b = Permit::from_filter(Item::rule(|i| i.divisor >= 0));
         let narrowed = permit_a.and_permit(&permit_b);
 
         let mut router = Router::<Item>::new();
         // Denied column is refused before registering anything.
-        let denied = router.subscribe_permitted(&narrowed, Item::filter(|i| i.secret > 0));
+        let denied = router.subscribe_permitted(&narrowed, Item::rule(|i| i.secret > 0));
         assert!(matches!(denied, Err(GuardedError::Denied(_))));
         assert!(router.is_empty());
 
         // Fallible user predicate must never run on out-of-scope rows.
         let sub = router
-            .subscribe_permitted(&narrowed, Item::filter(|i| 100 / i.divisor > 10))
+            .subscribe_permitted(&narrowed, Item::rule(|i| 100 / i.divisor > 10))
             .unwrap();
         assert_eq!(
             router

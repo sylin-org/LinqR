@@ -1256,7 +1256,7 @@ mod tests {
         }
 
         for guard_first in [true, false] {
-            let filter = Filter::<Record>::try_from_expr(|b| {
+            let filter = Rule::<Record>::try_from_expr(|b| {
                 let id = b.intern(ExprNode::Field(FieldId(0)));
                 let zero = b.bind_param(Scalar::U64(0));
                 let guard = b.intern(ExprNode::Cmp(CmpOp::Lt, zero, id));
@@ -1279,7 +1279,7 @@ mod tests {
                 Err(EvalError::DivisionByZero)
             };
             assert_eq!(filter.matches(&row), expected);
-            assert_eq!(vec![row.clone()].apply(&filter).exists().run(), expected);
+            assert_eq!(filter.on(&vec![row.clone()]).exists(), expected);
             let mut router = Router::new();
             router.subscribe(filter.clone()).unwrap();
             assert_eq!(router.route(&row).map(|ids| !ids.is_empty()), expected);
@@ -1333,11 +1333,11 @@ mod tests {
         let filtered = CheckedLine::plan().query(|r| r.amount / r.units > 0);
         for sorted in [false, true] {
             let plan = if sorted {
-                filtered.clone().order_by(|r| r.id)
+                filtered.order_by(|r| r.id)
             } else {
                 filtered.clone()
             };
-            let projected = plan.clone().select(|r| r.amount + 1);
+            let projected = plan.select(|r| r.amount + 1);
             let expected = if sorted {
                 EvalError::DivisionByZero
             } else {
@@ -1464,7 +1464,7 @@ mod tests {
             .take(2)
             .query(|p| p.available);
         let (win_tpl, _) =
-            lower_to_physical::<Product>(None, windowed.clone().count().plan(), Fetch::All).unwrap();
+            lower_to_physical::<Product>(None, windowed.count().plan(), Fetch::All).unwrap();
         assert_eq!(win_tpl.blocks.len(), 2);
         assert!(matches!(win_tpl.blocks[0].ordering, PhysicalOrdering::By(_)));
         assert_eq!(win_tpl.blocks[1].ordering, PhysicalOrdering::Unordered);
@@ -1474,7 +1474,7 @@ mod tests {
             .order_by(q!(|p| 10 / p.price))
             .query(q!(|p| p.price != 0));
         let (err_tpl, _) =
-            lower_to_physical::<Product>(None, fallible_sort.clone().count().plan(), Fetch::All).unwrap();
+            lower_to_physical::<Product>(None, fallible_sort.count().plan(), Fetch::All).unwrap();
         assert!(err_tpl
             .blocks
             .iter()
@@ -1934,11 +1934,11 @@ mod tests {
             eval_fused_multi_count(&tpl, &params, &inputs)
         };
         assert_eq!(
-            count(plan.clone().count().plan()),
+            count(plan.count().plan()),
             Err(EvalError::ArithmeticOverflow)
         );
-        assert_eq!(count(plan.clone().at_least(3).plan()), Ok(3));
-        assert_eq!(count(plan.clone().exists().plan()), Ok(1));
+        assert_eq!(count(plan.at_least(3).plan()), Ok(3));
+        assert_eq!(count(plan.exists().plan()), Ok(1));
         assert_eq!(count(plan.skip(usize::MAX).count().plan()), Ok(1));
     }
 
@@ -1956,7 +1956,7 @@ mod tests {
             eval_fused_multi_count(&tpl, &params, &inputs)
         };
         assert_eq!(
-            count(plan.clone().count().plan()),
+            count(plan.count().plan()),
             Err(EvalError::DivisionByZero)
         );
         assert_eq!(count(plan.skip(1).count().plan()), Ok(2));
@@ -1970,8 +1970,8 @@ mod tests {
             let (tpl, params, _) = lower_join_to_physical(src.tree(), p, Fetch::All).unwrap();
             eval_fused_multi_count(&tpl, &params, &runs)
         };
-        assert_eq!(check(checked.clone().exists().plan()), Ok(1));
-        assert_eq!(check(checked.clone().skip(1).take(2).count().plan()), Ok(2));
+        assert_eq!(check(checked.exists().plan()), Ok(1));
+        assert_eq!(check(checked.skip(1).take(2).count().plan()), Ok(2));
         assert_eq!(
             check(checked.count().plan()),
             Err(EvalError::DivisionByZero)
@@ -2020,11 +2020,10 @@ mod tests {
         let (src, plan) = q.into_parts();
         let (tpl, params, _) = lower_join_to_physical(src.tree(), &plan, Fetch::All).unwrap();
         let (count, cp, _) =
-            lower_join_to_physical(src.tree(), plan.clone().count().plan(), Fetch::All).unwrap();
+            lower_join_to_physical(src.tree(), plan.count().plan(), Fetch::All).unwrap();
         let page_plan = plan.skip(2).take(3);
         let (page, pp, _) = lower_join_to_physical(src.tree(), &page_plan, Fetch::All).unwrap();
         let summary = page_plan
-            .clone()
             .summarize(|g| (g.count(), g.sum(|r| r.0 + r.1), g.avg(|r| r.2)));
         let (measures, mp, _) =
             lower_join_to_physical(src.tree(), summary.plan(), Fetch::All).unwrap();
@@ -2211,7 +2210,7 @@ mod tests {
             eval_fused_multi_projected(&tpl, &params, &inputs).unwrap(),
             [vec![u(2), u(20), u(7), u(7)], missing.clone(), missing]
         );
-        let count = plan.clone().skip(1).count();
+        let count = plan.skip(1).count();
         let (tpl, params, _) =
             lower_join_to_physical(src.tree(), count.plan(), Fetch::All).unwrap();
         assert_eq!(eval_fused_multi_count(&tpl, &params, &inputs), Ok(2));
@@ -2736,7 +2735,6 @@ mod tests {
             .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
             .order_by(|r| r.0.clone())
             .all()
-            .run()
             .unwrap();
 
         let multi_rows = eval_fused_multi_projected(
@@ -2869,7 +2867,6 @@ mod tests {
             .select(|o, l| (o.id, l.id))
             .order_by(|r| r.0)
             .all()
-            .run()
             .unwrap();
 
         let full = [relation_rows(&orders_seed), relation_rows(&lines_seed)];

@@ -26,9 +26,8 @@ fn whole_row_callbacks_keep_borrowed_and_owned_sources() {
     let rows = tickets(5);
     let mut borrowed = Vec::new();
     rows.query(|r| r.open)
+        .observe(Monitor::new().on_item(|r: &&Ticket, _| borrowed.push(*r)))
         .all()
-        .monitor(Monitor::new().on_item(|r: &&Ticket, _| borrowed.push(*r)))
-        .run()
         .unwrap();
     assert_eq!(borrowed.len(), 3);
     assert!(std::ptr::eq(borrowed[1], &rows[2]));
@@ -36,9 +35,8 @@ fn whole_row_callbacks_keep_borrowed_and_owned_sources() {
     let mut from_refs = Vec::new();
     borrowed
         .skip(1)
+        .observe(Monitor::new().on_item(|r: &&Ticket, _| from_refs.push(*r)))
         .all()
-        .monitor(Monitor::new().on_item(|r: &&Ticket, _| from_refs.push(*r)))
-        .run()
         .unwrap();
     assert!(std::ptr::eq(from_refs[0], &rows[2]));
 
@@ -48,10 +46,9 @@ fn whole_row_callbacks_keep_borrowed_and_owned_sources() {
         .into_source()
         .skip(2)
         .take(1)
+        .observe(Monitor::new().on_item(|r: &Ticket, _| seen_ptr = Some(r.title.as_ptr() as usize)))
         .all()
-        .monitor(Monitor::new().on_item(|r: &Ticket, _| seen_ptr = Some(r.title.as_ptr() as usize)))
-        .run()
-        .unwrap();
+        .unwrap().0;
     assert_eq!(owned.len(), 1);
     assert_eq!(owned[0].title.as_ptr() as usize, title);
     assert_eq!(seen_ptr, Some(title));
@@ -62,18 +59,18 @@ fn whole_row_callbacks_keep_borrowed_and_owned_sources() {
 fn detached_matches_validates_capture_but_skips_excluded_row_arithmetic() {
     use linqr::guard::GuardedError;
     let rows = tickets(1);
-    let excluded = Permit::from_filter(Ticket::filter(|t| t.id > 0));
-    let refused = Ticket::filter(|t| {
+    let excluded = Permit::from_filter(Ticket::rule(|t| t.id > 0));
+    let refused = Ticket::rule(|t| {
         (0..=linqr::ir::MAX_DECISIONS_PER_PROBE).filter(|_| t.id >= 0).count() > 2
     });
     let expected = refused.validate().unwrap_err();
     for result in [
         excluded.matches(&refused, &rows[0]),
-        rows.permit(&excluded).apply(&refused).exists().run(),
+        refused.on(&rows.permit(&excluded)).exists(),
     ] {
         assert!(matches!(result, Err(GuardedError::Source(e)) if e == expected));
     }
-    let division = Ticket::filter(|t| 10 / t.id > 0);
+    let division = Ticket::rule(|t| 10 / t.id > 0);
     assert!(!excluded.matches(&division, &rows[0]).unwrap());
 }
 
@@ -84,15 +81,13 @@ fn a_column_guard_preserves_known_collection_totals_without_skipping_row_scopes(
     let mut facts = None;
     let guard = Guard::allow_unclassified();
     let checked = rows.guarded(&guard, &());
-    let selected = (&checked).all()
-        .monitor(Monitor::new().on_start(|f| facts = Some(f)))
-        .run().unwrap();
+    let selected = (&checked).observe(Monitor::new().on_start(|f| facts = Some(f))).all().unwrap().0;
     assert_eq!(selected.len(), 6);
     assert_eq!(facts, Some(RunFacts::collection(6, Some(6))));
-    let visible = Permit::from_filter(Ticket::filter(|t| t.id < 2));
+    let visible = Permit::from_filter(Ticket::rule(|t| t.id < 2));
     let columns = Permit::from_guard(Guard::allow_unclassified(), ());
     let first = rows.permit(&visible).permit(&columns);
-    let (ids, report) = (&first).select(|t| t.id).all().report().run().unwrap();
+    let (ids, report) = (&first).select(|t| t.id).measure().all().unwrap();
     assert_eq!(ids, [0, 1]);
     assert_eq!(report.progress.facts.input_total, None);
     assert_eq!(report.progress.seen, Some(2));
@@ -101,7 +96,7 @@ fn a_column_guard_preserves_known_collection_totals_without_skipping_row_scopes(
         rows.permit(&visible).guarded(&guard, &()),
         checked.permit(&visible),
     ] {
-        let (other, run) = (&source).select(|t| t.id).all().report().run().unwrap();
+        let (other, run) = (&source).select(|t| t.id).measure().all().unwrap();
         assert_eq!(other, ids);
         assert_eq!(run.progress, report.progress);
         let mut cursor = source.select(|t| t.id).rows();
@@ -111,8 +106,8 @@ fn a_column_guard_preserves_known_collection_totals_without_skipping_row_scopes(
         assert_eq!(cursor.progress().seen, None);
     }
 
-    let hidden = Ticket::filter(|t| t.id < 0);
-    assert_eq!(rows.permit(&Permit::from_filter(hidden)).count().run().unwrap(), 0);
+    let hidden = Ticket::rule(|t| t.id < 0);
+    assert_eq!(rows.permit(&Permit::from_filter(hidden)).count().unwrap(), 0);
 }
 
 #[test]
@@ -124,13 +119,13 @@ fn a_scoped_cursor_keeps_the_size_of_its_collection_to_itself() {
 
     // A fold visits the rows in scope and counts those.
     let scoped = rows.scoped(|t| t.id < 2);
-    let (inside, report) = (&scoped).all().report().run().unwrap();
+    let (inside, report) = (&scoped).measure().all().unwrap();
     assert_eq!((inside.len(), report.progress.seen), (2, Some(2)));
 
     // A pull cursor scans the collection underneath, so it reports no input count
     // before, during or after the run, in source order or after a sort.
     for plan in [Ticket::plan(), Ticket::plan().order_by(|t| t.id.desc())] {
-        let mut cursor = (&scoped).apply(&plan).rows();
+        let mut cursor = plan.on(&scoped).rows();
         assert_eq!((cursor.progress().seen, cursor.progress().facts.input_total), (None, None));
         assert_eq!(cursor.pull_sync(1).unwrap().unwrap().len(), 1);
         assert_eq!(cursor.progress().seen, None);
@@ -148,15 +143,13 @@ fn filtered_runs_measure_input_even_when_every_row_is_rejected() {
     let mut percents = Vec::new();
     let (out, report) = rows
         .query(|r| r.id < 0)
-        .all()
-        .monitor(
+        .observe(
             Monitor::new()
                 .on_start(|start| facts = Some(start))
                 .on_item(|_, _| panic!("the predicate rejects every row"))
                 .on_percent(|percent| percents.push(percent)),
         )
-        .report()
-        .run()
+        .all()
         .unwrap();
     assert!(out.is_empty());
 
@@ -176,10 +169,8 @@ fn a_small_filtered_batch_reports_each_input_row() {
     let mut percents = Vec::new();
     let (_, report) = rows
         .query(|r| r.open)
+        .observe(Monitor::new().on_percent(|p| percents.push(p)))
         .all()
-        .monitor(Monitor::new().on_percent(|p| percents.push(p)))
-        .report()
-        .run()
         .unwrap();
     assert_eq!(report.progress.seen, Some(4));
     assert_eq!(report.progress.yielded, 2);
@@ -195,14 +186,12 @@ fn take_after_filter_can_complete_with_input_left_unscanned() {
         .query(q!(|r| r.id >= 4))
         .take(2)
         .select(|r| r.id)
-        .all()
-        .monitor(
+        .observe(
             Monitor::new()
                 .on_item(|id: &i64, _| ids.push(*id))
                 .on_percent(|percent| percents.push(percent)),
         )
-        .report()
-        .run()
+        .all()
         .unwrap();
 
     let progress = report.progress;
@@ -225,10 +214,8 @@ fn sorting_and_windowing_keep_stage_order_and_count_the_source_once() {
         .skip(1)
         .take(3)
         .select(q!(|r| r.id))
+        .observe(Monitor::new().on_item(|id: &i64, _| ids.push(*id)))
         .all()
-        .monitor(Monitor::new().on_item(|id: &i64, _| ids.push(*id)))
-        .report()
-        .run()
         .unwrap();
 
     let progress = report.progress;
@@ -248,14 +235,12 @@ fn a_window_without_filters_has_an_exact_output_total() {
         .skip(2)
         .take(4)
         .select(|r| r.id)
-        .all()
-        .monitor(
+        .observe(
             Monitor::new()
                 .on_item(|id: &i64, _| ids.push(*id))
                 .on_percent(|p| percents.push(p)),
         )
-        .report()
-        .run()
+        .all()
         .unwrap();
 
     let progress = report.progress;
@@ -283,21 +268,17 @@ fn a_watched_window_stops_before_a_later_filter_error() {
     rows[130].divisor = 0;
     let plan = Row::plan().query(q!(|r| 1 / r.divisor > 0));
     let mut yielded = Vec::new();
-    let result = rows
-        .apply(&plan)
+    let result = plan.on(&rows)
         .take(1)
         .select(q!(|r| r.increment + 1))
-        .all()
-        .monitor(Monitor::new().on_item(|n: &i64, _| yielded.push(*n)))
-        .run();
+        .observe(Monitor::new().on_item(|n: &i64, _| yielded.push(*n)))
+        .all();
     assert!(matches!(result, Err(EvalError::ArithmeticOverflow)));
     assert!(yielded.is_empty());
-    assert!(rows
-        .apply(&plan)
+    assert!(plan.on(&rows)
         .take(0)
+        .observe(Monitor::new())
         .all()
-        .monitor(Monitor::new())
-        .run()
         .is_ok());
 }
 
@@ -336,10 +317,8 @@ fn watching_an_unknown_length_source_uses_one_scan_and_take_zero_leaves_it_unrea
     let mut percents = Vec::new();
     let (empty_rows, empty_report) = Counted(&reads)
         .take(0)
+        .observe(Monitor::new().on_percent(|p| percents.push(p)))
         .all()
-        .monitor(Monitor::new().on_percent(|p| percents.push(p)))
-        .report()
-        .run()
         .unwrap();
     assert!(empty_rows.is_empty());
     assert_eq!(reads.get(), 0);
@@ -349,10 +328,8 @@ fn watching_an_unknown_length_source_uses_one_scan_and_take_zero_leaves_it_unrea
 
     let (selected, report) = Counted(&reads)
         .query(|n| *n > 1)
+        .observe(Monitor::new().on_percent(|_| panic!("this source exposes no denominator")))
         .all()
-        .monitor(Monitor::new().on_percent(|_| panic!("this source exposes no denominator")))
-        .report()
-        .run()
         .unwrap();
     assert_eq!(selected, [2, 3]);
     assert_eq!(reads.get(), 4);
@@ -404,32 +381,29 @@ fn scoped_collections_defeat_or_broadening_and_window_slot_leakage() {
     ];
 
     let tenant_42 = rows.scoped(|i| i.tenant == 42);
-    // `.or(|_| true)` and leading `.take(2)` operate strictly within tenant 42:
+    // `.query(|_| true)` and leading `.take(2)` operate strictly within tenant 42:
     let widener: Vec<u64> = (&tenant_42)
-        .query(|i| i.open)
-        .or(|_| true)
+        .query(|_| true)
         .take(2)
         .select(|i| i.id)
         .all()
-        .run()
         .unwrap();
     assert_eq!(widener, vec![3, 4]);
-    assert_eq!((&tenant_42).apply(&Filter::empty()).count().run().unwrap(), 3);
-    assert_eq!((&tenant_42).sum(|i| i.price).run().unwrap(), 120);
+    assert_eq!(Rule::empty().on(&tenant_42).count().unwrap(), 3);
+    assert_eq!((&tenant_42).sum(|i| i.price).unwrap(), 120);
 
     // Chained `.scoped(..)` narrows monotonically and never exposes unscoped input total:
     let open_42 = tenant_42.scoped(|i| i.open);
     let mut start_facts = None;
     let mut tapped = Vec::new();
     let collected: Vec<&Item> = open_42
-        .all()
-        .monitor(
+        .observe(
             Monitor::new()
                 .on_start(|facts| start_facts = Some(facts))
                 .on_item(|row: &&Item, _| tapped.push(row.id)),
         )
-        .run()
-        .unwrap();
+        .all()
+        .unwrap().0;
     assert_eq!(start_facts.unwrap().input_total, None);
     assert_eq!(tapped, vec![4, 5]);
     assert_eq!(collected.len(), 2);
@@ -445,15 +419,14 @@ fn composable_tap_observers_chain_and_materialize_to_vec() {
     let out: Vec<i64> = rows
         .take(2)
         .select(q!(|x| *x * 2))
-        .all()
-        .monitor(
+        .observe(
             Monitor::new()
                 .on_percent(|p| percents_a.push(p))
                 .on_percent(|p| percents_b.push(p))
                 .on_item(|v: &i64, _| tapped.push(*v)),
         )
-        .run()
-        .unwrap();
+        .all()
+        .unwrap().0;
 
     assert_eq!(out, vec![20, 40]);
     assert_eq!(tapped, vec![20, 40]);
@@ -469,14 +442,13 @@ fn watched_materialization_reports_projection_failure() {
     let mut finished = false;
     let result = rows
         .select(q!(|n| 10 / *n))
-        .all()
-        .monitor(
+        .observe(
             Monitor::new()
                 .on_item(|n: &i64, _| tapped.push(*n))
                 .on_error(|err, p| errored = Some((err.to_string(), p.yielded)))
                 .on_finish(|_| finished = true),
         )
-        .run();
+        .all();
     assert_eq!(result, Err(EvalError::DivisionByZero));
     assert_eq!(tapped, [10]);
     assert!(errored.is_some());
@@ -491,18 +463,15 @@ fn finish_reports_one_run_including_empty_and_failed_delivery() {
     let mut mon = LifecycleMonitor::new().on_finish(|r| reports.push(r));
     let filtered = rows
         .query(|r| r.open)
+        .observe(&mut mon)
         .all()
-        .monitor(&mut mon)
-        .run()
-        .unwrap();
+        .unwrap().0;
     assert_eq!(filtered.len(), 4);
 
     let (empty_rows, empty_report) = rows
         .query(|r| r.id < 0)
+        .observe(&mut mon)
         .all()
-        .monitor(&mut mon)
-        .report()
-        .run()
         .unwrap();
     assert!(empty_rows.is_empty());
     drop(mon);
@@ -520,13 +489,12 @@ fn finish_reports_one_run_including_empty_and_failed_delivery() {
     let mut error_fired = false;
     let failed = rows
         .query(|r| r.id / r.lane > 1)
-        .all()
-        .monitor(
+        .observe(
             Monitor::new()
                 .on_finish(|_| panic!("failed run"))
                 .on_error(|_, _| error_fired = true),
         )
-        .run();
+        .all();
     assert!(failed.is_err());
     assert!(error_fired);
 }

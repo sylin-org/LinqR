@@ -29,9 +29,9 @@ In `--signing-only` mode, the query filters for unsigned releases and hands each
 
 ```rust
 let releases = Feed::new(incoming).query(|a| a.release);
-let unsigned = Artifact::filter(|a| !a.signed);
+let unsigned = Artifact::rule(|a| !a.signed);
 
-releases.apply(&unsigned).rows().try_for_each(check_signature).await?;
+unsigned.on(&releases).rows().try_for_each(check_signature).await?;
 ```
 
 Inside the [poller](src/main.rs), `stream!` decodes each JSON page into `Artifact` values and yields unseen IDs one at a time:
@@ -61,7 +61,7 @@ Using `Router` from `linqr`'s `router` feature, both rules subscribe to the same
 ```rust
 let mut checks = Router::new();
 let signing = checks.subscribe(unsigned)?;
-let storage = checks.subscribe(Artifact::filter(|a| a.size_mb > 100))?;
+let storage = checks.subscribe(Artifact::rule(|a| a.size_mb > 100))?;
 
 let mut rows = releases.rows();
 while let Some(artifact) = rows.next().await? {

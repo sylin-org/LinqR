@@ -4,7 +4,7 @@ use super::*;
 // Boundary capability `Permit<T>` & single-source `Restricted<'g, S>` gate
 // ============================================================================
 
-pub(super) trait Rule: Send + Sync {
+pub(super) trait ColumnRule: Send + Sync {
     fn check(&self, column: &ColumnDef, usage: ColumnUsage) -> Result<(), Denied>;
     fn publish(&self, column: &ColumnDef, usage: ColumnUsage);
     fn replacement(&self, column: &ColumnDef, value: &Scalar, diagnostic: bool) -> Option<String>;
@@ -19,7 +19,7 @@ pub(super) struct StoredGuard<Ctx, C> {
     pub(super) context: C,
 }
 
-impl<Ctx, C> Rule for StoredGuard<Ctx, C>
+impl<Ctx, C> ColumnRule for StoredGuard<Ctx, C>
 where
     C: std::borrow::Borrow<Ctx> + Send + Sync,
 {
@@ -49,7 +49,7 @@ where
 }
 
 /// The column policies of a binding, without its row predicates.
-pub struct Columns<'g, T: Queryable>(pub(super) Vec<Arc<dyn Rule + 'g>>, pub(super) PhantomData<fn() -> T>);
+pub struct Columns<'g, T: Queryable>(pub(super) Vec<Arc<dyn ColumnRule + 'g>>, pub(super) PhantomData<fn() -> T>);
 
 impl<T: Queryable> Clone for Columns<'_, T> {
     fn clone(&self) -> Self {
@@ -173,8 +173,8 @@ impl<T: Queryable> ScalarPresenter for ProjectedColumns<'_, '_, T> {
 /// An owned grant of row and column access. The combined predicate serves
 /// detached checks and initial binding. Its parts retain identity across narrowing.
 pub struct Permit<T: Queryable> {
-    pub(super) parts: Vec<Arc<Filter<T>>>,
-    pub(super) scope: Filter<T>,
+    pub(super) parts: Vec<Arc<Rule<T>>>,
+    pub(super) scope: Rule<T>,
     pub(super) columns: Columns<'static, T>,
 }
 
@@ -198,12 +198,12 @@ impl<T: Queryable> Permit<T> {
     pub fn unrestricted() -> Self {
         Self {
             parts: Vec::new(),
-            scope: Filter::empty(),
+            scope: Rule::empty(),
             columns: Columns(Vec::new(), PhantomData),
         }
     }
 
-    pub fn from_filter(filter: Filter<T>) -> Self {
+    pub fn from_filter(filter: Rule<T>) -> Self {
         let mut permit = Self::unrestricted();
         if !filter.is_identity() {
             permit.parts.push(Arc::new(filter.clone()));
@@ -212,7 +212,7 @@ impl<T: Queryable> Permit<T> {
         permit
     }
 
-    pub fn new<Ctx>(filter: Filter<T>, guard: Guard<Ctx>, context: Ctx) -> Self
+    pub fn new<Ctx>(filter: Rule<T>, guard: Guard<Ctx>, context: Ctx) -> Self
     where
         Ctx: Send + Sync + 'static,
     {
@@ -228,11 +228,11 @@ impl<T: Queryable> Permit<T> {
     where
         Ctx: Send + Sync + 'static,
     {
-        Self::new(Filter::empty(), guard, context)
+        Self::new(Rule::empty(), guard, context)
     }
 
     /// Narrow a grant without changing the identity of its existing checks.
-    pub fn and_filter(&self, extra: &Filter<T>) -> Self {
+    pub fn and_filter(&self, extra: &Rule<T>) -> Self {
         let mut narrowed = self.clone();
         if !extra.is_identity() {
             narrowed.scope = narrowed.scope.then(extra);
@@ -259,11 +259,11 @@ impl<T: Queryable> Permit<T> {
 
     /// Prepends the sealed mandatory row scope ahead of `filter` for core-internal routing.
     #[cfg(feature = "router")]
-    pub(crate) fn scoped_filter(&self, filter: &Filter<T>) -> Filter<T> {
+    pub(crate) fn scoped_filter(&self, filter: &Rule<T>) -> Rule<T> {
         if self.scope.is_identity() {
             filter.clone()
         } else {
-            self.scope.clone().then(filter)
+            self.scope.then(filter)
         }
     }
 
@@ -302,10 +302,10 @@ impl<T: Queryable> Permit<T> {
     /// Evaluate a detached predicate with the same order and column checks as `exists()`.
     pub fn matches(
         &self,
-        filter: &Filter<T>,
+        filter: &Rule<T>,
         row: &T,
     ) -> Result<bool, GuardedError<crate::EvalError>> {
-        self.check(filter.clone().exists().plan())?;
+        self.check(filter.exists().plan())?;
         let scope = self.scope.matcher().map_err(GuardedError::Source)?;
         let matches = filter.matcher().map_err(GuardedError::Source)?;
         Ok(scope(row).map_err(GuardedError::Source)? && matches(row).map_err(GuardedError::Source)?)

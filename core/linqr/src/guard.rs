@@ -2,7 +2,7 @@
 //!
 //! [`Guard`] evaluates application column policies (`Filter`, `Sort`, `Project`, `Cursor`, `Explain`) and
 //! scalar transformations (`GuardContributor::veil`) against a finished [`LogicalPlan`].
-//! [`Permit`] pairs a flat column policy set with a sealed mandatory row [`Filter`] at a source
+//! [`Permit`] pairs a flat column policy set with a sealed mandatory row [`Rule`] at a source
 //! or wire boundary, keeping the core query algebra and physical storage tier completely
 //! governance-agnostic.
 
@@ -10,7 +10,7 @@
 use crate::entity::FromRow;
 use crate::entity::{ColumnDef, Schema};
 use crate::exec::{Binding, PrecheckedFuture, QuestionAsync, QuestionSync};
-use crate::ir::{FieldId, Filter, LogicalPlan, Plan, Scalar};
+use crate::ir::{FieldId, Rule, LogicalPlan, Plan, Scalar};
 #[cfg(test)]
 use crate::ir::LogicalStage;
 use crate::monitor::{ActiveRun, Observe, RunFacts, RunReport};

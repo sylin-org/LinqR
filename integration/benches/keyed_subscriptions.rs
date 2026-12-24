@@ -739,7 +739,7 @@ fn make_wire_query_for(min_points: i64, select_assignee: bool) -> WireQuery {
 
 fn make_permit_for(tenant: u32, veil_assignee: bool) -> Permit<Ticket> {
     let guard = Guard::allow_unclassified().with(TicketGuard { veil_assignee });
-    Permit::new(Ticket::filter(move |t| t.tenant == tenant), guard, ())
+    Permit::new(Ticket::rule(move |t| t.tenant == tenant), guard, ())
 }
 
 fn make_wire_query(sub_idx: usize, grant_mode: GrantMode) -> WireQuery {
@@ -907,12 +907,9 @@ fn run_typed_full_refresh_once(
                     let g = current_ref.lock().unwrap();
                     (g.0, Arc::clone(&g.1))
                 };
-                let rows: Vec<TypedValue> = sample
-                    .as_slice()
-                    .apply(&plan)
+                let rows: Vec<TypedValue> = plan.on(sample.as_slice())
                     .take(max_rows + 1)
-                    .all()
-                    .run()?;
+                    .all()?;
                 let pairs = rows.into_iter().map(|r| (r.0, r)).collect();
                 Ok::<_, EvalError>(CompleteSnapshot::with_revision(pairs, rev))
             }
@@ -1051,7 +1048,7 @@ fn run_sqlite_full_refresh_once(
     measure_memory: bool,
 ) -> RunMetrics {
     let mut driver = FixtureDriver::new(workload, rows);
-    let db = Arc::new(Sqlite::in_memory().expect("sqlite in-memory"));
+    let db = Arc::new(Sqlite::in_memory().expect("sqlite in-memory").blocking());
     db.create_table::<Ticket>().expect("create table");
     db.insert(driver.rows()).expect("insert fixture");
 
@@ -1526,7 +1523,7 @@ fn run_sqlite_shared_sample_once(
     measure_memory: bool,
 ) -> RunMetrics {
     let mut driver = FixtureDriver::new(workload, rows);
-    let db = Arc::new(Sqlite::in_memory().expect("sqlite in-memory"));
+    let db = Arc::new(Sqlite::in_memory().expect("sqlite in-memory").blocking());
     db.create_table::<Ticket>().expect("create table");
     db.insert(driver.rows()).expect("insert fixture");
 
@@ -1571,7 +1568,7 @@ fn run_sqlite_shared_sample_once(
                     .get_or_acquire::<linqr_store::StorageError>(r, || {
                         reads_ref.fetch_add(1, Relaxed);
                         let table = db_ref.table::<Ticket>();
-                        table.query(|t| t.tenant == 0).all().run()
+                        table.query(|t| t.tenant == 0).all()
                     })
                     .map_err(|e| linqr_wire::WireExecError::Source(GuardedError::Source(e)))?;
                 let keyed_rows: Vec<KeyedRow> = compiled
@@ -1780,7 +1777,7 @@ fn run_typed_cdc_once(
     let mut baseline_rows: Vec<Vec<(u64, TypedValue)>> = vec![Vec::new(); subs];
 
     for i in 0..subs {
-        let filter = Ticket::filter(|t| t.tenant == 0 && t.open && t.points >= 8);
+        let filter = Ticket::rule(|t| t.tenant == 0 && t.open && t.points >= 8);
         let id = router.subscribe(filter).expect("subscribe router");
         sub_index.insert(id, i);
         cdc_states.push(KeyedCdcState::new(max_rows));

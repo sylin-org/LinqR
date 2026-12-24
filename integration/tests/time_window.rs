@@ -72,7 +72,7 @@ fn m5_live_replay_and_fresh_bounded_collection_query_agree_at_every_tick() {
         .unwrap();
     let window = Duration::from_secs(60);
     let window_us: i64 = 60_000_000;
-    let filter = TimedTicket::filter(|t| t.open && t.points >= 8 && (100 / t.divisor) > 0);
+    let filter = TimedTicket::rule(|t| t.open && t.points >= 8 && (100 / t.divisor) > 0);
 
     let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
         cases: 128,
@@ -149,11 +149,9 @@ fn m5_live_replay_and_fresh_bounded_collection_query_agree_at_every_tick() {
                     TimedInput::Tick(tick_at) => {
                         let cutoff = Timestamp::from_micros(tick_at.micros() - window_us);
                         let tick_ts = *tick_at;
-                        let fresh_count = seen_rows
-                            .apply(&filter)
+                        let fresh_count = filter.on(&seen_rows)
                             .query(move |r| r.at > cutoff && r.at <= tick_ts)
                             .count()
-                            .run()
                             .unwrap();
                         expected_ticks.push(WindowCount {
                             at: tick_ts,

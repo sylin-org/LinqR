@@ -57,23 +57,23 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
         ($plan:expr, $expected:expr) => {{
             let p = $plan;
             let expected = $expected;
-            assert_eq!(rows.apply(&p).all().run(), expected, "Vec {p}");
-            assert_eq!(evaluated(js.apply(&p).all().run()), expected, "JsonDoc {p}");
+            assert_eq!(p.on(&rows).all(), expected, "Vec {p}");
+            assert_eq!(evaluated(p.on(js).all()), expected, "JsonDoc {p}");
             assert_eq!(
-                evaluated(rt.block_on(async { sq.apply(&p).all().await })),
+                evaluated(rt.block_on(async { p.on(sq).all().await })),
                 expected,
                 "SQLite {p}"
             );
             if let Some(pg) = &table {
                 assert_eq!(
-                    evaluated(rt.block_on(async { pg.apply(&p).all().await })),
+                    evaluated(rt.block_on(async { p.on(pg).all().await })),
                     expected,
                     "PostgreSQL {p}"
                 );
             }
             if let Some(coll) = &coll {
                 assert_eq!(
-                    evaluated(coll.apply(&p).all().run()),
+                    evaluated(p.on(coll).all()),
                     expected,
                     "MongoDB {p}"
                 );
@@ -112,7 +112,7 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
         Flags::plan().query(q!(|f| f.valid && f.high)),
     ] {
         check!(
-            flags.clone().then(&guard).select(|f| f.id),
+            flags.then(&guard).select(|f| f.id),
             Ok(vec![0, 2, 3, 4, 5, 6, 7])
         );
     }
@@ -121,7 +121,7 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
         Flags::plan().query(q!(|f| f.high && f.valid)),
     ] {
         check!(
-            flags.clone().then(&eager).select(|f| f.id),
+            flags.then(&eager).select(|f| f.id),
             Err(EvalError::DivisionByZero)
         );
     }
@@ -130,27 +130,27 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
         .query(|r| r.id < 4)
         .group_by(|r| r.dept)
         .select(|g| (g.key, g.sum(|r| r.units)));
-    check!(grouped.clone().order_by(|r| r.1), Ok(vec![(0, 2), (1, 10)]));
-    check!(grouped.clone().query(|r| r.1 > 5), Ok(vec![(1, 10)]));
-    check!(grouped.clone().query(q!(|r| r.1 == 2)), Ok(vec![(0, 2)]));
+    check!(grouped.order_by(|r| r.1), Ok(vec![(0, 2), (1, 10)]));
+    check!(grouped.query(|r| r.1 > 5), Ok(vec![(1, 10)]));
+    check!(grouped.query(q!(|r| r.1 == 2)), Ok(vec![(0, 2)]));
     let sum = grouped.sum(|r| r.1);
-    assert_eq!(js.ask(&sum).run()?, 12);
+    assert_eq!(js.ask(&sum)?, 12);
     if let Some(coll) = &coll {
-        assert_eq!(coll.ask(&sum).run()?, 12);
+        assert_eq!(coll.ask(&sum)?, 12);
     }
 
     let ordered = Reading::plan().order_by(|r| r.id);
-    let checked = ordered.clone().query(|r| 9 / r.divisor > 0);
+    let checked = ordered.query(|r| 9 / r.divisor > 0);
     for p in [
         checked.clone(),
-        checked.clone().take(1),
-        checked.clone().take(2),
-        checked.clone().take(2).query(|r| r.id >= 0),
+        checked.take(1),
+        checked.take(2),
+        checked.take(2).query(|r| r.id >= 0),
     ] {
         let sum = p.sum(|r| r.price + 1);
         let expected = Err(EvalError::ArithmeticOverflow);
-        assert_eq!(rows.ask(&sum).run(), expected);
-        assert_eq!(evaluated(js.ask(&sum).run()), expected);
+        assert_eq!(rows.ask(&sum), expected);
+        assert_eq!(evaluated(js.ask(&sum)), expected);
         assert_eq!(
             evaluated(rt.block_on(async { sq.ask(&sum).await })),
             expected
@@ -162,11 +162,10 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
             );
         }
         if let Some(coll) = &coll {
-            assert_eq!(evaluated(coll.ask(&sum).run()), expected);
+            assert_eq!(evaluated(coll.ask(&sum)), expected);
         }
     }
     let summary = ordered
-        .clone()
         .query(|r| r.id > 1)
         .query(|r| 9 / r.divisor > 0)
         .skip(1)
@@ -182,25 +181,24 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
                 g.max(|r| r.id),
             )
         });
-    let expected = rows.ask(&summary).run()?;
+    let expected = rows.ask(&summary)?;
     assert_eq!(expected, (2, 8, Some(4.0), Some(3), Some(5)));
-    assert_eq!(js.ask(&summary).run()?, expected);
+    assert_eq!(js.ask(&summary)?, expected);
     if let Some(coll) = &coll {
-        assert_eq!(coll.ask(&summary).run()?, expected);
+        assert_eq!(coll.ask(&summary)?, expected);
     }
-    let bounded = checked.clone().take(1).select(|r| r.id);
+    let bounded = checked.take(1).select(|r| r.id);
     check!(bounded.clone(), Ok(vec![0]));
     macro_rules! observe {
         ($source:expr) => {{
             let source = $source;
-            let mut pager = source.apply(&bounded).rows();
+            let mut pager = bounded.on(source).rows();
             assert_eq!(pager.pull(1).await?, Some(vec![0]));
             assert_eq!(pager.total(), Some(1));
             drop(pager);
 
             let ids = Mutex::new(Vec::new());
-            source
-                .apply(&bounded)
+            bounded.on(source)
                 .rows()
                 .monitor(Monitor::new().on_item(|id: &i64, _| ids.lock().unwrap().push(*id)))
                 .try_for_each::<StorageError, _>(async |_| Ok(()))
@@ -227,7 +225,7 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
         Ok::<_, anyhow::Error>(())
     })?;
     for p in [
-        ordered.clone().query(|r| r.price + 1 > 0).take(1),
+        ordered.query(|r| r.price + 1 > 0).take(1),
         ordered.query(|r| r.price + 1 > 0).skip(1),
     ] {
         check!(p.query(|r| r.id > 0).take(0).select(|r| r.id), Ok(vec![]));
@@ -243,15 +241,13 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
             let result = join!($s)
                 .query(|l, r| l.id / r.divisor > 0)
                 .query(|_, _| false)
-                .count()
-                .run();
+                .count();
             assert_eq!(evaluated(result), Err(EvalError::DivisionByZero));
             assert_eq!(
                 join!($s)
                     .query(|_, _| false)
                     .query(|l, r| l.id / r.divisor > 0)
-                    .count()
-                    .run()?,
+                    .count()?,
                 0
             );
             assert_eq!(
@@ -259,8 +255,7 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
                     .query(|l, r| l.id / r.divisor > 0)
                     .select(|l, _| l.id)
                     .take(0)
-                    .count()
-                    .run()?,
+                    .count()?,
                 0
             );
         }};
@@ -296,8 +291,7 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
         join!(&rows)
             .query(|l, r| l.id / r.divisor > 0)
             .query(|_, _| false)
-            .count()
-            .run(),
+            .count(),
         Err(EvalError::DivisionByZero)
     );
     check_join_sync!(js);

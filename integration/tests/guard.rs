@@ -137,7 +137,6 @@ async fn guarded_and_permitted_flows_allow_unreferenced_scalar_aggregates_and_en
         rows.guarded(&guard, &low_privilege)
             .query(|r| r.id >= 2)
             .count()
-            .run()
             .unwrap(),
         2
     );
@@ -145,14 +144,12 @@ async fn guarded_and_permitted_flows_allow_unreferenced_scalar_aggregates_and_en
         .guarded(&guard, &low_privilege)
         .query(|r| r.id == 3)
         .exists()
-        .run()
         .unwrap());
     assert_eq!(
         rows.guarded(&guard, &low_privilege)
             .query(|r| r.id >= 2)
             .select(|r| r.id)
             .all()
-            .run()
             .unwrap(),
         vec![2, 3]
     );
@@ -160,7 +157,6 @@ async fn guarded_and_permitted_flows_allow_unreferenced_scalar_aggregates_and_en
         .guarded(&guard, &low_privilege)
         .query(|r| r.id >= 2)
         .all()
-        .run()
         .err()
         .unwrap();
     assert!(matches!(
@@ -174,7 +170,7 @@ async fn guarded_and_permitted_flows_allow_unreferenced_scalar_aggregates_and_en
     sqlite.insert(&rows)?;
 
     let permit = Permit::new(
-        Record::filter(|r| r.id <= 2),
+        Record::rule(|r| r.id <= 2),
         Guard::allow_unclassified().with(Access),
         Context {
             clearance: false,
@@ -227,8 +223,7 @@ async fn a_served_page_can_be_followed_on_a_key_that_refuses_a_filter() -> anyho
             .guarded(&guard, &())
             .order_by(|r| r.id)
             .select(|r| r.id)
-            .seek_after(cursor.as_ref(), 2)
-            .run()?;
+            .seek_after(cursor.as_ref(), 2)?;
         seen.extend(page.items);
         cursor = page.next_cursor;
         if cursor.is_none() {
@@ -237,15 +232,14 @@ async fn a_served_page_can_be_followed_on_a_key_that_refuses_a_filter() -> anyho
     }
     assert_eq!(seen, [1, 2, 3]);
 
-    let first = rows.guarded(&guard, &()).order_by(|r| r.id).select(|r| r.id).seek_after(None, 1).run()?;
+    let first = rows.guarded(&guard, &()).order_by(|r| r.id).select(|r| r.id).seek_after(None, 1)?;
     // This filter is the very comparison the cursor makes, and it is the caller's.
     let filtered = rows
         .guarded(&guard, &())
         .query(|r| r.id > 1)
         .order_by(|r| r.id)
         .select(|r| r.id)
-        .seek_after(first.next_cursor.as_ref(), 1)
-        .run();
+        .seek_after(first.next_cursor.as_ref(), 1);
     assert!(matches!(
         filtered,
         Err(GuardedError::Denied(ref d)) if d.field == "id" && d.usage == ColumnUsage::Filter
@@ -255,7 +249,7 @@ async fn a_served_page_can_be_followed_on_a_key_that_refuses_a_filter() -> anyho
     let table = sqlite.create_table::<Record>()?;
     sqlite.insert(&rows)?;
     let permit = Permit::new(
-        Record::filter(|r| r.phone != "5550003"),
+        Record::rule(|r| r.phone != "5550003"),
         Guard::allow_unclassified().with(NoFilterOnTheKey),
         (),
     );

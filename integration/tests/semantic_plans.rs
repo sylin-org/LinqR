@@ -67,7 +67,7 @@ async fn without_keeps_both_inputs_and_rebinds_across_engines() -> anyhow::Resul
             .query(|t| t.open && t.id < ceiling)
             .without(work.query(|w| w.points > 0).on(|t, w| t.id == w.ticket));
         let saved = query.plan();
-        let result = query.all().run()?;
+        let result = query.all()?;
         assert_eq!(result.len(), 1);
         assert!(std::ptr::eq(result[0], &tickets[1]));
         saved
@@ -91,9 +91,9 @@ async fn without_keeps_both_inputs_and_rebinds_across_engines() -> anyhow::Resul
     assert!(!description.contains("987654321"));
     let tickets = tickets();
     let work = work();
-    assert_eq!(saved.bind((&tickets, &work)).count().run()?, 1);
-    assert_eq!(saved.bind((&tickets, &Vec::<Work>::new())).count().run()?, 2);
-    assert_eq!(saved.bind((&tickets, &work)).one().run()?.unwrap().id, 2);
+    assert_eq!(saved.bind((&tickets, &work)).count()?, 1);
+    assert_eq!(saved.bind((&tickets, &Vec::<Work>::new())).count()?, 2);
+    assert_eq!(saved.bind((&tickets, &work)).first()?.unwrap().id, 2);
 
     let db = Sqlite::in_memory()?;
     let t = db.create_table_named::<Ticket>("tickets")?;
@@ -111,7 +111,7 @@ async fn without_keeps_both_inputs_and_rebinds_across_engines() -> anyhow::Resul
     docs.replace_named("work", &work)?;
     let dt = docs.collection_named::<Ticket>("tickets");
     let dw = docs.collection_named::<Work>("work");
-    assert_eq!(saved.bind((&dt, &dw)).all().run()?[0].id, 2);
+    assert_eq!(saved.bind((&dt, &dw)).all()?[0].id, 2);
     Ok(())
 }
 
@@ -145,9 +145,9 @@ async fn a_join_is_reusable_before_and_after_projection_grouping_and_windowing(
             "missing {part} in {description}"
         );
     }
-    assert_eq!(raw.bind((&tickets, &work)).sum(|_, w| w.points).run()?, 20);
+    assert_eq!(raw.bind((&tickets, &work)).sum(|_, w| w.points)?, 20);
     let expected = [(7, 2, 20)];
-    assert_eq!(saved.bind((&tickets, &work)).all().run()?, expected);
+    assert_eq!(saved.bind((&tickets, &work)).all()?, expected);
 
     let db = Sqlite::in_memory()?;
     let t = db.create_table_named::<Ticket>("tickets")?;
@@ -167,7 +167,7 @@ async fn a_join_is_reusable_before_and_after_projection_grouping_and_windowing(
     docs.replace_named("work", &work)?;
     let dt = docs.collection_named::<Ticket>("tickets");
     let dw = docs.collection_named::<Work>("work");
-    assert_eq!(saved.bind((&dt, &dw)).all().run()?, expected);
+    assert_eq!(saved.bind((&dt, &dw)).all()?, expected);
     Ok(())
 }
 
@@ -187,15 +187,15 @@ fn repeated_types_bind_by_occurrence_and_nested_relationships_keep_their_inputs(
         .without(second.on(|t, s| t.id == s.id))
         .select(|t| t.id)
         .plan();
-    assert_eq!(saved.bind(((&tickets, &work), &second)).all().run()?, [2]);
-    assert_eq!(saved.bind(((&second, &work), &tickets)).count().run()?, 0);
+    assert_eq!(saved.bind(((&tickets, &work), &second)).all()?, [2]);
+    assert_eq!(saved.bind(((&second, &work), &tickets)).count()?, 0);
     let joined = tickets
         .join(work.on(|t, w| t.id == w.ticket))
         .join(second.on(|t, _, s| t.id == s.id))
         .join(work.on(|_, _, s, w| s.id == w.ticket))
         .query(|_, w, _, other| w.points > other.points);
     let plan = joined.plan();
-    let pairs = plan.bind((&tickets, &work, &second, &work)).tuples().run()?;
+    let pairs = plan.bind((&tickets, &work, &second, &work)).tuples()?;
     assert_eq!(pairs.len(), 1);
     assert!(std::ptr::eq(pairs[0].0, &tickets[0]));
     assert!(std::ptr::eq(pairs[0].2, &second[0]));

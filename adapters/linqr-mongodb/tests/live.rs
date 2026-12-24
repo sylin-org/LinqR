@@ -267,8 +267,7 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
     assert_eq!(
         sync_products
             .scoped(|p| p.tenant_id == 7)
-            .sum(|p| p.price)
-            .run()?,
+            .sum(|p| p.price)?,
         i64::MAX
     );
 
@@ -276,20 +275,18 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
     let exact_rs: Vec<u64> = tenant
         .query(|p| p.name.ends_with(".rs"))
         .order_by(|p| p.id)
-        .select(|p| p.id)
-        .await?;
+        .select(|p| p.id).all().await?;
     assert_eq!(exact_rs, vec![1]);
 
     let ci_err = tenant
         .query(|p| p.name.iends_with(".rs"))
-        .select(|p| p.id)
-        .await
+        .select(|p| p.id).all().await
         .unwrap_err();
     assert!(matches!(ci_err, StorageError::Unsupported(_)));
 
     // 2. `Permit`, `Rows` + `Pages` + `Monitor` + `seek_after` + `explain`:
     let permit = Permit::new(
-        Product::filter(|p| p.tenant_id == 7),
+        Product::rule(|p| p.tenant_id == 7),
         Guard::allow_unclassified().with(DenyDiscount),
         (),
     );
@@ -300,19 +297,18 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
     let permitted_ids: Vec<u64> = async_products_owned
         .permit(&permit)
         .order_by(|p| p.id)
-        .select(|p| p.id)
-        .await?;
+        .select(|p| p.id).all().await?;
     assert_eq!(permitted_ids, vec![1, 2, 3]);
 
     // Layered boundary permits intersect row scopes and preserve column rules;
     // `scoped_permit` lifts the mandatory row scope into multi-relation queries.
-    let first = Permit::from_filter(Product::filter(|p| p.id == 1));
+    let first = Permit::from_filter(Product::rule(|p| p.id == 1));
     let layered = async_products_owned.permit(&permit).permit(&first);
     assert!(matches!(
         (&layered).all().await,
         Err(GuardedError::Denied(_))
     ));
-    assert_eq!((&layered).select(|p| p.id).await?, vec![1]);
+    assert_eq!((&layered).select(|p| p.id).all().await?, vec![1]);
     let eligible = async_products_owned
         .scoped_permit(&permit)
         .scoped_permit(&first);
@@ -494,9 +490,9 @@ async fn mixed_appends_after_deletion_and_ordered_group_folds() -> anyhow::Resul
     let source = db.collection_named::<Charge>(name);
     let plan = Charge::plan().order_by(|r| r.id).group_by(|r| r.account)
         .select(|g| (g.key, g.count(), g.sum(|r| r.amount), g.sum(|r| r.rate)));
-    let expected = rows[1..].apply(&plan).all().run()?;
-    assert_eq!((&source).apply(&plan).all().await?, expected);
-    assert_eq!((&scratch.0).apply(&plan).all().run()?, expected);
+    let expected = plan.on(&rows[1..]).all()?;
+    assert_eq!(plan.on(&source).all().await?, expected);
+    assert_eq!(plan.on(&scratch.0).all()?, expected);
     Ok(())
 }
 
@@ -532,20 +528,20 @@ fn a_scope_decides_the_same_rows_in_every_query_and_refuses_what_it_cannot_read(
                 found.sort_unstable();
                 found
             };
-            let plain = ids(scoped.select(|p| p.id).run()?);
-            let checked = ids(scoped.query(|p| p.price * p.qty > 0).select(|p| p.id).run()?);
+            let plain = ids(scoped.select(|p| p.id).all()?);
+            let checked = ids(scoped.query(|p| p.price * p.qty > 0).select(|p| p.id).all()?);
             let windowed = ids(
-                scoped.query(|p| p.price * p.qty > 0).order_by(|p| p.id).take(100).select(|p| p.id).run()?,
+                scoped.query(|p| p.price * p.qty > 0).order_by(|p| p.id).take(100).select(|p| p.id).all()?,
             );
             let n = plain.len();
             assert_eq!(checked, plain, "a checked filter changed the rows of the scope");
             assert_eq!(windowed, plain, "a checked, windowed filter changed the rows of the scope");
-            assert_eq!(scoped.count().run()?, n);
-            assert_eq!(scoped.query(|p| p.price * p.qty > 0).count().run()?, n);
-            assert_eq!(scoped.query(|p| p.qty > 0).count().run()?, n);
-            assert_eq!(scoped.exists().run()?, n > 0);
-            assert_eq!(scoped.sum(|p| p.qty).run()?, 3 * n as i64);
-            assert_eq!(scoped.query(|p| p.price * p.qty > 0).sum(|p| p.price * p.qty).run()?, 6 * n as i64);
+            assert_eq!(scoped.count()?, n);
+            assert_eq!(scoped.query(|p| p.price * p.qty > 0).count()?, n);
+            assert_eq!(scoped.query(|p| p.qty > 0).count()?, n);
+            assert_eq!(scoped.exists()?, n > 0);
+            assert_eq!(scoped.sum(|p| p.qty)?, 3 * n as i64);
+            assert_eq!(scoped.query(|p| p.price * p.qty > 0).sum(|p| p.price * p.qty)?, 6 * n as i64);
             plain
         }};
     }
@@ -583,7 +579,7 @@ fn a_scope_decides_the_same_rows_in_every_query_and_refuses_what_it_cannot_read(
     assert_eq!(seen_through!(papers.scoped(|p| p.public && p.level <= 3)), [1]);
 
     // Reading a field the document does not hold is an error, never a default value.
-    assert!(papers.scoped(|p| p.id == 3).select(|p| p.level).run().is_err());
-    assert!(papers.scoped(|p| p.id == 3).select(|p| p.clearance).run().is_err());
+    assert!(papers.scoped(|p| p.id == 3).select(|p| p.level).all().is_err());
+    assert!(papers.scoped(|p| p.id == 3).select(|p| p.clearance).all().is_err());
     Ok(())
 }

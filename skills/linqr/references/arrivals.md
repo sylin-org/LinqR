@@ -4,9 +4,9 @@ Use when an API cursor, event subscription, or sensor supplies a stream of new o
 
 ## Choosing a consumption pattern
 
-- Single handler: build the filter before polling and run `Feed::new(incoming).apply(&filter).rows().try_for_each(handler).await?`. The async handler receives an owned row and returns a `Result` whose error type converts from `FeedError`, completing before the next item is polled.
+- Single handler: capture a rule before polling and run `rule.on(Feed::new(incoming)).rows().try_for_each(handler).await?`. The async handler receives an owned row and returns a `Result` whose error type converts from `FeedError`, completing before the next item is polled.
 - Multiple independent handlers: apply the shared condition once, register each branch with `Router`, route each item once, and run every matching handler (one item may trigger multiple handlers).
-- Running total: save `let total = filter.clone().count();` and read `feed.changes(&total)` with `try_next().await?`. Remember that editing an earlier item cannot subtract from an arrival count.
+- Running total: save `let total = rule.count();` and read `feed.changes(&total)` with `try_next().await?`. Remember that editing an earlier item cannot subtract from an arrival count.
 
 ## Route one observation to two teams
 
@@ -25,8 +25,8 @@ struct Reading { id: u64, online: bool, battery_pct: u64, temp_c: i64 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut router = Router::new();
-    let power = router.subscribe(Reading::filter(|r| r.battery_pct < 10))?;
-    let thermal = router.subscribe(Reading::filter(|r| r.temp_c >= 80))?;
+    let power = router.subscribe(Reading::rule(|r| r.battery_pct < 10))?;
+    let thermal = router.subscribe(Reading::rule(|r| r.temp_c >= 80))?;
 
     let incoming = stream::iter([
         Reading { id: 1, online: false, battery_pct: 4, temp_c: 90 },
@@ -57,7 +57,7 @@ one at a time. Track the cursor according to the API contract. Decide
 how to retry failed pages and handle replayed IDs. If delivery must
 survive a restart, design durable checkpoints and idempotent effects.
 
-A bare `.await?` on a row query collects the result and waits for completion.
+Use `.all().await?` to collect a finite feed. A query needs a terminal before you can await its answer.
 Use `.take(n)` before `.rows()` to stop after n matches. Avoid unbounded
 sorts, joins, grouping and distinct on a feed. When the same device sends
 another low reading, this example alerts again. To alert only on entry,

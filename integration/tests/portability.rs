@@ -74,8 +74,8 @@ fn ids(rows: &[Incident]) -> Vec<u64> {
     rows.iter().map(|r| r.id).collect()
 }
 
-fn scored_below(limit: i64) -> Filter<Incident> {
-    filter!(Incident => |i, lim: i64| i.score < lim)(limit)
+fn scored_below(limit: i64) -> Rule<Incident> {
+    q!(Incident => |i, lim: i64| i.score < lim)(limit)
 }
 
 #[test]
@@ -86,15 +86,15 @@ fn reused_filter_snapshots_its_binding_and_observes_each_source() {
         let plan = scored_below(limit).into_plan();
         let expected: Vec<_> = data.iter().filter(|i| i.score < limit).map(|i| i.id).collect();
         assert_eq!(ids(&four_engines(&data, &plan.order_by(|i| i.id))), expected);
-        assert_eq!(data.apply(&saved).count().run().unwrap(), 2);
+        assert_eq!(saved.on(&data).count().unwrap(), 2);
     }
     let changed = vec![Incident {
         score: 0,
         ..data[0].clone()
     }];
-    assert!(changed.apply(&saved).exists().run().unwrap());
-    assert_eq!(changed.apply(&saved).sum(|i| i.score).run().unwrap(), 0);
-    assert_eq!(data.apply(&saved).sum(|i| i.score).run().unwrap(), 15);
+    assert!(saved.on(&changed).exists().unwrap());
+    assert_eq!(saved.on(&changed).sum(|i| i.score).unwrap(), 0);
+    assert_eq!(saved.on(&data).sum(|i| i.score).unwrap(), 15);
 }
 
 /// Runs one plan on the four engines and requires the same sequence from each:
@@ -106,16 +106,16 @@ fn four_engines<T: TckEntity + PartialEq>(data: &[T], plan: &Plan<T>) -> Vec<T> 
             .unwrap();
     let fused = eval_fused_rows(&tpl, &params, data).unwrap();
     let sql = SqliteCompiler::compile(&tpl).unwrap();
-    let sqlite_db = Sqlite::in_memory().unwrap();
+    let sqlite_db = Sqlite::in_memory().unwrap().blocking();
     let sqlite_table = sqlite_db.create_table::<T>().unwrap();
     sqlite_db.insert(data).unwrap();
-    let sqlite = (&sqlite_table).apply(plan).all().run().unwrap();
+    let sqlite = plan.on(&sqlite_table).all().unwrap();
 
     let pipeline = JsonDocCompiler::compile(&tpl).unwrap();
     let docs_db = JsonDoc::new();
     docs_db.replace(data).unwrap();
     let docs_coll = docs_db.collection::<T>();
-    let docs = (&docs_coll).apply(plan).all().run().unwrap();
+    let docs = plan.on(&docs_coll).all().unwrap();
 
     assert_eq!(unfused, fused, "unfused vs fused");
     assert_eq!(unfused, sqlite, "unfused vs SQLite: {}", sql.sql);
@@ -263,8 +263,7 @@ async fn closures_sort_and_project_flags_and_enum_columns() -> anyhow::Result<()
     let mem: Vec<(u64, bool)> = data
         .order_by(|i| i.id)
         .select(|i| (i.id, i.open))
-        .all()
-        .run()?;
+        .all()?;
     let sql: Vec<(u64, bool)> = db
         .order_by(|i| i.id)
         .select(|i| (i.id, i.open))
@@ -273,8 +272,7 @@ async fn closures_sort_and_project_flags_and_enum_columns() -> anyhow::Result<()
     let doc: Vec<(u64, bool)> = docs
         .order_by(|i| i.id)
         .select(|i| (i.id, i.open))
-        .all()
-        .run()?;
+        .all()?;
     let via_q: Vec<(u64, bool)> = db
         .order_by(q!(|i| i.id))
         .select(q!(|i| (i.id, i.open)))
@@ -285,8 +283,7 @@ async fn closures_sort_and_project_flags_and_enum_columns() -> anyhow::Result<()
     let want: HashMap<u64, Severity> = data.iter().map(|i| (i.id, i.meta.severity)).collect();
     let mem: HashMap<u64, Severity> = data
         .select(|i| (i.id, i.meta.severity))
-        .collect::<HashMap<_, _>>()
-        .run()?;
+        .collect::<HashMap<_, _>>()?;
     let sql: HashMap<u64, Severity> = db
         .select(|i| (i.id, i.meta.severity))
         .collect::<HashMap<_, _>>()
@@ -333,8 +330,7 @@ async fn closures_sort_and_project_flags_and_enum_columns() -> anyhow::Result<()
                 Severity::Low
             }
         )))
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!((&sql, &doc), (&want, &want));
     Ok(())
 }
@@ -342,7 +338,7 @@ async fn closures_sort_and_project_flags_and_enum_columns() -> anyhow::Result<()
 #[test]
 fn projected_specs_use_the_same_output_fields_on_every_engine() -> anyhow::Result<()> {
     let data = incidents();
-    let sqlite_db = Sqlite::in_memory()?;
+    let sqlite_db = Sqlite::in_memory()?.blocking();
     let sql_owned = sqlite_db.create_table::<Incident>()?;
     sqlite_db.insert(&data)?;
     let sql = &sql_owned;
@@ -367,12 +363,12 @@ fn projected_specs_use_the_same_output_fields_on_every_engine() -> anyhow::Resul
         }))
         .then(&output);
     let expected = [(180, 2), (120, 4), (95, 5), (80, 1)];
-    assert_eq!(data.apply(&spec).all().run()?, expected);
-    assert_eq!(sql.apply(&spec).all().run()?, expected);
-    assert_eq!(docs.apply(&spec).all().run()?, expected);
+    assert_eq!(spec.on(&data).all()?, expected);
+    assert_eq!(spec.on(sql).all()?, expected);
+    assert_eq!(spec.on(docs).all()?, expected);
     if let Some(db) = linqr_live::mongo::database() {
         let mongo = linqr_live::mongo::Scratch::seeded(db, &data)?;
-        assert_eq!((&mongo.0).apply(&spec).all().run()?, expected);
+        assert_eq!(spec.on(&mongo.0).all()?, expected);
     }
     Ok(())
 }
@@ -395,8 +391,7 @@ async fn select_one_value_tuples_and_named_projection_structs() -> anyhow::Resul
         .query(|i| i.open)
         .order_by(|i| i.id)
         .select(|i| i.score)
-        .all()
-        .run()?;
+        .all()?;
     let sql: Vec<i64> = db
         .query(|i| i.open)
         .order_by(|i| i.id)
@@ -413,21 +408,19 @@ async fn select_one_value_tuples_and_named_projection_structs() -> anyhow::Resul
         .query(|i| i.open)
         .order_by(|i| i.id)
         .select(q!(|i| i.score))
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!((&mem, &sql, &sql_q, &doc), (&want, &want, &want, &want));
 
     let top: Option<i64> = db
         .order_by(|i| (i.score, SortDir::Desc))
         .select(|i| i.score)
-        .one()
+        .first()
         .await?;
     assert_eq!(top, Some(95));
     let top_title: Option<String> = docs
         .order_by(|i| (i.score, SortDir::Desc))
         .select(|i| i.title)
-        .one()
-        .run()?;
+        .first()?;
     assert_eq!(top_title.as_deref(), Some("data loss"));
     let owners: Vec<Option<String>> = db
         .order_by(|i| i.id)
@@ -448,15 +441,13 @@ async fn select_one_value_tuples_and_named_projection_structs() -> anyhow::Resul
         .order_by(|i| i.id)
         .take(1)
         .select(|i| (i.id, i.open, i.meta.severity, i.meta.updated_at))
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(t4, vec![(1, true, Severity::Medium, 300)]);
     let t5: Vec<(u64, String, bool, i64, Option<String>)> = data
         .order_by(|i| i.id)
         .take(1)
         .select(q!(|i| (i.id, i.title, i.open, i.score * 2, i.meta.owner)))
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(
         t5,
         vec![(1, "disk full".to_owned(), true, 80, Some("ana".to_owned()))]
@@ -498,8 +489,7 @@ async fn select_one_value_tuples_and_named_projection_structs() -> anyhow::Resul
             i.meta.updated_at,
             i.meta.severity
         )))
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!((&t6, &t6_q), (&want, &want));
 
     let want: Vec<IncidentSummary> = data
@@ -522,8 +512,7 @@ async fn select_one_value_tuples_and_named_projection_structs() -> anyhow::Resul
                 if i.open { i.score - 10 } else { i.score },
             )
         })
-        .all()
-        .run()?;
+        .all()?;
     let sql: Vec<IncidentSummary> = db
         .query(|i| i.score >= 40)
         .order_by(|i| i.id)
@@ -552,14 +541,13 @@ async fn select_one_value_tuples_and_named_projection_structs() -> anyhow::Resul
             severity: i.meta.severity,
             net_score: if i.open { i.score - 10 } else { i.score },
         }))
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!((&mem, &sql, &sql_q, &doc_q), (&want, &want, &want, &want));
 
     let first: Option<IncidentSummary> = db
         .order_by(|i| ((i.meta.severity, SortDir::Desc), i.id))
         .select(|i| IncidentSummary(i.id, i.meta.severity, i.score))
-        .one()
+        .first()
         .await?;
     assert_eq!(
         first,
@@ -602,10 +590,9 @@ async fn entity_qualified_q_hides_proxy_types() -> anyhow::Result<()> {
     let mem: Vec<Incident> = data
         .query(&hot)
         .order_by(|i| i.id)
-        .collect::<Vec<_>>()
-        .run()?;
+        .collect::<Vec<_>>()?;
     let sql: Vec<Incident> = db.query(&hot).order_by(|i| i.id).all().await?;
-    let doc: Vec<Incident> = docs.query(&hot).order_by(|i| i.id).all().run()?;
+    let doc: Vec<Incident> = docs.query(&hot).order_by(|i| i.id).all()?;
     assert_eq!(
         (ids(&mem), ids(&sql), ids(&doc)),
         (want.clone(), want.clone(), want)
@@ -631,14 +618,12 @@ async fn entity_qualified_q_hides_proxy_types() -> anyhow::Result<()> {
     );
     assert_eq!(
         docs.query(q!(|i| at_least(i, Severity::High) && !i.open))
-            .count()
-            .run()?,
+            .count()?,
         want
     );
     assert!(docs
         .query(q!(|i| at_least(i, Severity::Critical)))
-        .exists()
-        .run()?);
+        .exists()?);
     Ok(())
 }
 
@@ -843,7 +828,7 @@ fn composite_keys_work_across_vec_sqlite_and_jsondoc() {
         TenantTicket { tenant_id: 2, id: 20, points: 5 },
     ];
 
-    let sql_db = Sqlite::in_memory().unwrap();
+    let sql_db = Sqlite::in_memory().unwrap().blocking();
     let sql_table = sql_db.create_table::<TenantTicket>().unwrap();
     sql_db.insert(&seed).unwrap();
     // Duplicate composite primary key is rejected by SQLite's composite PRIMARY KEY constraint.
@@ -854,27 +839,21 @@ fn composite_keys_work_across_vec_sqlite_and_jsondoc() {
     let doc_coll = doc_db.collection::<TenantTicket>();
 
     // 1. Composite .find((tenant_id, id)) with integer literal inference
-    assert_eq!(seed.find((2, 10)).run().unwrap(), Some(&seed[0]));
-    assert_eq!(sql_table.find((2, 10)).run().unwrap(), Some(seed[0].clone()));
-    assert_eq!(doc_coll.find((2, 10)).run().unwrap(), Some(seed[0].clone()));
-    assert_eq!(seed.find((99, 10)).run().unwrap(), None);
+    assert_eq!(seed.find((2, 10)).unwrap(), Some(&seed[0]));
+    assert_eq!(sql_table.find((2, 10)).unwrap(), Some(seed[0].clone()));
+    assert_eq!(doc_coll.find((2, 10)).unwrap(), Some(seed[0].clone()));
+    assert_eq!(seed.find((99, 10)).unwrap(), None);
 
     // 2. Sorting by partial key (`id`) does NOT discard earlier `points` tie-breaker
     let by_points_then_id = TenantTicket::plan().order_by(|t| t.points).order_by(|t| t.id);
-    let vec_order: Vec<(u64, u64, i64)> = seed
-        .apply(&by_points_then_id)
-        .select(|t| (t.tenant_id, t.id, t.points))
-        .run()
+    let vec_order: Vec<(u64, u64, i64)> = by_points_then_id.on(&seed)
+        .select(|t| (t.tenant_id, t.id, t.points)).all()
         .unwrap();
-    let sql_order: Vec<(u64, u64, i64)> = sql_table
-        .apply(&by_points_then_id)
-        .select(|t| (t.tenant_id, t.id, t.points))
-        .run()
+    let sql_order: Vec<(u64, u64, i64)> = by_points_then_id.on(&sql_table)
+        .select(|t| (t.tenant_id, t.id, t.points)).all()
         .unwrap();
-    let doc_order: Vec<(u64, u64, i64)> = doc_coll
-        .apply(&by_points_then_id)
-        .select(|t| (t.tenant_id, t.id, t.points))
-        .run()
+    let doc_order: Vec<(u64, u64, i64)> = by_points_then_id.on(&doc_coll)
+        .select(|t| (t.tenant_id, t.id, t.points)).all()
         .unwrap();
     // For id=10: tenant 2 (points=5) MUST come before tenant 1 (points=20)!
     assert_eq!(vec_order[0], (2, 10, 5));
@@ -889,7 +868,7 @@ fn composite_keys_work_across_vec_sqlite_and_jsondoc() {
     let mut vec_paged = Vec::new();
     let mut cursor = None;
     loop {
-        let page = seed.apply(&seek_plan).seek_after(cursor.as_ref(), 2).run().unwrap();
+        let page = seek_plan.on(&seed).seek_after(cursor.as_ref(), 2).unwrap();
         vec_paged.extend(page.items);
         if page.next_cursor.is_none() {
             break;
@@ -899,7 +878,7 @@ fn composite_keys_work_across_vec_sqlite_and_jsondoc() {
     let mut sql_paged = Vec::new();
     let mut cursor = None;
     loop {
-        let page = sql_table.apply(&seek_plan).seek_after(cursor.as_ref(), 2).run().unwrap();
+        let page = seek_plan.on(&sql_table).seek_after(cursor.as_ref(), 2).unwrap();
         sql_paged.extend(page.items);
         if page.next_cursor.is_none() {
             break;
@@ -909,7 +888,7 @@ fn composite_keys_work_across_vec_sqlite_and_jsondoc() {
     let mut doc_paged = Vec::new();
     let mut cursor = None;
     loop {
-        let page = doc_coll.apply(&seek_plan).seek_after(cursor.as_ref(), 2).run().unwrap();
+        let page = seek_plan.on(&doc_coll).seek_after(cursor.as_ref(), 2).unwrap();
         doc_paged.extend(page.items);
         if page.next_cursor.is_none() {
             break;
@@ -937,7 +916,7 @@ fn synthetic_column_names_do_not_collide_with_user_fields() {
         Tricky { id: 3, __gk0: 20, __checked: 4, __g0_0: 300 },
     ];
 
-    let sql_db = Sqlite::in_memory().unwrap();
+    let sql_db = Sqlite::in_memory().unwrap().blocking();
     let sql_table = sql_db.create_table::<Tricky>().unwrap();
     sql_db.insert(&seed).unwrap();
 
@@ -950,9 +929,9 @@ fn synthetic_column_names_do_not_collide_with_user_fields() {
         .select(|g| (g.key, g.count(), g.sum(|r| r.__checked + r.__g0_0)))
         .order_by(|r| r.0);
 
-    let expected = seed.apply(&plan).run().unwrap();
-    let sql_actual = sql_table.apply(&plan).run().unwrap();
-    let doc_actual = doc_coll.apply(&plan).run().unwrap();
+    let expected = plan.on(&seed).all().unwrap();
+    let sql_actual = plan.on(&sql_table).all().unwrap();
+    let doc_actual = plan.on(&doc_coll).all().unwrap();
     assert_eq!(expected, vec![(11, 2, 305), (21, 1, 304)]);
     assert_eq!(sql_actual, expected);
     assert_eq!(doc_actual, expected);

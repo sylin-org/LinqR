@@ -33,12 +33,12 @@ fn invalid_capture_cannot_be_lowered_or_imported_as_scope() {
     let empty = Product::plan();
     let expected = EvalError::Capture(CaptureError::ReplayDrift);
 
-    assert_eq!(lower_to_physical(None, invalid.clone().count().plan(), Fetch::All).unwrap_err(), expected);
-    assert_eq!(lower_to_physical(Some(&invalid), empty.clone().count().plan(), Fetch::All).unwrap_err(), expected);
+    assert_eq!(lower_to_physical(None, invalid.count().plan(), Fetch::All).unwrap_err(), expected);
+    assert_eq!(lower_to_physical(Some(&invalid), empty.count().plan(), Fetch::All).unwrap_err(), expected);
     for relation in [
         StorageRelation::from_table::<Product>((), Some(&invalid)),
         StorageRelation::from_table::<Product>((), None).with_plan(&invalid),
     ] {
-        assert_eq!(lower_relation_to_physical(&relation, empty.clone().count().plan(), Fetch::All).unwrap_err(), expected);
+        assert_eq!(lower_relation_to_physical(&relation, empty.count().plan(), Fetch::All).unwrap_err(), expected);
     }
 }

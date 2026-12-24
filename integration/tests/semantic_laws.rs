@@ -40,13 +40,13 @@ async fn find_means_filter_then_one_at_the_current_stage() -> anyhow::Result<()>
     let mut duplicates = rows.clone();
     duplicates.extend(rows.iter().cloned());
     let unique = Ticket::plan().distinct();
-    let sorted = unique.clone().order_by(|t| t.id);
+    let sorted = unique.order_by(|t| t.id);
     let suffix = Ticket::plan().query(|t| t.points >= 20).distinct();
     for (plan, eligible) in [
         (unique.clone(), vec![2, 5, 9]),
-        (sorted.clone().skip(1).take(1), vec![5]),
-        (sorted.clone().take(0), vec![]),
-        (unique.clone().distinct(), vec![2, 5, 9]),
+        (sorted.skip(1).take(1), vec![5]),
+        (sorted.take(0), vec![]),
+        (unique.distinct(), vec![2, 5, 9]),
         (unique.then(&suffix), vec![5, 9]),
     ] {
         for key in [2, 5, 9, 42] {
@@ -55,8 +55,8 @@ async fn find_means_filter_then_one_at_the_current_stage() -> anyhow::Result<()>
                 .find(|t| t.id == key && eligible.contains(&key))
                 .cloned();
             let lookup = plan.clone().find(key);
-            let plain = plan.clone().query(|t| t.id == key).one();
-            let explicit = plan.clone().query(q!(|t| t.id == key)).one();
+            let plain = plan.query(|t| t.id == key).first();
+            let explicit = plan.query(q!(|t| t.id == key)).first();
             for predicate in [&plain, &explicit] {
                 assert_eq!(lookup.plan().stages(), predicate.plan().stages());
                 assert_eq!(lookup.plan().projections(), predicate.plan().projections());
@@ -70,12 +70,12 @@ async fn find_means_filter_then_one_at_the_current_stage() -> anyhow::Result<()>
                 );
             }
             for question in [&plain, &explicit, &lookup] {
-                assert_eq!(rows.ask(question).run()?, expected);
-                assert_eq!((&table).ask(question).run()?, expected);
+                assert_eq!(rows.ask(question)?, expected);
+                assert_eq!(db.blocking().table::<Ticket>().ask(question)?, expected);
                 assert_eq!((&table).ask(question).await?, expected);
-                assert_eq!((&docs).ask(question).run()?, expected);
+                assert_eq!((&docs).ask(question)?, expected);
             }
-            assert_eq!(duplicates.apply(&plan).find(key).run()?, expected);
+            assert_eq!(plan.on(&duplicates).find(key)?, expected);
         }
     }
     Ok(())
@@ -97,13 +97,13 @@ fn identity_and_association_preserve_captured_work_even_on_refusal() {
         )
     };
     let c = Ticket::plan().order_by(bad_order);
-    let direct = b.clone().order_by(bad_order);
+    let direct = b.order_by(bad_order);
     let expected = Err(EvalError::Capture(CaptureError::RowDependentDirection));
     for (plan, fields) in [
         (direct.clone(), vec![FieldId(1)]),
         (Ticket::plan().then(&direct), vec![FieldId(1)]),
         (direct.then(&Ticket::plan()), vec![FieldId(1)]),
-        (a.clone().then(&b).then(&c), vec![FieldId(0), FieldId(1)]),
+        (a.then(&b).then(&c), vec![FieldId(0), FieldId(1)]),
         (a.then(&b.then(&c)), vec![FieldId(0), FieldId(1)]),
     ] {
         assert_eq!(plan.needed_fields(false), fields);
@@ -111,8 +111,8 @@ fn identity_and_association_preserve_captured_work_even_on_refusal() {
             let field = FieldId(id as u16);
             assert_eq!(plan.mentions(field), fields.contains(&field));
         }
-        assert_eq!(rows.apply(&plan).count().run(), expected);
-        assert_eq!(rows[..0].apply(&plan).count().run(), expected);
+        assert_eq!(plan.on(&rows).count(), expected);
+        assert_eq!(plan.on(&rows[..0]).count(), expected);
     }
 }
 
@@ -149,25 +149,25 @@ async fn stage_boundaries_preserve_membership_order_and_demand() -> anyhow::Resu
                 .take(2);
             for plan in [
                 direct,
-                a.clone().then(&b).then(&c),
-                a.clone().then(&b.clone().then(&c)),
+                a.then(&b).then(&c),
+                a.then(&b.then(&c)),
             ] {
                 let selected = plan.select(|t| t.id);
-                let all = selected.clone().all();
-                let (observed, report) = rows.ask(&all).report().run()?;
+                let all = selected.all();
+                let (observed, report) = rows.measure().ask(&all)?;
                 assert_eq!(observed, expected);
                 assert_eq!(report.progress.yielded as usize, expected.len());
-                assert_eq!(rows.apply(&selected).all().run()?, expected);
+                assert_eq!(selected.on(&rows).all()?, expected);
                 assert_eq!((&table).ask(&all).await?, expected);
-                assert_eq!((&docs).ask(&all).run()?, expected);
-                let mut pages = (&table).apply(&selected).rows().pages(1);
+                assert_eq!((&docs).ask(&all)?, expected);
+                let mut pages = selected.on(&table).rows().pages(1);
                 let mut paged = vec![];
                 while let Some(items) = pages.next().await? {
                     paged.extend(items);
                 }
                 assert_eq!(paged, expected);
-                assert_eq!(rows.apply(&selected).exists().run()?, !expected.is_empty());
-                assert_eq!((&table).apply(&selected).count().run()?, expected.len());
+                assert_eq!(selected.on(&rows).exists()?, !expected.is_empty());
+                assert_eq!(selected.on(&table).count().await?, expected.len());
             }
         }
     }
@@ -188,11 +188,10 @@ async fn scoped_summaries_keep_their_original_expressions() -> anyhow::Result<()
     // A stale expression ID could produce a panic or a plausible, wrong total.
     let base = Ticket::plan().query(|t| t.points < 30);
     let question = base
-        .clone()
         .summarize(|g| (g.count(), g.sum(|t| t.points * 3), g.sum(|t| t.id + 7)));
     let feed = || Feed::new(stream::iter(tickets()));
     for cutoff in [0, 5, 12] {
-        let scope = Ticket::filter(|t| t.title.starts_with("item") && t.id >= cutoff);
+        let scope = Ticket::rule(|t| t.title.starts_with("item") && t.id >= cutoff);
         let mut prefixes = Vec::new();
         let mut expected = (0u64, 0i64, 0i64);
         for row in rows.iter().filter(|t| t.id >= cutoff && t.points < 30) {
@@ -210,11 +209,10 @@ async fn scoped_summaries_keep_their_original_expressions() -> anyhow::Result<()
             rows.permit(&visible).permit(&columns),
             rows.permit(&columns).permit(&visible),
         ] {
-            assert_eq!((&bound).ask(&question).run()?, expected);
-            assert_eq!((&bound).ask(&question).await?, expected);
+            assert_eq!((&bound).ask(&question)?, expected);
         }
         assert_eq!(table.scoped_filter(&scope).ask(&question).await?, expected);
-        assert_eq!(docs.scoped_filter(&scope).ask(&question).run()?, expected);
+        assert_eq!(docs.scoped_filter(&scope).ask(&question)?, expected);
         assert_eq!(
             feed().scoped_filter(&scope).ask(&question).await?,
             expected
@@ -226,10 +224,9 @@ async fn scoped_summaries_keep_their_original_expressions() -> anyhow::Result<()
             .await?;
         assert_eq!(answers, prefixes);
         let grouped = base
-            .clone()
             .distinct()
             .summarize(|g| (g.count(), g.sum(|t| t.points * 3), g.sum(|t| t.id + 7)));
-        assert_eq!(rows.scoped_filter(&scope).ask(&grouped).run()?, expected);
+        assert_eq!(rows.scoped_filter(&scope).ask(&grouped)?, expected);
         assert_eq!(table.scoped_filter(&scope).ask(&grouped).await?, expected);
     }
     Ok(())
@@ -248,7 +245,7 @@ fn lookup_uses_the_computed_key_over_a_same_typed_column() -> anyhow::Result<()>
     }
 
     let rows = tickets();
-    let sql = Sqlite::in_memory()?;
+    let sql = Sqlite::in_memory()?.blocking();
     let table = sql.create_table::<Ticket>()?;
     sql.insert(&rows)?;
     let projection = Ticket::plan().select(q!(|t| Label {
@@ -262,10 +259,10 @@ fn lookup_uses_the_computed_key_over_a_same_typed_column() -> anyhow::Result<()>
                 id: key,
             });
             let question = plan.clone().find(key);
-            assert_eq!(rows.ask(&question).run()?, expected);
-            assert_eq!((&table).ask(&question).run()?, expected);
+            assert_eq!(rows.ask(&question)?, expected);
+            assert_eq!((&table).ask(&question)?, expected);
             assert_eq!(
-                rows.apply(&plan).query(|t| t.id == key).one().run()?,
+                plan.on(&rows).query(|t| t.id == key).first()?,
                 expected
             );
         }
@@ -312,13 +309,13 @@ async fn only_selected_rows_contribute_errors_to_a_scoped_measure() -> anyhow::R
     let table = sql.create_table::<Ticket>()?;
     sql.insert(&rows)?;
     let feed = || Feed::new(stream::iter(tickets()));
-    let scope = Ticket::filter(|t| t.id != 5);
+    let scope = Ticket::rule(|t| t.id != 5);
     let cost = Ticket::plan().sum(|t| 12 / (t.id - 5));
     let expected = -1;
-    assert_eq!(rows.scoped_filter(&scope).ask(&cost).run()?, expected);
+    assert_eq!(rows.scoped_filter(&scope).ask(&cost)?, expected);
     assert_eq!(table.scoped_filter(&scope).ask(&cost).await?, expected);
     assert_eq!(feed().scoped_filter(&scope).ask(&cost).await?, expected);
-    assert_eq!(rows.ask(&cost).run(), Err(EvalError::DivisionByZero));
+    assert_eq!(rows.ask(&cost), Err(EvalError::DivisionByZero));
     assert!(matches!(
         (&table).ask(&cost).await,
         Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
@@ -337,16 +334,16 @@ async fn feed_fetch_and_cursor_share_selection_and_first_error() -> anyhow::Resu
     let feed = || Feed::new(stream::iter(tickets()));
     let cost = Ticket::plan().select(|t| 12 / (t.id - 5));
     let error = linqr_stream::FeedError::Evaluation(EvalError::DivisionByZero);
-    assert_eq!(feed().apply(&cost).one().await?, Some(-4));
-    assert_eq!(feed().apply(&cost).all().await, Err(error.clone()));
-    let mut cursor = feed().apply(&cost).rows();
+    assert_eq!(cost.on(feed()).first().await?, Some(-4));
+    assert_eq!(cost.on(feed()).all().await, Err(error.clone()));
+    let mut cursor = cost.on(feed()).rows();
     assert_eq!(cursor.next().await?, Some(-4));
     assert!(matches!(cursor.next().await, Err(PageError::Source(e)) if e == error));
-    let scope = Ticket::filter(|t| t.id != 5);
+    let scope = Ticket::rule(|t| t.id != 5);
     let scoped = || feed().scoped_filter(&scope);
     let expected = vec![-4, 3];
-    assert_eq!(scoped().apply(&cost).all().await?, expected);
-    assert_eq!(scoped().apply(&cost).rows().pull(3).await?, Some(expected));
+    assert_eq!(cost.on(scoped()).all().await?, expected);
+    assert_eq!(cost.on(scoped()).rows().pull(3).await?, Some(expected));
     Ok(())
 }
 
@@ -365,30 +362,30 @@ async fn zero_output_does_not_cancel_required_work() -> anyhow::Result<()> {
         .group_by(|r| r.id)
         .select(|g| (g.key, g.sum(|r| 12 / (r.id - 5))));
     let err = EvalError::DivisionByZero;
-    assert_eq!(rows.apply(&checked.clone().take(0)).count().run(), Ok(0));
-    for plan in [checked.skip(10), sorted.clone().take(0)] {
-        assert_eq!(rows.apply(&plan).all().run(), Err(err.clone()));
+    assert_eq!(checked.take(0).on(&rows).count(), Ok(0));
+    for plan in [checked.skip(10), sorted.take(0)] {
+        assert_eq!(plan.on(&rows).all(), Err(err.clone()));
         assert_eq!(
-            rows.apply(&plan).rows().next_sync(),
+            plan.on(&rows).rows().next_sync(),
             Err(PageError::Source(err.clone()))
         );
         assert_eq!(
-            rows.apply(&plan).rows().next().await,
+            plan.on(&rows).rows().next().await,
             Err(PageError::Source(err.clone()))
         );
     }
     assert_eq!(
-        rows.apply(&grouped.clone().take(0)).rows().next_sync(),
+        grouped.take(0).on(&rows).rows().next_sync(),
         Err(PageError::Source(err.clone()))
     );
     for q in [sorted.at_least(0), grouped.at_least(0)] {
-        assert_eq!(rows.ask(&q).run(), Err(err.clone()));
+        assert_eq!(rows.ask(&q), Err(err.clone()));
         assert!(matches!(
             (&table).ask(&q).await,
             Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
         ));
         assert!(matches!(
-            (&json).ask(&q).run(),
+            (&json).ask(&q),
             Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
         ));
     }
@@ -400,9 +397,9 @@ async fn projected_sources_preserve_suffix_demand() -> anyhow::Result<()> {
     let rows = tickets();
     let prefix = || rows.select(|r| 12 / (r.id - 5));
     let one = i64::plan().take(1).all();
-    assert_eq!(prefix().take(1).all().run(), Ok(vec![-4]));
-    assert_eq!(prefix().ask(&one).run(), Ok(vec![-4]));
-    assert_eq!(prefix().ask(&i64::plan().exists()).run(), Ok(true));
+    assert_eq!(prefix().take(1).all(), Ok(vec![-4]));
+    assert_eq!(prefix().ask(&one), Ok(vec![-4]));
+    assert_eq!(prefix().ask(&i64::plan().exists()), Ok(true));
     let db = Sqlite::in_memory()?;
     let table = db.create_table::<Ticket>()?;
     db.insert(&rows)?;
@@ -411,12 +408,11 @@ async fn projected_sources_preserve_suffix_demand() -> anyhow::Result<()> {
     let json = docs.collection::<Ticket>();
     let project = Ticket::plan().select(|t| 12 / (t.id - 5));
     let sum = i64::plan().take(1).sum(|x| *x * 2);
-    assert_eq!(prefix().ask(&sum).run()?, -8);
-    assert_eq!((&table).apply(&project).ask(&sum).await?, -8);
-    assert_eq!((&json).apply(&project).ask(&sum).run()?, -8);
+    assert_eq!(prefix().ask(&sum)?, -8);
+    assert_eq!(project.on(&table).ask(&sum).await?, -8);
+    assert_eq!(project.on(&json).ask(&sum)?, -8);
     assert_eq!(
-        Feed::new(stream::iter(rows))
-            .apply(&project)
+        project.on(Feed::new(stream::iter(rows)))
             .ask(&sum)
             .await?,
         -8
@@ -431,7 +427,7 @@ fn plans_report_only_the_consumed_output_columns() {
     assert_eq!(sum.plan().needed_fields(true), vec![FieldId(1)]);
     let pair = Ticket::plan().select(|t| (t.id, t.points));
     assert_eq!(
-        pair.clone().select(|p| p.0).needed_fields(false),
+        pair.select(|p| p.0).needed_fields(false),
         vec![FieldId(2)]
     );
     assert!(pair.count().plan().needed_fields(true).is_empty());
@@ -468,14 +464,14 @@ async fn zero_bound_keeps_group_column_requirements() -> anyhow::Result<()> {
         .at_least(0);
     let unused = Ticket::plan().select(|t| 12 / (t.points - 10)).at_least(0);
     assert!(matches!(
-        rows.permit(&permit).ask(&grouped).run(),
+        rows.permit(&permit).ask(&grouped),
         Err(GuardedError::Denied(_))
     ));
     assert!(matches!(
         (&table).permit(&permit).ask(&grouped).await,
         Err(GuardedError::Denied(_))
     ));
-    assert!(rows.permit(&permit).ask(&unused).run()?);
+    assert!(rows.permit(&permit).ask(&unused)?);
     assert!((&table).permit(&permit).ask(&unused).await?);
     Ok(())
 }
@@ -504,7 +500,7 @@ async fn policy_decisions_propagate_the_same_first_error() -> anyhow::Result<()>
         })
     ));
     assert!(matches!(
-        (&rows).audit(&rule).run(),
+        (&rows).audit(&rule),
         Err(EvalError::DivisionByZero)
     ));
     assert!(matches!(
@@ -528,9 +524,9 @@ fn a_saved_seek_observes_an_earlier_window() {
     use linqr::seek::SeekError;
     let rows = tickets();
     let page = Ticket::plan().order_by(|t| t.id).seek_after(None, 1);
-    assert_eq!(rows.ask(&page).run().unwrap().items.len(), 1);
+    assert_eq!(rows.ask(&page).unwrap().items.len(), 1);
     assert!(matches!(
-        rows.take(2).ask(&page).run(),
+        rows.take(2).ask(&page),
         Err(SeekError::WindowBeforeSeek)
     ));
 }
@@ -540,10 +536,10 @@ fn a_cursor_reads_its_keys_as_cursor_use_wherever_its_stage_lands() {
     use linqr::guard::ColumnUsage;
     let rows = tickets();
     let ordered = || Ticket::plan().query(|t| t.points > 0).order_by(|t| t.id);
-    let first = rows.ask(&ordered().seek_after(None, 1)).run().unwrap();
+    let first = rows.ask(&ordered().seek_after(None, 1)).unwrap();
     let next = ordered().seek_after(first.next_cursor.as_ref(), 1);
     // A scope placed ahead moves the stage that resumes after the cursor.
-    let scope = Ticket::filter(|t| t.title != "");
+    let scope = Ticket::rule(|t| t.title != "");
     let scoped = linqr::scoped::prepend_scope_logical(&scope, next.plan());
     for (plan, scope_reads) in [(next.plan().clone(), false), (scoped, true)] {
         let mut uses = std::collections::BTreeSet::new();
@@ -555,7 +551,7 @@ fn a_cursor_reads_its_keys_as_cursor_use_wherever_its_stage_lands() {
         assert!(uses.contains(&(FieldId(1), ColumnUsage::Filter)));
         assert_eq!(uses.contains(&(FieldId(0), ColumnUsage::Filter)), scope_reads);
     }
-    assert_eq!(rows.ask(&next).run().unwrap().items[0].id, 5);
+    assert_eq!(rows.ask(&next).unwrap().items[0].id, 5);
 }
 
 #[test]
@@ -571,7 +567,7 @@ fn composed_seek_uses_the_source_key_and_inherited_order() -> anyhow::Result<()>
     }
     let mut rows = tickets();
     rows[1].points = 10;
-    let db = Sqlite::in_memory()?;
+    let db = Sqlite::in_memory()?.blocking();
     let table = db.create_table::<Ticket>()?;
     db.insert(&rows)?;
     let view = Ticket::plan().select(q!(|t| View {
@@ -582,33 +578,31 @@ fn composed_seek_uses_the_source_key_and_inherited_order() -> anyhow::Result<()>
     let page = Ticket::plan().order_by(|t| t.points).seek_after(None, 1);
     let inherit = Ticket::plan().seek_after(None, 1);
     // Prime both standalone layouts. Neither can supply the order of the prefix.
-    assert_eq!(rows.ask(&page).run()?.items[0].id, 2);
+    assert_eq!(rows.ask(&page)?.items[0].id, 2);
     assert!(matches!(
-        rows.ask(&inherit).run(),
+        rows.ask(&inherit),
         Err(linqr::seek::SeekError::RequiresOrderBy)
     ));
     macro_rules! check {
         ($source:expr) => {{
             let mut cursor = None;
             for expected in ["item 2", "item 5", "item 9"] {
-                let direct = ($source)
-                    .apply(&view)
+                let direct = view.on($source)
                     .order_by(|v| v.id)
-                    .seek_after(cursor.as_ref(), 1)
-                    .run()?;
+                    .seek_after(cursor.as_ref(), 1)?;
                 let saved = View::plan()
                     .order_by(|v| v.id)
                     .seek_after(cursor.as_ref(), 1);
                 let _ = saved.plan();
-                let actual = ($source).apply(&view).ask(&saved).run()?;
+                let actual = view.on($source).ask(&saved)?;
                 assert_eq!(actual.items.len(), 1);
                 assert_eq!(actual.items[0].title, expected);
                 assert_eq!(actual.next_cursor, direct.next_cursor);
                 cursor = actual.next_cursor;
             }
             assert!(cursor.is_none());
-            assert_eq!(($source).apply(&order).ask(&page).run()?.items[0].id, 5);
-            assert_eq!(($source).apply(&order).ask(&inherit).run()?.items[0].id, 9);
+            assert_eq!(order.on($source).ask(&page)?.items[0].id, 5);
+            assert_eq!(order.on($source).ask(&inherit)?.items[0].id, 9);
         }};
     }
     check!(&rows);
@@ -616,7 +610,7 @@ fn composed_seek_uses_the_source_key_and_inherited_order() -> anyhow::Result<()>
     let docs = JsonDoc::new();
     docs.replace(&rows)?;
     check!(&docs.collection::<Ticket>());
-    assert_eq!(rows.ask(&page).run()?.items[0].id, 2);
+    assert_eq!(rows.ask(&page)?.items[0].id, 2);
     Ok(())
 }
 
@@ -656,14 +650,14 @@ fn composed_refusal_preserves_terminal_demand() {
         })
     };
     let expected = || GuardedError::Source(EvalError::Capture(CaptureError::RowDependentDirection));
-    assert_eq!(bad().count().run(), Err(expected()));
-    assert_eq!(bad().ask(&Ticket::plan().count()).run(), Err(expected()));
+    assert_eq!(bad().count(), Err(expected()));
+    assert_eq!(bad().ask(&Ticket::plan().count()), Err(expected()));
     assert_eq!(
-        bad().ask(&Ticket::plan().at_least(0)).run(),
+        bad().ask(&Ticket::plan().at_least(0)),
         Err(expected())
     );
     assert_eq!(
-        bad().ask(&Ticket::plan().sum(|t| t.points)).run(),
+        bad().ask(&Ticket::plan().sum(|t| t.points)),
         Err(expected())
     );
 }
@@ -679,10 +673,10 @@ async fn composed_reductions_observe_checked_output_in_order() -> anyhow::Result
     let json = docs.collection::<Ticket>();
     let feed = || Feed::new(stream::iter(rows.clone()));
     let projected = Ticket::plan().select(|t| (t.points, 12 / (t.id - 5)));
-    let count = projected.clone().count();
-    let summary = projected.clone().summarize(|g| g.count());
-    let pair = projected.clone().summarize(|g| (g.count(), g.sum(|x| x.0)));
-    let sum = projected.clone().sum(|x| x.0);
+    let count = projected.count();
+    let summary = projected.summarize(|g| g.count());
+    let pair = projected.summarize(|g| (g.count(), g.sum(|x| x.0)));
+    let sum = projected.sum(|x| x.0);
     macro_rules! check {
         ($q:expr) => {{
             let q = &$q;
@@ -692,13 +686,13 @@ async fn composed_reductions_observe_checked_output_in_order() -> anyhow::Result
                 projected_id |= field == FieldId(2) && usage == linqr::guard::ColumnUsage::Project;
             });
             assert!(projected_id);
-            assert_eq!(rows.ask(q).run(), Err(EvalError::DivisionByZero));
+            assert_eq!(rows.ask(q), Err(EvalError::DivisionByZero));
             assert!(matches!(
                 (&table).ask(q).await,
                 Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
             ));
             assert!(matches!(
-                (&json).ask(q).run(),
+                (&json).ask(q),
                 Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
             ));
             assert_eq!(
@@ -713,44 +707,41 @@ async fn composed_reductions_observe_checked_output_in_order() -> anyhow::Result
     check!(summary);
     check!(pair);
     check!(sum);
-    check!(projected.clone().summarize(|g| g.min(|x| x.0)));
+    check!(projected.summarize(|g| g.min(|x| x.0)));
     let grouped = Ticket::plan()
         .group_by(|t| t.id)
         .select(|g| g.key)
         .select(|id| 12 / (*id - 5))
         .summarize(|g| g.count());
-    assert_eq!(rows.ask(&grouped).run(), Err(EvalError::DivisionByZero));
+    assert_eq!(rows.ask(&grouped), Err(EvalError::DivisionByZero));
     assert!(matches!(
         (&table).ask(&grouped).await,
         Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
     ));
     assert!(matches!(
-        (&json).ask(&grouped).run(),
+        (&json).ask(&grouped),
         Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
     ));
     check!(Ticket::plan()
         .select(|t| (12 / (t.id - 2), t.id + i64::MAX))
         .summarize(|g| g.count()));
     let last = projected
-        .clone()
         .skip(2)
         .summarize(|g| (g.count(), g.sum(|x| x.0)));
-    assert_eq!(rows.ask(&last).run()?, (1, 30));
+    assert_eq!(rows.ask(&last)?, (1, 30));
     assert_eq!((&table).ask(&last).await?, (1, 30));
-    assert_eq!((&json).ask(&last).run()?, (1, 30));
+    assert_eq!((&json).ask(&last)?, (1, 30));
     assert_eq!(feed().ask(&last).await?, (1, 30));
     assert_eq!(
-        rows.apply(&projected)
+        projected.on(&rows)
             .take(1)
-            .summarize(|g| g.count())
-            .run()?,
+            .summarize(|g| g.count())?,
         1
     );
     assert_eq!(
-        rows.apply(&projected)
+        projected.on(&rows)
             .select(|v| v.0)
-            .summarize(|g| g.count())
-            .run()?,
+            .summarize(|g| g.count())?,
         3
     );
     Ok(())

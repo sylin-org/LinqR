@@ -13,7 +13,7 @@ use crate::plan::{
 use linqr::inspect::ExplainSource;
 use linqr::question::{Measures, Question};
 use linqr::ir::{
-    EvalError, Filter, LogicalPlan, Plan, Scalar, Schema,
+    EvalError, Rule, LogicalPlan, Plan, Scalar, Schema,
 };
 use linqr::join::{
     JoinBackend, JoinExpression, JoinSource, JoinStart, JoinTree, JoinedTreeSource,
@@ -736,7 +736,7 @@ impl<'a, D, T: Queryable, Access> Dataset<'a, D, T, Access> {
 impl<'a, D: DriverBase, T: Queryable, A: ScopableAccess> ScopeExt for &Dataset<'a, D, T, A> {
     type Scoped = ScopedDataset<'a, D, T>;
 
-    fn scoped_filter(self, filter: &Filter<T>) -> Self::Scoped {
+    fn scoped_filter(self, filter: &Rule<T>) -> Self::Scoped {
         ScopedDataset::bind(self.input.clone()).narrow(filter)
     }
 }
@@ -745,7 +745,7 @@ impl<'a, D: DriverBase, T: Queryable> NarrowScope for ScopedDataset<'a, D, T> {
     type Entity = T;
     type OwnedSource = Dataset<'a, D, T, OwnedSealed>;
 
-    fn narrow(mut self, filter: &Filter<T>) -> Self {
+    fn narrow(mut self, filter: &Rule<T>) -> Self {
         Arc::make_mut(&mut self.input.relation).push_mandatory_scope(filter);
         self
     }
@@ -1717,21 +1717,16 @@ mod tests {
         assert_eq!(items.name(), "items");
 
         // A table is a source through a borrow, so neither call consumes `orders`.
-        let got = orders.all().run().unwrap();
+        let got = orders.all().unwrap();
         assert_eq!(got.len(), 2);
-        let got_async = block_on_ready(orders.all()).unwrap();
-        assert_eq!(got_async, got);
-
-        // A query run without a terminal sends the request `.all()` sends.
-        let named = orders.query(|o| o.id > 0).all().run().unwrap();
+        // A saved question and an inline call send the same request.
+        let question = Order::plan().query(|o| o.id > 0).all();
+        let named = orders.ask(&question).unwrap();
         let named_call = driver.calls().pop().unwrap();
-        let direct = orders.query(|o| o.id > 0).run().unwrap();
-        let direct_call = driver.calls().pop().unwrap();
-        let awaited = block_on_ready(orders.query(|o| o.id > 0)).unwrap();
-        let awaited_call = driver.calls().pop().unwrap();
+        let direct = orders.query(|o| o.id > 0).all().unwrap();
+        let call = driver.calls().pop().unwrap();
         assert_eq!(direct, named);
-        assert_eq!(awaited, named);
-        for call in [&direct_call, &awaited_call] {
+        {
             assert_eq!(call.kind, named_call.kind);
             assert_eq!(call.relations, named_call.relations);
             assert_eq!(call.params, named_call.params);
@@ -1741,7 +1736,7 @@ mod tests {
 
         // `.scoped(..)` pushes mandatory filter ahead of stage 0 even with `.take(1)`
         let scoped = (&orders).scoped(|o| o.tenant == 7);
-        let scoped_got = scoped.take(1).all().run().unwrap();
+        let scoped_got = scoped.take(1).all().unwrap();
         assert_eq!(scoped_got.len(), 2);
         let last = driver.calls().pop().unwrap();
         assert_eq!(last.kind, "rows");
@@ -1751,15 +1746,14 @@ mod tests {
 
         // `.permit(&permit)` checks column access before hitting the driver and pushes row scope
         let guard = Guard::allow_unclassified().with(DenySecret);
-        let permit = Permit::new(Order::filter(|o| o.tenant == 9), guard, false);
-        let denied = orders.permit(&permit).all().run();
+        let permit = Permit::new(Order::rule(|o| o.tenant == 9), guard, false);
+        let denied = orders.permit(&permit).all();
         assert!(matches!(denied, Err(GuardedError::Denied(_))));
 
         let permitted = orders
             .permit(&permit)
             .query(|o| o.id > 0)
-            .select(|o| (o.id, o.tenant))
-            .run()
+            .select(|o| (o.id, o.tenant)).all()
             .unwrap();
         assert_eq!(permitted.len(), 2);
         let permit_call = driver.calls().pop().unwrap();
@@ -1801,7 +1795,6 @@ mod tests {
             .inner_join(&items, |o, i| o.id == i.order_id)
             .select(|o, i| (o.id, i.sku))
             .all()
-            .run()
             .unwrap();
         assert_eq!(joined, vec![(10, "sku-1".to_owned())]);
         let join_call = driver.calls().pop().unwrap();
@@ -1812,8 +1805,7 @@ mod tests {
         let left_res = (&orders)
             .left_join(&items, |o, i| o.id == i.order_id)
             .select(|o, i| (o.id, i.sku))
-            .all()
-            .run();
+            .all();
         match left_res {
             Ok(rows) => assert_eq!(rows, vec![(10, Some("sku-1".to_owned()))]),
             Err(StorageError::Eval(EvalError::UnsupportedJoin(_))) => {}
@@ -1831,7 +1823,6 @@ mod tests {
         let has_rows = r_orders
             .has(&r_items, |o, i| o.id == i.order_id)
             .all()
-            .run()
             .unwrap();
         assert_eq!(has_rows.len(), 1);
         let has_call = related_driver.calls().pop().unwrap();
@@ -1844,14 +1835,12 @@ mod tests {
         let cross_join_err = (&orders)
             .inner_join(&other_items, |o, i| o.id == i.order_id)
             .count()
-            .run()
             .unwrap_err();
         assert!(cross_join_err.is_refusal());
 
         let cross_has_err = orders
             .has(&other_items, |o, i| o.id == i.order_id)
             .exists()
-            .run()
             .unwrap_err();
         assert!(cross_has_err.is_refusal());
     }
@@ -1928,17 +1917,17 @@ mod tests {
 
         // 1. Boundary `.guarded(..)` / `.permit(..)` on base datasets refuses classified columns
         //    before hitting the driver, and seals mandatory predicates once per distinct grant.
-        let denied_line = lines.guarded(&guard, &()).query(|l| l.unit_cost > 0).count().run();
+        let denied_line = lines.guarded(&guard, &()).query(|l| l.unit_cost > 0).count();
         assert!(matches!(
             denied_line,
             Err(GuardedError::Denied(ref d)) if d.field == "unit_cost" && d.usage == ColumnUsage::Filter
         ));
         assert!(driver.calls().is_empty());
 
-        let order_permit = Permit::new(Order::filter(|o| o.tenant == 42), guard.clone(), ());
-        let narrowed = order_permit.and_filter(&Order::filter(|o| o.id >= 5));
+        let order_permit = Permit::new(Order::rule(|o| o.tenant == 42), guard.clone(), ());
+        let narrowed = order_permit.and_filter(&Order::rule(|o| o.id >= 5));
         let permitted = orders.permit(&order_permit).permit(&narrowed);
-        let ids: Vec<i64> = (&permitted).select(|o| o.id).all().run().unwrap();
+        let ids: Vec<i64> = (&permitted).select(|o| o.id).all().unwrap();
         assert_eq!(ids, vec![10]);
         let call = driver.calls().pop().unwrap();
         assert_eq!(
@@ -1960,7 +1949,6 @@ mod tests {
             .inner_join(&s_lines, |o, l| o.id == l.order_id)
             .select(|o, l| (o.id, l.sku))
             .all()
-            .run()
             .unwrap();
         assert_eq!(joined, vec![(10, "sku-1".to_owned())]);
         let call2 = driver2.calls().pop().unwrap();

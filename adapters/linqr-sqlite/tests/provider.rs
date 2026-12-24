@@ -114,72 +114,58 @@ async fn sync_and_async_scope_permit_seek_and_cache() -> anyhow::Result<()> {
     let db = Sqlite::in_memory()?;
     let products_tbl = db.create_table::<Product>()?;
     db.insert(&seed)?;
-    let products = &products_tbl;
     let tenant_42_tbl = (&products_tbl).scoped(|p| p.tenant_id == 42);
     let tenant_42 = &tenant_42_tbl;
 
-    // A table is a source through a borrow, so repeated calls never consume it. A query run
-    // or awaited without a terminal returns the rows `.all()` returns.
-    let named = products_tbl
+    let direct = db.blocking().table::<Product>();
+    let products = &direct;
+    let named = direct
         .query(|p| p.tenant_id == 42)
         .order_by(|p| p.id)
-        .select(|p| p.id)
-        .all()
-        .run()?;
-    let direct = products_tbl
-        .query(|p| p.tenant_id == 42)
-        .order_by(|p| p.id)
-        .select(|p| p.id)
-        .run()?;
+        .select(|p| p.id).all()?;
     let awaited = products_tbl
         .query(|p| p.tenant_id == 42)
         .order_by(|p| p.id)
-        .select(|p| p.id)
-        .await?;
-    assert_eq!(direct, named);
+        .select(|p| p.id).all().await?;
     assert_eq!(awaited, named);
-    let tenant_rows = Product::filter(|p| p.tenant_id == 42).count();
-    assert_eq!(products_tbl.ask(&tenant_rows).run()?, named.len());
+    let tenant_rows = Product::rule(|p| p.tenant_id == 42).count();
+    assert_eq!(direct.ask(&tenant_rows)?, named.len());
     assert_eq!(products_tbl.query(|p| p.tenant_id == 42).count().await?, named.len());
 
-    // 1. Sync `.run()` and offloaded async `.await` return identical results.
-    let rows_sync: Vec<Product> = tenant_42
-        .query(|p| p.tier == Tier::Clearance)
-        .or(|p| p.featured || p.available)
+    // 1. Direct and worker reads return identical results.
+    let rows_sync: Vec<Product> = direct.scoped(|p| p.tenant_id == 42)
+        .query(|p| p.tier == Tier::Clearance || p.featured || p.available)
         .order_by(|p| p.id)
-        .all()
-        .run()?;
+        .all()?;
     let rows_async: Vec<Product> = tenant_42
-        .query(|p| p.tier == Tier::Clearance)
-        .or(|p| p.featured || p.available)
+        .query(|p| p.tier == Tier::Clearance || p.featured || p.available)
         .order_by(|p| p.id)
         .all()
         .await?;
     assert_eq!(rows_sync, rows_async);
     assert_eq!(rows_sync.iter().map(|p| p.id).collect::<Vec<_>>(), vec![3, 4]);
 
-    let top_two: Vec<Product> = tenant_42.order_by(|p| p.id).take(2).all().run()?;
+    let top_two: Vec<Product> = tenant_42.order_by(|p| p.id).take(2).all().await?;
     assert_eq!(top_two.iter().map(|p| p.id).collect::<Vec<_>>(), vec![3, 4]);
 
     // 2. `.permit(&permit)` enforces column access & mandatory row scope.
     let permit = Permit::new(
-        Product::filter(|p| p.tenant_id == 42),
+        Product::rule(|p| p.tenant_id == 42),
         Guard::allow_unclassified().with(DenyDiscount),
         (),
     );
     assert!(matches!(
-        products_tbl.permit(&permit).all().run(),
+        products_tbl.permit(&permit).all().await,
         Err(GuardedError::Denied(_))
     ));
     let permitted_ids: Vec<u64> = products_tbl
         .permit(&permit)
         .order_by(|p| p.id)
-        .select(|p| p.id)
-        .await?;
+        .select(|p| p.id).all().await?;
     assert_eq!(permitted_ids, vec![3, 4]);
 
     // 3. `.seek_after(..)` paginates cleanly.
-    let p1 = tenant_42.order_by(|p| p.id).seek_after(None, 1).run()?;
+    let p1 = tenant_42.order_by(|p| p.id).seek_after(None, 1).await?;
     assert_eq!(p1.items.len(), 1);
     assert_eq!(p1.items[0].id, 3);
     let p2 = tenant_42
@@ -190,10 +176,10 @@ async fn sync_and_async_scope_permit_seek_and_cache() -> anyhow::Result<()> {
     assert_eq!(p2.items[0].id, 4);
 
     // 4. `%` and `_` are literal in prefix/suffix, and NUL is refused.
-    let hits = products.query(|p| p.name.starts_with("100%_")).all().run()?;
+    let hits = products.query(|p| p.name.starts_with("100%_")).all()?;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].id, 3);
-    let nul_err = products.query(|p| p.name.starts_with("a\0b")).all().run().unwrap_err();
+    let nul_err = products.query(|p| p.name.starts_with("a\0b")).all().unwrap_err();
     assert!(matches!(refused(&nul_err), Some(SqliteRefusal::EmbeddedNul { .. })));
 
     // 5. Invalid capture is rejected before execution.
@@ -204,7 +190,7 @@ async fn sync_and_async_scope_permit_seek_and_cache() -> anyhow::Result<()> {
     };
     let plan = Product::plan().query(unstable);
     assert!(matches!(
-        products.apply(&plan).count().run(),
+        plan.on(products).count(),
         Err(StorageError::Eval(EvalError::Capture(CaptureError::ReplayDrift)))
     ));
 
@@ -408,19 +394,18 @@ async fn relational_attributes_joins_left_joins_and_self_joins() -> Result<(), S
         .query(|a, b| a.id < b.id)
         .select(|a, b| (a.name.clone(), b.name.clone()))
         .order_by(|p| (p.0.clone(), p.1.clone()))
-        .all()
-        .run()?;
+        .all().await?;
     assert_eq!(pairs, vec![("Ada".to_owned(), "Bo".to_owned())]);
 
     // Both contributions are necessary to select Bo. Rebinding the same base
     // for a self-join must leave the other leaf independent.
-    let paris = Permit::from_filter(Person::filter(|p| p.home.city == "Paris"));
-    let bo = paris.and_filter(&Person::filter(|p| p.id > 1));
+    let paris = Permit::from_filter(Person::rule(|p| p.home.city == "Paris"));
+    let bo = paris.and_filter(&Person::rule(|p| p.id > 1));
     let layered_permit = people.permit(&paris).permit(&bo);
-    assert_eq!((&layered_permit).count().run().unwrap(), 1);
+    assert_eq!((&layered_permit).count().await.unwrap(), 1);
     let city = people.scoped_permit(&paris);
     let selected = city.scoped_permit(&bo);
-    assert_eq!((&selected).count().run().unwrap(), 1);
+    assert_eq!((&selected).count().await?, 1);
     let pairs = (&selected)
         .inner_join(&city, |a, b| a.home.city == b.home.city)
         .select(|a, b| (a.id, b.id))
@@ -432,8 +417,7 @@ async fn relational_attributes_joins_left_joins_and_self_joins() -> Result<(), S
         people
             .has(&selected, |p, q| p.id == q.id)
             .select(|p| p.id)
-            .all()
-            .run()?,
+            .all().await?,
         [2]
     );
 
@@ -485,8 +469,7 @@ async fn relational_attributes_joins_left_joins_and_self_joins() -> Result<(), S
 
     let total: linqr::Decimal = scoped_orders
         .inner_join(lines, |o, l| o.id == l.order_id)
-        .sum(|_, l| l.qty * l.unit_price)
-        .run()?;
+        .sum(|_, l| l.qty * l.unit_price).await?;
     assert_eq!(total, dec("201.00"));
     Ok(())
 }
@@ -517,9 +500,9 @@ fn an_integer_in_a_float_column_is_read_exactly_or_refused() -> anyhow::Result<(
          INSERT INTO readings VALUES (1, 3), (2, 9007199254740992), (3, 9007199254740993),
             (4, 9223372036854775807);",
     )?;
-    let db = Sqlite::from_connection(conn)?;
+    let db = Sqlite::from_connection(conn)?.blocking();
     let readings = db.table_named::<Reading>("readings");
-    let ratio = |id: i64| (&readings).query(|r| r.id == id).select(|r| r.ratio).all().run();
+    let ratio = |id: i64| (&readings).query(|r| r.id == id).select(|r| r.ratio).all();
 
     assert_eq!(ratio(1)?, [3.0]);
     assert_eq!(ratio(2)?, [9_007_199_254_740_992.0]);
@@ -539,7 +522,7 @@ fn complex_ends_with_and_nullable_in_set_execute_on_sqlite() -> anyhow::Result<(
         alt: Option<String>,
     }
 
-    let db = Sqlite::in_memory()?;
+    let db = Sqlite::in_memory()?.blocking();
     let tbl = db.create_table::<Tagged>()?;
     db.insert(&[
         Tagged { id: 1, tag: Some("alpha_fix".into()), alt: Some("z".into()) },
@@ -553,8 +536,7 @@ fn complex_ends_with_and_nullable_in_set_execute_on_sqlite() -> anyhow::Result<(
         .query(|r| r.tag.unwrap_or(fallback.clone()).ends_with("fix"))
         .order_by(|r| r.id)
         .select(|r| r.id)
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(matched_ew, vec![1, 2]);
 
     let targets = [Some("a".to_string()), None];
@@ -562,8 +544,7 @@ fn complex_ends_with_and_nullable_in_set_execute_on_sqlite() -> anyhow::Result<(
         .query(q!(|r| (if r.id > 0 { r.tag } else { r.alt }).is_in(targets.as_slice())))
         .order_by(|r| r.id)
         .select(|r| r.id)
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(matched_in, vec![-2, -1, 2]);
     Ok(())
 }

@@ -99,39 +99,31 @@ fn scoped_permitted_and_guarded_handles_are_reusable_without_borrows_and_seal_sc
     let tenant_invoices = (&invoices).scoped(|i| i.tenant_id == 1);
     let tenant_lines = (&lines).scoped(|l| l.tenant_id == 1);
 
-    // `.or(..)` cannot attach to the sealed scope directly (`InvalidComposition`), and
-    // `.query(..).or(|_| true)` cannot widen past the sealed tenant scope!
-    assert!(tenant_invoices.take(10).or(|_| true).count().run().is_err());
-    assert_eq!(
-        tenant_invoices
-            .query(|i| i.id == 999)
-            .or(|_| true)
-            .count()
-            .run()
-            .unwrap(),
-        2
-    );
+    // The alternative matches a row outside the grant. Neither binding can expose it.
+    let either = Invoice::rule(|i| i.id == 2).or(|i| i.tenant_id == 2);
+    assert_eq!(either.on(&invoices).count().unwrap(), 2);
+    assert_eq!(either.on(&tenant_invoices).select(|i| i.id).all().unwrap(), [2]);
+    assert_eq!(tenant_invoices.query(either.test()).count().unwrap(), 1);
     assert_eq!(
         tenant_invoices
             .query(|i| i.amount / i.divisor >= 50)
             .select(|i| i.id)
             .all()
-            .run()
             .unwrap(),
         vec![1, 2]
     );
-    assert_eq!(tenant_invoices.sum(|i| i.amount).run().unwrap(), 350);
+    assert_eq!(tenant_invoices.sum(|i| i.amount).unwrap(), 350);
 
     // Narrowing `tenant_invoices.scoped(..)` does NOT consume `tenant_invoices`!
     let high_invoices = tenant_invoices.scoped(|i| i.amount >= 200);
-    assert_eq!(high_invoices.count().run().unwrap(), 1);
-    assert_eq!(tenant_invoices.count().run().unwrap(), 2);
+    assert_eq!(high_invoices.count().unwrap(), 1);
+    assert_eq!(tenant_invoices.count().unwrap(), 2);
 
     // Cursor streaming (`rows()`) does NOT consume `tenant_invoices`!
     let mut cursor = tenant_invoices.order_by(|i| i.id).rows();
     assert_eq!(cursor.next_sync().unwrap().unwrap().id, 1);
     drop(cursor);
-    assert_eq!(tenant_invoices.find(2).run().unwrap().unwrap().id, 2);
+    assert_eq!(tenant_invoices.find(2).unwrap().unwrap().id, 2);
 
     // Joins and relationship filters reuse BOTH `tenant_invoices` and `tenant_lines` without `&`!
     let with_lines: Vec<u64> = tenant_invoices
@@ -142,7 +134,6 @@ fn scoped_permitted_and_guarded_handles_are_reusable_without_borrows_and_seal_sc
         )
         .select(|i| i.id)
         .all()
-        .run()
         .unwrap();
     assert_eq!(with_lines, vec![1]);
 
@@ -150,7 +141,6 @@ fn scoped_permitted_and_guarded_handles_are_reusable_without_borrows_and_seal_sc
         .without(tenant_lines.on(|i, l| i.id == l.invoice_id))
         .select(|i| i.id)
         .all()
-        .run()
         .unwrap();
     assert_eq!(without_lines, vec![2]);
 
@@ -159,7 +149,6 @@ fn scoped_permitted_and_guarded_handles_are_reusable_without_borrows_and_seal_sc
         .query(|_i, l| 10 / l.divisor == 5)
         .select(|i, l| (i.id, l.qty))
         .all()
-        .run()
         .unwrap();
     assert_eq!(joined, vec![(1, 4)]);
 
@@ -170,10 +159,9 @@ fn scoped_permitted_and_guarded_handles_are_reusable_without_borrows_and_seal_sc
         .query(|_i, l| 10 / l.divisor == 5)
         .select(|i, l| (i.id, l.qty))
         .all()
-        .run()
         .unwrap();
     assert_eq!(seam_joined, vec![(1, 4)]);
-    assert_eq!(tenant_invoices.count().run().unwrap(), 2);
+    assert_eq!(tenant_invoices.count().unwrap(), 2);
 
     // 2. Reusable `Permitted` and `Restricted` (`guarded`) handles!
     let guard = Guard::allow_unclassified().with(AllowNotes(false));
@@ -181,40 +169,38 @@ fn scoped_permitted_and_guarded_handles_are_reusable_without_borrows_and_seal_sc
     let allow_ctx = AllowNotes(true);
 
     let guarded = tenant_invoices.guarded(&guard, &deny_ctx);
-    assert_eq!(guarded.count().run().unwrap(), 2);
+    assert_eq!(guarded.count().unwrap(), 2);
     assert_eq!(
         guarded
             .query(|i| i.amount / i.divisor == 50)
             .select(|i| i.id)
             .all()
-            .run()
             .unwrap(),
         vec![1, 2]
     );
-    assert!(guarded.select(|i| i.note.clone()).all().run().is_err());
+    assert!(guarded.select(|i| i.note.clone()).all().is_err());
     // Still alive after error and multiple runs!
-    assert_eq!(guarded.sum(|i| i.amount).run().unwrap(), 350);
+    assert_eq!(guarded.sum(|i| i.amount).unwrap(), 350);
 
     let permit = Permit::new(
-        Invoice::filter(|i| i.tenant_id == 1),
+        Invoice::rule(|i| i.tenant_id == 1),
         Guard::allow_unclassified().with(AllowNotes(true)),
         allow_ctx,
     );
     let permitted = (&invoices).permit(&permit);
-    assert_eq!(permitted.count().run().unwrap(), 2);
+    assert_eq!(permitted.count().unwrap(), 2);
     assert_eq!(
         permitted
             .order_by(|i| i.id)
             .select(|i| i.note.clone())
             .all()
-            .run()
             .unwrap(),
         vec!["alpha".to_owned(), "beta".to_owned()]
     );
     // Narrowing `permitted` with another `Permit` leaves `permitted` reusable!
-    let narrower = permitted.permit(&Permit::from_filter(Invoice::filter(|i| i.amount > 150)));
-    assert_eq!(narrower.count().run().unwrap(), 1);
-    assert_eq!(permitted.count().run().unwrap(), 2);
+    let narrower = permitted.permit(&Permit::from_filter(Invoice::rule(|i| i.amount > 150)));
+    assert_eq!(narrower.count().unwrap(), 1);
+    assert_eq!(permitted.count().unwrap(), 2);
 
     // 3. One-shot `into_source().scoped(..)` still moves owned elements without cloning!
     let owned_out: Vec<Invoice> = invoices
@@ -222,7 +208,6 @@ fn scoped_permitted_and_guarded_handles_are_reusable_without_borrows_and_seal_sc
         .scoped(|i| i.tenant_id == 1)
         .query(|i| i.amount / i.divisor == 50)
         .all()
-        .run()
         .unwrap();
     assert_eq!(owned_out.len(), 2);
 }

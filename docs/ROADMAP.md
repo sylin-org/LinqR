@@ -2,7 +2,7 @@
 
 This document tracks what has landed in [LinqR:Prelude](../VISION.md#prelude), what remains open before `1.0.0`, and the verification gaps we want to close. For the current implementation, see [Architecture](ARCHITECTURE.md), [Query reference](QUERY.md), and the [provider matrix](PROVIDERS.md#conformance-matrix).
 
-[Shipped milestones](#shipped-milestones) · [Execution and integration](#execution-and-integration) · [Path to 1.0.0](#path-to-100) · [Open core questions](#core) · [Live subscriptions](#live-subscriptions) · [Adapters](#adapters) · [Known verification gaps](#known-verification-gaps)
+[Shipped milestones](#shipped-milestones) · [Execution and integration](#execution-and-integration) · [M10 consumer design](#m10--rules-questions-and-answers) · [Path to 1.0.0](#path-to-100) · [Open core questions](#core) · [Live subscriptions](#live-subscriptions) · [Adapters](#adapters) · [Known verification gaps](#known-verification-gaps)
 
 ## Shipped milestones
 
@@ -20,6 +20,8 @@ The records below link each milestone to its implementation or measurements.
 | M7.1–M7.17 | Demand-driven selection, decoding, join multiplicity, result ownership and borrowed native fields | Implemented | [Execution](ARCHITECTURE.md#ordering-and-selecting-buffered-rows), [allocation checks](VERIFICATION.md#measured-cost-of-capture) |
 | M8 | Shared execution for synchronous native readers and a provider with no compiler features | Implemented | [Decisions and checks](#m8--thin-adapters) |
 | M9 | One permitted selection across snapshots, routed inserts and recovery | Reference example | [Integration walkthrough](#m9--integration-simplicity) |
+| M10.1 | Typed answers on collections, synchronous stores, asynchronous stores and feeds | Implemented | [Asking](#m101--asking), [examples](SCENARIOS.md) |
+| M10.2 | Named rules and calculations, reusable selections and questions | Implemented | [Naming](#m102--naming), [query guide](QUERY.md#rules-plans-and-questions) |
 
 <a id="m5-give-time-an-explicit-meaning"></a>
 
@@ -75,11 +77,374 @@ edits, exits and key changes. Before adding a convenience API, find a second
 consumer with the same conversion and authority requirements. Keep acquisition
 and grant changes explicit.
 
+## M10 — Rules, Questions and Answers
+
+### M10.1 — Asking
+
+**Implemented for typed queries.** A terminal names the answer. A bound
+source determines when it arrives. A detached terminal saves the question.
+The [same sum](../integration/tests/questions.rs) works on a vector, both
+SQLite handles and a finite feed.
+
+| Previous call | Current call | What changes |
+| --- | --- | --- |
+| `tickets.query(…).count().run()?` | `tickets.query(…).count()?` | The synchronous terminal returns the result directly. |
+| `table.query(…).await?` | `table.query(…).all().await?` | Request a list explicitly. Without a terminal the query stays inert. |
+| `tickets.ask(&count).run()?` | `tickets.ask(&count)?` | Borrow a saved question. An async source uses `table.ask(&count).await?`. |
+| `queue.one()` or `queue.collect::<Option<_>>()` | `queue.first()` | Return an optional row in the given order. A slice keeps its own `first` method. |
+| `queue.is_unique()` | `queue.exactly(1)` | Count qualifying rows, including duplicates. Stop at the second match when the plan allows it. |
+| `tickets.retain_query(…)` | `tickets.retain_matching(…)` | Mutate only after successful evaluation. Return the number removed. |
+| `table.count().run()?` on managed SQLite | `db.blocking().table::<Ticket>().count()?` | Choose direct access at the connection. The default handle uses a worker on first poll. |
+
+Use `queue.measure().count()?` for the answer and report or
+`queue.observe(monitor).all()?` for callbacks and the report. A cursor
+still observes reads as they happen. The [terminal tests](../core/linqr/tests/terminals.rs)
+cover ownership, duplicate rows and the first required error. The
+[SQLite checks](../adapters/linqr-sqlite/tests/cardinality.rs) place the
+count bound after the sealed scope, window and final predicate.
+
+Wire requests and schema checks have their own entry points. The changes
+above apply to typed query answers.
+
+### M10.2 — Naming
+
+**Implemented.** Start with a condition, give it a source when you need rows,
+or save a question when you know which answer you want.
+
+<!-- example: named_rule_answers -->
+```rust
+let open = Ticket::rule(|t| t.open);
+let urgent = open.and(|t| t.points >= 8);
+let qualifies = urgent.matches(&ticket)?;
+let count = urgent.count();
+let here = tickets.ask(&count)?;
+let there = table.ask(&count).await?;
+let next = urgent.on(&tickets).order_by(|t| (t.points.desc(), t.id)).take(5).all()?;
+```
+
+| Previous call | Current call | What changes |
+| --- | --- | --- |
+| `Ticket::filter(…)` or `filter!(Ticket => …)` | `Ticket::rule(…)` | One constructor accepts an ordinary closure or `q!(…)`. Use `try_rule` for immediate capture errors. |
+| `tickets.apply(&urgent)` | `urgent.on(&tickets)` | Bind a saved rule or selection. Pass a one-shot feed by value. |
+| `queue.apply(&suffix)` | `queue.then(&suffix)` | Append stages at the current position. The suffix sees the current output type. |
+| `tickets.query(a).or(b)` | `Ticket::rule(a).or(b).on(&tickets)` | Alternatives belong to conditions. A window has no single-row truth value. |
+| `policy.must_filter(code, text, &open)` | `policy.must(code, text, open.test())` | Lend an existing rule to a predicate position. `warn` accepts the same input. |
+| `open.clone().take(2).count()` | `open.take(2).count()` | Derive another question without consuming the saved rule. Bound reads still consume their input. |
+
+`Rule<T>` is the predicate mode of the existing plan. `test()` imports its
+expression with the receiving row's field offset and current bindings.
+`T::value` supplies the input type for an ordinary selector and returns that
+closure unchanged. Pass `&value` to projection and aggregation. Each use
+captures the calculation. No result cache or second expression model is involved.
+
+The [predicate tests](../core/linqr/tests/frontend_parity.rs) distinguish
+the two sides of a self-join. [Composition](../core/linqr/tests/composition.rs)
+checks refusals and short-circuit order. [Saved questions](../integration/tests/questions.rs)
+compare stages, parameters and answers at changing thresholds on local rows
+and SQLite. A [compile check](../core/linqr/tests/ui/window_is_not_a_rule.rs)
+keeps row tests and alternatives off windows.
+
+### M10.0 — Consumer design
+
+The following sketches show proposed calls and return types.
+For code you can run today, see [Scenarios](SCENARIOS.md). The numbers
+below follow that cookbook. The [scenario index](#scenario-index) covers
+all 20 recipes plus 59 cases across the rest of the public surface.
+Read the code first and predict the outcome before reading the right column.
+
+A **rule** says what qualifies. A **question** says what you want to know.
+An **answer** is the value, rows or updates you receive. These words describe
+what a reader sees. They require zero new public types.
+
+```text
+let open   = Ticket::rule(|t| t.open);
+let urgent = open.and(|t| t.points >= 8);
+
+let qualifies = urgent.matches(&ticket)?;
+let count     = urgent.on(&table).count().await?;
+let next      = urgent.on(&table).top(5, |t| t.points).await?;
+let proof     = urgent.implies(&open);
+```
+
+Read down the page. One condition checks a ticket, defines the queue and
+supports a proof. The queue can answer two independent questions. Each read
+sees the source at execution time. No implied snapshot, result cache or
+clone of a ticket. When the answers must agree, ask once as in **09**.
+
+```text
+let urgent_count = urgent.count();
+let here  = inbox.ask(&urgent_count)?;
+let there = archive.ask(&urgent_count).await?;
+```
+
+Naming the question fixes the answer shape. Giving it to a source supplies
+the data. In these sketches local answers use `?`, async answers use `.await?`
+and building a question performs no I/O. The source determines how you wait.
+Keep the extra name only when the question travels.
+
+```text
+let rule = query.compile::<Reading>()?;
+if rule.matches(&reading)? { publish(reading); }
+```
+
+The host wants to recognize one reading. Compile once. A sort, a limit or
+a projection makes this request invalid **at compilation**. A host serving a
+complete question declares the allowed fields and answer shape.
+Neither spelling can silently discard a clause.
+
+### One subscription from discovery to recovery
+
+```text
+let watch = permit.keyed(capacity)?;
+let tool  = watch.describe_tool("watch")?;
+let query = catalog.parse(text)?;
+let queue = watch.compile(&query)?;
+
+let mut view = queue.start(&source, revision)?;
+view.baseline().apply(&mut visible);
+if let Some(change) = view.advance(next_revision, edits)? {
+    change.apply(&mut visible);
+}
+```
+
+The host binds the grant and capacity **once**. The same contract describes
+the tool and checks the request. The source must supply a complete answer at
+the declared revision. The edits here are checked, projected changes for this
+selection. An empty batch can advance the revision. A gap stops delivery until
+the host supplies a new baseline with `view.reset(snapshot)?`. The host
+chooses when and how to read. Discovery needs no separate list of grants.
+
+Try this trace with a capacity of two. Start with ticket 3, admit 4, edit a
+hidden field on 3, then miss revision 4. At revision 5 the authoritative set
+is just 4. The client should see `{3} → {3, 4} → {4}`, with the final change
+delivered as a replacement. A third simultaneous match must fail explicitly.
+A capacity is never a `take`.
+
+### Scenario index
+
+[Rows](#questions-about-rows) · [Time](#reading-over-time) ·
+[Trust](#trust-and-evidence) · [Reuse](#rules-and-reusable-questions) ·
+[Shape](#answer-shape-and-ownership) · [Permissions](#permissions-and-diagnostics) ·
+[Observation](#reading-observing-and-following) · [Requests](#dynamic-requests-and-delivery) ·
+[Providers](#providers-and-extensions) · [Deletion decisions](#what-disappears) ·
+[Delivery](#delivery-order)
+
+Each row is a separate example. For the numbered ticket cases, use the
+[four tickets](SCENARIOS.md) in fixture order.
+Here `tickets` is local, `table` is async, `queue = open.on(&tickets)`
+and `ordered_ids` is the ordering and projection in **03** without the limit.
+`paid` is the local paid order selection. `lines` names
+`items.on(|o, i| o.id == i.order_id)`. `ranked` is the async text search in
+**17** of the cookbook. Where a source has no defined order, supply one
+before relying on a particular first row.
+
+#### Questions about rows
+
+| Case | Intent | Proposed Rust | Expected outcome |
+| --- | --- | --- | --- |
+| 01 | Any open tickets? | `tickets.query(\|t\| t.open).exists()?` | True at ticket 2. Stop there. False on empty input. |
+| 02 | Open points | `open.on(&tickets).sum(\|t\| t.points)?` | 21. An empty sum is zero. |
+| 03 | First two IDs by priority | `queue.order_by(\|t\| (t.points.desc(), t.id)).take(2).select(\|t\| t.id).all()?` | [3, 4]. Ascending ID breaks the tie. Ranking by points alone makes a weaker promise. |
+| 04 | Same priority rule elsewhere | `urgent.on(&other).exists()?` | False there. Here, `urgent.on(&tickets).count()?` gives 2. Neither read consumes the rule. |
+| 05 | Work per owner | `queue.group_by(\|t\| t.owner).select(\|g\| (g.key, g.count(), g.sum(\|t\| t.points))).all()?` | Owner 7 has two tickets worth 13. Owner 9 has one worth 8. |
+| 06 | Paid item value | `paid.join(items.on(\|o, i\| o.id == i.order_id)).sum(\|_, i\| i.item_value * i.item_count)?` | 35. Every matching pair contributes, including duplicate items. |
+| 09 | One consistent total | `queue.summarize(\|g\| (g.count(), g.sum(\|t\| t.points)))?` | (3, 21) in one answer. No second read. |
+| 10 | Paid orders awaiting items | `paid.without(items.on(\|o, i\| o.id == i.order_id)).select(\|o\| o.id).all()?` | Each qualifying parent ID once per parent, regardless of other parents’ item counts. |
+| 11 | Name a calculation | `let value = OrderItem::value(\|i\| i.item_value * i.item_count);` | Use `items.select(&value).all()?` or `items.sum(&value)?`. No proxy type. |
+| 20 | Shipped value above 30 | `orders.with(lines.query(shipped.test()).sum(&value).above(30)).all()?` | Only shipped value counts. Exactly 30 and no items both fail. Group by the declared relationship. |
+
+#### Reading over time
+
+| Case | Intent | Proposed Rust | Expected outcome |
+| --- | --- | --- | --- |
+| 07 | Watch open IDs arrive | `open.on(arrivals).select(\|t\| t.id).on_progress(report).for_each(show).await?` | Each matching arrival, even a repeated ID. Report delivery even when the total is unknown. |
+| 08 | Pull two IDs at a time | `let mut pages = ordered_ids.pages(2)?;` | `pages.next()?` gives [3, 4], then [2], then end. No automatic drain. |
+| 16 | Watch Rust files | `fs.files(root).matching("**/*.rs").changes().for_each(show).await?` | Initial matching inventory, then file changes. An empty directory waits. |
+| 19 | Keep open points current | `let mut totals = table.follow(signals).query(open.test()).sum(\|t\| t.points);` | First poll reads 21. A signal yielding 21 stays silent. The next changed sum is delivered. |
+
+#### Trust and evidence
+
+| Case | Intent | Proposed Rust | Expected outcome |
+| --- | --- | --- | --- |
+| 12 | Validate now and later | `let split = rules.triage(&batch)?; let rejected = rules.failing().on(&saved).all().await?;` | Only mandatory failures reject. `saved.audit(&rules).await?` also explains warnings. |
+| 13 | Review before sending | `let checked = question.under(&permit)?; let preview = checked.describe();` | Deny forbidden fields locally. Describe the allowed shape without literals. Execute the checked question. |
+| 14 | Audit inside my SQLx statement | `sql.push_filter(&rules.failing())?;` | Append a bound predicate to the caller’s builder. The caller supplies the transaction and owns commit. |
+| 15 | Bridge to Cedar | `let condition = cedar.when(&rules.passing())?; let allowed = cedar.authorized::<Ticket>(&partial)?;` | Emit a condition. Independently lift a partial authorization response. Refuse unsupported residuals. |
+| 17 | Will this search use an index? | `let plan = ranked.explain()?; let (rows, run) = ranked.measure().all().await?;` | Predict access before the read. Only a measurement can report deliveries and elapsed time. |
+| 18 | Which invoices fail? | `rate.failing().on(&invoices).select(\|i\| i.id).all()?` | Guarded zero quantity fails the rule. Unguarded division by zero stops with an evaluation error. |
+
+#### Rules and reusable questions
+
+| Case | Intent | Proposed Rust | Expected outcome |
+| --- | --- | --- | --- |
+| R1 | Combine and exclude | `let newly_urgent = urgent.except(&old);` | An 8-point ticket newly admitted by a lower threshold matches. A previously admitted ticket does not. |
+| R2 | Optional input | `tickets.when_some(min, \|t, n\| t.points >= n).all()?` | Missing minimum adds no test. Zero is a real minimum. |
+| R3 | Missing and allowed values | `tickets.query(\|t\| t.assignee.is_none() && t.id.is_in(&ids)).all()?` | An empty name is present. An empty list matches nothing. |
+| R4 | Reuse a domain decision | `tickets.query(\|t\| t.ready()).count()?` | The same rule works on one ticket and in a provider. A captured threshold must use its current value. |
+| R5 | Change shape mid-query | `queue.take(2).select(\|t\| t.points).query(\|p\| *p >= 8).all()?` | [8] in fixture order. Filtering before the window would give [8, 8]. |
+| R6 | Ask two sources | `let ids = urgent.select(\|t\| t.id).all();` | `tickets.ask(&ids)?` and `table.ask(&ids).await?` agree on membership. A saved question contains no source. |
+| R7 | Prove a rule | `urgent.implies(&open)` | Proven. The reverse direction admits ticket 2 as a counterexample. Return undecided for unsupported reasoning. |
+| R8 | Check one policy for conflicts | `rules.audit_rules()` | Show contradictions, redundancies and undecided clauses. Never label an incomplete audit clean. |
+
+#### Answer shape and ownership
+
+| Case | Intent | Proposed Rust | Expected outcome |
+| --- | --- | --- | --- |
+| A1 | First in this order | `queue.order_by(\|t\| t.id).first()?` | Some(ticket 2). With zero rows return None. Never claim there was only one match. |
+| A2 | Exactly one match? | `queue.exactly(1)?` | False for zero or two rows. Two equal values still count twice. Stop once a second survives. |
+| A3 | Enough matches? | `queue.at_least(2)?` | True after two matches. Preserve errors required by prior stages. |
+| A4 | Different owners | `queue.select(\|t\| t.owner).distinct().all()?` | 7 and 9. Duplicate values disappear after projection. |
+| A5 | Look up an entity | `tenant_tickets.find((tenant, id)).await?` | Optional row by the declared composite key. A hidden row is absent. |
+| A6 | Are all items ready? | `orders.with(lines.every(\|i\| i.ready)).all()?` | An empty set satisfies every. Require `lines.exists()` too for nonempty orders. |
+| A7 | No measurements | `samples.summarize(\|g\| (g.min(read), g.max(read), g.avg(read)))?` | Three absent values on empty input. No fabricated zero. |
+| A8 | Keep rows or move them | `let rows = open.on(&tickets).all()?;` | Borrowed tickets stay borrowed. `open.on(tickets.into_source()).all()?` moves owned matches. |
+| A9 | Edit this collection | `tickets.retain_matching(&open)?;` | An explicit mutation. The caller keeps the same collection. On error leave it unchanged. |
+| A10 | Collect a set | `queue.select(\|t\| t.owner).collect::<BTreeSet<_>>()?` | The caller chooses the destination and its ordering. Choose a map for the last value per key in the requested order, or groups to retain all members. |
+| A11 | Keep the unmatched left row | `orders.left_join(&lines).select(\|o, i\| (o.id, i.item_value)).all()?` | One absent right side for a parent with no items. A present zero is distinct. |
+| A12 | Reuse a two-source question | `let missing = paid_rule.without(&order_items).select(\|o\| o.id).all();` | `(&orders, &items).ask(&missing)?` binds both roles. Keep per-role scopes separate even in a self-join. |
+| A13 | Page across requests | `ranked.seek_after(cursor, 20).await?` | Items and an optional next cursor. Reject unusable or masked tie-breakers before any read. |
+
+#### Permissions and diagnostics
+
+| Case | Intent | Proposed Rust | Expected outcome |
+| --- | --- | --- | --- |
+| P1 | Declare required and advisory rules | `let rules = Ticket::policy().must("active", "Open the ticket", &open)?.warn("size", "Estimate it", &sized)?;` | Stable codes and severity survive every audit. A duplicate code fails at construction. |
+| P2 | Accept one submitted value | `rules.validate(ticket)` | Return the value on success. Preserve the submission with violations or the first evaluation error on failure. |
+| P3 | Restrict both inputs | `orders.under(&buyer)?.join(items.under(&seller)?.on(by_order)).all().await?` | Check each role independently before any caller stage. Reject an unsupported grant instead of dropping column checks. |
+| P4 | Present the allowed fields | `table.under(&permit)?.select(\|t\| (t.id, t.title)).all().await?` | Respect masking. Permission to display a value does not grant permission to test or order by it. |
+| P5 | Find a concrete exception | `open.implies(&urgent).counterexample()` | An actual open ticket below 8 if refuted. Distinguish absence of proof from proof of absence. |
+| P6 | Use an external validator | `#[garde(custom(rules.as_garde()))]` | Return field diagnostics at the form boundary. Reuse eligible domain rules without translating arbitrary host code. |
+
+#### Reading, observing and following
+
+| Case | Intent | Proposed Rust | Expected outcome |
+| --- | --- | --- | --- |
+| E1 | Read one more row | `let mut rows = open.on(&table).rows(); let row = rows.next().await?;` | A cancelled wait can resume. Only exhaustion means end. A failed source cannot look empty. |
+| E2 | Pay for a percentage | `open.on(&table).with_total().on_progress(render).for_each(show).await?` | Compute the exact selected total only on request where supported. Unknown totals give no invented percentage. |
+| E3 | Stop on a write failure | `open.on(&table).try_for_each(save).await?` | Return the first failure. Release the cursor and distinguish cancellation from success. |
+| E4 | Observe without retaining | `open.on(&table).observe(&observer).for_each(send).await?` | One lifecycle per execution. Observe progress and the final outcome without collecting rows. |
+| L1 | Count arrivals so far | `feed.running().query(open.test()).count()` | A repeated match increments twice. No rescan or assumed initial table. |
+| L2 | Count the last minute | `feed.window(minute, \|e\| e.at).count()` | At time t include (t − minute, t]. Replay uses the same supplied time. Refuse a backwards clock. |
+| L3 | Classify a change | `urgent.change(Some(&old), Some(&new))?` | An edit from 5 to 8 on an open ticket enters. Closing it exits. |
+| L4 | Find interested subscribers | `router.route(&event)?` | Return matching subscriptions. A routed insert is still subject to its checked presentation. |
+| L5 | Observe a complete selection | `table.follow(signals).query(urgent.test()).changes(capacity)?` | Initial keyed baseline, then visible differences after each refresh. Require a stable key and a complete result. |
+| L6 | Compare complete snapshots | `view.refresh(snapshot)?` | A missing key exits. An unchanged projected value stays silent. A page cannot stand in for a snapshot. |
+| L7 | Continue an ordered log | `view.advance(revision, edits)?` | Apply a whole consecutive batch atomically. Hidden-only edits advance the revision without delivery. |
+| L8 | Recover after loss | `view.reset(snapshot)?` | After 3 → 5 request a fresh baseline at 5. Never publish a partial diff. New authority requires a new view. |
+| L9 | Update the client | `change.apply(&mut visible);` | Replace on a baseline and patch on a delta. Never ask the client to infer which it received. |
+
+#### Dynamic requests and delivery
+
+| Case | Intent | Proposed Rust | Expected outcome |
+| --- | --- | --- | --- |
+| W1 | Match trusted local input | `let rule = query.compile::<Reading>()?;` | `rule.matches(&reading)?` yields a Boolean or error. No authority argument filled with None. |
+| W2 | Match for this caller | `let rule = permit.compile(&query)?;` | Infer the entity from the grant. Validate field uses before touching a row. Never detach the scope. |
+| W3 | Read a dynamic answer | `let question = permit.answers(limits)?.compile(&request)?;` | `table.ask(&question).await?` preserves the requested fields, aggregate or page. No caller dispatch by result encoding. |
+| W4 | Choose columns at runtime | `table.under(&permit)?.select_fields(&names)?.all().await?` | Check each requested path and present only permitted output. A misspelling fails before I/O. |
+| W5 | Subscribe by identity | `let selection = watch.compile(&request)?;` | Require complete membership and an accessible unmasked key. Reject sorting, windows and overflow. No truncation. |
+| W6 | Tell an agent what it can ask | `let tool = permit.keyed(capacity)?.describe_tool("watch")?;` | Discovery and execution share the same restrictions. A hidden field is neither offered nor accepted. |
+| W7 | Read a console command | `let request = catalog.parse(text)?;` | JSON and parsed commands converge on the same question. Unknown or unconsumed host clauses fail closed. |
+| W8 | Choose an output format | `format.write(&answer, sink)?;` | One permitted answer can be encoded for different transports. Never re-read hidden fields or repeat the query. |
+| W9 | Route checked inserts | `let subscription = selection.subscribe(&mut router)?;` | Only matching, permitted inserts reach the keyed presenter. A raw routing hit alone grants no access. |
+
+#### Providers and extensions
+
+| Case | Intent | Proposed Rust | Expected outcome |
+| --- | --- | --- | --- |
+| D1 | Map a domain type | `let table = db.table::<Ticket>("tickets")?;` | Keep keys and domain types on the entity. Put column mappings and storage names at the storage boundary. |
+| D2 | Check drift | `table.verify().await?` | Report incompatible nullability, keys or collation before accepting traffic. No implicit schema changes. |
+| D3 | Review index suggestions | `postgres.advise_indexes(&workload)?` | Suggestions only. No DDL, promise of use or measured speedup. |
+| D4 | Search by text | `tickets.query(\|t\| t.title.contains_at_least(terms, 2)).all()?` | Two matching terms suffice with or without an index. Apply other filters before ranking. |
+| D5 | Nearest neighbours | `visible.on(&docs).order_by(\|d\| (d.embedding.l2_distance(q), d.id)).take(5).all().await?` | Exact nearest five in scope. Approximation needs explicit consent. Keep secondary ordering and the limit. |
+| D6 | Cross a database boundary | `orders.join_locally(tiers.on(by_tier), budget).all().await?` | Make data movement and its bound visible. Preserve both grants. Refuse when the limit would be exceeded. |
+| D7 | Reuse a key index | `let by_order = items.index_by(\|i\| i.order_id)?;` | Repeated membership checks share the caller’s chosen index. Never build an implicit global cache. |
+| D8 | Replay recorded data | `Feed::replay(events).running().query(open.test()).count()` | Same delivered sequence as live input. No wall clock or runtime supplied by core. |
+| D9 | Expose a native reader | `open.on(source).select(\|t\| t.id).first()?` | The driver supplies native rows. Borrow only fields read. Stop after the first match when ordering allows. |
+| D10 | Certify an adapter | `linqr_conformance::certify(&driver)?` | Exercise supported answers, first errors and explicit refusals through public calls. A passed scan alone proves no other operation. |
+
+### What disappears
+
+The sketches above start from the job. Compare them with the
+[public operators](QUICKSHEET.md), [capture rules](QUERY.md#differences-between-the-frontends),
+[stream choices](../adapters/linqr-stream/README.md#choosing-a-streaming-primitive)
+and [wire boundary](../adapters/linqr-wire/src/exec.rs) only after predicting
+the result. These are **replacement decisions to test**. No new spelling
+earns a place by being shorter alone.
+
+| Today | Proposed deletion | Distinction that must survive |
+| --- | --- | --- |
+| `one()`, `is_unique()` | Remove both. Use `first()` for an optional row and `exactly(n)` for a Boolean. | For [7, 7], first is 7, exactly one is false and distinct yields [7]. Check slice method resolution. |
+| `.run()?`, implicit row execution, `.all()` | Make the terminal the sole request to execute on a bound source. Remove implicit collection and the public execution step. | `all` materializes, `rows` pulls, `count` counts. A question without a source remains data. Keep lazy cursor opening and fallible projection semantics. |
+| `Ticket::filter`, `filter!`, `Ticket::plan().query`, `apply` | Start with `Ticket::rule`. Remove the empty plan prefix, duplicate predicate constructors and the separate binding verb for a named condition. | A condition can match one row. An ordered or projected selection cannot. Use `ask` only for a complete question. |
+| `q!` and closure capture, `ProxyOf` annotations | Remove proxy annotations and duplicate everyday examples. Challenge the second frontend with a single set of capture tests. | Keep explicit capture only for a demonstrated capability such as single-pass lowering beyond replay limits. Preserve short-circuiting, multi-row inference and parameter rebinding. |
+| `then`, `or`, `unless`, conditional windows and operator aliases | Use ordinary rule composition for alternatives and exclusions. Delete aliases that add no meaning. Keep window position explicit. | Compare **R5** to its reversed stages, including a failing projected expression. A scoped source cannot widen its grant through an alternative. |
+| `inner_join` / `join`, `has` / `with`, `lacks` / `without` and qualified variants | Use one relationship with `join`, `left_join`, `with` or `without`. Delete spelling families for inline, named and grouped variants. | Pairs preserve multiplicity. Membership preserves parents. With no children, **06** contributes zero, **10** and **A6** include the parent and **20** excludes it. |
+| `violating_plan`, `violating_filter`, `any_violating_filter` and slice helpers | Expose mandatory failure as a rule usable anywhere. Reuse the same clauses for diagnostic audits. Remove public plan conversions. | A warning passes validation and appears in an audit. An evaluation error stops the audit. |
+| Separate scope and guard binding chains | Use one public restriction operation. Remove paths that require the caller to remember which part of a grant was applied. | Preserve a row-only scope as a deliberate input. Never downgrade an actual column grant on either join input. |
+| `rows().monitor(...).try_for_each::<E, _>(async … Ok(()))` | Replace the empty consumer with the actual action. Remove error annotations for infallible consumers and redundant sync suffixes where the source fixes the mode. | An observer cannot acknowledge a write. A fallible consumer can stop the run. A request for a total can cost a database count. |
+| `classify` and `transition`, separate watch constructors | Expose the classification on the change itself. Share refresh and log application for a single visible selection. Remove caller conversions between equivalent keyed results. | A router can observe a whole-row edit while the permitted view stays silent. Arrival folds, invalidation and revision gaps retain separate contracts. |
+| `compile_filter(None)`, `compile_*_plan`, `execute_*`, `answer_*` | Remove optional authority placeholders and public dispatch by internal plan or sync mode. Let the host select matching, bounded answers or complete keyed membership. | A row test rejects `take`. A page can honor it. A complete subscription rejects it. A denied field stays denied at both preparation and binding. |
+| Codec clause checks, tool descriptors and keyed compilation with repeated grants | Use the same bound contract for discovery, compilation and presentation. Remove manual restatement of the budget and unconditional “no clauses left” boilerplate. | The host still declares and handles extensions. Reject unclaimed input. Keep parsing, authorization and encoding in their adapters. |
+| Dialect-specific predicate helpers, `seam` / `seam_async` and driver glue | Let the typed builder supply the dialect. Name local movement once. Cut duplicated portable selection and decoding from adapters. | Native parameter binding, ownership of a transaction, network bounds, lifetime of a row and provider refusal are real differences. |
+
+**Proposed migration for W1.** Today [`compile_filter`](../adapters/linqr-wire/src/exec.rs)
+extracts the [filter component](../adapters/linqr-wire/src/compile.rs) of a
+request. For **W1**, replace `query.compile_filter::<Reading>(None)?` with
+`query.compile::<Reading>()?`. Send `where active = true take 1` through the
+same entry point. Reject it before matching any readings. A host that actually
+wants the first match must ask for a bounded answer (**W3**). Delete the old
+extraction entry point when this lands.
+
+**Inference decided M10.2.** The original `tickets.query(&urgent)` sketch
+required changing the closure argument bound. The [closure regression](../core/linqr/tests/ui/naive_arg_trait_loses_closure_inference.rs)
+shows why the blanket argument trait loses inference for `|t| t.open`.
+Use `urgent.on(&tickets)` to bind a rule directly. Use `urgent.test()`
+when a larger expression needs a predicate. Inline calls retain the
+direct `Fn` bound. The sketches above use the shipped spelling.
+
+**Ablation is mandatory.** Start each change by deleting the competing path.
+Rebuild the smallest implementation against the examples. No aliases, deprecated
+forwarders, feature switches, dual parsers for old syntax or migration layers.
+Update all affected crates, tests, examples and documentation in the same change.
+Give external consumers a before/after call and the behavioral difference.
+Never carry two APIs while they migrate. If the existing call wins, delete the
+experiment and record the distinguishing case. A rename alone earns no milestone.
+No deferred cleanup. If a slice needs a temporary bridge, change the slice
+boundary so both ends can move together.
+
+### Delivery order
+
+| Step | Start here | Evidence required before keeping the change |
+| --- | --- | --- |
+| [M10.1 · Asking](#m101--asking) · implemented | 01–04, A1–A5, A7–A10 | Compile local, synchronous store and async store calls. Test empty, singleton, duplicate and tied rows, first error, ownership and accidental materialization. |
+| [M10.2 · Naming](#m102--naming) · implemented | 04, 11, R1–R6 | Reuse a rule, value, window and question. Compare the logical stages and current bound values. No proxy annotation, clone requirement or new capture engine. |
+| M10.3 · Relationships | 05, 06, 09, 10, 20, A6, A11–A12 | One relationship declaration across pairs, existence, absence and per-parent measures. Check duplicates, unmatched rows, self-joins and empty groups. |
+| M10.4 · Trust | 12–15, 18, R7–R8, P1–P6 | Check required failures, warnings, witnesses, unknown proofs, hidden fields and denial before reads. Test both bridge directions independently. |
+| M10.5 · Execution | 07, 08, 17, A13, E1–E4 | Count opens, reads, callback invocations and cancellations. Demonstrate a single consumer and no implicit drain. Distinguish an opaque page token from cursor state. |
+| M10.6 · Time | 16, 19, L1–L9 | Replay repeated arrivals, replacements with equal totals, hidden edits, deletes, gaps and recovery. Compare emitted batches and read counts with complete recomputation. |
+| M10.7 · Requests | W1–W9 | Submit the same request through console, JSON and tool discovery. Vary one forbidden clause, permission, key or limit at a time. Refuse invalid requests before reading. Detect overflow during execution without publishing partial state. |
+| M10.8 · Providers | 14, 15, 17, D1–D10 | Compare local, SQLite, SQLx/PostgreSQL, MongoDB, JSON documents, redb, Parquet and Qdrant where supported. Test actual bindings, first errors, read counts and deliberate refusals. |
+| M10.9 · Integration | All cases, especially W5–W9 and L6–L9 | Rebuild the [review queue](../examples/review_queue/examples/follow.rs) from an empty consumer. Remove remaining duplicate names, repeated checks and row conversions. Verify cold-start setup as well as steady-state reads. |
+
+**Review each slice twice.** Give a human and an agent the call site with its
+inputs, hiding the answer column. Ask what qualifies, what comes back, when
+work happens, which authority applies and what can fail. Then give them only
+the task and ask them to write the call. If either needs to know an internal
+type, guesses a different answer or finds a second equivalent path, revisit
+the design. The reading exercise remains to be run.
+
+For the implementation review, show the removed public entry points and
+internal branches beside the surviving code. Compare compile diagnostics,
+allocations, reads and first errors where affected. Moving the same work into
+macros, traits or an adapter counts against the change. Convert the winning
+calls into [executable examples](tests/cases.rs) and replace these sketches
+as each slice lands.
+
 ## Path to 1.0.0
 
 During [LinqR:Prelude](../VISION.md#prelude), APIs and storage mappings may change without deprecation periods so misaligned designs can be replaced cleanly. Graduating to `1.0.0` requires:
 
-1. Freezing the core `linqr` query, `Plan`/`Filter`/`Question`, `Exec`/`Rows`/`Monitor`, `Policy`, and `Permit`/`Guard` traits and error types so downstream crates can upgrade across `1.x` without source breaks.
+1. Freezing the surviving query, execution, observation, policy and permission contracts and their errors so downstream crates can upgrade across `1.x` without source breaks.
 2. Stabilizing `linqr-store`'s `PhysicalTemplate`, `DriverBase`/`SyncDriver`/`AsyncDriver`, and five compiler families (`sql`, `doc`, `columnar`, `kv`, `vector`), and deciding how out-of-tree adapters certify against `linqr-conformance`.
 3. Closing the live-database and resource-limit verification gaps below across supported PostgreSQL, MongoDB, and Qdrant versions.
 
@@ -89,7 +454,7 @@ These open questions will be prioritized as concrete workloads require them:
 
 | Question | Evidence needed |
 | --- | --- |
-| Can a detached plan bind through `query(&plan)`? | Ordinary closure parameters still infer. Binding after a projection preserves output type, stage order, row ownership, and early refusals. |
+| Can [named rules and inline conditions](#what-disappears) share `query`? | Ordinary closure parameters still infer. Binding after a projection preserves output type, stage order, row ownership, and early refusals. |
 | How can capture stay cheap on small inputs? | Measure fresh and saved predicates over nullable fields and text alongside the [native loop](VERIFICATION.md#the-open-tickets-benchmark). A reused closure site must observe current values. |
 | Which combinations of fields establish a unique order after projection and grouping? | Composite `#[linqr(key)]` establishes entity sort and `seek_after` uniqueness; extend proof coverage to projected and grouped shapes across consecutive pages with ties and missing values. |
 | How should queries over group members and related rows compose? | Define per-group windows, residual join predicates, and universal conditions. Cover missing matches, duplicate keys, empty groups, and independent scopes on both inputs. |

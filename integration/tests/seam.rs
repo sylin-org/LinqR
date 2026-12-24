@@ -68,8 +68,7 @@ async fn three_way_sqlite_vec_jsondoc_seam_join_sync_and_async() -> anyhow::Resu
         })
         .select(|o, t, r| (o.id, t.label, r.currency))
         .order_by(|row| row.0)
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(
         sync_rows,
         vec![
@@ -80,9 +79,9 @@ async fn three_way_sqlite_vec_jsondoc_seam_join_sync_and_async() -> anyhow::Resu
 
     // Same 3-way join awaited via `.await`.
     let async_rows: Vec<(u64, String, String)> = scoped_orders
-        .seam()
-        .inner_join((&tiers).seam(), |o, t| o.tier_id == t.id)
-        .inner_join(scoped_regions.seam(), |o, _t, r| {
+        .seam_async()
+        .inner_join((&tiers).seam_async(), |o, t| o.tier_id == t.id)
+        .inner_join(scoped_regions.seam_async(), |o, _t, r| {
             o.region_code == r.code
         })
         .select(|o, t, r| (o.id, t.label, r.currency))
@@ -97,8 +96,7 @@ async fn three_way_sqlite_vec_jsondoc_seam_join_sync_and_async() -> anyhow::Resu
         .left_join((&tiers).seam(), |o, t| o.tier_id == t.id)
         .select(|o, t| (o.id, t.label))
         .order_by(|row| row.0)
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(
         left_rows,
         vec![
@@ -115,8 +113,7 @@ async fn three_way_sqlite_vec_jsondoc_seam_join_sync_and_async() -> anyhow::Resu
         .inner_join(scoped_regions.seam(), |o, r| o.region_code == r.code)
         .query(|_o, r| 10 / r.divisor == 5)
         .select(|o, _r| o.id)
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(safe_div, vec![1]);
 
     // Pre-join window preservation: taking only the first tier (id == 10, "Gold") before joining
@@ -126,8 +123,7 @@ async fn three_way_sqlite_vec_jsondoc_seam_join_sync_and_async() -> anyhow::Resu
         .seam()
         .inner_join(top_tier, |o, t| o.tier_id == t.id)
         .select(|o, _t| o.id)
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(windowed_ids, vec![1]);
 
     // Reverse the inputs to exercise a scoped async driver as the probed branch.
@@ -145,8 +141,7 @@ async fn three_way_sqlite_vec_jsondoc_seam_join_sync_and_async() -> anyhow::Resu
         .scoped(|o| o.tenant_id == 999)
         .seam()
         .inner_join((&tiers).seam(), |o, t| o.tier_id == t.id)
-        .count()
-        .run()?;
+        .count()?;
     assert_eq!(empty_count, 0);
 
     Ok(())
@@ -210,8 +205,7 @@ async fn seam_phase2_semi_joins_having_composite_pushdown_and_bounded_streaming(
         .query(|o, _l| o.tenant_id == 7)
         .select(|o, l| (o.id, l.id, l.qty))
         .order_by(|r| (r.0, r.1))
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(composite_sync, vec![(1, 101, 5), (1, 102, 7), (2, 103, 3)]);
 
     // 2. Cross-source `.has`, `.lacks`, `.with`, `.without` + chained `.inner_join` across 3 engines!
@@ -220,16 +214,14 @@ async fn seam_phase2_semi_joins_having_composite_pushdown_and_bounded_streaming(
         .has(scoped_lines.seam(), |o, l| o.id == l.order_id)
         .select(|o| o.id)
         .order_by(|id| *id)
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(has_ids, vec![1, 2]);
 
     let lacks_ids: Vec<u64> = scoped_orders
         .seam()
         .lacks(scoped_lines.seam(), |o, l| o.id == l.order_id)
         .select(|o| o.id)
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(lacks_ids, vec![4]);
 
     // Chained `.with` (JsonDoc) + `.without` (Vec) + `.inner_join` (Vec) on SQLite orders!
@@ -239,8 +231,7 @@ async fn seam_phase2_semi_joins_having_composite_pushdown_and_bounded_streaming(
         .without((&refunds).seam().on(|o, r| o.id == r.order_id))
         .inner_join((&tiers).seam(), |o, t| o.tier_id == t.id)
         .select(|o, t| (o.id, t.label))
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(settled_with_tier, vec![(1, "Gold".to_owned())]);
 
     // 3. Server-pushed `.having(..)` across `.seam()` and `.seam_async()` + `Query::seam_async()`!
@@ -253,8 +244,7 @@ async fn seam_phase2_semi_joins_having_composite_pushdown_and_bounded_streaming(
                 .on(|o, l| o.id == l.order_id),
         )
         .select(|o| o.id)
-        .all()
-        .run()?;
+        .all()?;
     assert_eq!(multi_line_orders, vec![1]);
 
     let high_qty_async: Vec<u64> = scoped_orders
@@ -362,18 +352,17 @@ async fn rejected_last_place_still_exhausts_the_join_window() -> anyhow::Result<
         .take(1)
         .query(|r| r.active)
         .select(|r| (r.divisor, r.active))
-        .all()
-        .run()?;
+        .all()?;
     assert!(expected.is_empty());
-    assert_eq!(joined!(seam, 1).count().run()?, 0);
+    assert_eq!(joined!(seam, 1).count()?, 0);
     assert_eq!(joined!(seam_async, 1).all().await?, expected);
-    assert_eq!(joined!(seam, 1).all().run()?, expected);
+    assert_eq!(joined!(seam, 1).all()?, expected);
     assert_eq!(joined!(seam, 1).rows().pull_sync(2)?, None);
     assert_eq!(joined!(seam_async, 1).rows().pull(2).await?, None);
 
     // Widening the window makes the second row's error observable.
     assert!(matches!(
-        joined!(seam, 2).all().run(),
+        joined!(seam, 2).all(),
         Err(SeamError::Eval(EvalError::DivisionByZero))
     ));
     assert!(matches!(
@@ -469,7 +458,7 @@ async fn join_windows_restart_after_sort_and_group_boundaries() -> anyhow::Resul
         };
     }
     let expected = vec![(true, 3)];
-    assert_eq!(grouped!(seam).all().run()?, expected);
+    assert_eq!(grouped!(seam).all()?, expected);
     assert_eq!(grouped!(seam_async).rows().pull(2).await?, Some(expected));
     Ok(())
 }
@@ -517,7 +506,7 @@ async fn windowed_right_preserves_duplicates_and_null_padding_across_chunks() ->
     }
     let mut expected = [(1, Some(20)), (1, Some(10))].repeat(n);
     expected.extend([(2, Some(30)), (3, None), (4, Some(20)), (4, Some(10))]);
-    assert_eq!(joined!(seam).all().run()?, expected);
+    assert_eq!(joined!(seam).all()?, expected);
     assert_eq!(joined!(seam_async).all().await?, expected);
     assert_eq!(
         joined!(seam).rows().pull_sync(expected.len() + 1)?.unwrap(),
@@ -557,7 +546,7 @@ async fn composite_probes_match_whole_keys_and_preserve_input_order() -> anyhow:
                 .select(|_, r| r.price)
         };
     }
-    assert_eq!(joined!(seam).all().run()?, [1, 2, 3]);
+    assert_eq!(joined!(seam).all()?, [1, 2, 3]);
     assert_eq!(
         joined!(seam_async).rows().pull(5).await?,
         Some(vec![1, 2, 3])
@@ -568,8 +557,7 @@ async fn composite_probes_match_whole_keys_and_preserve_input_order() -> anyhow:
             .has((&right).seam(), |l, r| l.tenant == r.tenant
                 && l.symbol == r.symbol)
             .select(|l| l.tenant)
-            .all()
-            .run()?,
+            .all()?,
         [0, n as i64]
     );
     assert_eq!(
@@ -616,8 +604,7 @@ async fn predicate_joins_evaluate_pairs_in_order_and_semi_joins_stop_on_a_match(
             .seam()
             .inner_join((&right).seam(), |l, r| l.price / r.price > 1)
             .select(|l, _| l.tenant)
-            .all()
-            .run(),
+            .all(),
         Err(SeamError::Eval(EvalError::DivisionByZero))
     ));
     Ok(())
@@ -635,15 +622,15 @@ async fn federated_reductions_preserve_checked_projection_demand() -> anyhow::Re
                 .select(|l, r| (l.price, l.price / r.price))
         };
     }
-    assert!(joined!(seam).at_least(1).run()?);
+    assert!(joined!(seam).at_least(1)?);
     assert!(joined!(seam_async).exists().await?);
-    assert_eq!(joined!(seam).take(1).sum(|r| r.0).run()?, 12);
+    assert_eq!(joined!(seam).take(1).sum(|r| r.0)?, 12);
     assert!(matches!(
         joined!(seam_async).at_least(2).await,
         Err(SeamError::Eval(EvalError::DivisionByZero))
     ));
     assert!(matches!(
-        joined!(seam).count().run(),
+        joined!(seam).count(),
         Err(SeamError::Eval(EvalError::DivisionByZero))
     ));
     assert!(matches!(
@@ -668,8 +655,7 @@ async fn federated_float_keys_use_numeric_equality_and_checked_values() -> anyho
         (&left)
             .seam()
             .lacks((&right).seam(), |l, r| *l == *r)
-            .all()
-            .run()?,
+            .all()?,
         [2.0]
     );
 
@@ -680,7 +666,6 @@ async fn federated_float_keys_use_numeric_equality_and_checked_values() -> anyho
             .inner_join((&invalid).take(1).seam(), |l, r| *l == *r)
             .select(|l, _| *l)
             .all()
-            .run()
             .is_err()
     );
     Ok(())
@@ -705,7 +690,7 @@ async fn a_semi_join_window_precedes_an_outer_probe() -> anyhow::Result<()> {
                 .select(|_, r| r.price)
         };
     }
-    assert_eq!(joined!(seam).all().run()?, [None]);
+    assert_eq!(joined!(seam).all()?, [None]);
     assert_eq!(joined!(seam_async).rows().pull(2).await?, Some(vec![None]));
     Ok(())
 }

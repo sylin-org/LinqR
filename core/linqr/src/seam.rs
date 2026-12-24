@@ -131,7 +131,7 @@ impl<'a> JoinBackend for SeamSyncBackend<'a> {
 /// Created via [`SeamExt::seam`]. Implements [`JoinStart`], [`Executor`], [`RowSource`], and
 /// [`SyncRowSource`], so `.inner_join(...)`, `.left_join(...)`, `.has(...)`, `.lacks(...)`,
 /// `.with(...)`, `.without(...)`, `.query(...)`, `.order_by(...)`, `.select(...)`, `.rows()`,
-/// `.pages(...)`, `.count()`, `.exists()`, `.all()`, `.one()`, `.run()`, and `.await` all work
+/// `.pages(...)`, `.count()`, `.exists()`, `.all()`, and `.first()` work
 /// uniformly.
 pub struct Seam<'a, T: Queryable> {
     build: Arc<dyn Fn(LogicalPlan<T>) -> SeamSyncBackend<'a> + 'a>,

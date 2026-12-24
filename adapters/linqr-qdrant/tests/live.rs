@@ -241,7 +241,7 @@ fn uncounted_scroll_resumes_at_the_page_boundary_without_prefetching() {
     fixture.db.reset_scan_stats();
 
     // Scrolls without payload still carry cardinality across pages.
-    assert_eq!(docs.count().run().unwrap(), seed.len());
+    assert_eq!(docs.count().unwrap(), seed.len());
     assert_eq!(fixture.db.scan_stats().scrolls, 3);
     fixture.db.reset_scan_stats();
 
@@ -303,7 +303,7 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
         .select(|d| (d.id, d.embedding.l2_distance(probe)));
 
     // 1. Exact pre-filtered Top-2 uses native Qdrant `/points/query` (zero scrolls!).
-    let top2 = docs.apply(&plan).all().run().unwrap();
+    let top2 = plan.on(&docs).all().unwrap();
     assert_eq!(top2.len(), 2);
     assert_eq!(top2[0].0, 1);
     assert_eq!(top2[1].0, 3);
@@ -314,14 +314,13 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
     assert_eq!(stats.points_fetched, 2, "expected only top-2 points fetched");
     assert_eq!(stats.last_exactness, Some(QdrantExactness::Exact));
 
-    let explained = docs.apply(&plan).explain().unwrap();
+    let explained = plan.on(&docs).explain().unwrap();
     assert_eq!(explained.engine, "Qdrant");
     assert_eq!(explained.steps[0].kind, StepKind::Index);
 
     // A native offset is consumed once. A secondary key requires a local window.
     let visible = EmbeddingDoc::plan().query(|d| d.tenant_id == 42);
     let page = visible
-        .clone()
         .order_by(|d| d.embedding.l2_distance(probe))
         .skip(1)
         .take(1)
@@ -332,15 +331,15 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
         .take(1)
         .select(|d| d.id);
     db.reset_scan_stats();
-    assert!(docs.apply(&page).explain().unwrap().uses_index());
-    let fallback = docs.apply(&tied).explain().unwrap();
+    assert!(page.on(&docs).explain().unwrap().uses_index());
+    let fallback = tied.on(&docs).explain().unwrap();
     assert!(fallback.scans_table() && fallback.sorts() && !fallback.uses_index());
     assert_eq!(db.scan_stats().points_fetched, 0);
-    assert_eq!(docs.apply(&page).all().run().unwrap(), [3]);
+    assert_eq!(page.on(&docs).all().unwrap(), [3]);
     assert_eq!(db.scan_stats().vector_searches, 1);
     assert_eq!(db.scan_stats().scrolls, 0);
     db.reset_scan_stats();
-    assert_eq!(docs.apply(&tied).all().run().unwrap(), [3]);
+    assert_eq!(tied.on(&docs).all().unwrap(), [3]);
     assert_eq!(db.scan_stats().vector_searches, 0);
     assert!(db.scan_stats().scrolls > 0);
 
@@ -352,8 +351,8 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
         .take(1)
         .select(|d| d.id);
     db.reset_scan_stats();
-    assert!(docs.apply(&residual).explain().unwrap().scans_table());
-    assert_eq!(docs.apply(&residual).all().run().unwrap(), [3]);
+    assert!(residual.on(&docs).explain().unwrap().scans_table());
+    assert_eq!(residual.on(&docs).all().unwrap(), [3]);
     assert_eq!(db.scan_stats().vector_searches, 0);
     assert!(db.scan_stats().scrolls > 0);
 
@@ -361,11 +360,11 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
     let approx_db = db.with_search_mode(QdrantSearchMode::Approximate { hnsw_ef: Some(64) });
     let approx_docs = approx_db.collection_named::<EmbeddingDoc>(&coll_name);
     approx_db.reset_scan_stats();
-    let approx_plan = approx_docs.apply(&plan).explain().unwrap();
+    let approx_plan = plan.on(&approx_docs).explain().unwrap();
     assert!(approx_plan.uses_index());
     assert!(approx_plan.steps[0].operation.contains("approximate"));
     assert_eq!(approx_db.scan_stats().vector_searches, 0);
-    let approx_top2 = approx_docs.apply(&plan).all().run().unwrap();
+    let approx_top2 = plan.on(&approx_docs).all().unwrap();
     assert_eq!(approx_top2.len(), 2);
     assert_eq!(approx_top2[0].0, 1);
     let approx_stats = approx_db.scan_stats();
@@ -398,7 +397,6 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
         .inner_join(titles.seam(), |d, t| d.id == t.id)
         .select(|d, t| (d.id, t.title))
         .all()
-        .run()
         .unwrap();
     assert_eq!(
         enriched,

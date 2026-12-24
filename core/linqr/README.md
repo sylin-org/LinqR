@@ -12,7 +12,7 @@ cargo add linqr
 
 ## Example
 
-Four tickets, three open and one assigned to Jo. Define one filter and reuse it for both a dashboard count and the support queue:
+Four tickets, three open and one assigned to Jo. Define one rule and reuse it for both a dashboard count and the support queue:
 
 ```rust
 use linqr::prelude::*;
@@ -33,14 +33,14 @@ fn main() -> Result<(), linqr::EvalError> {
         Ticket { id: 44, open: false, assignee: None, points: 21 },
     ];
 
-    let ids = tickets.select(|t| t.id).run()?;
-    let open = tickets.query(|t| t.open).run()?;
+    let ids = tickets.select(|t| t.id).all()?;
+    let open = tickets.query(|t| t.open).all()?;
     assert_eq!(ids, [41, 42, 43, 44]);
     assert_eq!(open.len(), 3);
 
-    let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
-    let count = tickets.apply(&waiting).count().run()?;
-    let queue = tickets.apply(&waiting).select(|t| t.id).run()?;
+    let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
+    let count = waiting.on(&tickets).count()?;
+    let queue = waiting.on(&tickets).select(|t| t.id).all()?;
     assert_eq!(count, 2);
     assert_eq!(queue, [41, 43]);
     Ok(())
@@ -57,7 +57,7 @@ If the team proposes switching the queue rule to open tickets worth at least 8 p
 
 `#[derive(Queryable)]` generates a typed proxy so Rust checks field names and types at compile time. LinqR records the expression and binds captured values as parameters. Keep plain closures pure because LinqR can replay them to explore branches; `q!` lowers an expression in a single pass at compile time.
 
-Queries are lazy and read no data until you call `.run()?` (on synchronous sources) or `.await?` (on any source). Omitting a terminal returns all matching rows. With default features, `linqr` depends only on its proc-macro crate `linqr-macros`.
+A query reads nothing until you ask for an answer. Use `.count()?` on a collection, `.count().await?` on an async source and `.all()` for rows. With default features, `linqr` depends only on its proc-macro crate `linqr-macros`.
 
 ## Features
 
@@ -65,7 +65,7 @@ Queries are lazy and read no data until you call `.run()?` (on synchronous sourc
 | --- | --- | --- |
 | `policy` | yes | `#[rules]`, `Policy<T>`, validation and audits |
 | `guard` | yes | `Guard`, `Permit`, column checks and sealed row scopes |
-| `verify` | no | Static comparison of filters and generated witness rows |
+| `verify` | no | Static comparison of rules and generated witness rows |
 | `router` | no | `Router<T>` for standing queries over events and row changes |
 | `uuid`, `chrono`, `time`, `rust_decimal` | no | Column types from those crates |
 
@@ -73,7 +73,7 @@ Queries are lazy and read no data until you call `.run()?` (on synchronous sourc
 
 ## Databases, streams, and consoles
 
-The same filters and plans run against [databases and streams](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Follow-a-count.md); see the [provider guide](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) for adapters, supported operations, and limits. To expose a guarded query console to users or tools, see [Build a query language](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Build-a-query-language.md).
+The same rules and plans run against [databases and streams](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Follow-a-count.md); see the [provider guide](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) for adapters, supported operations, and limits. To expose a guarded query console to users or tools, see [Build a query language](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Build-a-query-language.md).
 
 ## Documentation
 

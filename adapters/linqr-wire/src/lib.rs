@@ -53,7 +53,7 @@
 //!     }))?;
 //!
 //!     // The caller sees tenant 42 only, whatever the request asks for.
-//!     let permit = Permit::from_filter(Ticket::filter(|t| t.tenant_id == 42));
+//!     let permit = Permit::from_filter(Ticket::rule(|t| t.tenant_id == 42));
 //!     let limits = WireLimits { default_take: 10, max_take: 50 };
 //!     let rows = request.execute_sync(&tickets, Some(&permit), limits)?;
 //!
@@ -75,10 +75,9 @@ use linqr::guard::{
 };
 use linqr::scoped::NarrowScope;
 use linqr::ir::{
-    CmpOp, ExprNode, FieldAggregate, FieldId, Filter, Plan, PredicateBuilder, PredicateExpr,
+    CmpOp, ExprNode, FieldAggregate, FieldId, Rule, Plan, PredicateBuilder, PredicateExpr,
     Projected, Real, Scalar, ScalarRow, SortDir,
 };
-use linqr::query::LinqSource;
 use linqr::question::{Exists, Measures, Question, RowCount};
 use linqr::seek::{Cursor, SeekError, SeekPage};
 use linqr::value::{Date, Decimal, Timestamp, Uuid};
@@ -288,7 +287,7 @@ impl From<serde_json::Error> for WireError {
 pub enum WireExecError<E> {
     /// Parsing, validation, [`WireLimits`], or [`Permit`] column authorization failed before execution.
     Wire(WireError),
-    /// The underlying [`LinqSource`] failed during query execution.
+    /// The underlying [`linqr::LinqSource`] failed during query execution.
     Source(E),
 }
 
