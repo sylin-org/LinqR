@@ -743,7 +743,7 @@ fn restricted_fields_are_absent_from_discovery_lookup_hints_and_suggestions() {
 }
 
 #[test]
-fn relational_parsing_checks_host_clauses_even_on_cache_hits() {
+fn relational_parsing_checks_host_clauses_in_text_and_tokens() {
     let codec = Codec::builder().entity::<Service>("svc").flag("details", &[]).build().unwrap();
     let argv = ["svc", "select", "id", "details"].map(String::from);
     assert!(codec.parse_for("svc", "select id").is_ok());
@@ -756,11 +756,24 @@ fn relational_parsing_checks_host_clauses_even_on_cache_hits() {
     ] {
         assert!(err.to_string().contains("unhandled host clause"));
     }
-    let hot = HotCodecCache::new(codec, 4);
+}
+
+#[test]
+fn rejected_host_clauses_do_not_evict_or_count_as_relational_hits() {
+    let codec = Codec::builder().entity::<Service>("svc").flag("details", &[]).build().unwrap();
+    let hot = HotCodecCache::new(codec, 1);
+    let valid = hot.parse_command_hot("svc select id", 1).unwrap();
+    for result in [hot.parse_hot("svc", "details", 1), hot.parse_command_hot("svc details", 1)] {
+        assert!(matches!(result, Err(CodecError::UnhandledClause { .. })));
+    }
+    let stats = hot.stats();
+    assert_eq!((stats.entries, stats.evictions, stats.hits, stats.misses), (1, 0, 0, 3));
+    assert!(Arc::ptr_eq(&valid, &hot.parse_command_hot("svc select id", 1).unwrap()));
+
     hot.decode_hot("svc", "details", 1).unwrap();
+    assert!(matches!(hot.parse_hot("svc", "details", 1), Err(CodecError::UnhandledClause { .. })));
     hot.decode_command_hot("svc details", 1).unwrap();
-    assert!(hot.parse_hot("svc", "details", 1).is_err());
-    assert!(hot.parse_command_hot("svc details", 1).is_err());
-    assert_eq!(hot.stats().hits, 2);
-    assert!(hot.parse_command_hot("svc select id", 1).is_ok());
+    assert!(matches!(hot.parse_command_hot("svc details", 1), Err(CodecError::UnhandledClause { .. })));
+    let stats = hot.stats();
+    assert_eq!((stats.entries, stats.evictions, stats.hits, stats.misses), (1, 2, 1, 5));
 }

@@ -279,9 +279,12 @@ impl AsyncCursor for MongoCursor {
             self.exhausted = true;
             return Poll::Ready(Ok(None));
         };
-        let doc = row.map_err(mongo_error)?;
-        let inner = if self.counted { extract_counted_doc(&doc)?.1 } else { &doc };
-        Poll::Ready(decode_row_doc(self.schema, &self.art, inner).map(Some))
+        let decoded = row.map_err(mongo_error).and_then(|doc| {
+            let inner = if self.counted { extract_counted_doc(&doc)?.1 } else { &doc };
+            decode_row_doc(self.schema, &self.art, inner)
+        });
+        self.exhausted = decoded.is_err();
+        Poll::Ready(decoded.map(Some))
     }
 }
 

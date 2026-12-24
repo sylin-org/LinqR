@@ -34,3 +34,11 @@ anyhow.workspace = true
 linqr-conformance.workspace = true
 linqr-fixture.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[[test]]
+name = "live"
+required-features = ["sync"]
+
+[[test]]
+name = "cardinality"
+required-features = ["sync"]

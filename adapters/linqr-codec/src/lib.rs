@@ -273,6 +273,8 @@ pub enum CodecError {
         span: Span,
         hint: Option<String>,
     },
+    /// A relational parse encountered a clause that requires a host handler.
+    UnhandledClause { clause: String, span: Span },
     /// A non-repeatable clause appeared more than once.
     DuplicateClause { clause: String, span: Span },
     /// A filter literal could not be parsed as the target column's schema type.
@@ -295,6 +297,7 @@ impl CodecError {
             | Self::UnknownToken { span, .. }
             | Self::Syntax { span, .. }
             | Self::InvalidClauseValue { span, .. }
+            | Self::UnhandledClause { span, .. }
             | Self::DuplicateClause { span, .. }
             | Self::InvalidLiteral { span, .. } => Some(*span),
             Self::Complexity { .. } => None,
@@ -351,6 +354,7 @@ impl fmt::Display for CodecError {
                 }
                 Ok(())
             }
+            Self::UnhandledClause { clause, .. } => write!(f, "unhandled host clause `{clause}`"),
             Self::Syntax { message, hint, .. } => {
                 write!(f, "syntax error: {message}")?;
                 if let Some(h) = hint {
@@ -870,6 +874,10 @@ impl Codec {
     /// Decodes a query string targeting a known `entity` name or alias.
     pub fn decode_for(&self, entity: &str, input: &str) -> Result<DecodedQuery, CodecError> {
         let entry = self.resolve_entity_entry(entity, Span::new(0, 0))?;
+        self.decode_entry(entry, input)
+    }
+
+    fn decode_entry(&self, entry: &EntityEntry, input: &str) -> Result<DecodedQuery, CodecError> {
         let tokens = tokenizer::tokenize(input)?;
         parser::parse_query(self, entry, &tokens)
     }
@@ -1158,11 +1166,9 @@ fn argv_len(tokens: &[String]) -> usize {
 
 impl DecodedQuery {
     fn require_relational(&self, len: usize) -> Result<(), CodecError> {
-        self.clauses.reject_unhandled(&[]).map_err(|clause| CodecError::Syntax {
-            message: format!("unhandled host clause `{clause}`"),
+        self.clauses.reject_unhandled(&[]).map_err(|clause| CodecError::UnhandledClause {
+            clause,
             span: Span::new(0, len),
-            hint: None,
-        })?;
-        Ok(())
+        })
     }
 }

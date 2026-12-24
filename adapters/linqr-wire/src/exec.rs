@@ -333,6 +333,10 @@ impl<T: Queryable> Subscription<T> {
 
     /// For one subscription, check each side once without a router pass.
     /// Compare only presented values, so an invisible edit emits no delta.
+    ///
+    /// If a `Delta::Modified` changes the key, pass it through `KeyedEdit::from`
+    /// and `KeyedView::advance`. Applying a `KeyedChange::Batch` directly to a
+    /// map expects that move to have been split into an exit and an entry.
     pub fn present_change(
         &self,
         before: Option<&T>,

@@ -5,6 +5,19 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::thread;
 
+fn qdrant_uri() -> Option<String> {
+    let uri = std::env::var("LINQR_TEST_QDRANT_URI").unwrap_or_default();
+    let uri = uri.trim();
+    if !uri.is_empty() {
+        return Some(uri.to_owned());
+    }
+    assert!(
+        std::env::var("LINQR_REQUIRE_QDRANT").as_deref() != Ok("1"),
+        "LINQR_REQUIRE_QDRANT=1 requires a non-empty LINQR_TEST_QDRANT_URI"
+    );
+    None
+}
+
 #[derive(Queryable, Debug, PartialEq, Clone)]
 struct Number {
     n: u64,
@@ -113,7 +126,7 @@ fn unsigned_scroll() {
 
 #[test]
 fn unsigned_live() {
-    if let Ok(uri) = std::env::var("LINQR_TEST_QDRANT_URI") {
+    if let Some(uri) = qdrant_uri() {
         let db = Qdrant::connect(uri);
         check(&db, &numbers(), &unsigned());
         db.drop_collection(&format!("numeric_Number_{}", std::process::id()))
@@ -151,7 +164,7 @@ fn float_filters_use_the_exact_bits_and_preserve_order() {
     assert_eq!(filters[0]["must"][0]["match"]["value"], "0");
     assert!(filters[1].to_string().contains(&next.to_bits().to_string()));
     assert!(filters[2..].iter().all(Value::is_null));
-    if let Ok(uri) = std::env::var("LINQR_TEST_QDRANT_URI") {
+    if let Some(uri) = qdrant_uri() {
         let db = Qdrant::connect(uri);
         check(&db, &rows, &rules);
         db.drop_collection(&format!("numeric_Ratio_{}", std::process::id()))
@@ -161,7 +174,7 @@ fn float_filters_use_the_exact_bits_and_preserve_order() {
 
 #[test]
 fn create_refuses_existing_collection() {
-    let Ok(uri) = std::env::var("LINQR_TEST_QDRANT_URI") else {
+    let Some(uri) = qdrant_uri() else {
         return;
     };
     let db = Qdrant::connect(uri);
@@ -177,7 +190,7 @@ fn create_refuses_existing_collection() {
 
 #[test]
 fn insert_after_reconnect_appends() {
-    let Ok(uri) = std::env::var("LINQR_TEST_QDRANT_URI") else {
+    let Some(uri) = qdrant_uri() else {
         return;
     };
     let name = format!("append_{}", std::process::id());

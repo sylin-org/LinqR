@@ -1,6 +1,6 @@
 //! Bounded thread-safe prepared decode cache with epoch invalidation.
 
-use crate::{Codec, CodecError, DecodedQuery};
+use crate::{Codec, CodecError, DecodedQuery, Span};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,7 +23,9 @@ struct CacheState {
 /// Telemetry snapshot returned by [`HotCodecCache::stats`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HotCodecStats {
+    /// Cached commands accepted by the requested operation.
     pub hits: u64,
+    /// Lookups that required decoding, including rejected input.
     pub misses: u64,
     pub evictions: u64,
     pub entries: usize,
@@ -85,9 +87,7 @@ impl HotCodecCache {
         input: &str,
         epoch: u64,
     ) -> Result<Arc<DecodedQuery>, CodecError> {
-        let command = self.decode_hot(entity, input, epoch)?;
-        command.require_relational(input.len())?;
-        Ok(command)
+        self.lookup_or_decode(Some(entity), input, epoch, true)
     }
 
     /// Parse a cached relational command including its entity name.
@@ -96,9 +96,7 @@ impl HotCodecCache {
         input: &str,
         epoch: u64,
     ) -> Result<Arc<DecodedQuery>, CodecError> {
-        let command = self.decode_command_hot(input, epoch)?;
-        command.require_relational(input.len())?;
-        Ok(command)
+        self.lookup_or_decode(None, input, epoch, true)
     }
 
     /// Decodes a query targeting `entity` (canonical name or alias) under the
@@ -109,29 +107,7 @@ impl HotCodecCache {
         input: &str,
         epoch: u64,
     ) -> Result<Arc<DecodedQuery>, CodecError> {
-        let Some(canonical) = self.codec.resolve_entity(entity) else {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return self.codec.decode_for(entity, input).map(Arc::new);
-        };
-
-        let key = CacheKey {
-            entity: canonical.to_owned(),
-            input: input.to_owned(),
-            epoch,
-        };
-
-        if self.capacity > 0 {
-            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = guard.entries.get(&key) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(Arc::clone(hit));
-            }
-        }
-
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        let decoded = Arc::new(self.codec.decode_for(canonical, input)?);
-        self.insert(key, Arc::clone(&decoded));
-        Ok(decoded)
+        self.lookup_or_decode(Some(entity), input, epoch, false)
     }
 
     /// Decodes a full command string (first token = entity name/alias) under
@@ -141,22 +117,47 @@ impl HotCodecCache {
         input: &str,
         epoch: u64,
     ) -> Result<Arc<DecodedQuery>, CodecError> {
+        self.lookup_or_decode(None, input, epoch, false)
+    }
+
+    fn lookup_or_decode(
+        &self,
+        entity: Option<&str>,
+        input: &str,
+        epoch: u64,
+        require_relational: bool,
+    ) -> Result<Arc<DecodedQuery>, CodecError> {
+        let entry = entity
+            .map(|name| self.codec.resolve_entity_entry(name, Span::new(0, 0)))
+            .transpose()
+            .inspect_err(|_| {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+            })?;
         let key = CacheKey {
-            entity: String::new(),
+            entity: entry.map(|e| e.name.clone()).unwrap_or_default(),
             input: input.to_owned(),
             epoch,
         };
-
         if self.capacity > 0 {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = guard.entries.get(&key) {
+                if require_relational {
+                    hit.require_relational(input.len())?;
+                }
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(Arc::clone(hit));
             }
         }
 
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let decoded = Arc::new(self.codec.decode(input)?);
+        let decoded = match entry {
+            Some(entry) => self.codec.decode_entry(entry, input)?,
+            None => self.codec.decode(input)?,
+        };
+        if require_relational {
+            decoded.require_relational(input.len())?;
+        }
+        let decoded = Arc::new(decoded);
         self.insert(key, Arc::clone(&decoded));
         Ok(decoded)
     }

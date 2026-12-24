@@ -48,6 +48,33 @@ fn a_mongodb_server_is_reachable() {
         .unwrap_or_else(|why| panic!("MongoDB at {uri} is unusable: {why}"));
 }
 
+#[tokio::test]
+async fn direct_cursor_stops_after_a_malformed_document() -> anyhow::Result<()> {
+    use linqr_store::{AsyncCursor, AsyncDriver, Fetch, lower_to_physical};
+    use mongodb::bson::doc;
+
+    #[derive(Queryable)]
+    struct Row {
+        id: i64,
+        label: String,
+    }
+
+    let Some(raw) = database() else { return Ok(()) };
+    let fixture = Fixture::new(&MongoSync::from_db(raw.clone()));
+    let db = Mongo::connect(&discover_uri().unwrap(), raw.name()).await?;
+    db.raw_collection(fixture.name()).insert_many([
+        doc! { "id": 1, "label": false },
+        doc! { "id": 2, "label": "must not be delivered" },
+    ]).await?;
+    let plan = Row::plan().order_by(|r| r.id);
+    let (template, params) = lower_to_physical(None, &plan, Fetch::All)?;
+    let (_, mut cursor) = db.into_driver()
+        .open_cursor_async(template, params, vec![fixture.name().to_owned()], false).await?;
+    assert!(cursor.next_item().await.is_err());
+    assert!(cursor.next_item().await?.is_none());
+    Ok(())
+}
+
 #[test]
 fn mongodb_is_certified_across_its_supported_capabilities_and_every_mutant_is_caught() {
     let Some(raw_db) = database() else { return };

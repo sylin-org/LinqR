@@ -78,7 +78,8 @@ Use `build_allowed` to restrict field discovery, parsing and typo suggestions
 to the same set of fields. Apply the caller’s permit when compiling the
 request. If the host already knows the entity, use `parse_for` or
 `parse_tokens_for`. The cache offers `parse_hot` for a known entity and
-`parse_command_hot` for a complete command. Both reject host clauses.
+`parse_command_hot` for a complete command. Both return `CodecError::UnhandledClause`
+for host clauses. Rejected parses leave cached entries and hit counts unchanged.
 Change the cache epoch and rebuild the field list when authority changes.
 
 ## Supported syntax
