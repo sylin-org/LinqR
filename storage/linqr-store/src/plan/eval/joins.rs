@@ -49,7 +49,7 @@ impl<'a, T: InputRow<E>, E: From<EvalError>, I: Iterator<Item = Result<T, E>>> I
         self.visit(&sj.right, sj.relation_slot, |row| {
             let key = sj
                 .key_slots()
-                .map(|(_, i)| Ok(row.read(FieldId(i as u16))?.checked()?))
+                .map(|(_, i)| Ok(row.read(FieldId(i as u16))?.into_owned().checked()?))
                 .collect::<Result<Vec<_>, E>>()?;
             if !key.contains(&Scalar::Null) {
                 keys.insert(key);
@@ -169,7 +169,11 @@ impl<T> Topology<'_, T> {
         }
     }
 
-    fn read<E>(&self, field: FieldId, row: impl FnOnce(usize) -> usize) -> Result<Scalar, E>
+    fn read<E>(
+        &self,
+        field: FieldId,
+        row: impl FnOnce(usize) -> usize,
+    ) -> Result<Cow<'_, Scalar>, E>
     where
         T: InputRow<E>,
     {
@@ -177,7 +181,7 @@ impl<T> Topology<'_, T> {
         let i = self.index(branch, row);
         let input = &self.inputs[branch];
         if i == input.len() {
-            Ok(Scalar::Null)
+            Ok(Cow::Owned(Scalar::Null))
         } else {
             input[i].read(local)
         }
@@ -203,9 +207,13 @@ impl<T> Topology<'_, T> {
             let key = step
                 .key_pairs
                 .iter()
-                .map(|&(_, f)| Ok(row.read(f)?.checked()?))
+                .map(|&(_, f)| {
+                    let value = row.read(f)?;
+                    value.validate()?;
+                    Ok(value)
+                })
                 .collect::<Result<Vec<_>, E>>()?;
-            if !key.contains(&Scalar::Null) {
+            if !key.iter().any(|v| **v == Scalar::Null) {
                 let bucket = index.entry(key).or_insert_with(|| {
                     buckets.push(Vec::new());
                     buckets.len() - 1
@@ -230,7 +238,9 @@ impl<T> Topology<'_, T> {
         self.visit(parent, &mut |i| {
             key.clear();
             for &(field, _) in &step.key_pairs {
-                key.push(self.read(field, |_| i)?.checked()?);
+                let value = self.read(field, |_| i)?;
+                value.validate()?;
+                key.push(value);
             }
             links[i] = index.get(&key).copied().unwrap_or(0);
             Ok::<_, E>(())
@@ -494,7 +504,7 @@ pub(super) enum Root<'a, T> {
 }
 
 impl<T: InputRow<E>, E> InputRow<E> for Root<'_, T> {
-    fn read(&self, field: FieldId) -> Result<Scalar, E> {
+    fn read(&self, field: FieldId) -> Result<Cow<'_, Scalar>, E> {
         match self {
             Self::Single(row) => row.read(field),
             Self::Joined(tree, row) => tree.read(field, |p| row[p]),

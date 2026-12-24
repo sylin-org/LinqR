@@ -33,7 +33,64 @@ fn count<R>(make: impl Fn(i64) -> R) -> usize {
     CALLS.load(Relaxed) - before
 }
 
+fn borrowed_expressions() {
+    use linqr::ir::{CmpOp, ExprNode, FieldId, PlanArena, Scalar, eval_expr, eval_fields};
+    use std::borrow::Cow;
+
+    let text = "Δ".repeat(2048);
+    let padded = format!("  {text}  ");
+    let cell = Scalar::Str(padded.clone());
+    let mut a = PlanArena::for_schema(String::schema());
+    let field = a.intern(ExprNode::Field(FieldId(0)));
+    let needle = a.bind_param(Scalar::Str(text));
+    let trimmed = a.intern(ExprNode::Trim(field));
+    let equal = a.intern(ExprNode::Cmp(CmpOp::Eq, trimmed, needle));
+    let len = a.intern(ExprNode::ByteLen(needle));
+    let native = count(|_| {
+        assert_eq!(
+            eval_expr(a.nodes(), a.params(), equal, black_box(&padded)),
+            Ok(Scalar::Bool(true))
+        );
+    });
+    let borrowed = count(|_| {
+        let read = |_| Cow::Borrowed(black_box(&cell));
+        assert_eq!(
+            eval_fields(a.nodes(), a.params(), equal, &read),
+            Ok(Scalar::Bool(true))
+        );
+        assert_eq!(
+            eval_fields(a.nodes(), a.params(), len, &read),
+            Ok(Scalar::U64(4096))
+        );
+    });
+    let owned = count(|_| eval_expr(a.nodes(), a.params(), trimmed, black_box(&padded)).unwrap());
+    println!(
+        "Allocations per 1,000 text evaluations: native {native}, borrowed {borrowed}, owned output {owned}"
+    );
+    assert_eq!([native, borrowed, owned], [0, 0, 1000]);
+
+    // Prepare each captured plan once. Reusing a warmed plan would miss
+    // a second copy of the membership list during binding.
+    let prepare = |width| {
+        let input = ["000".to_owned()];
+        let values = (0..width).map(|i| format!("{i:03}")).collect::<Vec<_>>();
+        let plans = (0..=1000)
+            .map(|_| String::plan().query(|p| p.is_in(values.clone())))
+            .collect::<Vec<_>>();
+        count(|i| {
+            let mut masks = plans[i as usize].selection_masks(&input).unwrap();
+            assert_eq!(masks.next(), Some((0, Ok(1))));
+        })
+    };
+    let one = prepare(1);
+    let many = prepare(32);
+    println!("Allocations per 1,000 membership preparations: one value {one}, 32 values {many}");
+    assert_eq!(one, many);
+    assert!(many <= 2_000);
+}
+
 fn main() {
+    borrowed_expressions();
     println!("Heap allocations per 1,000 plans (plain / q!)");
     macro_rules! report {
         ($name:literal, $plain:expr, $explicit:expr) => {{
@@ -90,6 +147,24 @@ fn main() {
     });
     println!("Allocations per 1,000 warm Vec calls: bind {bind}, apply + exists {saved}, saved exists {hit}, saved one {one}, find(42) {found}, saved sum {sum}, first poll {ready}");
     assert_eq!([bind, saved, hit, one, found, sum, ready], [0; 7]);
+
+    // The completed ScalarRow owns its buffer. Width alone must not cause
+    // repeated growth or a second collection during decoding.
+    let dynamic = |width| {
+        let plan = Ticket::plan()
+            .select_fields(&vec![Ticket::F_ID; width])
+            .unwrap();
+        count(|_| {
+            let rows = black_box(&tickets).apply(&plan).all().run().unwrap();
+            assert_eq!(rows[0].len(), width);
+            assert_eq!(rows[0][width - 1], linqr::ir::Scalar::U64(42));
+        })
+    };
+    let narrow = dynamic(1);
+    let wide = dynamic(64);
+    println!("Dynamic projections per 1,000 calls use {narrow} allocations at width 1 and {wide} at width 64");
+    assert_eq!(narrow, wide);
+    assert!(wide <= 2_000, "one result vector and one scalar buffer per call");
 
     use futures_util::{stream, FutureExt};
     use std::future::IntoFuture;

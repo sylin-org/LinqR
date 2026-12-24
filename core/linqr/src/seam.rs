@@ -854,23 +854,51 @@ where
 // Column pruning, composite pushdown, hash join & semi-join kernels
 // ============================================================================
 
+// Branch fields are strictly increasing. Scatter backwards and gather
+// forwards so an unread cell is never overwritten.
 fn expand_pruned_row(pruned: ScalarRow, needed: &[FieldId], width: usize) -> Vec<Scalar> {
-    let mut full = vec![Scalar::Null; width];
-    for (&fid, val) in needed.iter().zip(pruned.0) {
-        if let Some(slot) = full.get_mut(usize::from(fid.0)) {
-            *slot = val;
-        }
+    let mut row = pruned.into_vec();
+    row.resize(width, Scalar::Null);
+    for (i, field) in needed.iter().enumerate().rev() {
+        row.swap(i, usize::from(field.0));
     }
-    full
+    row
 }
 
-fn shrink_expanded_row(mut full: Vec<Scalar>, needed: &[FieldId]) -> ScalarRow {
-    ScalarRow(
-        needed
-            .iter()
-            .map(|fid| std::mem::replace(&mut full[usize::from(fid.0)], Scalar::Null))
-            .collect(),
-    )
+fn shrink_expanded_row(mut row: Vec<Scalar>, needed: &[FieldId]) -> ScalarRow {
+    for (i, field) in needed.iter().enumerate() {
+        row.swap(i, usize::from(field.0));
+    }
+    row.truncate(needed.len());
+    ScalarRow(row)
+}
+
+#[test]
+fn branch_slots_and_the_last_match_reuse_owned_values() {
+    let fields = [FieldId(1), FieldId(3)];
+    let mut cells = Vec::with_capacity(4);
+    let text = String::from("payload");
+    let string = text.as_ptr();
+    cells.extend([Scalar::U64(2), Scalar::Str(text)]);
+    let buffer = cells.as_ptr();
+    let expanded = expand_pruned_row(ScalarRow(cells), &fields, 4);
+    assert_eq!(expanded.as_ptr(), buffer);
+    assert_eq!(expanded[0], Scalar::Null);
+    assert_eq!(expanded[2], Scalar::Null);
+    let left = shrink_expanded_row(expanded, &fields).into_vec();
+    assert_eq!(left.as_ptr(), buffer);
+    let step = JoinStep {
+        fields: vec![FieldId(0)],
+        test: JoinTest::Keys(vec![(FieldId(0), FieldId(0))]),
+        width: 1,
+    };
+    let right = vec![vec![Scalar::U64(2)]; 2];
+    let rows = step.join(vec![left], &right, false).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0], rows[1]);
+    assert_eq!(rows[1].as_ptr(), buffer);
+    assert!(matches!(&rows[1][1], Scalar::Str(s) if s.as_ptr() == string));
+    assert!(matches!(&rows[0][1], Scalar::Str(s) if s.as_ptr() != string));
 }
 
 // Push down only non-null keys. Partition on the most selective column,
@@ -965,7 +993,7 @@ fn filter_rows(
     expr: &JoinExpression,
 ) -> Result<Vec<Vec<Scalar>>, EvalError> {
     try_retain(&mut rows, |row| {
-        Ok::<_, EvalError>(expr.evaluate(&|fid| row[usize::from(fid.0)].clone())? == Scalar::Bool(true))
+        expr.matches(&|fid| std::borrow::Cow::Borrowed(&row[usize::from(fid.0)]))
     })?;
     Ok(rows)
 }
@@ -1076,38 +1104,45 @@ impl JoinStep {
         outer: bool,
     ) -> Result<Vec<Vec<Scalar>>, EvalError> {
         let mut out = Vec::new();
-        match &self.test {
-            JoinTest::Keys(pairs) => {
-                let mut index = HashMap::<_, Vec<_>>::with_capacity(right.len());
-                for row in right {
-                    if let Some(key) = join_key(row, pairs.iter().map(|p| p.1))? {
-                        index.entry(key).or_default().push(row);
-                    }
+        let mut index = HashMap::<_, Vec<_>>::new();
+        if let JoinTest::Keys(pairs) = &self.test {
+            index.reserve(right.len());
+            for row in right {
+                if let Some(key) = join_key(row, pairs.iter().map(|p| p.1))? {
+                    index.entry(key).or_default().push(row.as_slice());
                 }
-                for row in left {
+            }
+        }
+        for mut row in left {
+            // The last match owns the left row. Only an additional match
+            // needs another copy, including for a general predicate.
+            let mut last = None;
+            let mut matched = |other| {
+                if let Some(previous) = last.replace(other) {
+                    out.push([row.as_slice(), previous].concat());
+                }
+            };
+            match &self.test {
+                JoinTest::Keys(pairs) => {
                     let key = join_key(&row, pairs.iter().map(|p| p.0))?;
                     if let Some(matches) = key.and_then(|k| index.get(&k)) {
-                        for other in matches {
-                            out.push(concat_rows(&row, other));
-                        }
-                    } else if outer {
-                        out.push(pad_row(row, self.width));
+                        matches.iter().copied().for_each(matched);
                     }
                 }
-            }
-            JoinTest::Predicate(on) => {
-                for row in left {
-                    let start = out.len();
+                JoinTest::Predicate(on) => {
                     for other in right {
                         if matches_pair(on, &row, other)? {
-                            out.push(concat_rows(&row, other));
+                            matched(other.as_slice());
                         }
-                    }
-                    if outer && out.len() == start {
-                        out.push(pad_row(row, self.width));
                     }
                 }
             }
+            match last {
+                Some(other) => row.extend_from_slice(other),
+                None if outer => row.resize(row.len() + self.width, Scalar::Null),
+                None => continue,
+            }
+            out.push(row);
         }
         Ok(out)
     }
@@ -1161,26 +1196,14 @@ fn join_key(
 }
 
 fn matches_pair(on: &JoinExpression, left: &[Scalar], right: &[Scalar]) -> Result<bool, EvalError> {
-    Ok(on.evaluate(&|field| {
-        let index = usize::from(field.0);
-        if index < left.len() {
-            left[index].clone()
+    on.matches(&|field| {
+        let i = usize::from(field.0);
+        std::borrow::Cow::Borrowed(if i < left.len() {
+            &left[i]
         } else {
-            right[index - left.len()].clone()
-        }
-    })? == Scalar::Bool(true))
-}
-
-fn concat_rows(left: &[Scalar], right: &[Scalar]) -> Vec<Scalar> {
-    let mut row = Vec::with_capacity(left.len() + right.len());
-    row.extend_from_slice(left);
-    row.extend_from_slice(right);
-    row
-}
-
-fn pad_row(mut row: Vec<Scalar>, width: usize) -> Vec<Scalar> {
-    row.resize(row.len() + width, Scalar::Null);
-    row
+            &right[i - left.len()]
+        })
+    })
 }
 
 impl<'a, S> RelationshipBackend<S> for SeamSyncBackend<'a>
@@ -1796,6 +1819,16 @@ impl RowSelection<ExprId> {
         })?;
         Ok(rows)
     }
+
+    fn decode_chunk<T: Queryable, Out: FromRow>(
+        &mut self,
+        plan: &LogicalPlan<T>,
+        rows: Vec<Vec<Scalar>>,
+        buffer: &mut VecDeque<Out>,
+    ) -> Result<(), SeamError> {
+        let kept = self.apply_joined(plan, rows)?;
+        project_and_decode(plan, None, kept, |v| buffer.push_back(v))
+    }
 }
 
 fn eval_scalar_stages<T: Queryable>(
@@ -1811,32 +1844,31 @@ fn eval_scalar_stages<T: Queryable>(
     select_scalar_rows(plan.arena(), plan.stages(), None, rows, limit)
 }
 
-fn decode_one_projected<T: Queryable, Out: FromRow>(
+fn project_and_decode<T: Queryable, Out: FromRow>(
     plan: &LogicalPlan<T>,
     active_gen: Option<u16>,
-    row: Vec<Scalar>,
-) -> Result<Out, SeamError> {
-    let scalars = if plan.projections().is_empty() {
-        row
-    } else {
-        let mut values = Vec::with_capacity(plan.projections().len());
-        for &id in plan.projections() {
-            values.push(scalar_value(plan.arena(), active_gen, &row, id)?);
+    rows: Vec<Vec<Scalar>>,
+    mut deliver: impl FnMut(Out),
+) -> Result<(), SeamError> {
+    let arena = plan.arena();
+    let mut project =
+        crate::ir::projector(&arena.nodes, &arena.params, active_gen, plan.projections());
+    for mut row in rows {
+        if !plan.projections().is_empty() {
+            project(&mut row)?;
         }
-        values
-    };
-    Ok(Out::try_from_row(&mut scalars.into_iter())?)
+        deliver(Out::take_row(&mut row)?);
+    }
+    Ok(())
 }
 
-fn project_and_decode<T: Queryable, Out: FromRow>(
+fn decode_rows<T: Queryable, Out: FromRow>(
     plan: &LogicalPlan<T>,
     active_gen: Option<u16>,
     rows: Vec<Vec<Scalar>>,
 ) -> Result<Vec<Out>, SeamError> {
     let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        out.push(decode_one_projected(plan, active_gen, row)?);
-    }
+    project_and_decode(plan, active_gen, rows, |v| out.push(v))?;
     Ok(out)
 }
 
@@ -1868,11 +1900,11 @@ fn eval_aggregates_and_decode<T: Queryable, Out: FromRow>(
             scalar_value(plan.arena(), active_gen, row, id)
         })?;
     }
-    let vals = accs
+    let mut vals = accs
         .into_iter()
         .map(AggregateAcc::finish)
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(Out::try_from_row(&mut vals.into_iter())?)
+    Ok(Out::take_row(&mut vals)?)
 }
 
 // ============================================================================
@@ -1945,22 +1977,9 @@ impl<'a, Shape: Queryable, Out: FromRow> SyncCursor for SyncSeamCursor<'a, Shape
                     match pull() {
                         Ok(Some(chunk)) => {
                             *seen_delta += chunk.len() as u64;
-                            match selection.apply_joined(plan, chunk) {
-                                Ok(kept) => {
-                                    for row in kept {
-                                        match decode_one_projected(plan, None, row) {
-                                            Ok(decoded) => buffer.push_back(decoded),
-                                            Err(err) => {
-                                                self.mode = SyncSeamMode::Closed;
-                                                return Err(err);
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    self.mode = SyncSeamMode::Closed;
-                                    return Err(SeamError::Eval(err));
-                                }
+                            if let Err(err) = selection.decode_chunk(plan, chunk, buffer) {
+                                self.mode = SyncSeamMode::Closed;
+                                return Err(err);
                             }
                         }
                         Ok(None) => {
@@ -2016,7 +2035,7 @@ fn open_sync_seam_cursor<'a, Shape: Queryable, Out: FromRow>(
 
     let rows = eval_tree_sync(tree, &needed)?;
     let (active_gen, final_rows) = eval_scalar_stages(&plan, rows, Fetch::All)?;
-    let decoded: Vec<Out> = project_and_decode(&plan, active_gen, final_rows)?;
+    let decoded: Vec<Out> = decode_rows(&plan, active_gen, final_rows)?;
     let total = decoded.len() as u64;
     Ok((
         RunFacts::output(total),
@@ -2106,22 +2125,13 @@ impl<'c, 'a, Shape: Queryable + 'a, Out: FromRow + 'a> Future
                             match driver.stream.next_expanded().await {
                                 Ok(Some(chunk)) => {
                                     seen += chunk.len() as u64;
-                                    match driver.selection.apply_joined(&driver.plan, chunk) {
-                                        Ok(kept) => {
-                                            for row in kept {
-                                                match decode_one_projected(&driver.plan, None, row)
-                                                {
-                                                    Ok(decoded) => driver.buffer.push_back(decoded),
-                                                    Err(err) => return (driver, seen, Err(err)),
-                                                }
-                                            }
-                                            if let Some(first) = driver.buffer.pop_front() {
-                                                return (driver, seen, Ok(Some(first)));
-                                            }
-                                        }
-                                        Err(err) => {
-                                            return (driver, seen, Err(SeamError::Eval(err)));
-                                        }
+                                    if let Err(err) = driver.selection.decode_chunk(
+                                        &driver.plan, chunk, &mut driver.buffer,
+                                    ) {
+                                        return (driver, seen, Err(err));
+                                    }
+                                    if let Some(first) = driver.buffer.pop_front() {
+                                        return (driver, seen, Ok(Some(first)));
                                     }
                                 }
                                 Ok(None) => return (driver, seen, Ok(None)),
@@ -2221,7 +2231,7 @@ where
 
         let rows = eval_tree_async_checked(tree, &needed).await?;
         let (active_gen, final_rows) = eval_scalar_stages(&plan, rows, Fetch::All)?;
-        let decoded: Vec<Out> = project_and_decode(&plan, active_gen, final_rows)?;
+        let decoded: Vec<Out> = decode_rows(&plan, active_gen, final_rows)?;
         let total = decoded.len() as u64;
         Ok((
             RunFacts::output(total),
@@ -2270,7 +2280,7 @@ impl<'a, Shape: Queryable> Executor for JoinedSource<SeamSyncBackend<'a>, Shape>
         let needed = join_fields(self.tree(), plan, true);
         let rows = eval_tree_sync(self.tree(), &needed)?;
         let (active_gen, final_rows) = eval_scalar_stages(plan, rows, fetch)?;
-        project_and_decode(plan, active_gen, final_rows)
+        decode_rows(plan, active_gen, final_rows)
     }
 
     fn exec_count(&self, plan: &LogicalPlan<Shape>) -> Result<usize, Self::Error> {
@@ -2513,7 +2523,7 @@ impl<'a, Shape: Queryable> AsyncExecutor for JoinedSource<SeamAsyncBackend<'a>, 
             let needed = join_fields(self.tree(), &plan, true);
             let rows = eval_tree_async_checked(self.into_tree(), &needed).await?;
             let (active_gen, final_rows) = eval_scalar_stages(&plan, rows, fetch)?;
-            project_and_decode(&plan, active_gen, final_rows)
+            decode_rows(&plan, active_gen, final_rows)
         })
     }
 

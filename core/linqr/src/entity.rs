@@ -1149,6 +1149,12 @@ pub trait FromRow: Sized + 'static {
     const WIDTH: usize;
     /// Fallible row decoding, returning [`DecodeError`] when a scalar is missing or out of domain.
     fn try_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Self, DecodeError>;
+    /// Consume one complete row. Typed results leave the buffer empty for reuse.
+    /// A dynamic row can take ownership of the buffer itself.
+    #[doc(hidden)]
+    fn take_row(values: &mut Vec<Scalar>) -> Result<Self, DecodeError> {
+        Self::try_from_row(&mut values.drain(..))
+    }
     /// Streaming cell-by-cell row decoding directly from a [`RowAccess`] reader.
     fn try_from_access(access: &mut dyn RowAccess) -> Result<Self, DecodeError> {
         let mut iter = AccessIter { access, err: None };

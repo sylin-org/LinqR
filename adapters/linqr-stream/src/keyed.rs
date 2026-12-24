@@ -13,7 +13,7 @@
 //! monotonic revision numbers. Incomplete, duplicate-key, overflowing, stale-revision, or failed
 //! refreshes terminate with a single [`KeyedError`] and never emit partial deltas or false exits.
 
-use crate::changes::{Deliveries, RefreshPolicy, SignalRefresh, transition};
+use crate::changes::{Deliveries, RefreshPolicy, refresh_on, transition};
 use futures_core::Stream;
 use futures_util::TryFutureExt;
 use linqr::exec::{AllOp, ExecAsync};
@@ -734,7 +734,7 @@ where
     V: PartialEq + Clone,
 {
     KeyedChanges::new(
-        SignalRefresh::new(signals, RefreshPolicy::CoalescePending, make),
+        refresh_on(signals, RefreshPolicy::CoalescePending, make),
         max_rows,
     )
 }
@@ -813,7 +813,7 @@ where
     }
     let question = plan.clone().take(max_rows.saturating_add(1)).all();
     KeyedChanges::new(
-        SignalRefresh::new(signals, RefreshPolicy::CoalescePending, move || {
+        refresh_on(signals, RefreshPolicy::CoalescePending, move || {
             let key_fn = key_fn.clone();
             question
                 .clone()

@@ -152,7 +152,7 @@ pub(super) struct Entry {
 }
 
 impl InputRow for Entry {
-    fn read(&self, field: FieldId) -> Result<Scalar, StorageError> {
+    fn read(&self, field: FieldId) -> Result<std::borrow::Cow<'_, Scalar>, StorageError> {
         let plan = &self.plan.relations[self.slot];
         let value = self.guard.value();
         let idx = usize::from(field.0);
@@ -178,7 +178,7 @@ impl InputRow for Entry {
         self.next.set((idx + 1, value.len() - bytes.len()));
         let Some(raw) = raw else {
             return if col.nullable {
-                Ok(Scalar::Null)
+                Ok(std::borrow::Cow::Owned(Scalar::Null))
             } else {
                 Err(StorageError::engine(DecodeError(format!(
                     "NULL stored in non-nullable redb column '{}'",
@@ -187,7 +187,7 @@ impl InputRow for Entry {
             };
         };
         let mut raw = raw;
-        Ok(match col.ty {
+        Ok(std::borrow::Cow::Owned(match col.ty {
             ColType::Bool => Scalar::Bool(raw[0] != 0),
             ColType::I64 => Scalar::I64(i64::from_le_bytes(read(&mut raw)?)),
             ColType::U64 => Scalar::U64(u64::from_le_bytes(read(&mut raw)?)),
@@ -240,7 +240,7 @@ impl InputRow for Entry {
                 Scalar::Vector(linqr::VectorData::from_slice(&coords))
             }
             _ => unreachable!("frame rejected unsupported types"),
-        })
+        }))
     }
 }
 

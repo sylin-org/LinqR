@@ -1,26 +1,46 @@
 use super::*;
-use crate::collections::prepared::RowSelection;
+use crate::collections::prepared::{ColumnVisitor, Key, RowSelection};
+use crate::entity::{ColType, ColumnType};
+use std::borrow::Cow;
 
 // ============================================================================
 // Expression evaluator and the reference meaning of a plan
 // ============================================================================
 
-pub fn eval_expr<R: Queryable>(nodes: &[TypedNode], params: &[Scalar], id: ExprId, row: &R) -> Result<Scalar, EvalError> {
-    eval_fields(nodes, params, id, &|field| row.field_scalar(field))
-}
-
-pub fn eval_fields(nodes: &[TypedNode], params: &[Scalar], id: ExprId, row: &(impl Fn(FieldId) -> Scalar + ?Sized)) -> Result<Scalar, EvalError> {
-    try_eval_fields(nodes, params, id, &|f| Ok(row(f)))
-}
-
-/// Resolve a field only when its expression is reached, preserving the reader's errors.
-pub fn try_eval_fields<E: From<EvalError>>(
+pub fn eval_expr<R: Queryable>(
     nodes: &[TypedNode],
     params: &[Scalar],
     id: ExprId,
-    row: &dyn Fn(FieldId) -> Result<Scalar, E>,
+    row: &R,
+) -> Result<Scalar, EvalError> {
+    eval_row(
+        nodes,
+        params,
+        id,
+        &|field| Ok(R::visit_column(field, Read(row))),
+        None,
+    )
+    .map(Operand::into_owned)
+}
+
+pub fn eval_fields<'a>(
+    nodes: &[TypedNode],
+    params: &'a [Scalar],
+    id: ExprId,
+    row: &dyn Fn(FieldId) -> Cow<'a, Scalar>,
+) -> Result<Scalar, EvalError> {
+    try_eval_fields(nodes, params, id, &|f| Ok(row(f)))
+}
+
+/// Resolve a field only when reached. A decoder can return a new value or
+/// lend a cell that already exists. Only the final result must be owned.
+pub fn try_eval_fields<'a, E: From<EvalError>>(
+    nodes: &[TypedNode],
+    params: &'a [Scalar],
+    id: ExprId,
+    row: &dyn Fn(FieldId) -> Result<Cow<'a, Scalar>, E>,
 ) -> Result<Scalar, E> {
-    eval_row(nodes, params, id, row, &|_, _| unreachable!("group slot evaluated against base entity row"))
+    eval_row(nodes, params, id, &|f| row(f).map(Operand::cell), None).map(Operand::into_owned)
 }
 
 pub fn eval_group_row(
@@ -34,171 +54,234 @@ pub fn eval_group_row(
         nodes,
         params,
         id,
-        &|_| unreachable!("base entity field evaluated against post-group row"),
-        &|g, s| {
-            debug_assert_eq!(g, generation);
-            slots[s as usize].clone()
-        },
+        &|_| unreachable!("base field after grouping"),
+        Some((generation, slots)),
     )
+    .map(Operand::into_owned)
 }
 
-fn eval_row<E: From<EvalError>>(
-    nodes: &[TypedNode],
-    params: &[Scalar],
-    id: ExprId,
-    row: &dyn Fn(FieldId) -> Result<Scalar, E>,
-    group_slot: &dyn Fn(u16, u16) -> Scalar,
-) -> Result<Scalar, E> {
-    let rec = |child| eval_row(nodes, params, child, row, group_slot);
-    // A comparison reads a parameter in place. Copying one for every row would cost the
-    // parameter's whole length each time, whatever the row holds.
-    let operand = |child: ExprId| -> Result<std::borrow::Cow<'_, Scalar>, E> {
-        match &nodes[child.0 as usize].op {
-            ExprNode::Param(pid) => {
-                let param = &params[pid.0 as usize];
-                param.validate()?;
-                Ok(std::borrow::Cow::Borrowed(param))
-            }
-            _ => rec(child).map(std::borrow::Cow::Owned),
+impl ExprNode {
+    pub(crate) fn matches_text(&self, text: &str, pattern: &str) -> bool {
+        match self {
+            Self::StartsWith(..) => text.starts_with(pattern),
+            Self::EndsWith(..) => text.ends_with(pattern),
+            Self::Contains(..) => text.contains(pattern),
+            Self::Matches(_, _, separator) => crate::pattern::matches(text, pattern, *separator),
+            _ => unreachable!(),
         }
+    }
+}
+
+/// Text can also be a slice of a native column or a trimmed substring.
+/// Only non-text cells use the scalar variant, so comparisons are independent
+/// of where a value came from.
+#[derive(PartialEq)]
+enum Operand<'a> {
+    Text(Cow<'a, str>),
+    Cell(Cow<'a, Scalar>),
+}
+
+impl<'a> Operand<'a> {
+    fn cell(value: Cow<'a, Scalar>) -> Self {
+        match value {
+            Cow::Borrowed(Scalar::Str(s)) => Self::Text(Cow::Borrowed(s)),
+            Cow::Owned(Scalar::Str(s)) => Self::Text(Cow::Owned(s)),
+            other => Self::Cell(other),
+        }
+    }
+
+    fn owned(value: Scalar) -> Self {
+        Self::cell(Cow::Owned(value))
+    }
+
+    // Boolean, arithmetic and vector operators have non-text operands.
+    fn scalar(&self) -> &Scalar {
+        match self {
+            Self::Cell(v) => v,
+            Self::Text(_) => unreachable!("text operand in non-text operation"),
+        }
+    }
+
+    fn into_owned(self) -> Scalar {
+        match self {
+            Self::Text(s) => Scalar::Str(s.into_owned()),
+            Self::Cell(v) => v.into_owned(),
+        }
+    }
+
+    fn is_null(&self) -> bool {
+        matches!(self, Self::Cell(v) if **v == Scalar::Null)
+    }
+}
+
+struct Read<'a, T>(&'a T);
+impl<'a, T: Queryable> ColumnVisitor<T> for Read<'a, T> {
+    type Out = Operand<'a>;
+    fn indirect(self, field: FieldId) -> Self::Out {
+        Operand::owned(self.0.field_scalar(field))
+    }
+    fn column<C: ColumnType>(self, read: impl Fn(&T) -> &C) -> Self::Out {
+        let value = read(self.0);
+        if C::COL == ColType::Text
+            && !C::VALIDATES
+            && let Some(reader) = C::SCAN_READ
+        {
+            match reader.key(value) {
+                Some(Key::Text(text)) => return Operand::Text(Cow::Borrowed(text)),
+                None => return Operand::owned(Scalar::Null),
+                _ => {}
+            }
+        }
+        Operand::owned(value.to_scalar())
+    }
+}
+
+fn eval_row<'a, E: From<EvalError>>(
+    nodes: &[TypedNode],
+    params: &'a [Scalar],
+    id: ExprId,
+    row: &dyn Fn(FieldId) -> Result<Operand<'a>, E>,
+    group: Option<(u16, &'a [Scalar])>,
+) -> Result<Operand<'a>, E> {
+    let rec = |child| eval_row(nodes, params, child, row, group);
+    let param = |pid: ParamId| {
+        let value = &params[usize::from(pid.0)];
+        value.validate()?;
+        Ok::<_, EvalError>(value)
     };
-    Ok(match &nodes[id.0 as usize].op {
+    let op = &nodes[usize::from(id.0)].op;
+    Ok(Operand::owned(match op {
         ExprNode::ConstBool(b) => Scalar::Bool(*b),
-        ExprNode::Field(fid) => row(*fid)?.checked()?,
-        ExprNode::GroupSlot { generation, slot, .. } => group_slot(*generation, *slot).checked()?,
-        ExprNode::Param(pid) => params[pid.0 as usize].clone().checked()?,
-        ExprNode::Not(x) => match rec(*x)? {
+        ExprNode::Field(fid) => {
+            let value = row(*fid)?;
+            if let Operand::Cell(v) = &value {
+                v.validate()?;
+            }
+            return Ok(value);
+        }
+        ExprNode::GroupSlot {
+            generation, slot, ..
+        } => {
+            let (g, slots) = group.expect("group slot before grouping");
+            debug_assert_eq!(g, *generation);
+            let value = &slots[usize::from(*slot)];
+            value.validate()?;
+            return Ok(Operand::cell(Cow::Borrowed(value)));
+        }
+        ExprNode::Param(pid) => return Ok(Operand::cell(Cow::Borrowed(param(*pid)?))),
+        ExprNode::Not(x) => match rec(*x)?.scalar() {
             Scalar::Bool(b) => Scalar::Bool(!b),
             _ => unreachable!(),
         },
-        ExprNode::And(items) => {
+        ExprNode::And(items) | ExprNode::Or(items) => {
+            let stop = matches!(op, ExprNode::Or(_));
             for &c in items {
-                if rec(c)? == Scalar::Bool(false) {
-                    return Ok(Scalar::Bool(false));
+                if *rec(c)?.scalar() == Scalar::Bool(stop) {
+                    return Ok(Operand::owned(Scalar::Bool(stop)));
                 }
             }
-            Scalar::Bool(true)
-        }
-        ExprNode::Or(items) => {
-            for &c in items {
-                if rec(c)? == Scalar::Bool(true) {
-                    return Ok(Scalar::Bool(true));
-                }
-            }
-            Scalar::Bool(false)
+            Scalar::Bool(!stop)
         }
         ExprNode::Cmp(op, l, r) => {
-            let lv = operand(*l)?;
-            let rv = operand(*r)?;
-            if *lv == Scalar::Null || *rv == Scalar::Null {
-                return Ok(Scalar::Bool(false));
+            let lv = rec(*l)?;
+            let rv = rec(*r)?;
+            if lv.is_null() || rv.is_null() {
+                return Ok(Operand::owned(Scalar::Bool(false)));
             }
-            let ord = cmp_non_null(&lv, &rv);
+            let ord = || match (&lv, &rv) {
+                (Operand::Text(l), Operand::Text(r)) => Some(l.cmp(r)),
+                (Operand::Cell(l), Operand::Cell(r)) => cmp_non_null(l, r),
+                _ => None,
+            };
             let res = match op {
                 CmpOp::Eq => lv == rv,
                 CmpOp::Ne => lv != rv,
-                CmpOp::Lt => ord == Some(Ordering::Less),
-                CmpOp::Le => matches!(ord, Some(Ordering::Less | Ordering::Equal)),
-                CmpOp::Gt => ord == Some(Ordering::Greater),
-                CmpOp::Ge => matches!(ord, Some(Ordering::Greater | Ordering::Equal)),
+                CmpOp::Lt => ord() == Some(Ordering::Less),
+                CmpOp::Le => matches!(ord(), Some(Ordering::Less | Ordering::Equal)),
+                CmpOp::Gt => ord() == Some(Ordering::Greater),
+                CmpOp::Ge => matches!(ord(), Some(Ordering::Greater | Ordering::Equal)),
             };
             Scalar::Bool(res)
         }
         ExprNode::Arith(op, l, r) => {
             let lv = rec(*l)?;
             let rv = rec(*r)?;
-            match (lv, rv) {
+            match (lv.scalar(), rv.scalar()) {
                 (Scalar::Null, _) | (_, Scalar::Null) => Scalar::Null,
-                (Scalar::I64(a), Scalar::I64(b)) => Scalar::I64(op.checked(a, b)?),
-                (Scalar::U64(a), Scalar::U64(b)) => Scalar::U64(op.checked_u64(a, b)?),
+                (Scalar::I64(a), Scalar::I64(b)) => Scalar::I64(op.checked(*a, *b)?),
+                (Scalar::U64(a), Scalar::U64(b)) => Scalar::U64(op.checked_u64(*a, *b)?),
                 (Scalar::F64(a), Scalar::F64(b)) => Scalar::F64(Real(op.checked_f64(a.0, b.0)?)),
                 (Scalar::Decimal(a), Scalar::Decimal(b)) => {
-                    Scalar::Decimal(op.checked_decimal(a, b)?)
+                    Scalar::Decimal(op.checked_decimal(*a, *b)?)
                 }
                 _ => unreachable!(),
             }
         }
-        ExprNode::IsNull(x) => Scalar::Bool(rec(*x)? == Scalar::Null),
-        ExprNode::IsNotNull(x) => Scalar::Bool(rec(*x)? != Scalar::Null),
-        ExprNode::EqNullable(l, r) => Scalar::Bool(operand(*l)? == operand(*r)?),
-        ExprNode::NeNullable(l, r) => Scalar::Bool(operand(*l)? != operand(*r)?),
+        ExprNode::IsNull(x) => Scalar::Bool(rec(*x)?.is_null()),
+        ExprNode::IsNotNull(x) => Scalar::Bool(!rec(*x)?.is_null()),
+        ExprNode::EqNullable(l, r) => Scalar::Bool(rec(*l)? == rec(*r)?),
+        ExprNode::NeNullable(l, r) => Scalar::Bool(rec(*l)? != rec(*r)?),
         ExprNode::Coalesce(l, r) => {
             let v = rec(*l)?;
-            if v == Scalar::Null { rec(*r)? } else { v }
+            return if v.is_null() { rec(*r) } else { Ok(v) };
         }
-        ExprNode::Trim(x) => match rec(*x)? {
-            Scalar::Str(s) => Scalar::Str(s.trim().to_owned()),
-            Scalar::Null => Scalar::Null,
-            _ => unreachable!(),
-        },
-        ExprNode::Lower(x) => match rec(*x)? {
-            Scalar::Str(s) => Scalar::Str(s.to_lowercase()),
-            Scalar::Null => Scalar::Null,
-            _ => unreachable!(),
-        },
-        ExprNode::Upper(x) => match rec(*x)? {
-            Scalar::Str(s) => Scalar::Str(s.to_uppercase()),
-            Scalar::Null => Scalar::Null,
-            _ => unreachable!(),
-        },
-        ExprNode::ByteLen(x) => match rec(*x)? {
-            Scalar::Str(s) => Scalar::U64(s.len() as u64),
-            Scalar::Null => Scalar::Null,
-            _ => unreachable!(),
-        },
-        ExprNode::CharCount(x) => match rec(*x)? {
-            Scalar::Str(s) => Scalar::U64(s.chars().count() as u64),
-            Scalar::Null => Scalar::Null,
-            _ => unreachable!(),
-        },
-        ExprNode::StartsWith(t, pid) => {
-            params[pid.0 as usize].validate()?;
-            match (rec(*t)?, &params[pid.0 as usize]) {
-                (Scalar::Str(s), Scalar::Str(prefix)) => Scalar::Bool(s.starts_with(prefix)),
-                _ => Scalar::Bool(false),
+        ExprNode::Trim(x) => {
+            return Ok(match rec(*x)? {
+                Operand::Text(Cow::Borrowed(text)) => Operand::Text(Cow::Borrowed(text.trim())),
+                Operand::Text(Cow::Owned(mut text)) => {
+                    text.truncate(text.trim_end().len());
+                    text.drain(..text.len() - text.trim_start().len());
+                    Operand::Text(Cow::Owned(text))
+                }
+                null => null,
+            });
+        }
+        ExprNode::Lower(x) | ExprNode::Upper(x) | ExprNode::ByteLen(x) | ExprNode::CharCount(x) => {
+            let Operand::Text(s) = rec(*x)? else {
+                return Ok(Operand::owned(Scalar::Null));
+            };
+            match op {
+                ExprNode::Lower(_) => Scalar::Str(s.to_lowercase()),
+                ExprNode::Upper(_) => Scalar::Str(s.to_uppercase()),
+                ExprNode::ByteLen(_) => Scalar::U64(s.len() as u64),
+                ExprNode::CharCount(_) => Scalar::U64(s.chars().count() as u64),
+                _ => unreachable!(),
             }
         }
-        ExprNode::EndsWith(t, pid) => {
-            params[pid.0 as usize].validate()?;
-            match (rec(*t)?, &params[pid.0 as usize]) {
-                (Scalar::Str(s), Scalar::Str(suffix)) => Scalar::Bool(s.ends_with(suffix.as_str())),
-                _ => Scalar::Bool(false),
-            }
-        }
-        ExprNode::Contains(t, pid) => {
-            params[pid.0 as usize].validate()?;
-            match (rec(*t)?, &params[pid.0 as usize]) {
-                (Scalar::Str(s), Scalar::Str(needle)) => Scalar::Bool(s.contains(needle.as_str())),
-                _ => Scalar::Bool(false),
-            }
-        }
-        ExprNode::Matches(t, pid, separator) => {
-            params[pid.0 as usize].validate()?;
-            match (rec(*t)?, &params[pid.0 as usize]) {
-                (Scalar::Str(s), Scalar::Str(pattern)) =>
-                    Scalar::Bool(crate::pattern::matches(&s, pattern, *separator)),
-                _ => Scalar::Bool(false),
-            }
+        ExprNode::StartsWith(t, pid)
+        | ExprNode::EndsWith(t, pid)
+        | ExprNode::Contains(t, pid)
+        | ExprNode::Matches(t, pid, _) => {
+            let pattern = param(*pid)?;
+            Scalar::Bool(match (rec(*t)?, pattern) {
+                (Operand::Text(s), Scalar::Str(p)) => op.matches_text(&s, p),
+                _ => false,
+            })
         }
         ExprNode::InSet(value, pid) => {
             let actual = rec(*value)?;
-            let list = &params[pid.0 as usize];
-            list.validate()?;
-            let Scalar::List(items) = list else { unreachable!() };
-            Scalar::Bool(items.contains(&actual))
+            let Scalar::List(items) = param(*pid)? else {
+                unreachable!()
+            };
+            Scalar::Bool(match actual {
+                Operand::Cell(v) => items.contains(&v),
+                Operand::Text(text) => items
+                    .iter()
+                    .any(|item| matches!(item, Scalar::Str(s) if *s == text)),
+            })
         }
         ExprNode::CaseWhen { arms, else_expr } => {
             for &(c, v) in arms {
-                if rec(c)? == Scalar::Bool(true) {
+                if *rec(c)?.scalar() == Scalar::Bool(true) {
                     return rec(v);
                 }
             }
-            rec(*else_expr)?
+            return rec(*else_expr);
         }
         ExprNode::VectorDistance { metric, lhs, rhs } => {
-            let lv = operand(*lhs)?;
-            let rv = operand(*rhs)?;
-            match (&*lv, &*rv) {
+            let lv = rec(*lhs)?;
+            let rv = rec(*rhs)?;
+            match (lv.scalar(), rv.scalar()) {
                 (Scalar::Null, _) | (_, Scalar::Null) => Scalar::Null,
                 (Scalar::Vector(a), Scalar::Vector(b)) => {
                     let dist = crate::value::vector_distance(*metric, a, b)?;
@@ -207,7 +290,7 @@ fn eval_row<E: From<EvalError>>(
                 _ => unreachable!("vector distance expects equal-dimension Vector scalars"),
             }
         }
-    })
+    }))
 }
 
 /// The characters accepted by Rust's Unicode whitespace predicate. Native
@@ -533,21 +616,17 @@ impl<'a> GroupFold<'a> {
         for (key, at) in self.index {
             rows[at] = key;
         }
-        if !self.spec.distinct {
-            for (row, accs) in rows.iter_mut().zip(self.groups) {
-                let mut accs = accs.into_iter();
-                *row = self
-                    .spec
-                    .slots
-                    .iter()
-                    .map(|slot| match slot {
-                        GroupSlot::Key(i) => Ok(row[*i].clone()),
-                        GroupSlot::Aggregate(_) => {
-                            accs.next().expect("matching aggregate slot").finish()
-                        }
-                    })
-                    .collect::<Result<_, EvalError>>()?;
-            }
+        let slots = &self.spec.slots;
+        let key = |slot: GroupSlot| match slot {
+            GroupSlot::Key(i) => Some(i),
+            GroupSlot::Aggregate(_) => None,
+        };
+        let mut output = RowOutput::default();
+        for (row, accs) in rows.iter_mut().zip(self.groups) {
+            let mut accs = accs.into_iter();
+            output.assemble(row, slots, key, |_, _| {
+                accs.next().expect("matching aggregate slot").finish()
+            })?;
         }
         Ok(rows)
     }
@@ -559,10 +638,20 @@ pub(crate) fn scalar_value(
     row: &[Scalar],
     id: ExprId,
 ) -> Result<Scalar, EvalError> {
+    eval_scalar_row(&arena.nodes, &arena.params, generation, row, id)
+}
+
+fn eval_scalar_row(
+    nodes: &[TypedNode],
+    params: &[Scalar],
+    generation: Option<u16>,
+    row: &[Scalar],
+    id: ExprId,
+) -> Result<Scalar, EvalError> {
     match generation {
-        Some(g) => eval_group_row(&arena.nodes, &arena.params, id, g, row),
-        None => eval_fields(&arena.nodes, &arena.params, id, &|f| {
-            row[usize::from(f.0)].clone()
+        Some(g) => eval_group_row(nodes, params, id, g, row),
+        None => eval_fields(nodes, params, id, &|f| {
+            Cow::Borrowed(&row[usize::from(f.0)])
         }),
     }
 }
@@ -628,21 +717,88 @@ impl LogicalStage {
     }
 }
 
-/// The projection returns the complete fold output in slot order.
-#[doc(hidden)]
-pub fn group_projection_is_identity(
-    nodes: &[TypedNode],
-    generation: u16,
-    width: usize,
-    projections: &[ExprId],
-) -> bool {
-    width == projections.len() && projections.iter().enumerate().all(|(i, &id)| {
-        matches!(
-            nodes[id.0 as usize].op,
-            ExprNode::GroupSlot { generation: g, slot: s, .. }
-                if g == generation && usize::from(s) == i
-        )
-    })
+// Every expression sees the original row, even when an earlier output
+// returns one of its operands. Reuse the emptied input for the next result.
+#[derive(Default)]
+struct RowOutput {
+    last: Vec<usize>,
+    values: Vec<Scalar>,
+}
+
+impl RowOutput {
+    fn assemble<K: Copy>(
+        &mut self,
+        row: &mut Vec<Scalar>,
+        slots: &[K],
+        source: impl Fn(K) -> Option<usize>,
+        mut compute: impl FnMut(K, &[Scalar]) -> Result<Scalar, EvalError>,
+    ) -> Result<(), EvalError> {
+        let width = row.len();
+        // A prefix or the existing keys followed by measures already has its final order.
+        if slots
+            .iter()
+            .enumerate()
+            .all(|(i, &k)| source(k) == (i < width).then_some(i))
+        {
+            for v in row.iter().take(slots.len()) {
+                v.validate()?;
+            }
+            row.truncate(slots.len());
+            for &k in slots.iter().skip(width) {
+                row.push(compute(k, &row[..width])?);
+            }
+            return Ok(());
+        }
+
+        let Self { last, values: out } = self;
+        last.resize(width, 0);
+        out.clear();
+        out.reserve_exact(slots.len());
+        for (i, &k) in slots.iter().enumerate() {
+            if let Some(from) = source(k) {
+                row[from].validate()?;
+                last[from] = i;
+                out.push(Scalar::Null);
+            } else {
+                out.push(compute(k, row)?);
+            }
+        }
+        for (i, &k) in slots.iter().enumerate() {
+            if let Some(from) = source(k) {
+                out[i] = if last[from] == i {
+                    std::mem::replace(&mut row[from], Scalar::Null)
+                } else {
+                    row[from].clone()
+                };
+            }
+        }
+        std::mem::swap(row, out);
+        Ok(())
+    }
+}
+
+/// The same slot layout serves a whole batch. All expressions still run per row.
+pub(crate) fn projector<'a>(
+    nodes: &'a [TypedNode],
+    params: &'a [Scalar],
+    generation: Option<u16>,
+    ids: &'a [ExprId],
+) -> impl FnMut(&mut Vec<Scalar>) -> Result<(), EvalError> + 'a {
+    let mut output = RowOutput::default();
+    let source = move |id: ExprId| match nodes[usize::from(id.0)].op {
+        ExprNode::Field(f) if generation.is_none() => Some(usize::from(f.0)),
+        ExprNode::GroupSlot {
+            generation: g,
+            slot,
+            ..
+        } if Some(g) == generation => Some(usize::from(slot)),
+        _ => None,
+    };
+    move |row| {
+        output.assemble(row, ids, source, |id, row| {
+            eval_scalar_row(nodes, params, generation, row, id)
+        })
+    }
 }
 
 pub fn project_group_rows(
@@ -652,18 +808,9 @@ pub fn project_group_rows(
     mut rows: Vec<Vec<Scalar>>,
     projections: &[ExprId],
 ) -> Result<Vec<Vec<Scalar>>, EvalError> {
-    if projections.is_empty()
-        || rows
-            .first()
-            .is_none_or(|r| group_projection_is_identity(nodes, generation, r.len(), projections))
-    {
-        return Ok(rows);
-    }
-    for row in &mut rows {
-        *row = projections
-            .iter()
-            .map(|&p| eval_group_row(nodes, params, p, generation, row))
-            .collect::<Result<_, _>>()?;
+    if !projections.is_empty() {
+        rows.iter_mut()
+            .try_for_each(projector(nodes, params, Some(generation), projections))?;
     }
     Ok(rows)
 }
@@ -931,6 +1078,186 @@ pub fn visit_unfused_items<T: Queryable, I: std::borrow::Borrow<T>>(
 mod tests {
     use super::*;
     use crate::Decimal;
+
+    #[test]
+    fn branches_lend_the_selected_substring_and_skip_unreached_reads() {
+        let mut a = PlanArena::for_schema(<(Option<String>, String)>::schema());
+        let field = a.intern(ExprNode::Field(FieldId(0)));
+        let skipped = a.intern(ExprNode::Field(FieldId(1)));
+        let fallback = a.bind_param(Scalar::Str("  default ".into()));
+        let first = a.intern(ExprNode::Coalesce(field, fallback));
+        let yes = a.intern(ExprNode::ConstBool(true));
+        let case = a.intern(ExprNode::CaseWhen {
+            arms: vec![(yes, first)],
+            else_expr: skipped,
+        });
+        let trimmed = a.intern(ExprNode::Trim(case));
+        let cell = Scalar::Str("  Δelta  ".into());
+        let Scalar::Str(text) = &cell else {
+            unreachable!()
+        };
+        let Scalar::Str(default) = &a.params[0] else {
+            unreachable!()
+        };
+        for (input, expected) in [(&cell, text.trim()), (&Scalar::Null, default.trim())] {
+            let result = eval_row(
+                &a.nodes,
+                &a.params,
+                trimmed,
+                &|f| {
+                    assert_eq!(f, FieldId(0));
+                    Ok::<_, EvalError>(Operand::cell(Cow::Borrowed(input)))
+                },
+                None,
+            )
+            .unwrap();
+            let Operand::Text(Cow::Borrowed(actual)) = result else {
+                panic!("copied branch")
+            };
+            assert_eq!(actual, expected);
+            assert_eq!(actual.as_ptr(), expected.as_ptr());
+        }
+
+        let original = text.clone();
+        let ptr = original.as_ptr();
+        let input = std::cell::Cell::new(Some(original));
+        let result = eval_fields(&a.nodes, &a.params, trimmed, &|_| {
+            Cow::Owned(Scalar::Str(input.take().unwrap()))
+        })
+        .unwrap();
+        let Scalar::Str(actual) = result else {
+            panic!()
+        };
+        assert_eq!(actual, "Δelta");
+        assert_eq!(actual.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn borrowed_groups_validate_on_demand_and_keep_byte_buffers() {
+        let mut a = PlanArena::for_schema(Vec::<u8>::schema());
+        let slot = a.intern_checked(ExprNode::GroupSlot {
+            generation: 1,
+            slot: 0,
+            ty: ValueType::of(ValueKind::Bytes, false),
+        });
+        let value = Scalar::Bytes(vec![42; 4096]);
+        let slots = [value];
+        let result = eval_row(&a.nodes, &[], slot, &|_| unreachable!(), Some((1, &slots)));
+        assert!(
+            matches!(result, Ok::<_, EvalError>(Operand::Cell(Cow::Borrowed(v))) if std::ptr::eq(v, &slots[0]))
+        );
+        let checked = a.intern(ExprNode::IsNull(slot));
+        assert_eq!(
+            eval_group_row(&a.nodes, &[], checked, 1, &[Scalar::F64(Real(f64::NAN))]),
+            Err(EvalError::NonFiniteFloat)
+        );
+    }
+
+    #[test]
+    fn text_pattern_checks_its_parameter_first_but_membership_reads_its_input_first() {
+        let mut a = PlanArena::for_schema(String::schema());
+        let field = a.intern(ExprNode::Field(FieldId(0)));
+        let pattern = a.push_binding(Scalar::Str("x".into())).unwrap();
+        let list = a
+            .push_binding(Scalar::List(vec![Scalar::Str("x".into())]))
+            .unwrap();
+        let contains = a.intern(ExprNode::Contains(field, pattern));
+        let member = a.intern(ExprNode::InSet(field, list));
+        let invalid = Scalar::F64(Real(f64::NAN));
+        let params = [invalid.clone(), Scalar::List(vec![invalid])];
+        let read = |_| Err(EvalError::DivisionByZero);
+        assert_eq!(
+            try_eval_fields(&a.nodes, &params, contains, &read),
+            Err(EvalError::NonFiniteFloat)
+        );
+        assert_eq!(
+            try_eval_fields(&a.nodes, &params, member, &read),
+            Err(EvalError::DivisionByZero)
+        );
+    }
+
+    #[test]
+    fn group_key_moves_to_its_last_slot_and_the_complete_row_can_be_taken() {
+        let spec = GroupSpec {
+            generation: 0,
+            keys: vec![ExprId(0)],
+            slots: vec![
+                GroupSlot::Key(0),
+                GroupSlot::Aggregate(AggregateOp::Count),
+                GroupSlot::Key(0),
+            ],
+            distinct: false,
+        };
+        let text = String::from("Ada");
+        let original = text.as_ptr();
+        let key = std::cell::Cell::new(Some(text));
+        let mut fold = GroupFold::new(&[], &[], &spec);
+        fold.observe_by(|_| Ok::<_, EvalError>(Scalar::Str(key.take().unwrap())))
+            .unwrap();
+        let mut row = fold.finish().unwrap().pop().unwrap();
+        let allocation = row.as_ptr();
+        let taken = ScalarRow::take_row(&mut row).unwrap();
+        assert!(row.is_empty());
+        assert_eq!(taken.as_slice().as_ptr(), allocation);
+        let [Scalar::Str(copy), Scalar::U64(1), Scalar::Str(moved)] = taken.as_slice() else {
+            panic!()
+        };
+        assert_eq!(moved, "Ada");
+        assert_eq!(copy, moved);
+        assert_ne!(copy.as_ptr(), original);
+        assert_eq!(moved.as_ptr(), original);
+    }
+
+    #[test]
+    fn mixed_projection_moves_payloads_after_checks_and_reuses_the_previous_row() {
+        let mut arena = PlanArena::for_schema(<(String, Vec<u8>)>::schema());
+        let name = arena.intern(ExprNode::Field(FieldId(0)));
+        let bytes = arena.intern(ExprNode::Field(FieldId(1)));
+        let length = arena.intern(ExprNode::ByteLen(name));
+        let ids = [bytes, name, length, name];
+        let mut project = projector(&arena.nodes, &arena.params, None, &ids);
+        let mut previous = None;
+        for text in ["Ada", "Δ"] {
+            let mut row = Vec::with_capacity(4);
+            let name = text.to_owned();
+            let data = vec![7u8; 12];
+            let (name_ptr, data_ptr) = (name.as_ptr(), data.as_ptr());
+            row.extend([Scalar::Str(name), Scalar::Bytes(data)]);
+            let buffer = row.as_ptr();
+            project(&mut row).unwrap();
+            if let Some(ptr) = previous {
+                assert_eq!(row.as_ptr(), ptr);
+            }
+            previous = Some(buffer);
+            let (data, copy, len, moved) =
+                <(Vec<u8>, String, u64, String)>::take_row(&mut row).unwrap();
+            assert_eq!(data.as_ptr(), data_ptr);
+            assert_eq!(len, text.len() as u64);
+            assert_eq!(copy, text);
+            assert_eq!(moved, text);
+            assert_eq!(moved.as_ptr(), name_ptr);
+            assert_ne!(copy.as_ptr(), name_ptr);
+        }
+    }
+
+    #[test]
+    fn direct_outputs_validate_in_expression_order_and_skip_unused_cells() {
+        let mut arena = PlanArena::for_schema(<(u64, f64)>::schema());
+        let n = arena.intern(ExprNode::Field(FieldId(0)));
+        let bad = arena.intern(ExprNode::Field(FieldId(1)));
+        let div = arena.intern(ExprNode::Arith(ArithOp::Div, n, n));
+        let run = |ids: &[ExprId]| {
+            let mut row = vec![Scalar::U64(0), Scalar::F64(Real(f64::NAN))];
+            let ptr = row.as_ptr();
+            projector(&arena.nodes, &arena.params, None, ids)(&mut row)?;
+            assert_eq!(ptr, row.as_ptr());
+            Ok::<_, EvalError>(row)
+        };
+        assert_eq!(run(&[n]), Ok(vec![Scalar::U64(0)]));
+        assert_eq!(run(&[n, bad]), Err(EvalError::NonFiniteFloat));
+        assert_eq!(run(&[div, bad]), Err(EvalError::DivisionByZero));
+        assert_eq!(run(&[bad, div]), Err(EvalError::NonFiniteFloat));
+    }
 
     #[test]
     fn sort_preserves_ties_and_leaves_rows_intact_on_a_failed_key() {

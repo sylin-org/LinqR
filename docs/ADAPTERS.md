@@ -103,7 +103,8 @@ per relation to `PhysicalRequest::open_inputs` or `count_inputs`. Implement
 that keeps its backing data alive through sorting and joins. A candidate can
 own a read guard, an Arrow batch handle or a JSON point. It needs only a
 fallible field reader. Use `RelationPlan::demanded_columns`
-to restrict the fetch. In `read`, convert the requested physical field and
+to restrict the fetch. Return `Cow::Borrowed` when the candidate already holds
+the requested `Scalar`. Return `Cow::Owned` when the field needs decoding and
 preserve any codec error. Reads can repeat or arrive out of order. Keep the
 result stable for the lifetime of the candidate. A join can reuse one key
 or predicate result across many matches. After checking keys, the evaluator

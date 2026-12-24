@@ -601,7 +601,7 @@ impl SeekLayout {
             } else {
                 row.truncate(self.out_width);
             }
-            items.push(Out::try_from_row(&mut row.into_iter())?);
+            items.push(Out::take_row(&mut row)?);
         }
 
         let next_cursor = match last_keys {

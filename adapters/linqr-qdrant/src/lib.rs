@@ -49,8 +49,13 @@ struct Point {
 }
 
 impl InputRow for Point {
-    fn read(&self, field: FieldId) -> Result<Scalar, StorageError> {
-        decode_field(&self.plan.relations[self.slot], &self.value, usize::from(field.0))
+    fn read(&self, field: FieldId) -> Result<std::borrow::Cow<'_, Scalar>, StorageError> {
+        decode_field(
+            &self.plan.relations[self.slot],
+            &self.value,
+            usize::from(field.0),
+        )
+        .map(std::borrow::Cow::Owned)
     }
 }
 

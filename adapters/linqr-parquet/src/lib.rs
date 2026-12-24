@@ -513,7 +513,7 @@ struct ArrowRow {
 }
 
 impl InputRow for ArrowRow {
-    fn read(&self, field: FieldId) -> Result<Scalar, StorageError> {
+    fn read(&self, field: FieldId) -> Result<std::borrow::Cow<'_, Scalar>, StorageError> {
         let plan = &self.batch.plan;
         let idx = usize::from(field.0);
         let pos = plan
@@ -527,6 +527,7 @@ impl InputRow for ArrowRow {
             arr.as_ref(),
             self.index,
         )
+        .map(std::borrow::Cow::Owned)
     }
 }
 

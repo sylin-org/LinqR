@@ -2,11 +2,11 @@
 
 This document tracks what has landed in [LinqR:Prelude](../VISION.md#prelude), what remains open before `1.0.0`, and the verification gaps we want to close. For the current implementation, see [Architecture](ARCHITECTURE.md), [Query reference](QUERY.md), and the [provider matrix](PROVIDERS.md#conformance-matrix).
 
-[Shipped milestones](#shipped-milestones) · [Path to 1.0.0](#path-to-100) · [Open core questions](#core) · [Live subscriptions](#live-subscriptions) · [Adapters](#adapters) · [Known verification gaps](#known-verification-gaps)
+[Shipped milestones](#shipped-milestones) · [Execution and integration](#execution-and-integration) · [Path to 1.0.0](#path-to-100) · [Open core questions](#core) · [Live subscriptions](#live-subscriptions) · [Adapters](#adapters) · [Known verification gaps](#known-verification-gaps)
 
 ## Shipped milestones
 
-The Prelude query, wire, streaming, keyed-reconciliation, and explicit-time milestones (M0 through M5) are implemented and documented in their respective ADRs and references:
+The records below link each milestone to its implementation or measurements.
 
 | Milestone | Scope | Status | Record |
 | --- | --- | --- | --- |
@@ -16,8 +16,47 @@ The Prelude query, wire, streaming, keyed-reconciliation, and explicit-time mile
 | M3 | Standalone embeddable console & rule-review consumer | Implemented | [`examples/review_queue`](../examples/review_queue/) |
 | M4 | Incremental keyed CDC (`KeyedCdcState`), sealed `Router` subscriptions, shared acquisition benchmarks | Implemented | [ADR 0058](adr/0058-incremental-keyed-cdc-and-sealed-router-subscriptions.md), [measurements](VERIFICATION.md#keyed-subscription-measurements-m4) |
 | M5 | Explicit-time sliding window counts (`Feed::sliding_window_count`) with live/replay parity | Implemented | [ADR 0059](adr/0059-explicit-time-sliding-windows-and-replay.md) |
+| M6 | One visible state for snapshots and ordered changes. The host chooses acquisition. | Implemented | [Mixed traces](VERIFICATION.md#mixed-subscription-traces-m62), [host policy](VERIFICATION.md#host-policy-m64) |
+| M7.1–M7.16 | Demand-driven selection, decoding, join multiplicity, result ownership and borrowed expressions | Implemented | [Execution](ARCHITECTURE.md#ordering-and-selecting-buffered-rows), [allocation checks](VERIFICATION.md#measured-cost-of-capture) |
 
 <a id="m5-give-time-an-explicit-meaning"></a>
+
+## Execution and integration
+
+The [design test](../VISION.md#what-should-a-new-source-inherit) is how much
+a new source inherits. Start with a working query, remove a duplicate
+decision and compare answers, first errors, resources and caller code.
+Retain an experiment only when it improves the system as a whole.
+
+### M7.17 — Native values
+
+Trace a field from native storage through a predicate to an owned result.
+Compare `Operand`, `Key`, `ColumnVisitor`, `RowAccess` and `InputRow` by
+lifetime and purpose. Try lending text directly from Arrow, redb and JSON
+using the existing evaluator. Check skipped and invalid fields, repeated
+reads, nulls, joins and results that outlive the reader. Measure allocations
+with a wide payload and an owned-output control. Leave conversions such as
+hex decoding with the source that understands the encoding.
+
+### M8 — Thin adapters
+
+| Step | Experiment | Evidence for keeping it |
+| --- | --- | --- |
+| M8.1 | Trace one request across the KV, columnar and vector families. Identify each repeated decision and its owner. | An inventory distinguishes portable work from native access, snapshot and error handling. |
+| M8.2 | Share request preparation and relation binding where the same facts are available. | Rebinding parameters and relation names works without retaining either in cached artifacts. Invalid inputs fail before acquisition where possible. |
+| M8.3 | Resolve native access and identify the work still due locally. | Exact and approximate searches, residual filters, ties and windows agree with their declared contracts. A pushed window applies once. |
+| M8.4 | Derive explanations and execution from the same decisions. | Compare reported access with actual field reads, row groups, transfers and fallback. Distinguish estimates from observed work and protect sealed scopes. |
+| M8.5 | Remove repeated decoding, cursor and output plumbing. | Short reads, totals, first failures, cancellation and resource release agree across the affected paths. |
+| M8.6 | Build a provider from scratch against the public interfaces. | Record source-specific code, repeated decisions, dependencies and conformance coverage. Remove any abstraction the exercise fails to justify. |
+
+### M9 — Integration simplicity
+
+Use one domain rule in an application that registers a source, inspects a
+query, runs a scoped answer and follows permitted changes. Exercise denied
+fields, capability discovery, a refused operation and recovery after a gap.
+Compare how many times a caller states the rule, supplies authority or
+reconstructs an answer. Keep host choices explicit. Use the smallest
+successful example as the entry point for new users.
 
 ## Path to 1.0.0
 
@@ -64,9 +103,7 @@ acquisition costs. Neither rule belongs in the library.
 - Validation: evaluate a bridge for the Rust `validator` crate that keeps rule definitions, severities, and field paths in one policy.
 
 <a id="8-horizon"></a>
-### Further directions
-
-Compare reported and observed work across the [vector, KV, and columnar adapters](PROVIDERS.md) (including ties, residual filters, approximate ranking, rows transferred, projected columns, and skipped row groups), driving `explain()` output directly from the provider's actual execution choice.
+See [M8](#m8--thin-adapters) for the comparison of planned and observed work.
 
 ## Known verification gaps
 

@@ -501,7 +501,7 @@ impl<'a, T: Queryable> Selection<'a, T> {
 
     fn refine<const FIRST: usize>(&mut self, rows: Rows<'_, T>, mask: u64) -> Result<u64, EvalError> {
         self.position.refine(&self.stages[FIRST..], mask, |test, active| match test {
-            Test::Native(p) => Ok(p.select(rows, active)),
+            Test::Native(p) => Ok(p.select(rows, active, self.arena)),
             Test::Interpreted { id, .. } => {
                 let arena = self.arena.expect("an interpreted expression has an arena");
                 rows.checked_mask(active, |row| {
@@ -597,7 +597,7 @@ impl<'a, T: Queryable> Selection<'a, T> {
     // or suppressing an error from a preceding stage.
     fn rejected_prefix(&self, rows: Rows<'_, T>) -> Option<usize> {
         match self.stages.first()? {
-            Stage::Filter(Test::Native(p)) => p.seek(rows),
+            Stage::Filter(Test::Native(p)) => p.seek(rows, self.arena),
             _ => None,
         }
     }
@@ -671,6 +671,11 @@ impl<'a, T: Queryable> Selection<'a, T> {
         source: S,
         mut visit: impl FnMut(S::Item) -> Result<(), EvalError>,
     ) -> Result<(), EvalError> {
+        // Nothing remains to select. Leave any upstream scope and its
+        // errors with the source, and hand each item straight to the terminal.
+        if self.stages.is_empty() {
+            return source.try_visit_until(|item| visit(item).map(|()| true));
+        }
         self.visit_items::<false, S>(source, |step| match step {
             ScanEvent::Selected(item) => visit(item),
             ScanEvent::Scanned(_) => unreachable!(),

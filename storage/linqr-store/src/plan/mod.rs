@@ -1659,7 +1659,7 @@ mod tests {
             reads: Arc<[AtomicUsize; 3]>,
         }
         impl InputRow for Probe {
-            fn read(&self, field: FieldId) -> Result<Scalar, StorageError> {
+            fn read(&self, field: FieldId) -> Result<std::borrow::Cow<'_, Scalar>, StorageError> {
                 let (counter, value) = match field.0 {
                     0 => (1, Scalar::U64(self.id as u64)),
                     1 => (0, Scalar::U64(7)),
@@ -1668,7 +1668,7 @@ mod tests {
                     _ => panic!("unrequested field {field:?}"),
                 };
                 self.reads[counter].fetch_add(1, Relaxed);
-                Ok(value)
+                Ok(std::borrow::Cow::Owned(value))
             }
         }
         let counts: Vec<_> = expected

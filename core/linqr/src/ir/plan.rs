@@ -182,6 +182,9 @@ impl FromRow for ScalarRow {
     fn try_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Self, DecodeError> {
         Ok(Self(it.collect()))
     }
+    fn take_row(values: &mut Vec<Scalar>) -> Result<Self, DecodeError> {
+        Ok(Self(std::mem::take(values)))
+    }
 }
 
 /// A reusable specification, including the type and ownership of its output.

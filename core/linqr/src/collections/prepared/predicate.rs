@@ -1,8 +1,8 @@
 //! Bind field operations and current parameters to composable block predicates.
-use super::block::{MatchRows, Prefix};
 use super::Rows;
+use super::block::{MatchRows, Prefix};
 use crate::entity::{ColumnType, Queryable};
-use crate::ir::{CmpOp, ExprId, ExprNode, FieldId, KnownExpr, PlanArena, Scalar};
+use crate::ir::{CmpOp, ExprId, ExprNode, FieldId, KnownExpr, ParamId, PlanArena, Scalar};
 
 /// Value-free predicate primitives returned by the derive. Every consumer uses the same masks.
 pub enum Field<T> {
@@ -134,51 +134,22 @@ pub enum Key<'a> {
     Decimal(crate::value::Decimal),
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(super) enum ScalarKey {
-    Null,
-    Bool(bool),
-    Signed(i64),
-    Unsigned(u64),
-    Text(String),
-    Enum(u16),
-    Date(i32),
-    Timestamp(i64),
-    Uuid(u128),
-    Decimal(crate::value::Decimal),
-}
-
-impl ScalarKey {
-    fn from_scalar(s: &Scalar) -> Option<Self> {
-        Some(match s {
-            Scalar::Null => Self::Null,
+impl<'a> Key<'a> {
+    // A null is a valid key. Unsupported domains stay with the interpreter.
+    fn from_scalar(s: &'a Scalar) -> Option<Option<Self>> {
+        Some(Some(match s {
+            Scalar::Null => return Some(None),
             Scalar::Bool(v) => Self::Bool(*v),
             Scalar::I64(v) => Self::Signed(*v),
             Scalar::U64(v) => Self::Unsigned(*v),
-            Scalar::Str(v) => Self::Text(v.clone()),
+            Scalar::Str(v) => Self::Text(v),
             Scalar::Sym(v) => Self::Enum(v.ord),
             Scalar::Date(v) => Self::Date(*v),
             Scalar::Timestamp(v) => Self::Timestamp(*v),
             Scalar::Uuid(v) => Self::Uuid(*v),
             Scalar::Decimal(v) => Self::Decimal(*v),
             _ => return None,
-        })
-    }
-
-    #[inline]
-    fn as_key(&self) -> Option<Key<'_>> {
-        match self {
-            Self::Null => None,
-            Self::Bool(v) => Some(Key::Bool(*v)),
-            Self::Signed(v) => Some(Key::Signed(*v)),
-            Self::Unsigned(v) => Some(Key::Unsigned(*v)),
-            Self::Text(v) => Some(Key::Text(v.as_str())),
-            Self::Enum(v) => Some(Key::Enum(*v)),
-            Self::Date(v) => Some(Key::Date(*v)),
-            Self::Timestamp(v) => Some(Key::Timestamp(*v)),
-            Self::Uuid(v) => Some(Key::Uuid(*v)),
-            Self::Decimal(v) => Some(Key::Decimal(*v)),
-        }
+        }))
     }
 }
 
@@ -211,42 +182,37 @@ impl<T: Queryable> ColumnVisitor<T> for Readable {
     }
 }
 
-pub(super) enum TextMatch {
-    StartsWith,
-    EndsWith,
-    Contains,
-}
-
+// The prepared recipe lives alongside its arena. Keep only addresses into it.
 pub(super) enum Test {
     Pair(CmpOp, FieldId, bool),
-    ConstCmp(CmpOp, ScalarKey, bool),
-    InSet(Vec<ScalarKey>, bool),
+    ConstCmp(CmpOp, ParamId, bool),
+    InSet(ParamId),
     Null(bool),
-    Text(String, TextMatch),
+    Text(ExprId, ParamId),
 }
 
 impl Test {
     #[inline]
-    fn eval_key(&self, lhs: Option<Key<'_>>) -> bool {
+    fn eval_key(&self, lhs: Option<Key<'_>>, arena: &PlanArena) -> bool {
         match self {
             Test::Null(is_null) => lhs.is_none() == *is_null,
             Test::ConstCmp(op, rhs, nullable) => {
-                let rhs = rhs.as_key();
+                let rhs = Key::from_scalar(arena.param(*rhs)).expect("bound comparison");
                 if !*nullable && (lhs.is_none() || rhs.is_none()) {
                     return false;
                 }
                 op.test(lhs, rhs)
             }
-            Test::InSet(values, has_null) => match lhs {
-                None => *has_null,
-                Some(lhs) => values.iter().any(|v| v.as_key() == Some(lhs)),
-            },
-            Test::Text(pattern, kind) => match lhs {
-                Some(Key::Text(text)) => match kind {
-                    TextMatch::StartsWith => text.starts_with(pattern.as_str()),
-                    TextMatch::EndsWith => text.ends_with(pattern.as_str()),
-                    TextMatch::Contains => text.contains(pattern.as_str()),
-                },
+            Test::InSet(slot) => {
+                let Scalar::List(items) = arena.param(*slot) else {
+                    unreachable!()
+                };
+                items.iter().any(|v| Key::from_scalar(v) == Some(lhs))
+            }
+            Test::Text(id, slot) => match (lhs, arena.param(*slot)) {
+                (Some(Key::Text(text)), Scalar::Str(pattern)) => {
+                    arena.node(*id).matches_text(text, pattern)
+                }
                 _ => false,
             },
             Test::Pair(..) => unreachable!("handled before eval_key"),
@@ -254,7 +220,7 @@ impl Test {
     }
 }
 
-struct Inspect<'a, R>(R, &'a Test);
+struct Inspect<'a, R>(R, &'a Test, &'a PlanArena);
 impl<T: Queryable, R: MatchRows<T>> ColumnVisitor<T> for Inspect<'_, R> {
     type Out = R::Output;
     fn indirect(self, _: FieldId) -> Self::Out {
@@ -266,17 +232,32 @@ impl<T: Queryable, R: MatchRows<T>> ColumnVisitor<T> for Inspect<'_, R> {
             // Erase one reader before resolving the other, and keep the inner
             // visitor out of line so LLVM sees O(F) rather than O(F^2) IR on wide entities.
             return match key {
-                NativeRead::Signed(f) => {
-                    eval_pair(*other, self.0, Left::Signed(&|r| f(read(r))), *op, *nullable)
-                }
-                NativeRead::Unsigned(f) => {
-                    eval_pair(*other, self.0, Left::Unsigned(&|r| f(read(r))), *op, *nullable)
-                }
-                _ => eval_pair(*other, self.0, Left::Other(&|r| key.key(read(r))), *op, *nullable),
+                NativeRead::Signed(f) => eval_pair(
+                    *other,
+                    self.0,
+                    Left::Signed(&|r| f(read(r))),
+                    *op,
+                    *nullable,
+                ),
+                NativeRead::Unsigned(f) => eval_pair(
+                    *other,
+                    self.0,
+                    Left::Unsigned(&|r| f(read(r))),
+                    *op,
+                    *nullable,
+                ),
+                _ => eval_pair(
+                    *other,
+                    self.0,
+                    Left::Other(&|r| key.key(read(r))),
+                    *op,
+                    *nullable,
+                ),
             };
         }
         let test = self.1;
-        self.0.matching_dyn(&|r| test.eval_key(key.key(read(r))))
+        self.0
+            .matching_dyn(&|r| test.eval_key(key.key(read(r)), self.2))
     }
 }
 
@@ -296,8 +277,9 @@ fn eval_inspect<T: Queryable, R: MatchRows<T>>(
     id: FieldId,
     rows: R,
     test: &Test,
+    arena: Option<&PlanArena>,
 ) -> R::Output {
-    T::visit_column(id, Inspect(rows, test))
+    T::visit_column(id, Inspect(rows, test, arena.expect("bound predicate")))
 }
 
 // Returning a tagged nullable value through a dynamic call is expensive.
@@ -341,7 +323,7 @@ impl<T: Queryable, R: MatchRows<T>> ColumnVisitor<T> for Compare<'_, T, R> {
 }
 
 pub(super) enum Predicate<T> {
-    Inspect(FieldId, Box<Test>),
+    Inspect(FieldId, Test),
     Const(bool),
     Flag(FieldId, fn(Rows<'_, T>) -> u64),
     Signed(FieldId, fn(Rows<'_, T>, CmpOp, i64) -> u64, CmpOp, i64),
@@ -391,7 +373,7 @@ impl<T: Queryable> Predicate<T> {
                 }
                 Self::Inspect(
                     *f,
-                    Box::new(Test::Null(matches!(arena.node(id), ExprNode::IsNull(_)))),
+                    Test::Null(matches!(arena.node(id), ExprNode::IsNull(_))),
                 )
             }
             ExprNode::StartsWith(x, slot)
@@ -400,19 +382,10 @@ impl<T: Queryable> Predicate<T> {
                 let ExprNode::Field(f) = arena.node(*x) else {
                     return None;
                 };
-                let Scalar::Str(s) = &arena.params[slot.0 as usize] else {
-                    return None;
-                };
-                if !T::visit_column(*f, Readable) {
+                if !matches!(arena.param(*slot), Scalar::Str(_)) || !T::visit_column(*f, Readable) {
                     return None;
                 }
-                let kind = match arena.node(id) {
-                    ExprNode::StartsWith(..) => TextMatch::StartsWith,
-                    ExprNode::EndsWith(..) => TextMatch::EndsWith,
-                    ExprNode::Contains(..) => TextMatch::Contains,
-                    _ => unreachable!(),
-                };
-                Self::Inspect(*f, Box::new(Test::Text(s.clone(), kind)))
+                Self::Inspect(*f, Test::Text(id, *slot))
             }
             ExprNode::Cmp(_, l, r) | ExprNode::EqNullable(l, r) | ExprNode::NeNullable(l, r) => {
                 if let (ExprNode::Field(a), ExprNode::Field(b)) = (arena.node(*l), arena.node(*r)) {
@@ -424,7 +397,7 @@ impl<T: Queryable> Predicate<T> {
                         ExprNode::EqNullable(..) => (CmpOp::Eq, true),
                         _ => (CmpOp::Ne, true),
                     };
-                    Self::Inspect(*a, Box::new(Test::Pair(op, *b, nullable)))
+                    Self::Inspect(*a, Test::Pair(op, *b, nullable))
                 } else {
                     let cmp = arena.node(id).field_comparison(arena.nodes())?;
                     let value = arena.param(cmp.param);
@@ -437,11 +410,8 @@ impl<T: Queryable> Predicate<T> {
                     if !T::visit_column(cmp.field, Readable) {
                         return None;
                     }
-                    let rhs = ScalarKey::from_scalar(value)?;
-                    Self::Inspect(
-                        cmp.field,
-                        Box::new(Test::ConstCmp(cmp.op, rhs, cmp.null_safe)),
-                    )
+                    let _ = Key::from_scalar(value)?;
+                    Self::Inspect(cmp.field, Test::ConstCmp(cmp.op, cmp.param, cmp.null_safe))
                 }
             }
             ExprNode::InSet(x, slot) => {
@@ -454,24 +424,18 @@ impl<T: Queryable> Predicate<T> {
                 let Scalar::List(list) = arena.param(*slot) else {
                     return None;
                 };
-                let mut keys = Vec::with_capacity(list.len());
-                let mut has_null = false;
                 for item in list {
-                    if matches!(item, Scalar::Null) {
-                        has_null = true;
-                    } else {
-                        keys.push(ScalarKey::from_scalar(item)?);
-                    }
+                    let _ = Key::from_scalar(item)?;
                 }
-                Self::Inspect(*f, Box::new(Test::InSet(keys, has_null)))
+                Self::Inspect(*f, Test::InSet(*slot))
             }
             _ => return None,
         })
     }
 
-    pub(super) fn seek(&self, rows: Rows<'_, T>) -> Option<usize> {
+    pub(super) fn seek(&self, rows: Rows<'_, T>, arena: Option<&PlanArena>) -> Option<usize> {
         let (field, comparison) = match self {
-            Self::Inspect(id, test) => return Some(eval_inspect(*id, Prefix(rows), test)),
+            Self::Inspect(id, test) => return Some(eval_inspect(*id, Prefix(rows), test, arena)),
             Self::Flag(id, _) => (*id, Comparison::Flag),
             Self::Signed(id, _, op, n) => (*id, Comparison::Signed(*op, *n)),
             Self::Unsigned(id, _, op, n) => (*id, Comparison::Unsigned(*op, *n)),
@@ -486,22 +450,24 @@ impl<T: Queryable> Predicate<T> {
         )
     }
 
-    pub(super) fn select(&self, rows: Rows<'_, T>, active: u64) -> u64 {
+    pub(super) fn select(&self, rows: Rows<'_, T>, active: u64, arena: Option<&PlanArena>) -> u64 {
         if active == 0 {
             return 0;
         }
         match self {
-            Self::Inspect(id, test) => active & eval_inspect(*id, rows, test),
+            Self::Inspect(id, test) => active & eval_inspect(*id, rows, test, arena),
             Self::Const(true) => active,
             Self::Const(false) => 0,
             Self::Flag(_, f) => active & f(rows),
             Self::Signed(_, f, op, n) => active & f(rows, *op, *n),
             Self::Unsigned(_, f, op, n) => active & f(rows, *op, *n),
-            Self::Not(e) => active ^ e.select(rows, active),
-            Self::And(es) => es.iter().fold(active, |mask, e| e.select(rows, mask)),
+            Self::Not(e) => active ^ e.select(rows, active, arena),
+            Self::And(es) => es
+                .iter()
+                .fold(active, |mask, e| e.select(rows, mask, arena)),
             Self::Or(es) => es
                 .iter()
-                .fold(0, |mask, e| mask | e.select(rows, active ^ mask)),
+                .fold(0, |mask, e| mask | e.select(rows, active ^ mask, arena)),
         }
     }
 }

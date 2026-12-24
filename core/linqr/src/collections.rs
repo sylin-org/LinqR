@@ -41,7 +41,7 @@ pub trait MemItem<T: Queryable>: Borrow<T> {
 fn decode<T: Queryable, Out: FromRow>(row: &T) -> Result<Out, EvalError> {
     match Out::from_entity(row) {
         Some(entity) => Ok(entity),
-        None => Ok(Out::try_from_row(&mut row.leaf_scalars().into_iter())?),
+        None => Ok(Out::take_row(&mut row.leaf_scalars())?),
     }
 }
 
@@ -401,10 +401,12 @@ pub(crate) fn project_item<T: Queryable, I: MemItem<T>, O: FromRow>(
     }
     let arena = plan.arena();
     values.clear();
+    // A ScalarRow takes the allocation. The next row still knows its exact width.
+    values.reserve_exact(plan.projections().len());
     for &id in plan.projections() {
         values.push(eval_expr(&arena.nodes, &arena.params, id, item.borrow())?);
     }
-    Ok(O::try_from_row(&mut values.drain(..))?)
+    Ok(O::take_row(values)?)
 }
 
 fn collect_projected<S: MemSource, Out: FromRow>(
@@ -414,7 +416,7 @@ fn collect_projected<S: MemSource, Out: FromRow>(
     if plan.has_group() {
         return try_eval_grouped_scalars(source, plan)?
             .into_iter()
-            .map(|row| Ok(Out::try_from_row(&mut row.into_iter())?))
+            .map(|mut row| Ok(Out::take_row(&mut row)?))
             .collect();
     }
     let mut values = Vec::new();
@@ -629,8 +631,8 @@ pub(crate) fn exec_mem_projected_all<S: MemSource, Out: FromRow, Mon: Observe<Ou
             }
         };
         let mut out = Vec::with_capacity(projected.len());
-        for row in projected {
-            match Out::try_from_row(&mut row.into_iter()) {
+        for mut row in projected {
+            match Out::take_row(&mut row) {
                 Ok(val) => {
                     run.observe_item(&val);
                     out.push(val);
@@ -982,7 +984,7 @@ where
             )?;
             let mut iter = projected.into_iter();
             let pull = MemPull::Stream(Box::new(move |_| match iter.next() {
-                Some(row) => Out::try_from_row(&mut row.into_iter())
+                Some(mut row) => Out::take_row(&mut row)
                     .map(Some)
                     .map_err(EvalError::from),
                 None => Ok(None),

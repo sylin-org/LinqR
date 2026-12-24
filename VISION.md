@@ -13,6 +13,31 @@ The same distinction holds over time. Counting matching arrivals and counting th
 [How it works today](docs/ARCHITECTURE.md) ·
 [Architecture proposal and implementation roadmap](docs/ROADMAP.md)
 
+## What should a new source inherit?
+
+**Make LinqR the smallest reusable implementation of what a query means,
+what work an answer requires, and how that answer can be observed.**
+
+Consider the rule “an open ticket whose trimmed title starts with `urgent`”.
+An existence check can stop at the first match. A count needs every match
+but no titles in its output. A list may need to own the titles it returns.
+A subscription must distinguish a change to the visible answer from an edit
+to a hidden field. The application should only have to state the rule once.
+
+| Decision | Who has the facts? |
+| --- | --- |
+| What qualifies, in what order, with which observable errors? | The typed logical model and core evaluator |
+| Which fields, rows and operations does this answer require? | The terminal and the shared plan for its execution path |
+| Which operations can run at the source, and what remains? | The compiler family and adapter, using the source's capabilities and current bindings |
+| How is a value represented and how long can it be borrowed? | The reader that owns the native buffer, snapshot or connection |
+| What constitutes a change? | The observation chosen by the caller, with state local to the subscription |
+| Who can ask, which reads are available and what do they cost? | The host, which supplies authority, limits and acquisition policy |
+
+These are responsibilities. Several can belong to the same function.
+A source that supplies a snapshot and a field reader should inherit the
+portable work of selection, ordering, projection and aggregation. A database
+that can execute the whole query should be free to do so.
+
 ## Following `serde`'s split
 
 `serde` separates a Rust type from the format that encodes it. LinqR separates the meaning of a query from the source that executes it:
@@ -71,6 +96,28 @@ For `1.0.0`, an application that depends only on `linqr` should be able to upgra
 7. **Break and rebuild throughout Prelude.** Backward compatibility carries no weight before `1.0.0`. Replace misaligned designs across the workspace in one change, updating callers, tests, and docs together and deleting old shims.
 8. **One intent, one plan.** A shorthand belongs in the API when it names a common intent and expands to an ordinary query. Field, row, and source spellings preserve stage position, expression, and bound values, so they share evaluation, traversal, caching, subscriptions, and optimizations. See [ADR 0029](docs/adr/0029-canonical-predicates-and-filesystem-changes.md).
 9. **Intent without scaffolding.** Callers should not have to write ceremony the engine can infer: a query with no terminal returns its rows, a table answers without an explicit borrow, and a generated witness needs no type argument.
+
+## When to stop generalizing
+
+- **Preserve the native representation until the answer requires a change.**
+  A join can retain row positions, a count can consume multiplicities, and a
+  comparison can read a slice. Own a value when it must outlive its source.
+  A portable expression model does not require a universal runtime row.
+- **Delete a duplicate decision before adding an interface.** Identify the
+  existing consumers, the facts they share and a case that would distinguish
+  their semantics. Keep separate decisions where the answers differ.
+- **Make execution inspectable.** An explanation should follow the same
+  choices as execution. Distinguish work proposed before a read from work
+  observed during it. Preserve mandatory scopes, redaction and explicit
+  refusals through every optimization.
+- **Leave authority and operational policy with the host.** A subscription
+  can reconcile either snapshots or changes. Only the host knows which
+  acquisition is authorized, available and affordable.
+
+Judge the result by implementing another source. Count the portable rules
+it has to repeat, the work a caller must do to use it, and the work the
+source actually performs. A smaller adapter that merely moves its special
+cases into core fails this test.
 
 ## Non-goals
 

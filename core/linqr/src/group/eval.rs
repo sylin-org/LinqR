@@ -180,8 +180,8 @@ impl<'a, T: Queryable, Out: FromRow> MeasureFold<'a, T, Out> {
     }
 
     fn decode(accs: impl Iterator<Item = AggregateAcc>) -> Result<Out, EvalError> {
-        let scalars = accs.map(AggregateAcc::finish).collect::<Result<Vec<_>, _>>()?;
-        Ok(Out::try_from_row(&mut scalars.into_iter())?)
+        let mut scalars = accs.map(AggregateAcc::finish).collect::<Result<Vec<_>, _>>()?;
+        Ok(Out::take_row(&mut scalars)?)
     }
 
     pub fn snapshot(&self) -> Result<Out, EvalError> {

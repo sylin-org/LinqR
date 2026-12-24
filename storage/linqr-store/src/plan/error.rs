@@ -148,8 +148,8 @@ impl StorageError {
 }
 
 /// Decode a normalized row after the driver has converted native values to scalars.
-pub fn decode_row<Out: FromRow>(row: Vec<Scalar>) -> Result<Out, StorageError> {
-    Out::try_from_row(&mut row.into_iter()).map_err(StorageError::engine)
+pub fn decode_row<Out: FromRow>(mut row: Vec<Scalar>) -> Result<Out, StorageError> {
+    Out::take_row(&mut row).map_err(StorageError::engine)
 }
 
 /// Decode a result set in order, stopping at the first malformed row.

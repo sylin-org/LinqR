@@ -256,6 +256,49 @@ so hash iteration order cannot change the result or the first error.
 `distinct()` returns those keys directly. A projection of all group slots in
 order can pass the completed rows through unchanged.
 
+### Borrowing expression inputs
+
+The [expression evaluator](../core/linqr/src/ir/eval.rs) borrows parameters,
+group slots and existing scalar cells for the duration of an expression.
+A native text column can lend a string slice through the same column visitor
+used by [prepared filters](../core/linqr/src/collections/prepared/predicate.rs).
+Those filters keep parameter IDs for text patterns, comparisons and membership
+lists. The plan owns the values.
+
+For example, evaluating `name.trim().len()` can count the bytes in a slice of
+the original string. If a reader supplies an owned string, trimming can reuse
+its allocation. `CASE` and `COALESCE` forward the selected operand, so a later
+comparison can still borrow it. Returning a borrowed string as a result makes
+one owned copy. Case conversion produces new text.
+
+Each read and validation happens when the expression reaches it. Two uses of
+a field still request two reads. The evaluator keeps no per-row value cache.
+
+### Who owns the output?
+
+The [row assembler](../core/linqr/src/ir/eval.rs) uses the same rule for
+group keys, completed group slots and federated join fields. When a result
+keeps the existing cells in order, it can truncate the row or append computed
+values. For example, `(g.key, g.count())` can extend the key vector itself.
+
+For a reordered or mixed output, the evaluator checks direct reads and
+evaluates expressions from left to right while the input is intact. It then
+moves each directly selected cell into its last destination. In
+`(name, name.len(), name)` the length sees the original name, the first
+output receives a copy and the last receives the original string. The
+assembler reuses the previous input buffer for the next result.
+
+A federated join gives its last match the owned left row. Earlier matches
+need independent copies. The right side can serve other matches and chunks,
+so the join copies its output cells. A completed group batch can pass directly
+to projection in the physical evaluator.
+
+[`FromRow`](../core/linqr/src/entity.rs) drains owned scalar buffers through
+the ordinary typed decoder. A dynamic `ScalarRow` takes the vector itself.
+The collection executor reserves the projected width before filling each
+row. A borrowed entity and an adapter field reader still supply their own
+scalar values on demand.
+
 ## 3. Lowering, associative sums, and `linqr-store`
 
 Tables, relationships, and join trees all execute through `Dataset`: a single `prepare_request` applies terminal bounds and requests exact totals, and fetch, count, existence, aggregates, cursors, and `explain` all dispatch from that request. Only an open table exposes the underlying driver or table renaming.

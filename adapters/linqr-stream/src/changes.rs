@@ -157,7 +157,7 @@ where
     }
 }
 
-/// Scheduling policy for [`SignalRefresh`].
+/// Scheduling policy for [`refresh_on`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RefreshPolicy {
     /// Run one initial read plus one serialized read for every signal item yielded by `signals`,
@@ -169,106 +169,51 @@ pub(crate) enum RefreshPolicy {
     CoalescePending,
 }
 
-/// Serialized, signal-driven refresh driver shared by [`watch_on`], [`crate::watch_keyed_on`],
-/// and [`crate::watch_keyed_snapshots`].
-///
-/// Runs one initial refresh on the first poll, then re-runs only when `signals` yields. At most
-/// one refresh future runs at a time; [`RefreshPolicy`] governs whether signals arriving during
-/// a pending read are queued one-per-refresh ([`RefreshPolicy::EverySignal`]) or coalesced into
-/// a single follow-up current-state read ([`RefreshPolicy::CoalescePending`]).
-pub(crate) struct SignalRefresh<Sig, Make, Fut> {
-    signals: Option<Pin<Box<Sig>>>,
-    make: Box<Make>,
-    in_flight: Option<Pin<Box<Fut>>>,
+/// One subscription owns its active read. `unfold` keeps even a pinned, pending
+/// future inside the stream already pinned by `Deliveries`.
+pub(crate) fn refresh_on<Sig, Make, Fut>(
+    signals: Sig,
     policy: RefreshPolicy,
-    dirty: bool,
-}
-
-impl<Sig, Make, Fut> Unpin for SignalRefresh<Sig, Make, Fut> {}
-
-impl<Sig, Make, Fut> SignalRefresh<Sig, Make, Fut>
+    make: Make,
+) -> impl Stream<Item = Fut::Output>
 where
     Sig: Stream,
     Make: FnMut() -> Fut,
     Fut: Future,
 {
-    pub(crate) fn new(signals: Sig, policy: RefreshPolicy, make: Make) -> Self {
-        Self {
-            signals: Some(Box::pin(signals)),
-            make: Box::new(make),
-            in_flight: None,
-            policy,
-            dirty: true,
+    use futures_util::{StreamExt, stream};
+
+    let initial = (Some(Box::pin(signals)), make, true);
+    stream::unfold(initial, move |(mut signals, mut make, dirty)| async move {
+        if !dirty {
+            signals.as_mut()?.next().await?;
         }
-    }
-}
-
-impl<Sig, Make, Fut> Stream for SignalRefresh<Sig, Make, Fut>
-where
-    Sig: Stream,
-    Make: FnMut() -> Fut,
-    Fut: Future,
-{
-    type Item = Fut::Output;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        loop {
-            if let Some(fut) = &mut this.in_flight {
-                match fut.as_mut().poll(cx) {
-                    Poll::Ready(item) => {
-                        this.in_flight = None;
-                        return Poll::Ready(Some(item));
-                    }
-                    Poll::Pending => {
-                        if this.policy == RefreshPolicy::CoalescePending {
-                            let mut drained = 0usize;
-                            while drained < super::ROWS_PER_POLL {
-                                let Some(signals) = &mut this.signals else {
-                                    break;
-                                };
-                                match signals.as_mut().poll_next(cx) {
-                                    Poll::Ready(Some(_)) => {
-                                        this.dirty = true;
-                                        drained += 1;
-                                    }
-                                    Poll::Ready(None) => {
-                                        this.signals = None;
-                                        break;
-                                    }
-                                    Poll::Pending => break,
-                                }
-                            }
-                            if drained == super::ROWS_PER_POLL && this.signals.is_some() {
-                                cx.waker().wake_by_ref();
-                            }
+        let mut dirty = false;
+        let mut read = std::pin::pin!(make());
+        let item = std::future::poll_fn(|cx| {
+            if let Poll::Ready(item) = read.as_mut().poll(cx) {
+                return Poll::Ready(item);
+            }
+            if policy == RefreshPolicy::CoalescePending
+                && let Some(input) = &mut signals
+            {
+                for _ in 0..super::ROWS_PER_POLL {
+                    match input.as_mut().poll_next(cx) {
+                        Poll::Ready(Some(_)) => dirty = true,
+                        Poll::Ready(None) => {
+                            signals = None;
+                            return Poll::Pending;
                         }
-                        return Poll::Pending;
+                        Poll::Pending => return Poll::Pending,
                     }
                 }
+                cx.waker().wake_by_ref();
             }
-
-            if this.dirty {
-                this.dirty = false;
-                this.in_flight = Some(Box::pin((this.make)()));
-                continue;
-            }
-
-            let Some(signals) = &mut this.signals else {
-                return Poll::Ready(None);
-            };
-            match signals.as_mut().poll_next(cx) {
-                Poll::Ready(Some(_)) => {
-                    this.in_flight = Some(Box::pin((this.make)()));
-                }
-                Poll::Ready(None) => {
-                    this.signals = None;
-                    return Poll::Ready(None);
-                }
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-    }
+            Poll::Pending
+        })
+        .await;
+        Some((item, (signals, make, dirty)))
+    })
 }
 
 /// Re-evaluates `question` against `source` once immediately on first poll, then once per signal
@@ -291,7 +236,7 @@ where
     T: Clone + PartialEq,
 {
     let question = question.clone();
-    Changes::new(SignalRefresh::new(
+    Changes::new(refresh_on(
         signals,
         RefreshPolicy::EverySignal,
         move || {

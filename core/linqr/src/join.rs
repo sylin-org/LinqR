@@ -8,7 +8,7 @@ use crate::group::{SumTotal, Summable};
 use crate::ir::*;
 use crate::query::{LinqSource, Query, SelectShape};
 use std::any::Any;
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
@@ -463,8 +463,14 @@ fn predicate<T: Queryable>(f: impl Fn(&T::Proxy) -> bool) -> Result<JoinExpressi
 }
 
 impl JoinExpression {
-    pub(crate) fn evaluate(&self, row: &dyn Fn(FieldId) -> Scalar) -> Result<Scalar, EvalError> {
-        eval_fields(&self.arena.nodes, &self.arena.params, self.root, row)
+    pub(crate) fn matches<'a>(
+        &'a self,
+        row: &dyn Fn(FieldId) -> Cow<'a, Scalar>,
+    ) -> Result<bool, EvalError> {
+        Ok(
+            eval_fields(&self.arena.nodes, &self.arena.params, self.root, row)?
+                == Scalar::Bool(true),
+        )
     }
 
     /// Accepts non-null equijoins (single `a == b` or conjunction of `a == b` predicates) between
@@ -1390,7 +1396,7 @@ impl<S: MemSource> MemSource for MemoryRelated<'_, S> {
                 for i in 0..rows.len {
                     let read_right = |field| (rows.read)(i, field);
                     let row = |field| read_pair(&read_left, &read_right, left_width, field);
-                    if on.evaluate(&row)? == Scalar::Bool(true) {
+                    if on.matches(&|f| Cow::Owned(row(f)))? {
                         matched = true;
                         break;
                     }
@@ -1737,7 +1743,7 @@ fn visit_join_step<'r>(
             for i in 0..rows.len {
                 let right = |field| (rows.read)(i, field);
                 let row = |field| read_pair(left, &right, left_width, field);
-                if on.evaluate(&row)? == Scalar::Bool(true) {
+                if on.matches(&|f| Cow::Owned(row(f)))? {
                     matched = true;
                     combined.clear();
                     combined.extend_from_slice(left_refs);
@@ -1839,7 +1845,7 @@ impl<'r> JoinTree<MemoryJoin<'r>> {
                 Ok(())
             }
             Self::Filter(input, condition) => input.visit_with_refs(&mut |row, refs| {
-                if condition.evaluate(row)? == Scalar::Bool(true) {
+                if condition.matches(&|f| Cow::Owned(row(f)))? {
                     pass(row, refs)?;
                 }
                 Ok(())

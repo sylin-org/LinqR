@@ -1313,7 +1313,9 @@ fn evaluate_filter_row<T: Queryable>(plan: &Filter<T>, row: &[Scalar]) -> Option
         let LogicalStage::Filter(e) = stage else {
             return None;
         };
-        match eval_fields(&a.nodes, &a.params, *e, &|f| row[f.0 as usize].clone()).ok()? {
+        match eval_fields(&a.nodes, &a.params, *e, &|f| {
+            std::borrow::Cow::Borrowed(&row[usize::from(f.0)])
+        }).ok()? {
             Scalar::Bool(true) => {}
             Scalar::Bool(false) | Scalar::Null => return Some(false),
             _ => return None,

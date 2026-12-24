@@ -110,21 +110,11 @@ impl<T> Row<T> {
 }
 
 fn projection(tpl: &PhysicalTemplate) -> Option<&[ExprId]> {
-    let ids = match &tpl.demand {
+    match &tpl.demand {
         TerminalDemand::First(ProjectionShape::Exprs(ids))
-        | TerminalDemand::Rows(ProjectionShape::Exprs(ids)) => Some(ids.as_slice()),
+        | TerminalDemand::Rows(ProjectionShape::Exprs(ids)) => Some(ids),
         _ => None,
-    };
-    ids.filter(|ids| {
-        !tpl.groups.last().is_some_and(|seg| {
-            group_projection_is_identity(
-                &tpl.nodes,
-                seg.group.generation,
-                seg.group.slots.len(),
-                ids,
-            )
-        })
-    })
+    }
 }
 
 fn local_keys(block: &QueryBlock) -> &[SortSpec] {
@@ -221,18 +211,19 @@ impl<'a, E: From<EvalError>> Scan<'a, E> {
         try_retain(rows, |row| {
             key.clear();
             for &(left, _) in &sj.key_pairs {
-                key.push(row.read(left)?.checked()?);
+                key.push(row.read(left)?.into_owned().checked()?);
             }
             Ok(keys.contains(&key) == sj.presence)
         })
     }
 
-    fn visit<T: InputRow<E>>(
+    // Ungrouped rows can stream. A completed fold already owns the whole result.
+    fn scan<T: InputRow<E>>(
         &self,
         rows: impl Iterator<Item = Result<Row<T>, E>>,
         exists: bool,
         mut visit: impl FnMut(Row<T>) -> Result<(), E>,
-    ) -> Result<(), E> {
+    ) -> Result<(Option<u16>, Vec<Vec<Scalar>>), E> {
         let mut source = Some(rows);
         let mut buffer = Vec::new();
         let test = |id: &ExprId, row: &Row<T>| self.eval(row, *id).map(|v| v == Scalar::Bool(true));
@@ -264,7 +255,7 @@ impl<'a, E: From<EvalError>> Scan<'a, E> {
             while let Some(row) = selection.try_next(&mut rows, test)? {
                 visit(row)?;
             }
-            return Ok(());
+            return Ok((None, Vec::new()));
         };
         let mut fold = GroupFold::new(self.nodes, self.params, &first.group);
         while let Some(row) = selection.try_next(&mut rows, test)? {
@@ -294,9 +285,7 @@ impl<'a, E: From<EvalError>> Scan<'a, E> {
             }
             selection.retain(&mut rows, test)?;
             let Some(seg) = next else {
-                return rows
-                    .into_iter()
-                    .try_for_each(|row| visit(Row::Group(generation, row)));
+                return Ok((Some(generation), rows));
             };
             fold = GroupFold::new(self.nodes, self.params, &seg.group);
             for row in rows {
@@ -304,6 +293,20 @@ impl<'a, E: From<EvalError>> Scan<'a, E> {
             }
             generation = seg.group.generation;
         }
+    }
+
+    fn visit<T: InputRow<E>>(
+        &self,
+        rows: impl Iterator<Item = Result<Row<T>, E>>,
+        exists: bool,
+        mut visit: impl FnMut(Row<T>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if let (Some(generation), groups) = self.scan(rows, exists, &mut visit)? {
+            for row in groups {
+                visit(Row::Group(generation, row))?;
+            }
+        }
+        Ok(())
     }
 
     fn terminal<T: InputRow<E>>(
@@ -318,15 +321,18 @@ impl<'a, E: From<EvalError>> Scan<'a, E> {
     fn project_row<T: InputRow<E>>(
         &self,
         tpl: &PhysicalTemplate,
-        ids: Option<&[ExprId]>,
-        row: Row<T>,
+        row: &T,
     ) -> Result<Vec<Scalar>, E> {
-        match (ids, row) {
-            (None, Row::Base(r, _)) => (0..tpl.schema.columns.len())
-                .map(|i| r.read(FieldId(i as u16))?.checked().map_err(E::from))
+        match projection(tpl) {
+            None => (0..tpl.schema.columns.len())
+                .map(|i| {
+                    row.read(FieldId(i as u16))?
+                        .into_owned()
+                        .checked()
+                        .map_err(E::from)
+                })
                 .collect(),
-            (None, Row::Group(_, values)) => Ok(values),
-            (Some(ids), row) => ids.iter().map(|&id| self.eval(&row, id)).collect(),
+            Some(ids) => ids.iter().map(|&id| self.eval_base(row, id)).collect(),
         }
     }
 
@@ -335,12 +341,20 @@ impl<'a, E: From<EvalError>> Scan<'a, E> {
         rows: impl Iterator<Item = Result<Row<T>, E>>,
         tpl: &PhysicalTemplate,
     ) -> Result<Vec<Vec<Scalar>>, E> {
-        let ids = projection(tpl);
         let mut out = Vec::new();
-        self.terminal(rows, tpl, |row| {
-            out.push(self.project_row(tpl, ids, row)?);
+        let grouped = self.scan(rows, tpl.demand == TerminalDemand::Exists, |row| {
+            out.push(self.project_row(tpl, &row)?);
             Ok(())
         })?;
+        if let (Some(generation), rows) = grouped {
+            return Ok(project_group_rows(
+                self.nodes,
+                self.params,
+                generation,
+                rows,
+                projection(tpl).unwrap_or_default(),
+            )?);
+        }
         Ok(out)
     }
 
@@ -386,28 +400,29 @@ impl<'a, E: From<EvalError>> Scan<'a, E> {
 
 /// An input supplies one physical field at a time. Reads may repeat or
 /// arrive out of schema order. Keep each field stable while sorting and
-/// joining retain the input. Several matches can share a single key read.
+/// joining retain the input. Lend an existing cell, or return a freshly
+/// decoded value by ownership. Several matches can share a single key read.
 pub trait InputRow<E = StorageError> {
-    fn read(&self, field: FieldId) -> Result<Scalar, E>;
+    fn read(&self, field: FieldId) -> Result<Cow<'_, Scalar>, E>;
 }
 
 impl<T: Queryable> InputRow<EvalError> for &T {
-    fn read(&self, field: FieldId) -> Result<Scalar, EvalError> {
-        Ok(self.field_scalar(field))
+    fn read(&self, field: FieldId) -> Result<Cow<'_, Scalar>, EvalError> {
+        Ok(Cow::Owned(self.field_scalar(field)))
     }
 }
 
 impl InputRow<EvalError> for &[Scalar] {
-    fn read(&self, field: FieldId) -> Result<Scalar, EvalError> {
-        Ok(self[usize::from(field.0)].clone())
+    fn read(&self, field: FieldId) -> Result<Cow<'_, Scalar>, EvalError> {
+        Ok(Cow::Borrowed(&self[usize::from(field.0)]))
     }
 }
 
 impl<T: InputRow<E>, E> InputRow<E> for Row<T> {
-    fn read(&self, field: FieldId) -> Result<Scalar, E> {
+    fn read(&self, field: FieldId) -> Result<Cow<'_, Scalar>, E> {
         match self {
             Row::Base(row, _) => row.read(field),
-            Row::Group(_, cells) => Ok(cells[usize::from(field.0)].clone()),
+            Row::Group(_, cells) => Ok(Cow::Borrowed(&cells[usize::from(field.0)])),
         }
     }
 }
@@ -531,9 +546,7 @@ impl crate::PhysicalRequest<'_> {
                 })
                 .transpose()?;
             Some(row.and_then(|row| {
-                let mut out = scan
-                    .project_row(&tpl, projection(&tpl), Row::single(row))
-                    .map_err(classify)?;
+                let mut out = scan.project_row(&tpl, &row).map_err(classify)?;
                 restore_output_enums(&tpl, std::slice::from_mut(&mut out));
                 Ok(out)
             }))
@@ -704,15 +717,15 @@ mod tests {
             id: u64,
         }
         impl InputRow for Probe {
-            fn read(&self, field: FieldId) -> Result<Scalar, StorageError> {
+            fn read(&self, field: FieldId) -> Result<Cow<'_, Scalar>, StorageError> {
                 self.reads[usize::from(field.0)].fetch_add(1, Relaxed);
-                Ok(match field.0 {
+                Ok(Cow::Owned(match field.0 {
                     0 => Scalar::U64(self.id),
                     1 => Scalar::Bool(self.id.is_multiple_of(2)),
                     2 => Scalar::U64(10),
                     3 => Scalar::U64(20),
                     _ => unreachable!(),
-                })
+                }))
             }
         }
         let run = |template: PhysicalTemplate, params| {
@@ -768,15 +781,15 @@ mod tests {
             payload: [u64; 64],
         }
         impl InputRow<EvalError> for Candidate<'_> {
-            fn read(&self, field: FieldId) -> Result<Scalar, EvalError> {
+            fn read(&self, field: FieldId) -> Result<Cow<'_, Scalar>, EvalError> {
                 let n = &self.reads[usize::from(field.0)];
                 n.set(n.get() + 1);
-                Ok(Scalar::U64(match field.0 {
+                Ok(Cow::Owned(Scalar::U64(match field.0 {
                     0 => self.id,
                     1 => self.id % 4,
                     2 => self.payload[63],
                     _ => unreachable!(),
-                }))
+                })))
             }
         }
 
@@ -815,10 +828,10 @@ mod tests {
         let filter = Record::plan().query(|r| r.id > 0);
         struct Probe(u64, Cell<i32>);
         impl InputRow<EvalError> for &Probe {
-            fn read(&self, field: FieldId) -> Result<Scalar, EvalError> {
+            fn read(&self, field: FieldId) -> Result<Cow<'_, Scalar>, EvalError> {
                 assert_eq!(field, FieldId(0));
                 self.1.set(self.1.get() + 1);
-                Ok(Scalar::U64(self.0))
+                Ok(Cow::Owned(Scalar::U64(self.0)))
             }
         }
         let inputs = [0, 1, 2].map(|id| Probe(id, Cell::new(0)));

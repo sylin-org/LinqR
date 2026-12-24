@@ -68,6 +68,7 @@ report a vulnerability in LinqR, see the [security policy](../SECURITY.md).
 | A plain count reads no fields and existence stops at the first match. Competing filter and output errors check the order of evaluation with and without sorting and after grouping. | [Read counters](../storage/linqr-store/src/plan/eval.rs), [terminal tests](../storage/linqr-store/src/plan/mod.rs) |
 | All 720 permutations of six identities must match a stable two-key sort with ties. A failed second key leaves the input unchanged. Sorting 65,536 wide candidates by rank, skipping three and sorting by bucket must read 65,536 ranks, 65,533 buckets and just three projected payloads. | [Permutation checks](../core/linqr/src/ir/eval.rs), [read counters](../storage/linqr-store/src/plan/eval.rs) |
 | A sorted window excludes a duplicate membership key, takes five rows, groups them and projects a repeated key slot. Two groups of equal size must keep their first encounter order. | [Membership and grouping](../storage/linqr-store/src/plan/mod.rs) |
+| Grouped and mixed projections check the original string, byte and row buffer addresses. Tests cover repeated destinations, a computed length between two uses of a field, an unused non-finite cell and competing projection failures. A two-match federated join must transfer the original left payload to its last match. | [Projection tests](../core/linqr/src/ir/eval.rs), [federated join checks](../core/linqr/src/seam.rs) |
 | A cursor filters 1,000 candidates to 100 rows, then chooses one of two fields. The four read counters must be 1,000, 100, 50 and 50. Projecting one field twice must issue two reads. A null in a required Arrow column tests both skipped and reached reads within one batch. | [Field counters](../storage/linqr-store/src/plan/eval.rs), [Arrow checks](../adapters/linqr-parquet/tests/provider.rs) |
 | A 2,048 × 2,048 join on one shared key skips 2,047 pairs and takes three across a left-row boundary. Each input must report 2,048 key reads and three payload reads. Separate tests check right-before-left key errors, nested membership slots, null extension through another join and invalid Arrow payloads. | [Join tests](../storage/linqr-store/src/plan/mod.rs), [Arrow checks](../adapters/linqr-parquet/tests/provider.rs) |
 | Three inputs of 1,024 rows share one key. Joining A to B and B to C, then skipping 1,023 and taking three, requires 1,024, 2,048 and 1,024 key reads respectively and three payload reads per input. A four-way join adds a sibling on A and rejects one B row. Its intermediate predicate runs 1,024 times and only 1,023 B rows supply the later key. A separate four-way case compares ordered results, counts, pages, summaries and grouped results with nested loops for all 4,096 subsets of twelve input rows. | [Branch read counts, error order and composite keys](../storage/linqr-store/src/plan/mod.rs) |
@@ -186,6 +187,23 @@ and polling the saved sum to completion. The fixture has one matching row.
 These checks exclude capture, initialization, observers and output collections.
 A separate comparison checks that 32 signal-driven refreshes of the saved Vec
 search allocate no more than the initial watch and its collected answer.
+
+The text checks compare a trimmed 4 KiB UTF-8 string with a bound parameter.
+Both the native column and the borrowed scalar must compare without allocating.
+Measuring the parameter's byte length must also allocate nothing. Returning the
+trimmed string must allocate once per call. [Expression tests](../core/linqr/src/ir/eval.rs)
+check which buffer survives a conditional, a fallback or a trim and which
+failure wins when a field and a parameter are both invalid.
+
+For membership, the benchmark captures 1,001 independent plans before
+counting allocations. It uses one for warmup and prepares the rest once
+each. A list of 32 strings must cost the same number of allocations as a
+single string, with at most two per plan.
+
+The same benchmark runs a saved dynamic projection over one ticket. Returning
+its numeric ID once or 64 times must take the same number of allocations,
+at most one result vector and one scalar buffer per call. Repeated IDs isolate
+the cost of row width from the cost of copying strings or byte arrays.
 
 ## The open-tickets benchmark
 

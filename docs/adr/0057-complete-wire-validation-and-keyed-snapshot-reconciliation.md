@@ -90,8 +90,10 @@ well as consumers following a live review queue or inventory (`linqr-stream`), e
 
 ### 3. Complete Keyed Snapshot Reconciliation (`linqr-stream`)
 
-- `SignalRefresh` is factored out of `watch_on` inside `linqr-stream` and shared by `watch_on`,
-  `watch_keyed_on`, and `watch_keyed_snapshots` with an explicit `RefreshPolicy`:
+- `watch_on`, `watch_keyed_on` and `watch_keyed_snapshots` share the
+  [`refresh_on` stream](../../adapters/linqr-stream/src/changes.rs). The pinned subscription
+  holds the active read across polls without a separate allocation per refresh.
+  `RefreshPolicy` determines when to read again.
   - `RefreshPolicy::EverySignal` (`watch_on`): runs one initial read on first poll plus one
     serialized read per signal item—even when an active read yields `Poll::Pending`—while
     `Changes` still suppresses consecutive equal answers.
