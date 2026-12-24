@@ -201,10 +201,10 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
         open_plan.on(&t1_vec)
             .aggregate(|g| (
                 g.count(),
-                g.sum(|d| d.amount),
-                g.min(|d| d.amount),
-                g.max(|d| d.amount),
-                g.avg(|d| d.amount),
+                g.amount.sum(),
+                g.amount.min(),
+                g.amount.max(),
+                g.amount.avg(),
             ))?,
         expected_five
     );
@@ -215,26 +215,26 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
         open_plan.on(&scoped_slice.clone())
             .aggregate(|g| (
                 g.count(),
-                g.sum(q!(|d| d.amount)),
-                g.min(q!(|d| d.amount)),
-                g.max(q!(|d| d.amount)),
-                g.avg(q!(|d| d.amount)),
+                g.value(q!(|d| d.amount)).sum(),
+                g.value(q!(|d| d.amount)).min(),
+                g.value(q!(|d| d.amount)).max(),
+                g.value(q!(|d| d.amount)).avg(),
             ))?,
         expected_five
     );
     assert_eq!(
         open_plan.on(&scoped_slice.clone())
-            .aggregate(|g| (g.min(|d| d.stage), g.max(|d| d.stage)))?,
+            .aggregate(|g| (g.stage.min(), g.stage.max()))?,
         expected_stages
     );
     assert_eq!(
         open_plan.on(&scoped_slice)
             .aggregate(|g| (
                 g.count(),
-                g.sum(|d| d.bonus),
-                g.min(|d| d.bonus),
-                g.max(|d| d.bonus),
-                g.avg(|d| d.bonus),
+                g.bonus.sum(),
+                g.bonus.min(),
+                g.bonus.max(),
+                g.bonus.avg(),
             ))?,
         expected_bonus
     );
@@ -245,10 +245,10 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
         .aggregate(|g| {
             (
                 g.count(),
-                g.sum(|d| d.amount),
-                g.min(|d| d.amount),
-                g.max(|d| d.amount),
-                g.avg(|d| d.amount),
+                g.amount.sum(),
+                g.amount.min(),
+                g.amount.max(),
+                g.amount.avg(),
             )
         })
         .await
@@ -259,7 +259,7 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
     let (feed2, _) = counting_feed(&data);
     assert_eq!(
         open_plan.on(feed2.scoped(q!(|d| d.tenant_id == 1)))
-            .aggregate(|g| (g.min(q!(|d| d.stage)), g.max(q!(|d| d.stage))))
+            .aggregate(|g| (g.value(q!(|d| d.stage)).min(), g.value(q!(|d| d.stage)).max()))
             .await
             .unwrap(),
         expected_stages
@@ -272,17 +272,17 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
         open_plan.on(scoped_sql)
             .aggregate(|g| (
                 g.count(),
-                g.sum(|d| d.amount),
-                g.min(|d| d.amount),
-                g.max(|d| d.amount),
-                g.avg(|d| d.amount),
+                g.amount.sum(),
+                g.amount.min(),
+                g.amount.max(),
+                g.amount.avg(),
             ))
             .await?,
         expected_five
     );
     assert_eq!(
         open_plan.on(scoped_sql)
-            .aggregate(|g| (g.min(q!(|d| d.stage)), g.max(q!(|d| d.stage))))
+            .aggregate(|g| (g.value(q!(|d| d.stage)).min(), g.value(q!(|d| d.stage)).max()))
             .await?,
         expected_stages
     );
@@ -290,10 +290,10 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
         open_plan.on(scoped_sql)
             .aggregate(|g| (
                 g.count(),
-                g.sum(|d| d.bonus),
-                g.min(|d| d.bonus),
-                g.max(|d| d.bonus),
-                g.avg(|d| d.bonus),
+                g.bonus.sum(),
+                g.bonus.min(),
+                g.bonus.max(),
+                g.bonus.avg(),
             ))
             .await?,
         expected_bonus
@@ -309,10 +309,10 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
             plan.on(&data)
                 .aggregate(|g| (
                     g.count(),
-                    g.sum(|d| d.bonus),
-                    g.min(|d| d.bonus),
-                    g.max(|d| d.bonus),
-                    g.avg(|d| d.bonus),
+                    g.bonus.sum(),
+                    g.bonus.min(),
+                    g.bonus.max(),
+                    g.bonus.avg(),
                 ))?,
             want
         );
@@ -320,10 +320,10 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
             plan.on(slice)
                 .aggregate(|g| (
                     g.count(),
-                    g.sum(|d| d.bonus),
-                    g.min(|d| d.bonus),
-                    g.max(|d| d.bonus),
-                    g.avg(|d| d.bonus),
+                    g.bonus.sum(),
+                    g.bonus.min(),
+                    g.bonus.max(),
+                    g.bonus.avg(),
                 ))?,
             want
         );
@@ -332,10 +332,10 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
             plan.on(f)
                 .aggregate(|g| (
                     g.count(),
-                    g.sum(|d| d.bonus),
-                    g.min(|d| d.bonus),
-                    g.max(|d| d.bonus),
-                    g.avg(|d| d.bonus),
+                    g.bonus.sum(),
+                    g.bonus.min(),
+                    g.bonus.max(),
+                    g.bonus.avg(),
                 ))
                 .await
                 .unwrap(),
@@ -345,10 +345,10 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
             plan.on(sqlite)
                 .aggregate(|g| (
                     g.count(),
-                    g.sum(|d| d.bonus),
-                    g.min(|d| d.bonus),
-                    g.max(|d| d.bonus),
-                    g.avg(|d| d.bonus),
+                    g.bonus.sum(),
+                    g.bonus.min(),
+                    g.bonus.max(),
+                    g.bonus.avg(),
                 ))
                 .await?,
             want
@@ -444,16 +444,16 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
             open_plan.on(&sync_mongo.scoped(|d| d.tenant_id == 1))
                 .aggregate(|g| (
                     g.count(),
-                    g.sum(|d| d.amount),
-                    g.min(|d| d.amount),
-                    g.max(|d| d.amount),
-                    g.avg(|d| d.amount),
+                    g.amount.sum(),
+                    g.amount.min(),
+                    g.amount.max(),
+                    g.amount.avg(),
                 ))?,
             expected_five
         );
         assert_eq!(
             open_plan.on(&async_mongo.scoped(q!(|d| d.tenant_id == 1)))
-                .aggregate(|g| (g.min(q!(|d| d.stage)), g.max(q!(|d| d.stage))))
+                .aggregate(|g| (g.value(q!(|d| d.stage)).min(), g.value(q!(|d| d.stage)).max()))
                 .await?,
             expected_stages
         );
@@ -461,10 +461,10 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
             open_plan.on(&async_mongo.scoped(|d| d.tenant_id == 1))
                 .aggregate(|g| (
                     g.count(),
-                    g.sum(|d| d.bonus),
-                    g.min(|d| d.bonus),
-                    g.max(|d| d.bonus),
-                    g.avg(|d| d.bonus),
+                    g.bonus.sum(),
+                    g.bonus.min(),
+                    g.bonus.max(),
+                    g.bonus.avg(),
                 ))
                 .await?,
             expected_bonus
@@ -474,10 +474,10 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
                 plan.on(async_mongo)
                     .aggregate(|g| (
                         g.count(),
-                        g.sum(|d| d.bonus),
-                        g.min(|d| d.bonus),
-                        g.max(|d| d.bonus),
-                        g.avg(|d| d.bonus),
+                        g.bonus.sum(),
+                        g.bonus.min(),
+                        g.bonus.max(),
+                        g.bonus.avg(),
                     ))
                     .await?,
                 want
@@ -510,11 +510,11 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
     let by_stage = Deal::plan()
         .group_by(|d| d.stage)
         .select(|g| StageRollupProj {
-            stage: g.key,
+            stage: g.key(),
             deals: g.count(),
-            revenue: g.sum(|d| d.amount),
-            lowest: g.min(|d| d.amount),
-            highest: g.max(|d| d.amount),
+            revenue: g.amount.sum(),
+            lowest: g.amount.min(),
+            highest: g.amount.max(),
         })
         .query(|r| r.revenue >= 500)
         .order_by(|r| r.stage);
@@ -552,7 +552,7 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
         .query(|d| d.tenant_id == 1)
         .order_by(|d| d.region)
         .group_by(|d| d.region)
-        .select(|g| (g.key, g.count(), g.rows()))
+        .select(|g| (g.key(), g.count(), g.rows()))
         .all()?;
     assert_eq!(mem_with_members.len(), 2);
     assert_eq!(
@@ -630,7 +630,7 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
     let by_rep_exact = Deal::plan()
         .query(|d| d.id != 7)
         .group_by(q!(|d| d.rep))
-        .select(|g| (g.key, g.count(), g.sum(q!(|d| d.amount)), g.avg(q!(|d| d.amount))))
+        .select(|g| (g.key(), g.count(), g.value(q!(|d| d.amount)).sum(), g.value(q!(|d| d.amount)).avg()))
         .order_by(q!(|r| r.0));
     let want_reps = vec![
         (None, 2u64, 600i64, Some(300.0f64)),
@@ -646,10 +646,10 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
 
     let per_tenant_region = Deal::plan()
         .group_by(|d| (d.tenant_id, d.region))
-        .select(|g| (g.key, g.count(), g.sum(|d| d.amount)));
+        .select(|g| (g.key(), g.count(), g.amount.sum()));
     let per_tenant_totals = <((u64, String), u64, i64)>::plan()
         .group_by(|r| r.0 .0)
-        .select(|g| (g.key, g.count(), g.sum(|r| r.2)))
+        .select(|g| (g.key(), g.count(), g.2.sum()))
         .order_by(|t| t.0);
     let two_stage_rollup = per_tenant_region.then(&per_tenant_totals);
     let want_tenants = vec![(1u64, 2u64, 1500i64), (2u64, 2u64, 1200i64)];
@@ -755,7 +755,7 @@ async fn guard_inspects_group_slots_and_aggregate_demands() -> anyhow::Result<()
 
     let public_rollup = Deal::plan()
         .group_by(|d| d.region)
-        .select(|g| (g.key, g.count(), g.sum(|d| d.amount)))
+        .select(|g| (g.key(), g.count(), g.amount.sum()))
         .order_by(|r| r.0);
     let rows_mem = public_rollup.on(&data.under(&guard.on(&false)))
         .all()
@@ -769,7 +769,7 @@ async fn guard_inspects_group_slots_and_aggregate_demands() -> anyhow::Result<()
 
     let margin_in_proj = Deal::plan()
         .group_by(|d| d.region)
-        .select(|g| (g.key, g.sum(|d| d.secret_margin)));
+        .select(|g| (g.key(), g.secret_margin.sum()));
     let err_proj = margin_in_proj.on(&data.under(&guard.on(&false)))
         .all()
         .unwrap_err();
@@ -780,7 +780,7 @@ async fn guard_inspects_group_slots_and_aggregate_demands() -> anyhow::Result<()
 
     let margin_in_having = Deal::plan()
         .group_by(|d| d.region)
-        .select(|g| (g.key, g.count(), g.sum(|d| d.secret_margin)))
+        .select(|g| (g.key(), g.count(), g.secret_margin.sum()))
         .query(|r| r.2 > 100)
         .select(|r| (r.0, r.1));
     let err_having = margin_in_having.on(&sqlite.under(&guard.on(&false)))

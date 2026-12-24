@@ -377,7 +377,7 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
         .join((&t1_lines).on(|o, l| o.id == l.order_id))
         .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
         .group_by(|row| row.0)
-        .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
+        .select(|g| (g.key(), g.count(), g.1.sum()))
         .order_by(|r| r.0)
         .all()
         .unwrap();
@@ -414,9 +414,9 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
         .aggregate(move |g| {
             (
                 g.count(),
-                g.sum(move |l| l.qty * l.unit_price - l.rebate.unwrap_or(zero)),
-                g.min(|l| l.unit_price),
-                g.max(|l| l.unit_price),
+                (g.qty * g.unit_price - g.rebate.unwrap_or(zero)).sum(),
+                g.unit_price.min(),
+                g.unit_price.max(),
             )
         })
         .await
@@ -471,7 +471,7 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
                 l.qty * l.unit_price - l.rebate.unwrap_or(zero)
             ))
             .group_by(q!(|row| row.0))
-            .select(|g| (g.key, g.count(), g.sum(q!(|row| row.1))))
+            .select(|g| (g.key(), g.count(), g.value(q!(|row| row.1)).sum()))
             .order_by(q!(|r| r.0))
             .all()
             .await
@@ -526,7 +526,7 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
             .join(jd_lines.on(|o, l| o.id == l.order_id))
             .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
             .group_by(|row| row.0)
-            .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
+            .select(|g| (g.key(), g.count(), g.1.sum()))
             .order_by(|r| r.0)
             .all()
             .unwrap(),
@@ -580,7 +580,7 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
                 .join(pg_lines.on(|o, l| o.id == l.order_id))
                 .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
                 .group_by(|row| row.0)
-                .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
+                .select(|g| (g.key(), g.count(), g.1.sum()))
                 .order_by(|r| r.0)
                 .all()
                 .await
@@ -594,7 +594,7 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
             .join(pg_lines.on(|o, l| o.id == l.order_id))
             .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
             .group_by(|row| row.0)
-            .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
+            .select(|g| (g.key(), g.count(), g.1.sum()))
             .order_by(|r| r.0)
             .observe(Monitor::new().on_item(|row: &(Tier, u64, Decimal), _| {
                 watched_pg.lock().unwrap().push(*row)
@@ -654,7 +654,7 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
                 .join(m_lines.on(|o, l| o.id == l.order_id))
                 .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
                 .group_by(|row| row.0)
-                .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
+                .select(|g| (g.key(), g.count(), g.1.sum()))
                 .order_by(|r| r.0)
                 .all()
                 .unwrap(),
@@ -688,7 +688,7 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
             .join(am_lines.on(|o, l| o.id == l.order_id))
             .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
             .group_by(|row| row.0)
-            .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
+            .select(|g| (g.key(), g.count(), g.1.sum()))
             .order_by(|r| r.0)
             .rows();
         assert_eq!(

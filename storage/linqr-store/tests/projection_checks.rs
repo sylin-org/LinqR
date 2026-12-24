@@ -31,7 +31,7 @@ fn the_fused_evaluator_checks_the_consumed_prefix_in_order() {
     let direct = i64::plan().order_by(|n| *n).select(|n| *n + 1);
     let grouped = i64::plan()
         .group_by(|n| *n)
-        .select(|g| g.key)
+        .select(|g| g.key())
         .order_by(|n| *n)
         .select(q!(|n| *n + 1));
     for plan in [direct, grouped] {
@@ -53,7 +53,7 @@ fn the_fused_evaluator_checks_the_consumed_prefix_in_order() {
 
 #[test]
 fn checked_work_belongs_to_its_producing_stage() {
-    let fold = i64::plan().group_by(|n| *n).select(|g| g.sum(|n| *n)).take(0);
+    let fold = i64::plan().group_by(|n| *n).select(|g| g.sum()).take(0);
     let key = i64::plan().select(|n| *n + 1).distinct().take(0);
     let plain = i64::plan().distinct().take(0);
     for limit in [None, Some(1)] {

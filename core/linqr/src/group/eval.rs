@@ -1,5 +1,6 @@
 use super::*;
 use super::shapes::*;
+use crate::question::Operations;
 
 // ============================================================================
 // Whole-query measures & in-memory aggregate evaluation
@@ -7,86 +8,6 @@ use super::shapes::*;
 
 /// The widened accumulator type for a numeric column or an optional numeric column.
 pub type TotalOf<C> = <<C as Measure>::Base as Summable>::Total;
-
-/// Measures available to a whole-query `aggregate` closure.
-pub struct Summary<'a, T: Queryable, O = T, M = WholeRow> {
-    owner: BuilderId,
-    plan: RefCell<&'a mut Plan<T, O, M>>,
-}
-
-impl<T: Queryable, O: Queryable, M> Summary<'_, T, O, M> {
-    fn lower_one<P: IntoSelect<O>, F: Fn(&O::Proxy) -> P>(&self, f: F) -> ExprId {
-        let mut plan = self.plan.borrow_mut();
-        match plan.measure(f) {
-            MeasureExpr::SourceField(fid) => plan.logical.field_expr(fid),
-            MeasureExpr::Expression(expr) => expr,
-        }
-    }
-
-    /// Counts every selected row, including those with null measure values.
-    pub fn count(&self) -> Count {
-        Count { owner: self.owner }
-    }
-
-    /// Adds the non-null values of the selector with checked arithmetic.
-    pub fn sum<P, F>(&self, f: F) -> Sum<TotalOf<P::Out>>
-    where
-        P: IntoSelect<O>,
-        P::Out: Measure,
-        <P::Out as Measure>::Base: Summable,
-        F: Fn(&O::Proxy) -> P,
-    {
-        Sum {
-            owner: self.owner,
-            measure: self.plan.borrow_mut().measure(f),
-            _value: PhantomData,
-        }
-    }
-
-    /// The mean of non-null numeric values as `Option<f64>`.
-    pub fn avg<P, F>(&self, f: F) -> Avg
-    where
-        P: IntoSelect<O>,
-        P::Out: Measure,
-        <P::Out as Measure>::Base: Summable,
-        F: Fn(&O::Proxy) -> P,
-    {
-        Avg {
-            owner: self.owner,
-            expr: self.lower_one(f),
-        }
-    }
-
-    /// The smallest non-null value, or `None`.
-    pub fn min<P, F>(&self, f: F) -> Extreme<<P::Out as Measure>::Base>
-    where
-        P: IntoSelect<O>,
-        P::Out: Measure,
-        F: Fn(&O::Proxy) -> P,
-    {
-        Extreme {
-            owner: self.owner,
-            expr: self.lower_one(f),
-            largest: false,
-            _value: PhantomData,
-        }
-    }
-
-    /// The largest non-null value, or `None`.
-    pub fn max<P, F>(&self, f: F) -> Extreme<<P::Out as Measure>::Base>
-    where
-        P: IntoSelect<O>,
-        P::Out: Measure,
-        F: Fn(&O::Proxy) -> P,
-    {
-        Extreme {
-            owner: self.owner,
-            expr: self.lower_one(f),
-            largest: true,
-            _value: PhantomData,
-        }
-    }
-}
 
 impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
     pub fn sum<P, F>(&self, f: F) -> Question<T, Measures<TotalOf<P::Out>>>
@@ -96,7 +17,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         <P::Out as Measure>::Base: Summable,
         F: Fn(&O::Proxy) -> P,
     {
-        self.aggregate(|g| g.sum(f))
+        self.clone().single(f, |expr| AggregateOp::Sum { expr, total: TotalOf::<P::Out>::KIND })
     }
 
     pub fn avg<P, F>(&self, f: F) -> Question<T, Measures<Option<f64>>>
@@ -106,7 +27,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         <P::Out as Measure>::Base: Summable,
         F: Fn(&O::Proxy) -> P,
     {
-        self.aggregate(|g| g.avg(f))
+        self.clone().single(f, |expr| AggregateOp::Avg { expr })
     }
 
     pub fn min<P, F>(&self, f: F) -> Question<T, Measures<Option<<P::Out as Measure>::Base>>>
@@ -115,7 +36,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         P::Out: Measure,
         F: Fn(&O::Proxy) -> P,
     {
-        self.aggregate(|g| g.min(f))
+        self.clone().single(f, |expr| AggregateOp::Min { expr })
     }
 
     pub fn max<P, F>(&self, f: F) -> Question<T, Measures<Option<<P::Out as Measure>::Base>>>
@@ -124,32 +45,47 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         P::Out: Measure,
         F: Fn(&O::Proxy) -> P,
     {
-        self.aggregate(|g| g.max(f))
+        self.clone().single(f, |expr| AggregateOp::Max { expr })
     }
 
-    /// Ask for measures together, for example `open.aggregate(|g| (g.count(), g.sum(|t| t.points)))`.
-    /// The question can be reused under different source scopes.
-    pub fn aggregate<Sh: SummaryShape>(
+    /// Ask for measures together, for example `open.aggregate(|t| (t.count(), t.points.sum()))`.
+    pub fn aggregate<Sh: PortableGroupShape>(
         &self,
-        build: impl FnOnce(&Summary<'_, T, O, M>) -> Sh,
+        build: impl Fn(Group<O>) -> Sh,
     ) -> Question<T, Measures<Sh::Out>> {
         self.clone().reduce(build)
     }
 
-    pub(crate) fn reduce<Sh: SummaryShape>(
+    pub(crate) fn reduce<Sh: PortableGroupShape>(
         mut self,
-        build: impl FnOnce(&Summary<'_, T, O, M>) -> Sh,
+        build: impl Fn(Group<O>) -> Sh,
     ) -> Question<T, Measures<Sh::Out>> {
-        let owner = BuilderId::new();
-        let shape = build(&Summary { owner, plan: RefCell::new(&mut self) });
-        let ops = crate::question::Operations::build(|emit| {
-            if shape.belongs_to(owner) {
-                shape.push_ops(&mut |fid| self.logical.field_expr(fid), emit);
-            } else {
-                self.logical.data_mut().arena.refuse(CaptureError::ForeignCapture);
-            }
-        });
+        let ops = self.capture(
+            |arena| {
+                Operations::build(|emit| {
+                    if let Ok(shape) = Group::<O>::capture(arena, build) {
+                        shape.push_slots(&mut |slot| match slot {
+                            GroupSlot::Aggregate(op) => emit(op),
+                            GroupSlot::Key(_) => { arena.refuse(CaptureError::InvalidReference); }
+                        });
+                    }
+                })
+            },
+            |mut ops, map| { ops.remap(&mut |id| map(id)); ops },
+        ).unwrap_or_else(|_| Operations::build(|_| {}));
         Question::reduce(self.logical, ops)
+    }
+
+    fn single<P: IntoSelect<O>, Out>(
+        mut self,
+        f: impl Fn(&O::Proxy) -> P,
+        op: impl FnOnce(ExprId) -> AggregateOp,
+    ) -> Question<T, Measures<Out>> {
+        let expr = match self.measure(f) {
+            MeasureExpr::SourceField(fid) => self.logical.field_expr(fid),
+            MeasureExpr::Expression(expr) => expr,
+        };
+        Question::reduce(self.logical, Operations::build(|emit| emit(op(expr))))
     }
 }
 

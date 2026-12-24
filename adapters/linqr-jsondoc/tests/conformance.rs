@@ -339,7 +339,7 @@ fn jsondoc_supports_the_expression_operators() -> Result<(), StorageError> {
     let sums: Vec<(u64, i64)> = col
         .query(|i| i.tenant_id == 1)
         .group_by(|i| i.tenant_id)
-        .select(|g| (g.key, g.sum(|i| i.points.unwrap_or(0))))
+        .select(|g| (g.key(), (g.points.unwrap_or(0)).sum()))
         .all()?;
     assert_eq!(sums, vec![(1, i64::MAX)]);
     Ok(())
@@ -453,7 +453,7 @@ fn jsondoc_supports_composite_inner_left_semi_joins_and_refuses_cross_database_j
         .join(lines.on(|o, l| o.id == l.order_id))
         .select(|o, l| (o.region.clone(), l.unit_price * l.qty))
         .group_by(|r| r.0.clone())
-        .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
+        .select(|g| (g.key(), g.count(), g.1.sum()))
         .order_by(|g| g.0.clone())
         .all()?;
     assert_eq!(rollup, vec![("NA".to_owned(), 2, dec("450"))]);

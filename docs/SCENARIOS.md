@@ -162,7 +162,7 @@ The revised ticket no longer needs the change.
 ```rust
 let workload = tickets.query(|t| t.open)
     .group_by(|t| t.owner)
-    .select(|g| (g.key, g.count(), g.sum(|t| t.points))).all()?;
+    .select(|g| (g.key(), g.count(), g.points.sum())).all()?;
 ```
 
 Returns `[(7, 2, 13), (9, 1, 8)]`.
@@ -255,7 +255,7 @@ assert_eq!(pages.next()?, None);
 <!-- example: backlog -->
 ```rust
 let backlog = Ticket::rule(|t| t.open);
-let workload = backlog.aggregate(|g| (g.count(), g.sum(|t| t.points)));
+let workload = backlog.aggregate(|t| (t.count(), t.points.sum()));
 let (count, points) = tickets.ask(&workload)?;
 assert_eq!((count, points), (3, 21));
 ```
@@ -543,7 +543,7 @@ To request an optional ID, finish with `first()` instead.
 
 <!-- example: exposure_totals -->
 ```rust
-let totals = long.aggregate(|g| (g.count(), g.sum(|f| f.seconds)));
+let totals = long.aggregate(|f| (f.count(), f.seconds.sum()));
 let overall = frames.ask(&totals)?;
 let western = frames.under(&west).ask(&totals)?;
 ```

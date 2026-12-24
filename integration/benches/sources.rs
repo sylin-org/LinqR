@@ -112,7 +112,7 @@ fn local() {
     });
     measure("LinqR aggregate", (count, total), || {
         open.on(black_box(&rows))
-            .aggregate(|g| (g.count(), g.sum(|t| t.points)))
+            .aggregate(|g| (g.count(), g.points.sum()))
             .unwrap()
     });
     let rate = black_box(3);
@@ -358,7 +358,7 @@ fn databases() -> anyhow::Result<()> {
     });
     measure("MongoDB aggregate", (5_000, points), || {
         open.on(collection)
-            .aggregate(|g| (g.count(), g.sum(|t| t.points)))
+            .aggregate(|g| (g.count(), g.points.sum()))
             .unwrap()
     });
     measure("MongoDB bounded at_least(2)", true, || {
@@ -389,7 +389,7 @@ fn portable_summary() -> anyhow::Result<()> {
     measure("Vec handwritten checked fold", expected, native);
     measure("Vec LinqR", expected, || {
         backlog.on(black_box(&rows))
-            .aggregate(|g| (g.count(), g.sum(|t| t.points)))
+            .aggregate(|g| (g.count(), g.points.sum()))
             .unwrap()
     });
 
@@ -435,7 +435,7 @@ fn portable_summary() -> anyhow::Result<()> {
         runtime
             .block_on(async {
                 backlog.on(sqlite)
-                    .aggregate(|g| (g.count(), g.sum(|t| t.points)))
+                    .aggregate(|g| (g.count(), g.points.sum()))
                     .await
             })
             .unwrap()
@@ -478,7 +478,7 @@ fn portable_summary() -> anyhow::Result<()> {
         runtime
             .block_on(async {
                 backlog.on(mongo)
-                    .aggregate(|g| (g.count(), g.sum(|t| t.points)))
+                    .aggregate(|g| (g.count(), g.points.sum()))
                     .await
             })
             .unwrap()

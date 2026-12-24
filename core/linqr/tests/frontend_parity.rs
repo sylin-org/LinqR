@@ -1066,14 +1066,14 @@ fn epic_2_2_uniform_tuple_arities_up_to_eight() {
     // 4-column and 8-column group_by into Groups
     let groups4 = rows
         .group_by(|w| (w.a, w.b, w.c, w.d))
-        .select(|g| (g.key, g.count())).all()
+        .select(|g| (g.key(), g.count())).all()
         .unwrap();
     assert_eq!(groups4.len(), 1);
     assert_eq!(groups4[0], ((1, 2, 3, 4), 2));
 
     let groups8 = rows
         .group_by(|w| (w.a, w.b, w.c, w.d, w.e, w.f, w.g, w.h))
-        .select(|g| (g.key, g.count())).all()
+        .select(|g| (g.key(), g.count())).all()
         .unwrap();
     assert_eq!(groups8.len(), 2);
 }

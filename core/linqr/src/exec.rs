@@ -3,7 +3,7 @@
 
 use crate::collections::{self, MemCollect, MemSource};
 use crate::entity::{ColumnType, FromRow, HasKey, Queryable};
-use crate::group::Summary;
+use crate::group::Group;
 use crate::ir::{
     EvalError, LogicalPlan, LogicalStage, Plan, Projected, Scalar, ScalarRow, SortDir,
     WholeRowMode,

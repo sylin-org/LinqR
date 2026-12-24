@@ -51,7 +51,7 @@ Ticket 44 has the highest estimate at 21 points. It's closed, so filtering first
 <!-- example: wiki_workload -->
 ```rust
 let next_two = ranked.on(&tickets).query(|t| t.open).take(2);
-let (jobs, points) = next_two.aggregate(|g| (g.count(), g.sum(|t| t.points)))?;
+let (jobs, points) = next_two.aggregate(|t| (t.count(), t.points.sum()))?;
 println!("{jobs} tickets, {points} points");
 ```
 

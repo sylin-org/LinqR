@@ -335,11 +335,11 @@ fn postgres_chunks_render_dollar_binds_and_renumber_inside_caller_query_builder(
         .group_by(|r| r.name)
         .select(|g| {
             (
-                g.key,
+                g.key(),
                 g.count(),
-                g.min(|r| r.points),
-                g.max(|r| r.points),
-                g.avg(|r| r.points),
+                g.points.min(),
+                g.points.max(),
+                g.points.avg(),
             )
         })
         .query(|r| r.1 >= 2)
@@ -348,7 +348,7 @@ fn postgres_chunks_render_dollar_binds_and_renumber_inside_caller_query_builder(
     assert!(compile_sqlite(&grouped).is_err());
     let keys = Record::plan()
         .group_by(|r| r.name)
-        .select(|g| (g.key, g.count()));
+        .select(|g| (g.key(), g.count()));
     let sqlite_grouped = compile_sqlite(&keys)?;
     assert!(
         sqlite_grouped

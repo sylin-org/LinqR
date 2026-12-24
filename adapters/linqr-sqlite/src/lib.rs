@@ -444,7 +444,7 @@ mod tests {
         });
 
         let (count, sum) = (&buckets)
-            .aggregate(|g| (g.count(), g.sum(|b| b.val)))
+            .aggregate(|g| (g.count(), g.val.sum()))
             .await?;
         assert!(probe.await?.is_ok());
         holder.join().unwrap();

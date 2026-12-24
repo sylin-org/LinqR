@@ -38,6 +38,7 @@ The records below link each milestone to its implementation or measurements.
 | M11.6 | Remove duplicate ways to express limits, authority, JSON input and console clauses | Implemented | [Ablation](#m116--ablation), [quicksheet](QUICKSHEET.md) |
 | M12.0 | Teach rules, questions and answers through a changing queue | Implemented | [Public documentation](#m120--public-documentation), [ticket tour](wiki/Home.md) |
 | M12.1 | Give each operation one owner across totals, edits and rule differences | Implemented | [Semantic ownership](#m121--semantic-ownership), [reader study](#what-the-parcel-exercise-revealed) |
+| M12.2 | Count rows and reduce values in totals and groups | Implemented | [Measures on values](#m122--measures-on-values), [query guide](QUERY.md#group-members-or-compute-measures) |
 
 <a id="m5-give-time-an-explicit-meaning"></a>
 
@@ -473,9 +474,9 @@ before relying on a particular first row.
 | 02 | Open points | `open.on(&tickets).sum(\|t\| t.points)?` | 21. An empty sum is zero. |
 | 03 | First two IDs by priority | `queue.order_by(\|t\| (t.points.desc(), t.id)).take(2).select(\|t\| t.id).all()?` | [3, 4]. Ascending ID breaks the tie. Ranking by points alone makes a weaker promise. |
 | 04 | Same priority rule elsewhere | `urgent.on(&other).exists()?` | False there. Here, `urgent.on(&tickets).count()?` gives 2. Neither read consumes the rule. |
-| 05 | Work per owner | `queue.group_by(\|t\| t.owner).select(\|g\| (g.key, g.count(), g.sum(\|t\| t.points))).all()?` | Owner 7 has two tickets worth 13. Owner 9 has one worth 8. |
+| 05 | Work per owner | `queue.group_by(\|t\| t.owner).select(\|g\| (g.key(), g.count(), g.points.sum())).all()?` | Owner 7 has two tickets worth 13. Owner 9 has one worth 8. |
 | 06 | Paid item value | `paid.join(items.on(\|o, i\| o.id == i.order_id)).sum(\|_, i\| i.item_value * i.item_count)?` | 35. Every matching pair contributes, including duplicate items. |
-| 09 | One consistent total | `queue.aggregate(\|g\| (g.count(), g.sum(\|t\| t.points)))?` | (3, 21) in one answer. No second read. |
+| 09 | One consistent total | `queue.aggregate(\|g\| (g.count(), g.points.sum()))?` | (3, 21) in one answer. No second read. |
 | 10 | Paid orders awaiting items | `paid.without(items.on(\|o, i\| o.id == i.order_id)).select(\|o\| o.id).all()?` | Each qualifying parent ID once per parent, regardless of other parents’ item counts. |
 | 11 | Name a calculation | `let value = OrderItem::value(\|i\| i.item_value * i.item_count);` | Use `items.select(&value).all()?` or `items.sum(&value)?`. No proxy type. |
 | 20 | Shipped value above 30 | `orders.with(lines.on(&items).query(shipped.test()).sum(&value).above(30)).all()?` | Only shipped value counts. Exactly 30 and no items both fail. Group by the declared relationship. |
@@ -523,7 +524,7 @@ before relying on a particular first row.
 | A4 | Different owners | `queue.select(\|t\| t.owner).distinct().all()?` | 7 and 9. Duplicate values disappear after projection. |
 | A5 | Look up an entity | `tenant_tickets.find((tenant, id)).await?` | Optional row by the declared composite key. A hidden row is absent. |
 | A6 | Are all items ready? | `orders.with(lines.on(&items).every(\|i\| i.ready)).all()?` | An empty set satisfies every. Also require `with(lines.on(&items))` for nonempty orders. |
-| A7 | No measurements | `samples.aggregate(\|g\| (g.min(read), g.max(read), g.avg(read)))?` | Three absent values on empty input. No fabricated zero. |
+| A7 | No measurements | `samples.aggregate(\|g\| (g.reading.min(), g.reading.max(), g.reading.avg()))?` | Three absent values on empty input. No fabricated zero. |
 | A8 | Keep rows or move them | `let rows = open.on(&tickets).all()?;` | Borrowed tickets stay borrowed. `open.on(tickets.into_source()).all()?` moves owned matches. |
 | A9 | Edit this collection | `tickets.retain_matching(open.test())?;` | An explicit mutation. The caller keeps the same collection. On error leave it unchanged. |
 | A10 | Collect a set | `queue.select(\|t\| t.owner).collect::<BTreeSet<_>>()?` | The caller chooses the destination and its ordering. Choose a map for the last value per key in the requested order, or groups to retain all members. |
@@ -1112,13 +1113,59 @@ a newly eligible ticket and runs the same rule against three sources.
 **Replay.** All three original cold attempts still failed to compile.
 Two tried to read fields from the group. One called `sum()` without a
 selector after projecting a weight. The verb alone solves only part of
-the problem. The README shows both closure arguments and reuses the
-question under a different scope.
+the problem. [M12.2](#m122--measures-on-values) revisits these attempts.
 
 The original whole-row listener mistake now fails at compile time.
 After applying the changes above to the readers’ code for totals, visible
 edits and rule differences, all nine cases passed the parcel assertions.
 That checks the migration. Discoverability still needs a fresh trial.
+
+## M12.2 — Measures on values
+
+Read fields the same way in a filter, a projection or a total. Count rows
+with `p.count()`. Reduce a value with `p.kg.sum()`. Add a grouping key
+when you need separate answers.
+
+**Migration**
+
+| Before | Now |
+| --- | --- |
+| `g.sum(\|p\| p.kg)` | `g.kg.sum()`. Use the same form for `min`, `max` and `avg`. |
+| `g.sum(\|p\| p.qty * p.price)` | `(g.qty * g.price).sum()` |
+| `g.sum(&weight)` | `g.value(&weight).sum()`. The selector can also be a `q!` expression. |
+| `g.key` for the group key | `g.key()`. A field named `key` remains accessible as `g.key`. |
+
+A bare field still needs a reduction to appear in the answer. Only a
+keyed group has a key, and only a group in memory can retain `g.rows()`.
+Counting includes rows with absent fields. Value measures skip nulls.
+For one total, `parcels.sum(|p| p.kg)?` still works.
+
+Aggregate and group closures take a `Group` by value and must implement
+`Fn`. Keep them pure. Capture can visit the closure again to trace each
+branch of a row expression. Choose the value inside a branch and keep
+the operation fixed. For example, sum the result of
+`if p.cleared { p.kg } else { 0.into() }`.
+
+The row proxy supplies the fields. The existing projection tracer captures
+the operands together. `PortableGroupShape` replaces the separate `Summary`
+builder and `SummaryShape` contract for totals. Keys, counts and retained
+rows have no operand. The plan still carries the same measures to the
+evaluator and providers.
+
+Joins now supply the row roles to the ordinary filter, projection and sum.
+For explicit bounds, replace `IntoJoinFilter` with `IntoFilter` and
+`IntoJoinSelect` with `IntoSelect`. A joined sum uses the same `IntoSelect`
+and numeric output bounds as a single source. `IntoJoinMeasure` is gone.
+The [join tests](../core/linqr/tests/joins_and_seek.rs) compare sums before
+and after projection, including division by zero.
+
+**Replay.** Two of the three original parcel attempts passed unchanged.
+The third passed after replacing `p.id.count()` with `p.count()`. All
+three returned `(3, 150)` for the depot and `(2, 60)` for dock 1. This
+reuses the original code, so it tests those guesses once they were known.
+A fresh trial would tell us what readers try next. The
+[grouping tests](../core/linqr/tests/grouping.rs) cover both forms,
+empty input, fields named `key` and conditional operands.
 
 ## Path to 1.0.0
 

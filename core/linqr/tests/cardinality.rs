@@ -46,7 +46,7 @@ fn cardinality_checks_only_the_projected_rows_it_consumes() {
     let direct = i64::plan().select(|n| *n + 1);
     let grouped = i64::plan()
         .group_by(|n| *n)
-        .select(|g| g.key)
+        .select(|g| g.key())
         .order_by(|n| *n)
         .select(q!(|n| *n + 1));
 

@@ -82,22 +82,111 @@ fn whole_query_summary_scans_once_and_counts_nulls() {
     let visits = Cell::new(0);
     let source = Visited { posts: &posts, passes: &passes, visits: &visits };
     let result = source.query(|p| p.words >= 100).skip(1).take(2)
-        .aggregate(|g| (g.count(), g.sum(|p| p.score)));
+        .aggregate(|g| (g.count(), g.score.sum()));
     assert_eq!(result, Ok((2, -2)));
     assert_eq!(passes.get(), 1);
     assert_eq!(visits.get(), 3);
-    assert_eq!(Vec::<Post>::new().aggregate(|g| (g.count(), g.sum(|p| p.score))), Ok((0, 0)));
-    assert_eq!(posts.query(|p| p.id == 2).aggregate(|g| (g.count(), g.sum(|p| p.score))), Ok((1, 0)));
+    assert_eq!(Vec::<Post>::new().aggregate(|g| (g.count(), g.score.sum())), Ok((0, 0)));
+    assert_eq!(posts.query(|p| p.id == 2).aggregate(|g| (g.count(), g.score.sum())), Ok((1, 0)));
 
     assert_eq!(
-        posts.query(|p| p.pinned).select(|p| p.words).aggregate(|g| (g.count(), g.sum(|p| *p + 1))),
+        posts.query(|p| p.pinned).select(|p| p.words).aggregate(|g| (g.count(), (*g + 1).sum())),
         Ok((2, 1442)),
     );
     let plan = Post::plan().query(|p| p.pinned).select(|p| p.words);
-    assert_eq!(plan.on(&posts).aggregate(|g| (g.count(), g.sum(|p| *p))), Ok((2, 1440)));
+    assert_eq!(plan.on(&posts).aggregate(|g| (g.count(), g.sum())), Ok((2, 1440)));
     let mut changed = seed();
     changed[2].words = -8;
-    assert_eq!(plan.on(&changed).aggregate(|g| (g.count(), g.sum(|p| *p))), Ok((2, 632)));
+    assert_eq!(plan.on(&changed).aggregate(|g| (g.count(), g.sum())), Ok((2, 632)));
+}
+
+#[test]
+fn one_row_vocabulary_for_the_depot_a_dock_and_a_projected_scalar() -> Result<(), EvalError> {
+    #[derive(Queryable)]
+    struct Parcel { key: i64, dock: i64, kg: i64, cleared: bool }
+    let rows = Vec::from([(9, 2, 90, true), (7, 1, 30, true), (3, 1, 30, true),
+        (5, 1, 10, true), (6, 1, 80, false)]
+        .map(|(key, dock, kg, cleared)| Parcel { key, dock, kg, cleared }));
+    let local = Parcel::rule(|p| p.dock == 1);
+    let bulky = Parcel::rule(|p| p.cleared && p.kg >= 30);
+    let total = bulky.aggregate(|p| (p.count(), p.kg.sum()));
+    let weights = bulky.select(|p| p.kg).aggregate(|kg| (kg.count(), kg.sum()));
+    for question in [&total, &weights] {
+        assert_eq!(rows.ask(question)?, (3, 150));
+        assert_eq!(rows.under(&local).ask(question)?, (2, 60));
+        assert_eq!(Vec::<Parcel>::new().ask(question)?, (0, 0));
+    }
+    let by_dock = bulky.on(&rows).group_by(|p| p.dock)
+        .select(|p| (p.key(), p.key.min(), p.count(), p.kg.sum()))
+        .order_by(|r| r.0).all()?;
+    assert_eq!(by_dock, [(1, Some(3), 2, 60), (2, Some(9), 1, 90)]);
+    Ok(())
+}
+
+#[test]
+fn measures_trace_each_operand_and_keep_the_group_shape_fixed() -> Result<(), EvalError> {
+    let rows = seed();
+    let pinned_words = Post::value(|p| if p.pinned { p.words } else { 0.into() });
+    let totals = rows.aggregate(|p| {
+        let words = if p.pinned { p.words } else { 0.into() };
+        (p.count(), words.sum(), p.value(&pinned_words).sum(),
+         p.value(q!(|r| if r.pinned { r.words } else { 0 })).sum(), p.score.avg())
+    })?;
+    assert_eq!(totals, (6, 1440, 1440, 1440, Some(3.0)));
+
+    let groups = rows.group_by(|p| p.author).select(|p| {
+        let words = if p.pinned { p.words } else { 0.into() };
+        (p.key(), p.rows(), words.sum(), p.score.max())
+    }).all()?;
+    for (author, posts, words, score) in groups {
+        assert!(posts.iter().all(|p| p.author == author));
+        assert_eq!(words, posts.iter().filter(|p| p.pinned).map(|p| p.words).sum::<i64>());
+        assert_eq!(score, posts.iter().filter_map(|p| p.score).max());
+    }
+    Ok(())
+}
+
+#[test]
+fn decisions_in_measures_preserve_errors_only_on_the_selected_branch() {
+    let mut rows = seed();
+    let bounds = rows.aggregate(|p| (p.value(|r| r.pinned).min(), p.value(q!(|r| r.pinned)).max()));
+    assert_eq!(bounds, Ok((Some(false), Some(true))));
+
+    let total = Post::plan().aggregate(|p| {
+        let rate = if p.pinned { 17000 / (p.words - 300) } else { 0.into() };
+        rate.sum()
+    });
+    assert_eq!(rows.ask(&total), Ok(84));
+    rows[0].pinned = true;
+    assert_eq!(rows.ask(&total), Err(EvalError::DivisionByZero));
+
+    // With no operand there is nowhere to evaluate a fallible decision.
+    let invalid = rows.aggregate(|p| {
+        let count = p.count();
+        if 1 / (p.words - 300) > 0 { count } else { p.count() }
+    });
+    assert_eq!(invalid, Err(EvalError::Capture(CaptureError::InvalidOperands)));
+}
+
+#[test]
+fn aggregate_operands_keep_their_bindings_and_cannot_choose_a_foreign_slot() {
+    let rows = seed();
+    let plan = Post::plan().query(|p| p.words > 10);
+    for extra in [1_i64, 7] {
+        let direct = plan.aggregate(|p| (p.count(), (p.words + extra).sum()));
+        let explicit = plan.aggregate(|p| (p.count(), p.value(q!(|r| r.words + extra)).sum()));
+        assert_eq!(direct.plan().measures(), explicit.plan().measures());
+        assert_eq!(direct.plan().arena().params(), explicit.plan().arena().params());
+        assert_eq!(rows.ask(&direct), Ok((5, 1910 + 5 * extra)));
+        assert_eq!(rows.ask(&explicit), rows.ask(&direct));
+    }
+    let valid = plan.aggregate(|outer| {
+        let foreign = outer.words.sum();
+        let bad = plan.aggregate(|p| if p.pinned { foreign } else { p.words.sum() });
+        assert_eq!(rows.ask(&bad), Err(EvalError::Capture(CaptureError::ForeignCapture)));
+        outer.words.sum()
+    });
+    assert_eq!(rows.ask(&valid), Ok(1910));
 }
 
 #[test]
@@ -122,7 +211,7 @@ fn direct_sums_preserve_the_selected_population_and_wide_integer_domain() {
     posts[1].author = 1;
     let selected = Post::plan().query(|p| p.pinned);
     let summary = selected
-        .aggregate(|g| (g.count(), g.sum(|p| p.words)));
+        .aggregate(|g| (g.count(), g.words.sum()));
     let refs: Vec<_> = posts.iter().collect();
     assert_eq!(posts.ask(&summary), Ok((3, i64::MAX)));
     assert_eq!(refs.ask(&summary), Ok((3, i64::MAX)));
@@ -150,19 +239,19 @@ fn whole_query_summary_uses_associative_integer_sum() {
         post.score = Some(score);
     }
     assert_eq!(
-        (&*posts).order_by(|p| p.id).aggregate(|g| (g.count(), g.sum(q!(|p| p.score)))),
+        (&*posts).order_by(|p| p.id).aggregate(|g| (g.count(), g.value(q!(|p| p.score)).sum())),
         Ok((3, i64::MAX)),
     );
     assert_eq!(
-        (&*posts).order_by(|p| (p.id, SortDir::Desc)).aggregate(|g| (g.count(), g.sum(q!(|p| p.score)))),
+        (&*posts).order_by(|p| (p.id, SortDir::Desc)).aggregate(|g| (g.count(), g.value(q!(|p| p.score)).sum())),
         Ok((3, i64::MAX)),
     );
     assert_eq!(
-        (&posts[..2]).order_by(|p| p.id).aggregate(|g| (g.count(), g.sum(q!(|p| p.score)))),
+        (&posts[..2]).order_by(|p| p.id).aggregate(|g| (g.count(), g.value(q!(|p| p.score)).sum())),
         Err(EvalError::ArithmeticOverflow),
     );
     assert_eq!(
-        (&posts[..2]).order_by(|p| (p.id, SortDir::Desc)).aggregate(|g| (g.count(), g.sum(q!(|p| p.score)))),
+        (&posts[..2]).order_by(|p| (p.id, SortDir::Desc)).aggregate(|g| (g.count(), g.value(q!(|p| p.score)).sum())),
         Err(EvalError::ArithmeticOverflow),
     );
 }
@@ -172,7 +261,7 @@ fn whole_query_arithmetic_binds_current_parameters_and_preserves_operand_order()
     let posts = seed();
     let plan = Post::plan().query(|p| p.pinned);
     let summary = |base| plan.on(&posts)
-        .aggregate(|g| (g.count(), g.sum(q!(|p| base - p.words))));
+        .aggregate(|g| (g.count(), g.value(q!(|p| base - p.words)).sum()));
     assert_eq!(summary(1_000i64), Ok((2, 560)));
     assert_eq!(summary(25), Ok((2, -1_390)));
     assert_eq!(summary(i64::MIN), Err(EvalError::ArithmeticOverflow));
@@ -289,25 +378,25 @@ fn keys_need_no_trait_of_their_own() {
 fn a_projection_folds_each_group_into_one_row() {
     let posts = seed();
 
-    let totals: Vec<(u64, u64, i64)> = posts.group_by(|p| p.author).select(|g| (g.key, g.count(), g.sum(|p| p.words))).collect().unwrap();
+    let totals: Vec<(u64, u64, i64)> = posts.group_by(|p| p.author).select(|g| (g.key(), g.count(), g.words.sum())).collect().unwrap();
     assert_eq!(totals, [(7, 3, 1110), (3, 2, 760), (9, 1, 50)]);
 
     // Shapes nest, so a keyed container takes the rest of the row as its value.
     let per_author: BTreeMap<u64, (u64, i64)> =
-        posts.group_by(|p| p.author).select(|g| (g.key, (g.count(), g.sum(|p| p.words)))).collect().unwrap();
+        posts.group_by(|p| p.author).select(|g| (g.key(), (g.count(), g.words.sum()))).collect().unwrap();
     assert_eq!(per_author, BTreeMap::from([(3, (2, 760)), (7, (3, 1110)), (9, (1, 50))]));
-    let counts: HashMap<bool, u64> = posts.group_by(|p| p.pinned).select(|g| (g.key, g.count())).collect().unwrap();
+    let counts: HashMap<bool, u64> = posts.group_by(|p| p.pinned).select(|g| (g.key(), g.count())).collect().unwrap();
     assert_eq!(counts, HashMap::from([(false, 4), (true, 2)]));
     let queue: VecDeque<u64> = posts.group_by(|p| p.author).select(|g| g.count()).collect().unwrap();
     assert_eq!(queue, [3, 2, 1]);
 
     // A filter before the grouping decides which rows are grouped at all.
     let live: Vec<(u64, u64)> =
-        posts.query(|p| p.stage == Stage::Live).group_by(|p| p.author).select(|g| (g.key, g.count())).collect().unwrap();
+        posts.query(|p| p.stage == Stage::Live).group_by(|p| p.author).select(|g| (g.key(), g.count())).collect().unwrap();
     assert_eq!(live, [(7, 1), (9, 1), (3, 1)]);
 
     let mut widest = 0;
-    for (_, longest) in posts.group_by(|p| p.author).select(|g| (g.key, g.max(|p| p.words))).all().unwrap() {
+    for (_, longest) in posts.group_by(|p| p.author).select(|g| (g.key(), g.words.max())).all().unwrap() {
         widest = widest.max(longest.unwrap_or(0));
     }
     assert_eq!(widest, 800);
@@ -319,19 +408,19 @@ fn aggregates_skip_nulls_and_an_empty_measure_is_zero_or_none() {
 
     let scores: Vec<(u64, i64, Option<i64>, Option<i64>)> = posts
         .group_by(|p| p.author)
-        .select(|g| (g.key, g.sum(|p| p.score), g.min(|p| p.score), g.max(|p| p.score)))
+        .select(|g| (g.key(), g.score.sum(), g.score.min(), g.score.max()))
         .collect().unwrap();
     // Author 9 has one post and no score: the sum of nothing is 0, its extremes are `None`.
     assert_eq!(scores, [(7, 3, Some(-2), Some(4)), (3, 9, Some(9), Some(9)), (9, 0, None, None)]);
 
     // An aggregate takes an expression, in either frontend, and an enum orders by declaration.
     let mixed: Vec<(u64, i64, i64)> =
-        posts.group_by(|p| p.author).select(|g| (g.key, g.sum(|p| p.words * 2), g.sum(q!(|p| if p.pinned { p.words } else { 0 })))).collect().unwrap();
+        posts.group_by(|p| p.author).select(|g| (g.key(), (g.words * 2).sum(), g.value(q!(|p| if p.pinned { p.words } else { 0 })).sum())).collect().unwrap();
     assert_eq!(mixed, [(7, 2220, 800), (3, 1520, 640), (9, 100, 0)]);
-    let furthest: Vec<(u64, Option<Stage>)> = posts.group_by(|p| p.author).select(|g| (g.key, g.max(q!(|p| p.stage)))).collect().unwrap();
+    let furthest: Vec<(u64, Option<Stage>)> = posts.group_by(|p| p.author).select(|g| (g.key(), g.value(q!(|p| p.stage)).max())).collect().unwrap();
     assert!(matches!(furthest[0], (7, Some(Stage::Live))));
     assert!(matches!(furthest[1], (3, Some(Stage::Live))));
-    let earliest: Vec<Option<Stage>> = posts.group_by(|p| p.author).select(|g| g.min(q!(|p| p.stage))).collect().unwrap();
+    let earliest: Vec<Option<Stage>> = posts.group_by(|p| p.author).select(|g| g.value(q!(|p| p.stage)).min()).collect().unwrap();
     assert!(matches!(earliest[..], [Some(Stage::Draft), Some(Stage::Draft), Some(Stage::Live)]));
 }
 
@@ -340,7 +429,7 @@ fn members_are_kept_only_when_the_projection_asks_for_them() {
     let posts = seed();
 
     // Summary and members together; the members are still a slice of references.
-    let detailed: Vec<(u64, u64, Vec<&Post>)> = posts.group_by(|p| p.author).select(|g| (g.key, g.count(), g.rows())).collect().unwrap();
+    let detailed: Vec<(u64, u64, Vec<&Post>)> = posts.group_by(|p| p.author).select(|g| (g.key(), g.count(), g.rows())).collect().unwrap();
     assert_eq!(detailed.iter().map(|(k, n, m)| (*k, *n, ids(m))).collect::<Vec<_>>(), [
         (7, 3, vec![1, 3, 6]),
         (3, 2, vec![2, 5]),
@@ -348,7 +437,7 @@ fn members_are_kept_only_when_the_projection_asks_for_them() {
     ]);
 
     // Members first, aggregates after: the order of the slots does not matter.
-    let reversed: Vec<(Vec<&Post>, i64)> = posts.group_by(|p| p.pinned).select(|g| (g.rows(), g.sum(|p| p.words))).collect().unwrap();
+    let reversed: Vec<(Vec<&Post>, i64)> = posts.group_by(|p| p.pinned).select(|g| (g.rows(), g.words.sum())).collect().unwrap();
     assert_eq!(reversed.iter().map(|(m, s)| (ids(m), *s)).collect::<Vec<_>>(), [(vec![1, 2, 4, 6], 480), (vec![3, 5], 1440)]);
 }
 
@@ -360,12 +449,12 @@ fn both_frontends_group_alike() {
     let by_closure: Vec<(bool, u64, i64)> = posts
         .query(|p| p.words >= floor)
         .group_by(|p| p.pinned)
-        .select(|g| (g.key, g.count(), g.sum(|p| p.words)))
+        .select(|g| (g.key(), g.count(), g.words.sum()))
         .collect().unwrap();
     let by_macro: Vec<(bool, u64, i64)> = posts
         .query(q!(|p| p.words >= floor))
         .group_by(q!(|p| p.pinned))
-        .select(|g| (g.key, g.count(), g.sum(q!(|p| p.words))))
+        .select(|g| (g.key(), g.count(), g.value(q!(|p| p.words)).sum()))
         .collect().unwrap();
     assert_eq!(by_closure, [(false, 2, 420), (true, 2, 1440)]);
     assert_eq!(by_macro, by_closure);
@@ -377,7 +466,7 @@ fn a_sum_that_overflows_is_an_error() {
         post(1, 1, Stage::Live, false, i64::MAX, None, None),
         post(2, 1, Stage::Live, false, 1, None, None),
     ];
-    assert_eq!(posts.group_by(|p| p.author).select(|g| g.sum(|p| p.words)).all(), Err(EvalError::ArithmeticOverflow));
+    assert_eq!(posts.group_by(|p| p.author).select(|g| g.words.sum()).all(), Err(EvalError::ArithmeticOverflow));
 
     let balanced = vec![
         post(1, 1, Stage::Live, false, i64::MAX, None, None),
@@ -385,11 +474,11 @@ fn a_sum_that_overflows_is_an_error() {
         post(3, 1, Stage::Live, false, -1, None, None),
     ];
     assert_eq!(
-        balanced.order_by(|p| p.id).group_by(|p| p.author).select(|g| g.sum(|p| p.words)).all(),
+        balanced.order_by(|p| p.id).group_by(|p| p.author).select(|g| g.words.sum()).all(),
         Ok(vec![i64::MAX]),
     );
     assert_eq!(
-        balanced.order_by(|p| (p.id, SortDir::Desc)).group_by(|p| p.author).select(|g| g.sum(|p| p.words)).all(),
+        balanced.order_by(|p| (p.id, SortDir::Desc)).group_by(|p| p.author).select(|g| g.words.sum()).all(),
         Ok(vec![i64::MAX]),
     );
 }
@@ -410,26 +499,26 @@ fn whole_query_extremes_avg_and_multi_measure_aggregate_across_vec_and_slices() 
     // Empty population and all-null measure population:
     let empty: &[Post] = &[];
     assert_eq!(
-        empty.aggregate(|g| (g.count(), g.sum(|p| p.words), g.min(|p| p.words), g.max(|p| p.words), g.avg(|p| p.words))),
+        empty.aggregate(|g| (g.count(), g.words.sum(), g.words.min(), g.words.max(), g.words.avg())),
         Ok((0, 0, None, None, None)),
     );
     assert_eq!(
         slice.query(|p| p.author == 9).aggregate(|g| (
             g.count(),
-            g.sum(|p| p.score),
-            g.min(|p| p.score),
-            g.max(|p| p.score),
-            g.avg(|p| p.score),
+            g.score.sum(),
+            g.score.min(),
+            g.score.max(),
+            g.score.avg(),
         )),
         Ok((1, 0, None, None, None)),
     );
 
     let full = slice.aggregate(|g| (
         g.count(),
-        g.sum(|p| p.words),
-        g.min(|p| p.words),
-        g.max(|p| p.words),
-        g.avg(|p| p.score),
+        g.words.sum(),
+        g.words.min(),
+        g.words.max(),
+        g.score.avg(),
     ));
     assert_eq!(full, Ok((6, 1920, Some(10), Some(800), Some(3.0))));
 }
@@ -442,7 +531,7 @@ fn detached_grouped_plan_supports_post_group_having_window_watch_paging_and_comp
     let leaderboard = Post::plan()
         .query(|p| p.words >= 10)
         .group_by(|p| (p.author, p.pinned))
-        .select(|g| (g.key, g.count(), g.sum(|p| p.words), g.avg(|p| p.words)))
+        .select(|g| (g.key(), g.count(), g.words.sum(), g.words.avg()))
         .query(|r| r.2 >= 60)
         .order_by(|r| ((r.2, SortDir::Desc), r.0.0));
 
@@ -484,7 +573,7 @@ fn detached_grouped_plan_supports_post_group_having_window_watch_paging_and_comp
     // Second-level grouping composed via `.then(..)` across both frontends:
     let by_author_totals = Plan::<((u64, bool), u64, i64, Option<f64>)>::new()
         .group_by(q!(|r| r.0.0))
-        .select(|g| (g.key, g.sum(|r| r.2)))
+        .select(|g| (g.key(), g.2.sum()))
         .order_by(|r| r.0);
     let rolled_up = leaderboard.then(&by_author_totals);
     let per_author: Vec<(u64, i64)> = rolled_up.on(slice).collect().unwrap();
@@ -498,8 +587,8 @@ fn means_preserve_integer_cancellation_and_finite_real_results() {
     let third = Some(1.0 / 3.0);
     assert_eq!(rows.avg(|v| *v), Ok(third));
     assert_eq!(rows.avg(q!(|v| *v + 0)), Ok(third));
-    assert_eq!(rows.aggregate(|g| (g.avg(|v| *v), g.avg(|v| *v + 0))), Ok((third, third)));
-    assert_eq!(rows.group_by(|v| *v > i64::MIN).select(|g| g.avg(|v| *v)).all(), Ok(vec![third]));
+    assert_eq!(rows.aggregate(|g| (g.avg(), (*g + 0).avg())), Ok((third, third)));
+    assert_eq!(rows.group_by(|v| *v > i64::MIN).select(|g| g.avg()).all(), Ok(vec![third]));
     let extremes = vec![f64::MAX, f64::MAX, -f64::MAX];
     let result = extremes.avg(|v| *v).unwrap().unwrap();
     assert!((result / (f64::MAX / 3.0) - 1.0).abs() < 2.0 * f64::EPSILON);

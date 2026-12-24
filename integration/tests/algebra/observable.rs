@@ -376,7 +376,7 @@ fn proptest_observable_compositions_match_rust() {
     check!(
         Line::plan()
             .group_by(|l| l.owner)
-            .select(|g| (g.key, g.count()))
+            .select(|g| (g.key(), g.count()))
             .query(|g| g.0.is_in([None])),
         count,
         Ok(1)
@@ -429,7 +429,7 @@ fn proptest_observable_compositions_match_rust() {
     let totals = Line::plan()
         .order_by(|l| l.id)
         .group_by(|l| l.owner)
-        .select(|g| (g.key, g.sum(|l| l.price)));
+        .select(|g| (g.key(), g.price.sum()));
     check!(totals.clone(), count, Err(EvalError::ArithmeticOverflow));
     check!(
         totals.take(0),
@@ -444,7 +444,7 @@ fn proptest_observable_compositions_match_rust() {
 
     let by_id = Line::plan()
         .group_by(|l| l.id)
-        .select(|g| (g.key, g.sum(|l| l.price / l.units)));
+        .select(|g| (g.key(), (g.price / g.units).sum()));
     check!(by_id.clone(), exists, Err(EvalError::DivisionByZero));
     check!(
         by_id.query(|g| g.0 == 3),
@@ -609,9 +609,9 @@ fn proptest_observable_compositions_match_rust() {
                     (count != 0).then(|| (flag, Some(sum as f64 / count as f64)))
                 }).collect::<Vec<_>>();
                 let field = a.group_by(|l| l.exempt)
-                    .select(|g| (g.key, g.avg(|l| l.price))).order_by(|g| g.0);
+                    .select(|g| (g.key(), g.price.avg())).order_by(|g| g.0);
                 let computed = b.group_by(q!(|l| l.exempt))
-                    .select(|g| (g.key, g.avg(q!(|l| l.price + 0)))).order_by(q!(|g| g.0));
+                    .select(|g| (g.key(), g.value(q!(|l| l.price + 0)).avg())).order_by(q!(|g| g.0));
                 check!(field, all, Ok(expected.clone()));
                 check!(computed, all, Ok(expected));
             }
@@ -647,10 +647,10 @@ fn proptest_observable_compositions_match_rust() {
                     let expected = selected.map(|rows| rows.into_iter().filter(|(id, _)| *id >= delta)
                         .rev().skip(offset).take(take).collect::<Vec<_>>());
                     let a = plain.group_by(|l| l.id)
-                        .select(|g| (g.key, g.sum(|l| l.price / (l.units + shift))))
+                        .select(|g| (g.key(), (g.price / (g.units + shift)).sum()))
                         .query(|g| g.0 >= delta).order_by(|g| g.0.desc()).skip(offset).take(take);
                     let b = explicit.group_by(q!(|l| l.id))
-                        .select(|g| (g.key, g.sum(q!(|l| l.price / (l.units + shift)))))
+                        .select(|g| (g.key(), g.value(q!(|l| l.price / (l.units + shift))).sum()))
                         .query(q!(|g| g.0 >= delta)).order_by(q!(|g| g.0.desc())).skip(offset).take(take);
                     if shape == 7 {
                         terminals!(a, b, expected);

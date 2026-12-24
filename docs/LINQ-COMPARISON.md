@@ -68,7 +68,7 @@ var totals = tickets.GroupBy(t => t.Open).Select(g => (g.Key, g.Sum(t => t.Point
 
 <!-- example: net_totals -->
 ```rust
-let totals = tickets.group_by(|t| t.open).select(|g| (g.key, g.sum(|t| t.points))).all()?;
+let totals = tickets.group_by(|t| t.open).select(|g| (g.key(), g.points.sum())).all()?;
 ```
 
 This produces 24 points for open tickets and 21 for closed tickets.

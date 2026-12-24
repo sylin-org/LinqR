@@ -285,10 +285,10 @@
             .under(&guard.on(&finance))
             .aggregate(|g| (
                 g.count(),
-                g.sum(|o| o.budget),
-                g.min(|o| o.budget),
-                g.max(|o| o.budget),
-                g.avg(|o| o.budget),
+                g.budget.sum(),
+                g.budget.min(),
+                g.budget.max(),
+                g.budget.avg(),
             ))
             .unwrap();
         assert_eq!(
@@ -308,7 +308,7 @@
         let err = block_on_ready(
             mock_denied_op
                 .under(&guard.on(&low))
-                .aggregate(|g| (g.count(), g.sum(|o| o.budget)))
+                .aggregate(|g| (g.count(), g.budget.sum()))
                 .into_future(),
         )
         .unwrap_err();
@@ -377,7 +377,7 @@
         };
         let grouped = Order::plan()
             .group_by(|o| o.region)
-            .select(|g| (g.key, g.sum(|o| o.budget / Decimal::ZERO)));
+            .select(|g| (g.key(), (g.budget / Decimal::ZERO).sum()));
         let keys = grouped.select(|r| r.0);
         let denied = || (&orders).under(&guard.on(&low));
         assert!(matches!(

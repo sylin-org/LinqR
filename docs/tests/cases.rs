@@ -570,6 +570,7 @@ mod reference {
         assert_eq!(summaries.len(), 3);
         assert_eq!((summaries[1].id, summaries[1].weight), (2, 16));
         assert!(matches!(summaries[1].priority, Priority::Critical));
+        example!(measure_inputs);
         example!(groups);
         example!(measures);
         example!(watch);

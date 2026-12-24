@@ -452,7 +452,7 @@ async fn mixed_appends_after_deletion_and_ordered_group_folds() -> anyhow::Resul
 
     let source = db.collection_named::<Charge>(name);
     let plan = Charge::plan().order_by(|r| r.id).group_by(|r| r.account)
-        .select(|g| (g.key, g.count(), g.sum(|r| r.amount), g.sum(|r| r.rate)));
+        .select(|g| (g.key(), g.count(), g.amount.sum(), g.rate.sum()));
     let expected = plan.on(&rows[1..]).all()?;
     assert_eq!(plan.on(&source).all().await?, expected);
     assert_eq!(plan.on(&scratch.0).all()?, expected);

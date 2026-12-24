@@ -273,8 +273,8 @@ pub(crate) fn decimal<D: ConformanceTarget>(
             .order_by(|l| l.id)
             .select(|l| (l.unit_price, l.rebate));
         let summary = dyadic_sel.aggregate(|g| (
-            g.count(), g.sum(|v| v.0), (g.min(|v| v.0), g.max(|v| v.0), g.avg(|v| v.0)),
-            (g.min(|v| v.1), g.max(|v| v.1)),
+            g.count(), g.0.sum(), (g.0.min(), g.0.max(), g.0.avg()),
+            (g.1.min(), g.1.max()),
         ));
         let expected_dec_agg = eval_unfused_aggregate(None, summary.plan(), &dec_lines)
             .expect("reference Decimal aggregate succeeded");
@@ -304,7 +304,7 @@ pub(crate) fn decimal<D: ConformanceTarget>(
             .query(|l| l.id > 9_999)
             .select(|l| l.unit_price);
         let empty = empty_dec_sel.aggregate(|g| (
-            g.count(), g.sum(|v| *v), g.min(|v| *v), g.max(|v| *v), g.avg(|v| *v),
+            g.count(), g.sum(), g.min(), g.max(), g.avg(),
         ));
         let expected_empty_dec = eval_unfused_aggregate(None, empty.plan(), &dec_lines).unwrap();
         let (empty_dec_tpl, empty_dec_params) =
@@ -330,9 +330,9 @@ pub(crate) fn decimal<D: ConformanceTarget>(
             .group_by(|o| o.tax_rate)
             .select(|g| {
                 (
-                    g.key,
+                    g.key(),
                     g.count(),
-                    g.sum(|o| o.credit.unwrap_or(Decimal::ZERO)),
+                    (g.credit.unwrap_or(Decimal::ZERO)).sum(),
                 )
             })
             .order_by(|r| r.0);
@@ -349,7 +349,7 @@ pub(crate) fn decimal<D: ConformanceTarget>(
         let by_line_price = LedgerLine::plan()
             .query(|l| l.id <= 9)
             .group_by(|l| l.qty)
-            .select(|g| (g.key, g.count(), g.sum(|l| l.qty * l.unit_price)))
+            .select(|g| (g.key(), g.count(), (g.qty * g.unit_price).sum()))
             .order_by(|r| r.0);
         check_projected(
             driver,

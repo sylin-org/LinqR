@@ -589,7 +589,7 @@ fn feed_supports_scoped_async_terminals_sums_and_micro_batch_paging() {
 
     let summary = Feed::new(make_stream())
         .scoped(|e| e.tenant == 42)
-        .aggregate(|g| (g.count(), g.sum(|e| e.amount)))
+        .aggregate(|g| (g.count(), g.amount.sum()))
         .into_future()
         .now_or_never()
         .unwrap()
@@ -674,10 +674,10 @@ fn feed_supports_scoped_async_terminals_sums_and_micro_batch_paging() {
         .aggregate(|g| {
             (
                 g.count(),
-                g.sum(|e| e.amount),
-                g.min(|e| e.amount),
-                g.max(|e| e.amount),
-                g.avg(|e| e.amount),
+                g.amount.sum(),
+                g.amount.min(),
+                g.amount.max(),
+                g.amount.avg(),
             )
         })
         .into_future()
@@ -698,7 +698,7 @@ fn feed_supports_scoped_async_terminals_sums_and_micro_batch_paging() {
     });
     let grouped_err: Result<Vec<(u64, u64)>, FeedError> = Feed::new(unpolled)
         .group_by(|e| e.tenant)
-        .select(|g| (g.key, g.count()))
+        .select(|g| (g.key(), g.count()))
         .all()
         .into_future()
         .now_or_never()
@@ -878,7 +878,7 @@ fn distinct_and_joins_refuse_without_polling_upstream() {
     );
     assert_eq!(
         make_joined()
-            .aggregate(|g| (g.count(), g.sum(|row| row.1)))
+            .aggregate(|g| (g.count(), g.1.sum()))
             .into_future()
             .now_or_never()
             .unwrap(),
@@ -1071,10 +1071,10 @@ fn feed_supports_decimal_aggregates_overflow_and_string_contains() {
         .aggregate(|g| {
             (
                 g.count(),
-                g.sum(|e| e.amount),
-                g.min(|e| e.amount),
-                g.max(|e| e.amount),
-                g.avg(|e| e.amount),
+                g.amount.sum(),
+                g.amount.min(),
+                g.amount.max(),
+                g.amount.avg(),
             )
         })
         .into_future()

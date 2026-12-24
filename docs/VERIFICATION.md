@@ -195,6 +195,12 @@ fused evaluators share expression evaluation and accumulator code, so their
 agreement checks lowering and fusion. SQLite also shares the mean accumulator.
 Independent expected values check the arithmetic itself.
 
+Run `cargo test --locked -p linqr --test grouping --test joins_and_seek`
+to compare totals on rows, projected values and joined pairs. The tests
+check that a missing value still counts as a row, a field named `key`
+stays distinct from `key()`, and a conditional measure reports division
+by zero only when a selected row takes the failing branch.
+
 Run `cargo test --locked -p linqr-integration --test algebra stage_sequences::`
 for the local terminal matrix. It enumerates 6,174 short pipelines over rows
 that distinguish division by zero from overflow. The unfused evaluator supplies

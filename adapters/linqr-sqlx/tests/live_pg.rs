@@ -266,7 +266,7 @@ async fn live_pg_database_supports_row_scopes_joins_semi_joins_grouping_rows_and
         }))
         .select(|o, l| (o.region, l.qty * l.unit_price))
         .group_by(|r| r.0)
-        .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
+        .select(|g| (g.key(), g.count(), g.1.sum()))
         .order_by(|r| r.0)
         .all()
         .await?;

@@ -50,7 +50,7 @@ fn narrowing_a_source_preserves_each_handle() {
     let restricted = rust.under(&Permit::unrestricted()).under(&filter);
     assert_eq!((&restricted).sum(|f| f.size).unwrap(), 6);
     let summary = restricted
-        .aggregate(|g| (g.count(), g.sum(|f| f.size + 4), g.sum(|f| f.depth)))
+        .aggregate(|g| (g.count(), (g.size + 4).sum(), g.depth.sum()))
         .unwrap();
     assert_eq!(summary, (2, 14, 5));
     assert_eq!(rust.count().unwrap(), 3);
@@ -65,7 +65,7 @@ async fn buffered_questions_match_the_same_inventory_in_memory() {
     let memory = rows.under(&scope);
     let files = (&entries).under(&scope);
     let plan = FileEntry::plan().order_by(|f| f.path).skip(1);
-    let summary = plan.aggregate(|g| (g.count(), g.sum(|f| f.size), g.sum(|f| f.depth)));
+    let summary = plan.aggregate(|g| (g.count(), g.size.sum(), g.depth.sum()));
     assert_eq!((&files).ask(&summary).unwrap(), (&memory).ask(&summary).unwrap());
     let selected = plan.select(|f| f.size);
     let expected = selected.on(&memory).all().unwrap();
@@ -76,7 +76,7 @@ async fn buffered_questions_match_the_same_inventory_in_memory() {
     assert_eq!(selected.on(&files).exactly(1).unwrap(), expected.len() == 1);
     assert_eq!(selected.on(&files).rows().pull(9).unwrap().unwrap(), expected);
     let grouped = FileEntry::plan().group_by(|f| f.depth)
-        .select(|g| (g.key, g.sum(|f| f.size))).sum(|g| g.1);
+        .select(|g| (g.key(), g.size.sum())).sum(|g| g.1);
     assert_eq!((&files).ask(&grouped).unwrap(), 9);
     assert_eq!((&entries).ask(&grouped).unwrap(), (&rows).ask(&grouped).unwrap());
 }
@@ -198,7 +198,7 @@ async fn finite_barriers_progress_and_pages() {
     assert_eq!(sizes, [5, 3]);
     let groups = query()
         .group_by(|f| f.depth)
-        .select(|g| (g.key, g.count(), g.sum(|f| f.size)))
+        .select(|g| (g.key(), g.count(), g.size.sum()))
         .order_by(|g| g.0)
         .all()
         .unwrap();

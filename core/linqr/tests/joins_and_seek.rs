@@ -105,13 +105,13 @@ fn associative_integer_sum_is_order_independent_and_checks_final_bounds() {
     assert_eq!(entries.order_by(|r| r.seq.desc()).sum(|r| r.amount), Ok(i64::MAX));
 
     assert_eq!(
-        entries.order_by(|r| r.seq).aggregate(|g| (g.count(), g.sum(|r| r.amount))),
+        entries.order_by(|r| r.seq).aggregate(|g| (g.count(), g.amount.sum())),
         Ok((3, i64::MAX))
     );
     assert_eq!(
         entries
             .order_by(|r| r.seq.desc())
-            .aggregate(|g| (g.count(), g.sum(|r| r.amount))),
+            .aggregate(|g| (g.count(), g.amount.sum())),
         Ok((3, i64::MAX))
     );
 
@@ -119,7 +119,7 @@ fn associative_integer_sum_is_order_independent_and_checks_final_bounds() {
         entries
             .order_by(|r| r.seq)
             .group_by(|r| r.bucket)
-            .select(|g| (g.key, g.sum(|r| r.amount)))
+            .select(|g| (g.key(), g.amount.sum()))
             .all(),
         Ok(vec![(1, i64::MAX)])
     );
@@ -127,7 +127,7 @@ fn associative_integer_sum_is_order_independent_and_checks_final_bounds() {
         entries
             .order_by(|r| r.seq.desc())
             .group_by(|r| r.bucket)
-            .select(|g| (g.key, g.sum(|r| r.amount)))
+            .select(|g| (g.key(), g.amount.sum()))
             .all(),
         Ok(vec![(1, i64::MAX)])
     );
@@ -152,13 +152,13 @@ fn associative_integer_sum_is_order_independent_and_checks_final_bounds() {
     ];
     assert_eq!(signed_overflow.sum(|r| r.amount), Err(EvalError::ArithmeticOverflow));
     assert_eq!(
-        signed_overflow.aggregate(|g| (g.count(), g.sum(|r| r.amount))),
+        signed_overflow.aggregate(|g| (g.count(), g.amount.sum())),
         Err(EvalError::ArithmeticOverflow)
     );
     assert_eq!(
         signed_overflow
             .group_by(|r| r.bucket)
-            .select(|g| (g.key, g.sum(|r| r.amount)))
+            .select(|g| (g.key(), g.amount.sum()))
             .all(),
         Err(EvalError::ArithmeticOverflow)
     );
@@ -175,7 +175,7 @@ fn associative_integer_sum_is_order_independent_and_checks_final_bounds() {
     ];
     assert_eq!(unsigned_overflow.sum(|r| r.amount), Err(EvalError::ArithmeticOverflow));
     assert_eq!(
-        unsigned_overflow.aggregate(|g| (g.count(), g.sum(|r| r.amount))),
+        unsigned_overflow.aggregate(|g| (g.count(), g.amount.sum())),
         Err(EvalError::ArithmeticOverflow)
     );
 }
@@ -183,6 +183,22 @@ fn associative_integer_sum_is_order_independent_and_checks_final_bounds() {
 // ============================================================================
 // 2. Composite keys across pairs and membership
 // ============================================================================
+
+#[test]
+fn a_joined_value_has_the_same_sum_before_and_after_projection() {
+    let orders = sample_orders();
+    let lines = sample_lines();
+    let items = Rel::<Order, Line>::new(|o, l| o.tenant == l.tenant && o.id == l.order_id);
+    let matched = || orders.join(items.on(&lines)).query(|o, _| o.paid);
+    assert_eq!(matched().sum(|_, l| l.qty * l.price), Ok(235));
+    assert_eq!(matched().sum(q!(|o, l| l.qty * l.price)), Ok(235));
+    assert_eq!(matched().select(|_, l| l.qty * l.price)
+        .aggregate(|n| (n.count(), n.sum())), Ok((3, 235)));
+
+    let invalid = Err(EvalError::DivisionByZero);
+    assert_eq!(matched().sum(|_, l| l.price / (l.qty - 3)), invalid);
+    assert_eq!(matched().select(|_, l| l.price / (l.qty - 3)).aggregate(|n| n.sum()), invalid);
+}
 
 #[test]
 fn composite_keys_isolate_tenants_across_pairs_and_membership() {
@@ -492,7 +508,7 @@ fn seek_after_preserves_inherited_sort_keys_and_directions_across_intervening_fi
             .as_slice()
             .query(|t| t.open)
             .group_by(|t| t.department.clone())
-            .select(|g| (g.key, g.count()))
+            .select(|g| (g.key(), g.count()))
             .order_by(|r| r.0.clone())
             .query(|r| r.1 > 0)
             .order_by(|r| r.1)
@@ -523,7 +539,7 @@ fn seek_after_preserves_inherited_sort_keys_and_directions_across_intervening_fi
     let non_unique_grouped = tickets
         .as_slice()
         .group_by(|t| t.department.clone())
-        .select(|g| (g.key, g.count()))
+        .select(|g| (g.key(), g.count()))
         .order_by(|r| r.1)
         .seek_after(None, 1);
     assert!(matches!(
@@ -601,5 +617,5 @@ fn related_queries_keep_their_inputs_across_filters_and_terminals() {
     let page = chosen.query(|o| o.id == 10).order_by(|o| o.tenant).skip(1).take(1);
     assert_eq!(sources.ask(&page.select(|o| o.tenant).first()).unwrap(), Some(2));
     assert_eq!(sources.ask(&chosen.sum(|o| o.id)).unwrap(), 20);
-    assert_eq!(sources.ask(&chosen.aggregate(|g| (g.count(), g.sum(|o| o.id)))).unwrap(), (2, 20));
+    assert_eq!(sources.ask(&chosen.aggregate(|g| (g.count(), g.id.sum()))).unwrap(), (2, 20));
 }

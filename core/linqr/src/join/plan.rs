@@ -3,7 +3,7 @@
 //! collection borrows or execution state enter a saved plan.
 use super::*;
 use crate::exec::{AllOp, FirstOp};
-use crate::group::{Measure, Summary, SummaryShape, TotalOf};
+use crate::group::{Measure, Group, PortableGroupShape, TotalOf};
 use crate::query::{IntoFilter, IntoOrder, IntoSelect, StagedMode};
 use crate::question::{Exists, Measures, Question, RowCount};
 
@@ -138,7 +138,7 @@ impl<P: InputPlan, T: Queryable, O, M> MultiPlan<P, Plan<T, O, M>> {
         self.map(|p| p.sum(f))
     }
 
-    pub fn aggregate<Sh: SummaryShape>(&self, build: impl FnOnce(&Summary<'_, T, O, M>) -> Sh)
+    pub fn aggregate<Sh: PortableGroupShape>(&self, build: impl Fn(Group<O>) -> Sh)
         -> MultiPlan<P, Question<T, Measures<Sh::Out>>>
     where O: Queryable {
         self.map(|p| p.aggregate(build))

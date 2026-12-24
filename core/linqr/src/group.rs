@@ -3,7 +3,7 @@
 //! `source.group_by(|t| key)` partitions the rows a query yields. What is built from each group is
 //! decided by what is asked for:
 //!
-//! * a portable projection `.select(|g| (g.key, g.count(), g.sum(|t| t.points), g.min(..), g.max(..), g.avg(..)))`
+//! * a portable projection `.select(|g| (g.key(), g.count(), g.points.sum(), g.points.min(), g.points.max(), g.points.avg()))`
 //!   lowers into [`LogicalStage::Group`] inside [`Plan`] / [`Query`],
 //!   so subsequent filters, sorts, windows, and terminals run in memory or push down server-side
 //!   on capable database adapters;
@@ -11,7 +11,7 @@
 //!   `HashMap<K, Vec<_>>`, `BTreeMap<K, Vec<_>>`, `Vec<(K, Vec<_>)>`, iteration, or projections
 //!   containing `g.rows()`) borrow or move the group members directly.
 
-use crate::capture::BuilderId;
+use crate::capture::{BuilderId, Val, LeafTerm, capture_values};
 use crate::collections::{
     prepared::{prepare, ColumnVisitor, Selection},
     visit_selected, MemSource, ProjectedMembers,
@@ -21,12 +21,11 @@ use crate::join::QueryInput;
 use crate::question::{Question, Measures};
 use crate::ir::{
     eval_expr, eval_group_row, AggregateAcc, AggregateOp, CaptureError, EvalError,
-    ExprId, ExprNode, FieldId, GroupSlot, GroupSpec, LogicalPlan, LogicalStage,
-    Mean, OrderState, Plan, PlanArena, Projected, Scalar, ValueKind, WholeRow, WholeRowMode,
+    ExprId, ExprNode, GroupSlot, GroupSpec, LogicalPlan, LogicalStage,
+    Mean, OrderState, Plan, PlanArena, Projected, Scalar, ValueKind, WholeRowMode,
 };
 use crate::query::{Collect, IntoSelect, LinqSource, MeasureExpr, Query};
 use std::borrow::{Borrow, Cow};
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::ops::Deref;
@@ -98,10 +97,10 @@ impl<T: Queryable, K> PlanGrouped<T, K> {
     pub fn select<Sh, F>(mut self, f: F) -> Plan<T, Sh::Out, Projected>
     where
         Sh: PortableGroupShape,
-        F: FnOnce(&Group<T, K, ()>) -> Sh,
+        F: Fn(Group<T, K, ()>) -> Sh,
     {
         let shape = Group::build(&mut self.plan, f);
-        append_group_stage::<T, Sh::Out>(self.plan, self.key, &shape)
+        append_group_stage::<T, Sh::Out>(self.plan, self.key, shape)
     }
 }
 
@@ -130,7 +129,7 @@ impl<T: Queryable, O: Queryable, K> ProjectedPlanGrouped<T, O, K> {
     pub fn select<Sh, F>(self, f: F) -> Plan<T, Sh::Out, Projected>
     where
         Sh: PortableGroupShape,
-        F: FnOnce(&Group<O, K, ()>) -> Sh,
+        F: Fn(Group<O, K, ()>) -> Sh,
     {
         self.base.then(&self.inner.select(f))
     }
@@ -139,18 +138,11 @@ impl<T: Queryable, O: Queryable, K> ProjectedPlanGrouped<T, O, K> {
 fn append_group_stage<T: Queryable, Out: FromRow>(
     mut plan: Plan<T>,
     keys: Vec<ExprId>,
-    shape: &impl PortableGroupShape,
+    shape: Result<impl PortableGroupShape, CaptureError>,
 ) -> Plan<T, Out, Projected> {
-    let data = plan.logical.data_mut();
-    if data.arena.capture_error().is_some() {
-        return Plan::from_logical(plan.logical);
-    }
-    let mut slots = Vec::new();
-    shape.push_slots(
-        &mut |fid| data.arena.intern(ExprNode::Field(fid)),
-        keys.len(),
-        &mut slots,
-    );
+    let Ok(shape) = shape else { return Plan::from_logical(plan.logical) };
+    let mut slots = Vec::with_capacity(Out::WIDTH);
+    shape.push_slots(&mut |slot| slots.push(slot));
     debug_assert_eq!(slots.len(), Out::WIDTH);
     append_slots(&mut plan.logical, keys, slots, false);
     Plan::from_logical(plan.logical)
@@ -272,7 +264,7 @@ pub trait BuildProjectedGroupSelect<S: LinqSource, O: Queryable, K, Sh, I: Query
         source: I,
         base: Plan<S::Entity, O, Projected>,
         inner: PlanGrouped<O, K>,
-        shape: Sh,
+        shape: Result<Sh, CaptureError>,
     ) -> Self::Selected;
 }
 
@@ -284,9 +276,9 @@ impl<S: LinqSource, O: Queryable, K, Sh: PortableGroupShape, I: QueryInput<S>>
         source: I,
         base: Plan<S::Entity, O, Projected>,
         inner: PlanGrouped<O, K>,
-        shape: Sh,
+        shape: Result<Sh, CaptureError>,
     ) -> Self::Selected {
-        let suffix = append_group_stage::<O, Sh::Out>(inner.plan, inner.key, &shape);
+        let suffix = append_group_stage::<O, Sh::Out>(inner.plan, inner.key, shape);
         Query::from_input(source, base.then(&suffix))
     }
 }
@@ -303,7 +295,7 @@ where
         source: I,
         base: Plan<S::Entity, O, Projected>,
         inner: PlanGrouped<O, K>,
-        shape: Sh,
+        shape: Result<Sh, CaptureError>,
     ) -> Self::Selected {
         Aggregated {
             source: ProjectedMembers(source.resolve(), base),
@@ -322,7 +314,7 @@ impl<S: LinqSource, O: Queryable, K, I: QueryInput<S>> ProjectedGrouped<S, O, K,
     where
         Sh: SlotKind,
         Sh::Kind: BuildProjectedGroupSelect<S, O, K, Sh, I>,
-        F: FnOnce(&Group<O, K, ProjectedMembers<S, O>>) -> Sh,
+        F: Fn(Group<O, K, ProjectedMembers<S, O>>) -> Sh,
     {
         let shape = Group::build(&mut self.inner.plan, f);
         <Sh::Kind as BuildProjectedGroupSelect<S, O, K, Sh, I>>::build(
@@ -369,21 +361,22 @@ impl CombineGroupKind<PortableKind> for RowsKind {
 #[doc(hidden)]
 pub trait SlotKind {
     type Kind;
-    fn belongs_to(&self, owner: BuilderId) -> bool;
+    const INPUTS: usize;
+    fn inputs(&mut self, owner: BuilderId, visit: &mut dyn FnMut(&mut ExprId)) -> bool;
 }
 
 #[doc(hidden)]
 pub trait BuildGroupSelect<S: LinqSource, K, Sh, I: QueryInput<S>> {
     type Selected;
-    fn build(source: I, plan: Plan<S::Entity>, key: Vec<ExprId>, shape: Sh) -> Self::Selected;
+    fn build(source: I, plan: Plan<S::Entity>, key: Vec<ExprId>, shape: Result<Sh, CaptureError>) -> Self::Selected;
 }
 
 impl<S: LinqSource, K, Sh: PortableGroupShape, I: QueryInput<S>> BuildGroupSelect<S, K, Sh, I>
     for PortableKind
 {
     type Selected = Query<S, Sh::Out, Projected, I>;
-    fn build(source: I, plan: Plan<S::Entity>, key: Vec<ExprId>, shape: Sh) -> Self::Selected {
-        let grouped_plan = append_group_stage::<S::Entity, Sh::Out>(plan, key, &shape);
+    fn build(source: I, plan: Plan<S::Entity>, key: Vec<ExprId>, shape: Result<Sh, CaptureError>) -> Self::Selected {
+        let grouped_plan = append_group_stage::<S::Entity, Sh::Out>(plan, key, shape);
         Query::from_input(source, grouped_plan)
     }
 }
@@ -392,7 +385,7 @@ impl<S: MemSource, K, Sh: GroupShape<S::Entity, S::Item>, I: QueryInput<S>>
     BuildGroupSelect<S, K, Sh, I> for RowsKind
 {
     type Selected = Aggregated<S, Sh>;
-    fn build(source: I, plan: Plan<S::Entity>, key: Vec<ExprId>, shape: Sh) -> Self::Selected {
+    fn build(source: I, plan: Plan<S::Entity>, key: Vec<ExprId>, shape: Result<Sh, CaptureError>) -> Self::Selected {
         Aggregated {
             source: source.resolve(),
             plan,
@@ -403,15 +396,15 @@ impl<S: MemSource, K, Sh: GroupShape<S::Entity, S::Item>, I: QueryInput<S>>
 }
 
 impl<S: LinqSource, K, I: QueryInput<S>> Grouped<S, K, I> {
-    /// Folds each group into one row. Portable shapes (`g.key`, `g.count()`, `g.sum(..)`,
-    /// `g.min(..)`, `g.max(..)`, `g.avg(..)`, and tuples thereof) return a [`Query`] usable across
+    /// Folds each group into one row. Portable shapes (`g.key()`, `g.count()`, `g.points.sum()`,
+    /// `g.points.min()`, `g.points.max()`, `g.points.avg()`, and tuples thereof) return a [`Query`] usable across
     /// in-memory and database sources; shapes requesting `g.rows()` return an in-memory
     /// [`Aggregated`] result.
     pub fn select<Sh, F>(self, f: F) -> <Sh::Kind as BuildGroupSelect<S, K, Sh, I>>::Selected
     where
         Sh: SlotKind,
         Sh::Kind: BuildGroupSelect<S, K, Sh, I>,
-        F: FnOnce(&Group<S::Entity, K, S>) -> Sh,
+        F: Fn(Group<S::Entity, K, S>) -> Sh,
     {
         let Grouped {
             source,
@@ -429,7 +422,7 @@ impl<S: MemSource, K, I: QueryInput<S>> Grouped<S, K, I> {
     where
         K: FromRow,
     {
-        self.select(|g| (g.key, g.rows()))
+        self.select(|g| (g.key(), g.rows()))
     }
 }
 
@@ -438,7 +431,7 @@ pub struct Aggregated<S: MemSource, Sh> {
     source: S,
     plan: Plan<S::Entity>,
     key: Vec<ExprId>,
-    shape: Sh,
+    shape: Result<Sh, CaptureError>,
 }
 
 impl<S: MemSource, Sh: GroupShape<S::Entity, S::Item>> Aggregated<S, Sh> {
@@ -449,6 +442,7 @@ impl<S: MemSource, Sh: GroupShape<S::Entity, S::Item>> Aggregated<S, Sh> {
             key,
             shape,
         } = self;
+        let shape = shape.map_err(EvalError::Capture)?;
         let arena = plan.arena();
         let mut index: HashMap<Vec<Scalar>, usize> = HashMap::new();
         let mut groups: Vec<(Vec<Scalar>, Sh::Acc)> = Vec::new();
@@ -499,8 +493,8 @@ mod destinations;
 
 pub use shapes::{
     Avg, Count, Extreme, Group, GroupShape, Key, Measure, PortableGroupShape, Rows, Sum,
-    SumTotal, Summable, SummaryShape,
+    SumTotal, Summable,
 };
-pub use eval::{MeasureFold, Summary, TotalOf};
+pub use eval::{MeasureFold, TotalOf};
 pub(crate) use eval::eval_mem_aggregate;
 pub use destinations::Groups;

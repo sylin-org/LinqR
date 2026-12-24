@@ -52,7 +52,9 @@ matches the task. CI runs the examples against `linqr 0.2.0`.
   Keep all LinqR dependencies on one source and release or Git revision.
   Use `cargo doc --no-deps` for the local API.
 - Use `tickets.ask(&count)?` on a collection or `table.ask(&count).await?`
-  on an async table. Use `aggregate` for several measures together.
+  on an async table. For several measures, use
+  `waiting.aggregate(|t| (t.count(), t.points.sum()))`. Count rows and
+  sum values. A grouped projection can also return `t.key()`.
   Keep closures pure and terminating. Capture can replay them. Use `q!`
   for branch-heavy expressions or explicit multi-row capture.
 - Count arrivals with `feed.running().ask(&count)`. For a current total

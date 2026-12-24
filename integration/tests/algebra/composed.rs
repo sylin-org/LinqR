@@ -128,7 +128,7 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
     let grouped = Reading::plan()
         .query(|r| r.id < 4)
         .group_by(|r| r.dept)
-        .select(|g| (g.key, g.sum(|r| r.units)));
+        .select(|g| (g.key(), g.units.sum()));
     check!(grouped.order_by(|r| r.1), Ok(vec![(0, 2), (1, 10)]));
     check!(grouped.query(|r| r.1 > 5), Ok(vec![(1, 10)]));
     check!(grouped.query(q!(|r| r.1 == 2)), Ok(vec![(0, 2)]));
@@ -174,10 +174,10 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
         .aggregate(|g| {
             (
                 g.count(),
-                g.sum(|r| r.id),
-                g.avg(|r| r.id),
-                g.min(|r| r.id),
-                g.max(|r| r.id),
+                g.id.sum(),
+                g.id.avg(),
+                g.id.min(),
+                g.id.max(),
             )
         });
     let expected = rows.ask(&summary)?;

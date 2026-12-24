@@ -255,9 +255,9 @@ fn joined_streams_feed_group_by_aggregate_distinct_watch_paging_and_zero_copy_pa
         .select(|a, e| (a.region, e.unit_price * e.quantity - e.fee.unwrap_or(Decimal::ZERO)))
         .group_by(|r| r.0)
         .select(|g| RegionRollupProj {
-            region: g.key,
+            region: g.key(),
             entries: g.count(),
-            net_total: g.sum(|r| r.1),
+            net_total: g.1.sum(),
         })
         .order_by(|r| r.region)
         .all().unwrap();
@@ -283,7 +283,7 @@ fn joined_streams_feed_group_by_aggregate_distinct_watch_paging_and_zero_copy_pa
         .clone()
         .join(t10_entries.clone().on(|a, e| a.id == e.account_id))
         .select(|_, e| e.unit_price * e.quantity)
-        .aggregate(|g| (g.count(), g.sum(|v| *v), g.min(|v| *v), g.max(|v| *v)))
+        .aggregate(|g| (g.count(), g.sum(), g.min(), g.max()))
         .unwrap();
     assert_eq!(
         summary,
@@ -299,7 +299,7 @@ fn joined_streams_feed_group_by_aggregate_distinct_watch_paging_and_zero_copy_pa
         .join(t10_entries.on(|a, e| a.id == e.account_id))
         .select(|a, e| (a.region, e.unit_price * e.quantity))
         .group_by(|r| r.0)
-        .select(|g| (g.key, g.sum(|r| r.1)))
+        .select(|g| (g.key(), g.1.sum()))
         .collect().unwrap();
     assert_eq!(
         map,

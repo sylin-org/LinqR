@@ -69,7 +69,7 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
         .skip(1)
         .take(2)
         .select(|w| w.points);
-    let summary = selection.aggregate(|g| (g.count(), g.sum(|points| *points)));
+    let summary = selection.aggregate(|g| (g.count(), g.sum()));
     let (tpl, params) = lower_to_physical(None, summary.plan(), Fetch::All).unwrap();
     let want = eval_fused_aggregate(&tpl, &params, work).expect("valid summary fixture");
     outcomes.push(match driver.execute_aggregate(work, &tpl, &params) {
@@ -83,7 +83,7 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
     });
 
     let summary_sel = WorkItem::plan().order_by(|w| w.id).select(|w| w.points);
-    let summary = summary_sel.aggregate(|g| (g.count(), g.sum(|points| *points)));
+    let summary = summary_sel.aggregate(|g| (g.count(), g.sum()));
     let (tpl, params) = lower_to_physical(None, summary.plan(), Fetch::All).unwrap();
     let want = eval_fused_aggregate(&tpl, &params, &extremes).expect("valid associative summary");
     assert_eq!(want, vec![Scalar::U64(3), Scalar::I64(i64::MAX)]);
@@ -142,7 +142,7 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
             item.points = points;
         }
         let pair = WorkItem::plan().order_by(|w| w.id).select(|w| (w.points, w.points + 0));
-        let means = pair.aggregate(|g| (g.avg(|w| w.0), g.avg(|w| w.1)));
+        let means = pair.aggregate(|g| (g.0.avg(), g.1.avg()));
         check_agg(outcomes, "equivalent_integer_means", &cancellation, means.plan());
 
         // A mean is finite even when neither the naive total nor the raw
@@ -150,7 +150,7 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
         let values = [(1, f64::MAX), (2, f64::MAX), (3, -f64::MAX)]
             .map(|(id, ratio)| Measurement { id, ratio, level: 0.0, drift: None });
         let plan = Measurement::plan().order_by(|m| m.id).select(|m| m.ratio);
-        let mean = plan.aggregate(|g| g.avg(|v| *v));
+        let mean = plan.aggregate(|g| g.avg());
         let (tpl, params) = lower_to_physical(None, mean.plan(), Fetch::All).unwrap();
         let target = f64::MAX / 3.0;
         let capability = CapabilityTag::WholeQueryExtremesAndAvg;
@@ -170,8 +170,8 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
             .query(|w| !w.done)
             .select(|w| (w.points, w.meta.priority, w.meta.reviewer));
         let open = open_proj.aggregate(|g| (
-            g.count(), (g.min(|w| w.0), g.max(|w| w.0), g.avg(|w| w.0)),
-            (g.min(|w| w.1), g.max(|w| w.1)), (g.min(|w| w.2), g.max(|w| w.2)),
+            g.count(), (g.0.min(), g.0.max(), g.0.avg()),
+            (g.1.min(), g.1.max()), (g.2.min(), g.2.max()),
         ));
         check_agg(outcomes, "whole_query_open_extremes_enum_and_avg", work, open.plan());
 
@@ -180,13 +180,13 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
             .query(|w| w.id > 9_999)
             .select(|w| (w.points, w.meta.priority));
         let empty = empty_proj.aggregate(|g| (
-            g.count(), g.min(|w| w.0), g.max(|w| w.0), g.avg(|w| w.0), g.min(|w| w.1),
+            g.count(), g.0.min(), g.0.max(), g.0.avg(), g.1.min(),
         ));
         check_agg(outcomes, "whole_query_empty_extremes_and_avg", work, empty.plan());
 
         // 3. Non-empty population where the nullable measure is all-null (`count = 3`, `min/max = Null`).
         let all_null_rev = WorkItem::plan().query(|w| w.meta.reviewer.is_none())
-            .aggregate(|g| (g.count(), g.min(|w| w.meta.reviewer), g.max(|w| w.meta.reviewer)));
+            .aggregate(|g| (g.count(), g.meta.reviewer.min(), g.meta.reviewer.max()));
         check_agg(outcomes, "whole_query_all_null_measure_extremes", work, all_null_rev.plan());
     }
 
@@ -229,12 +229,12 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
             .group_by(|w| w.done)
             .select(|g| {
                 (
-                    g.key,
+                    g.key(),
                     g.count(),
-                    g.min(|w| w.points),
-                    g.max(|w| w.points),
-                    g.avg(|w| w.points),
-                    (g.min(|w| w.meta.priority), g.max(|w| w.meta.priority)),
+                    g.points.min(),
+                    g.points.max(),
+                    g.points.avg(),
+                    (g.meta.priority.min(), g.meta.priority.max()),
                 )
             })
             .query(|r| r.1 >= 3)
@@ -251,7 +251,7 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
         let by_reviewer = WorkItem::plan()
             .query(|w| w.points >= 2)
             .group_by(|w| w.meta.reviewer)
-            .select(|g| (g.key, g.count(), g.sum(|w| w.points), g.max(|w| w.points)))
+            .select(|g| (g.key(), g.count(), g.points.sum(), g.points.max()))
             .order_by(|r| ((r.1, SortDir::Desc), r.0))
             .skip(1)
             .take(2);
@@ -273,7 +273,7 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
         let cancel_group = WorkItem::plan()
             .order_by(|w| w.id)
             .group_by(|w| w.done)
-            .select(|g| (g.key, g.sum(|w| w.points)));
+            .select(|g| (g.key(), g.points.sum()));
         check_grouped(
             outcomes,
             "group_by_associative_sum_cancellation",
@@ -311,7 +311,7 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
         // 4. Group by composite key `(done, priority)` + post-group `Count` and `Exists`.
         let by_composite = WorkItem::plan()
             .group_by(|w| (w.done, w.meta.priority))
-            .select(|g| (g.key, g.count()))
+            .select(|g| (g.key(), g.count()))
             .query(q!(|r| r.0.0 || r.1 >= 1));
         check_grouped(
             outcomes,
@@ -367,7 +367,7 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
         });
     }
     let grouped = WorkItem::plan().group_by(|w| w.id)
-        .select(|g| (g.key, g.sum(|w| (w.points + 10) / w.points)))
+        .select(|g| (g.key(), ((g.points + 10) / g.points).sum()))
         .order_by(|g| g.0.desc()).take(1);
     let distinct = WorkItem::plan().order_by(|w| w.id)
         .select(|w| (w.points + 10) / w.points).distinct().take(1);
@@ -403,7 +403,7 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
     // finds there by cost, divides first.
     let seen = WorkItem::plan()
         .query(|w| w.points == 1 || w.points == 2 || w.points == 3 || w.points == 4);
-    let grouped = seen.clone().group_by(|w| w.points).select(|g| (g.key, g.count()))
+    let grouped = seen.clone().group_by(|w| w.points).select(|g| (g.key(), g.count()))
         .query(|g| 10 / g.0 > 0);
     let distinct = seen.select(|w| w.points).distinct().query(|points| 10 / *points > 0);
     for (capability, plan) in [

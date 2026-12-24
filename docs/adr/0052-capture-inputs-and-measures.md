@@ -16,10 +16,9 @@ the scalar type or the number of columns cannot detect that collision.
    closures supply probe decisions. The explicit capture owns the arena.
    Each input supplies a checked column base, including secondary join inputs
    and optional rows.
-2. Give each summary or group builder an identity from the capture sequence
-   and the originating thread. A slot belongs to the builder that issued it,
-   even during a nested invocation. Check the returned shape before reading
-   any slot. Refuse a mismatch as `CaptureError::ForeignCapture`.
+2. Identify each slot by the row capture and the originating thread. Check
+   every returned shape before using the operand IDs, including shapes from
+   replayed branches. Refuse a mismatch as `CaptureError::ForeignCapture`.
 3. Use the same measure lowering for summaries and portable group projections.
    Member-retaining groups check the same ownership rule before folding rows.
 4. Prepare the page order and its column requirements before validating the

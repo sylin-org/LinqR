@@ -374,7 +374,7 @@ impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>, D> Query<S, 
         F: Fn(&O::Proxy) -> P,
         D: Answer<S, Question<S::Entity, Measures<crate::group::TotalOf<P::Out>>>>,
     {
-        self.delivery.answer(self.source.resolve(), self.plan.reduce(|g| g.sum(f)))
+        self.delivery.answer(self.source.resolve(), self.plan.sum(f))
     }
 
     /// Computes the arithmetic mean of `f` (`None` on empty or all-null input).
@@ -386,7 +386,7 @@ impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>, D> Query<S, 
         F: Fn(&O::Proxy) -> P,
         D: Answer<S, Question<S::Entity, Measures<Option<f64>>>>,
     {
-        self.delivery.answer(self.source.resolve(), self.plan.reduce(|g| g.avg(f)))
+        self.delivery.answer(self.source.resolve(), self.plan.avg(f))
     }
 
     /// Computes the minimum non-null value of `f`.
@@ -400,7 +400,7 @@ impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>, D> Query<S, 
         F: Fn(&O::Proxy) -> P,
         D: Answer<S, Question<S::Entity, Measures<Option<<P::Out as crate::group::Measure>::Base>>>>,
     {
-        self.delivery.answer(self.source.resolve(), self.plan.reduce(|g| g.min(f)))
+        self.delivery.answer(self.source.resolve(), self.plan.min(f))
     }
 
     /// Computes the maximum non-null value of `f`.
@@ -414,13 +414,13 @@ impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>, D> Query<S, 
         F: Fn(&O::Proxy) -> P,
         D: Answer<S, Question<S::Entity, Measures<Option<<P::Out as crate::group::Measure>::Base>>>>,
     {
-        self.delivery.answer(self.source.resolve(), self.plan.reduce(|g| g.max(f)))
+        self.delivery.answer(self.source.resolve(), self.plan.max(f))
     }
 
     /// Computes multiple aggregate measures in a single pass.
-    pub fn aggregate<Sh: crate::group::SummaryShape>(
+    pub fn aggregate<Sh: crate::group::PortableGroupShape>(
         self,
-        build: impl FnOnce(&Summary<'_, S::Entity, O, M>) -> Sh,
+        build: impl Fn(Group<O>) -> Sh,
     ) -> AnswerOf<S, Question<S::Entity, Measures<Sh::Out>>, D>
     where
         D: Answer<S, Question<S::Entity, Measures<Sh::Out>>>,

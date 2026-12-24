@@ -62,11 +62,11 @@ let queue = waiting.on(&tickets).select(|t| t.id).all()?;
 // result: [41, 43]
 ```
 
-Ask for the count and points together. `g` represents the waiting tickets. `sum` takes the points from each ticket `t`.
+Count the waiting tickets and add their points. Ask the same question again with an eight-point minimum.
 
 <!-- example: readme_totals -->
 ```rust
-let workload = waiting.aggregate(|g| (g.count(), g.sum(|t| t.points)));
+let workload = waiting.aggregate(|t| (t.count(), t.points.sum()));
 let overall = tickets.ask(&workload)?;
 let large = Ticket::rule(|t| t.points >= 8);
 let visible = tickets.under(&large).ask(&workload)?;

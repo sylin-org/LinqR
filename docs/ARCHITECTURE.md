@@ -157,7 +157,7 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | `ir` | `#[non_exhaustive]` `Scalar`, `ScalarRow`, `PlanArena`, `ExprNode`, `Plan`, `LogicalStage`, backward `needed_fields`, reference evaluator |
 | `query`, `seek` | `Query`, `LinqSource`, `Rule<T>` (`&`, `\|`, `!`, `matches`), `Delta::matching`, `IntoFilter` / `IntoOrder` / `IntoSelect`, stateless keyset `Cursor` / `SeekPage` (`seek_after`) |
 | `exec`, `rows`, `monitor` | source-directed terminal answers, pull-based `Rows` / `Pages`, `Monitor` / `Observe` / `RunFacts` / `Progress` / `RunReport` |
-| `group`, `join`, `seam` | `GroupBy` (`group_by`), `Summary` measures for `aggregate`, server-pushed `GroupSpec`, `Rel<A, B>`, `join` and `left_join` for pairs, `with` and `without` for parent rows, bounded cross-source joins with `locally((left, right), max_rows)` |
+| `group`, `join`, `seam` | `GroupBy` (`group_by`), `Group` for both `aggregate` and grouped projections, server-pushed `GroupSpec`, `Rel<A, B>`, `join` and `left_join` for pairs, `with` and `without` for parent rows, bounded cross-source joins with `locally((left, right), max_rows)` |
 | `collections` | 64-row bitmask scans, prefix first-hit seeking, associative `i128`/`u128` `.sum()`, zero-copy borrows and `retain_matching` |
 | `policy`, `guard`, `verify`, `router` | `#[rules]` / `Policy<T>` (`audit`, `Policy::only`, `passing`, `failing`), `Guard` / `Permit<'_, T>`, interval & string/enum/field-chain `verify` (`Witness::materialize`, `audit_rules`), sub-linear `Router<T>` standing-query & CDC router |
 
@@ -198,10 +198,20 @@ warning may still need to read and describe a classified value. The
 terminal uses before publishing access. A host can seal any row rule
 before the caller’s stages. Only the host chooses which rules are mandatory.
 
-The `aggregate` and group `select` builders issue their own keys and measures.
-They check the returned shape once, including nested tuples and derived
-projections, before lowering slots or retaining group members. A completed
-plan can be shared across threads without repeating these checks per row.
+`aggregate` and grouped `select` lend the same row proxy through `Group`.
+The result type fixes the operations. Ordinary projection capture traces
+their operands, including conditional expressions. The capture identity
+and thread must match for every slot on every path. A foreign slot fails
+before the plan can read a row.
+
+Tuples and named projections emit the same `GroupSlot` values. A global
+question keeps the aggregate operations. A grouped projection can also
+emit its keys. Only an in-memory group can keep its members. The completed
+plan can cross threads without repeating ownership checks for each row.
+
+A join supplies a proxy for each role. `IntoFilter` and `IntoSelect`
+capture their expressions against the combined schema. A joined sum uses
+the same terminal as a sum over one source.
 
 `#[derive(Projection)]` generates both row decoding and a value-namespace constructor function
 `Summary(..)` so plain closures (`|t| Summary(t.id, ..)`) and `q!` (`Summary { id: t.id, .. }`)
@@ -359,7 +369,7 @@ a field still request two reads. The evaluator keeps no per-row value cache.
 The [row assembler](../core/linqr/src/ir/eval.rs) uses the same rule for
 group keys, completed group slots and federated join fields. When a result
 keeps the existing cells in order, it can truncate the row or append computed
-values. For example, `(g.key, g.count())` can extend the key vector itself.
+values. For example, `(g.key(), g.count())` can extend the key vector itself.
 
 For a reordered or mixed output, the evaluator checks direct reads and
 evaluates expressions from left to right while the input is intact. It then

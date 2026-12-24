@@ -53,6 +53,11 @@ fn refused_queries_stay_refused_without_probing_subsequent_steps() {
     assert_eq!((Rule::empty() | &bad).on(&rows).count(), expected);
     assert_eq!(Ticket::plan().then(&bad).on(&rows).count(), expected);
     let probed = std::cell::Cell::new(false);
+    let totals = bad.aggregate(|t| { probed.set(true); t.count() });
+    assert_eq!(rows.ask(&totals).unwrap_err(), EvalError::Capture(CaptureError::DecisionsPerProbe));
+    let grouped = bad.on(&rows).group_by(|t| t.points)
+        .select(|t| { probed.set(true); (t.key(), t.count()) });
+    assert_eq!(grouped.count(), expected);
     let _ = bad.and(|_| { probed.set(true); true });
     let _ = bad.or(|_| { probed.set(true); true });
     let bad = bad.order_by(|t| t.points).select(|t| { probed.set(true); t.points });

@@ -155,7 +155,7 @@ fn typed_filter_composes_infallibly_and_widens_on_sort_or_window() {
     assert_eq!(borrowed.len(), 3);
     let grouped: Vec<(bool, u64)> = open.on(&rows)
         .group_by(|r| r.open)
-        .select(|g| (g.key, g.count()))
+        .select(|g| (g.key(), g.count()))
         .all()
         .unwrap();
     assert_eq!(grouped, vec![(true, 3)]);

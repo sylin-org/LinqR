@@ -63,7 +63,7 @@ fn main() -> Result<(), linqr::EvalError> {
 
     // Borrow a rule wherever a predicate is expected.
     assert!(tickets.every(open.test())?);
-    let workload = open.aggregate(|g| (g.count(), g.sum(|t| t.points)));
+    let workload = open.aggregate(|t| (t.count(), t.points.sum()));
 
     // Apply the tenant scope before any caller stages.
     let tenant_rule = Ticket::rule(|t| t.tenant_id == 42);

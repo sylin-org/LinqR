@@ -124,13 +124,13 @@ fn groups_and_aggregates_take_the_new_types() {
 
     // A sum of a narrow integer is held as `i64`, so it does not overflow at the column's width.
     let levels: BTreeMap<char, (i64, Option<i8>, Option<f64>)> =
-        rows.group_by(|s| s.grade).select(|g| (g.key, (g.sum(|s| s.level), g.max(|s| s.level), g.avg(|s| s.port)))).collect().unwrap();
+        rows.group_by(|s| s.grade).select(|g| (g.key(), (g.level.sum(), g.level.max(), g.port.avg()))).collect().unwrap();
     assert_eq!(levels[&'b'], (-123, Some(5), Some(4080.0)));
-    let wide: Vec<i64> = rows.group_by(|s| s.id > 100).select(|g| g.sum(|s| s.delta)).collect().unwrap();
+    let wide: Vec<i64> = rows.group_by(|s| s.id > 100).select(|g| g.delta.sum()).collect().unwrap();
     assert_eq!(wide, [i64::from(i32::MAX) - 7]);
 
     let weights: Vec<(f32, f64, Option<f64>, Option<f64>)> =
-        rows.group_by(|s| s.gain).select(|g| (g.key, g.sum(|s| s.weight), g.avg(|s| s.drift), g.min(|s| s.weight))).collect().unwrap();
+        rows.group_by(|s| s.gain).select(|g| (g.key(), g.weight.sum(), g.drift.avg(), g.weight.min())).collect().unwrap();
     assert_eq!(weights, [(0.1, 0.5, None, Some(0.5)), (2.5, 1e300, Some(1.5), Some(-0.0)), (-1.0, 0.0, Some(-4.0), Some(0.0))]);
 }
 
@@ -245,7 +245,7 @@ fn instants_days_and_uuids_compare_in_both_frontends() {
     let per_session: Groups<Uuid, &Visit> = rows.group_by(|v| v.session).collect().unwrap();
     assert_eq!(per_session.get(&session).len(), 2);
     let spans: Vec<(Date, Option<Timestamp>, Option<Timestamp>)> =
-        rows.query(|v| v.at >= epoch).group_by(|v| v.day).select(|g| (g.key, g.min(|v| v.at), g.max(|v| v.left))).collect().unwrap();
+        rows.query(|v| v.at >= epoch).group_by(|v| v.day).select(|g| (g.key(), g.at.min(), g.left.max())).collect().unwrap();
     assert_eq!(spans[0], (Date::from_ymd(2023, 11, 14).unwrap(), Some(Timestamp::from_micros(1_700_000_000_000_001)), None));
     assert_eq!(spans.len(), 3);
 }
@@ -257,14 +257,14 @@ fn an_average_is_finite_whenever_its_values_are() {
         row.weight = weight;
     }
     // The sum of these overflows; their mean does not.
-    let high: Vec<Option<f64>> = rows.query(|s| s.weight > 0.0).group_by(|s| s.id > 100).select(|g| g.avg(|s| s.weight)).collect().unwrap();
+    let high: Vec<Option<f64>> = rows.query(|s| s.weight > 0.0).group_by(|s| s.id > 100).select(|g| g.weight.avg()).collect().unwrap();
     assert_eq!(high, [Some(f64::MAX)]);
-    let mixed: Vec<Option<f64>> = rows.group_by(|s| s.id > 100).select(|g| g.avg(|s| s.weight)).collect().unwrap();
+    let mixed: Vec<Option<f64>> = rows.group_by(|s| s.id > 100).select(|g| g.weight.avg()).collect().unwrap();
     // The fallback is a running mean: finite and within rounding of the true mean, not exact.
     let (got, want) = (mixed[0].unwrap(), f64::MAX / 2.0);
     assert!(((got - want) / want).abs() < 1e-15, "{got} is not close to {want}");
     // Where the sum is exact, the result is the plain quotient.
-    let plain: Vec<Option<f64>> = seed().group_by(|s| s.id > 100).select(|g| g.avg(|s| s.port)).collect().unwrap();
+    let plain: Vec<Option<f64>> = seed().group_by(|s| s.id > 100).select(|g| g.port.avg()).collect().unwrap();
     assert_eq!(plain, [Some((80.0 + 65535.0 + 443.0 + 8080.0) / 4.0)]);
 }
 

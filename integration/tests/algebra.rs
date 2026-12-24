@@ -453,11 +453,11 @@ fn proptest_pipeline_equivalence() {
         prop_assert_eq!(bound.on(&dataset).sum(|p| p.price), Ok(total));
         let population = dataset.iter().filter(|p| p.available && p.price < threshold).skip(1).take(5);
         let expected_summary = (population.clone().count() as u64, population.filter_map(|p| p.discount).sum::<i64>());
-        prop_assert_eq!(bound.on(&dataset).aggregate(|g| (g.count(), g.sum(|p| p.discount))), Ok(expected_summary));
+        prop_assert_eq!(bound.on(&dataset).aggregate(|g| (g.count(), g.discount.sum())), Ok(expected_summary));
         prop_assert_eq!(dataset.query(q!(|p| p.available && p.price < threshold)).skip(1).take(5)
-            .aggregate(|g| (g.count(), g.sum(q!(|p| p.discount)))), Ok(expected_summary));
+            .aggregate(|g| (g.count(), g.value(q!(|p| p.discount)).sum())), Ok(expected_summary));
 
-        let summary = bound.aggregate(|g| (g.count(), g.sum(|p| p.discount)));
+        let summary = bound.aggregate(|g| (g.count(), g.discount.sum()));
         let (template, params) = lower_to_physical(None, summary.plan(), Fetch::All).unwrap();
         let expected_agg = vec![Scalar::U64(expected_summary.0), Scalar::I64(expected_summary.1)];
         prop_assert_eq!(eval_fused_aggregate(&template, &params, &dataset).unwrap(), expected_agg.clone());
@@ -1056,22 +1056,22 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
         prop_assert_eq!(
             base.on(&dataset).aggregate(|g| (
                 g.count(),
-                g.sum(|w| w.points),
-                g.min(|w| w.points),
-                g.max(|w| w.points),
-                g.min(|w| w.meta.priority),
-                g.max(|w| w.meta.priority),
+                g.points.sum(),
+                g.points.min(),
+                g.points.max(),
+                g.meta.priority.min(),
+                g.meta.priority.max(),
             )).unwrap(),
             expected_summary,
         );
         prop_assert_eq!(
             base_q.on(slice).aggregate(|g| (
                 g.count(),
-                g.sum(q!(|w| w.points)),
-                g.min(q!(|w| w.points)),
-                g.max(q!(|w| w.points)),
-                g.min(q!(|w| w.meta.priority)),
-                g.max(q!(|w| w.meta.priority)),
+                g.value(q!(|w| w.points)).sum(),
+                g.value(q!(|w| w.points)).min(),
+                g.value(q!(|w| w.points)).max(),
+                g.value(q!(|w| w.meta.priority)).min(),
+                g.value(q!(|w| w.meta.priority)).max(),
             )).unwrap(),
             expected_summary,
         );
@@ -1080,11 +1080,11 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
             base.on(linqr_stream::Feed::new(futures_util::stream::iter(dataset.clone())))
                 .aggregate(|g| (
                     g.count(),
-                    g.sum(|w| w.points),
-                    g.min(|w| w.points),
-                    g.max(|w| w.points),
-                    g.min(|w| w.meta.priority),
-                    g.max(|w| w.meta.priority),
+                    g.points.sum(),
+                    g.points.min(),
+                    g.points.max(),
+                    g.meta.priority.min(),
+                    g.meta.priority.max(),
                 ))
                 .await
         }).unwrap();
@@ -1094,11 +1094,11 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
             rt.block_on(async {
                 base.on(sqlite_tbl).aggregate(|g| (
                     g.count(),
-                    g.sum(|w| w.points),
-                    g.min(|w| w.points),
-                    g.max(|w| w.points),
-                    g.min(|w| w.meta.priority),
-                    g.max(|w| w.meta.priority),
+                    g.points.sum(),
+                    g.points.min(),
+                    g.points.max(),
+                    g.meta.priority.min(),
+                    g.meta.priority.max(),
                 )).await
             }).unwrap(),
             expected_summary,
@@ -1106,11 +1106,11 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
         prop_assert_eq!(
             base_q.on(docs).aggregate(|g| (
                 g.count(),
-                g.sum(q!(|w| w.points)),
-                g.min(q!(|w| w.points)),
-                g.max(q!(|w| w.points)),
-                g.min(q!(|w| w.meta.priority)),
-                g.max(q!(|w| w.meta.priority)),
+                g.value(q!(|w| w.points)).sum(),
+                g.value(q!(|w| w.points)).min(),
+                g.value(q!(|w| w.points)).max(),
+                g.value(q!(|w| w.meta.priority)).min(),
+                g.value(q!(|w| w.meta.priority)).max(),
             )).unwrap(),
             expected_summary,
         );
@@ -1130,12 +1130,12 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
             .clone()
             .group_by(|w| (w.done, w.meta.priority))
             .select(|g| (
-                g.key,
+                g.key(),
                 g.count(),
-                g.sum(|w| w.points),
-                g.min(|w| w.points),
-                g.max(|w| w.points),
-                g.max(|w| w.meta.updated_at),
+                g.points.sum(),
+                g.points.min(),
+                g.points.max(),
+                g.meta.updated_at.max(),
             ))
             .query(move |r| r.1 >= min_group_count)
             .order_by(|r| (r.0.0, r.0.1.desc()))
@@ -1146,12 +1146,12 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
             .clone()
             .group_by(q!(|w| (w.done, w.meta.priority)))
             .select(|g| (
-                g.key,
+                g.key(),
                 g.count(),
-                g.sum(q!(|w| w.points)),
-                g.min(q!(|w| w.points)),
-                g.max(q!(|w| w.points)),
-                g.max(q!(|w| w.meta.updated_at)),
+                g.value(q!(|w| w.points)).sum(),
+                g.value(q!(|w| w.points)).min(),
+                g.value(q!(|w| w.points)).max(),
+                g.value(q!(|w| w.meta.updated_at)).max(),
             ))
             .query(q!(|r| r.1 >= min_group_count))
             .order_by(q!(|r| (r.0.0, r.0.1.desc())))
@@ -1179,17 +1179,17 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
         let by_reviewer = base
             .clone()
             .group_by(|w| w.meta.reviewer)
-            .select(|g| (g.key, g.count(), g.sum(|w| w.points), g.min(|w| w.meta.priority), g.max(|w| w.meta.priority)))
+            .select(|g| (g.key(), g.count(), g.points.sum(), g.meta.priority.min(), g.meta.priority.max()))
             .order_by(|r| r.0);
         let by_reviewer_q = base_q
             .clone()
             .group_by(q!(|w| w.meta.reviewer))
             .select(|g| (
-                g.key,
+                g.key(),
                 g.count(),
-                g.sum(q!(|w| w.points)),
-                g.min(q!(|w| w.meta.priority)),
-                g.max(q!(|w| w.meta.priority)),
+                g.value(q!(|w| w.points)).sum(),
+                g.value(q!(|w| w.meta.priority)).min(),
+                g.value(q!(|w| w.meta.priority)).max(),
             ))
             .order_by(q!(|r| r.0));
         let expected_reviewers = by_reviewer.on(&dataset).all().unwrap();
@@ -1199,8 +1199,8 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
 
         check_inputs!([parquet, redb], table: WorkItem = dataset => {
             let summary = base.on(table).aggregate(|g| (
-                g.count(), g.sum(|w| w.points), g.min(|w| w.points), g.max(|w| w.points),
-                g.min(|w| w.meta.priority), g.max(|w| w.meta.priority),
+                g.count(), g.points.sum(), g.points.min(), g.points.max(),
+                g.meta.priority.min(), g.meta.priority.max(),
             )).unwrap();
             prop_assert_eq!(summary, expected_summary);
             match (expected_avg, base_q.on(table).avg(|w| w.points).unwrap()) {
@@ -1215,8 +1215,8 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
         if let Some(pg) = &pg {
             let table = &pg.load(0, &dataset).unwrap();
             let summary = rt.block_on(async { base.on(table).aggregate(|g| (
-                g.count(), g.sum(|w| w.points), g.min(|w| w.points), g.max(|w| w.points),
-                g.min(|w| w.meta.priority), g.max(|w| w.meta.priority),
+                g.count(), g.points.sum(), g.points.min(), g.points.max(),
+                g.meta.priority.min(), g.meta.priority.max(),
             )).await }).unwrap();
             prop_assert_eq!(summary, expected_summary);
             let avg = rt.block_on(async { base_q.on(table).avg(|w| w.points).await }).unwrap();
@@ -1235,11 +1235,11 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
             prop_assert_eq!(
                 base.on(mongo).aggregate(|g| (
                     g.count(),
-                    g.sum(|w| w.points),
-                    g.min(|w| w.points),
-                    g.max(|w| w.points),
-                    g.min(|w| w.meta.priority),
-                    g.max(|w| w.meta.priority),
+                    g.points.sum(),
+                    g.points.min(),
+                    g.points.max(),
+                    g.meta.priority.min(),
+                    g.meta.priority.max(),
                 )).unwrap(),
                 expected_summary,
             );
@@ -1441,7 +1441,7 @@ proptest! {
             .join((&lines).on(|o, l| o.id == l.order_id))
             .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
             .group_by(|row| row.0)
-            .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
+            .select(|g| (g.key(), g.count(), g.1.sum()))
             .order_by(|r| r.0)
             .all()
             .unwrap();
@@ -1450,7 +1450,7 @@ proptest! {
             .join(line_slice.on(|o, l| o.id == l.order_id))
             .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
             .group_by(q!(|row| row.0))
-            .select(|g| (g.key, g.count(), g.sum(q!(|row| row.1))))
+            .select(|g| (g.key(), g.count(), g.value(q!(|row| row.1)).sum()))
             .order_by(q!(|r| r.0))
             .all()
             .unwrap();
@@ -1461,7 +1461,7 @@ proptest! {
             .join(SlotTable::<LedgerLine>(1, std::marker::PhantomData).on(|o, l| o.id == l.order_id))
             .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
             .group_by(|row| row.0)
-            .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
+            .select(|g| (g.key(), g.count(), g.1.sum()))
             .order_by(|r| r.0);
         let (slot_src, post_plan) = slot_q.into_parts();
         let (tpl, params, slots) =
@@ -1544,7 +1544,7 @@ fn proptest_cross_topology_oracles() {
             .join((&lines).on(|o, l| o.id == l.order_id))
             .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
             .group_by(|row| row.0)
-            .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
+            .select(|g| (g.key(), g.count(), g.1.sum()))
             .order_by(|r| r.0)
             .all()
             .unwrap();
@@ -1584,7 +1584,7 @@ fn proptest_cross_topology_oracles() {
                     .join(sq_lines.on(|o, l| o.id == l.order_id))
                     .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
                     .group_by(q!(|row| row.0))
-                    .select(|g| (g.key, g.count(), g.sum(q!(|row| row.1))))
+                    .select(|g| (g.key(), g.count(), g.value(q!(|row| row.1)).sum()))
                     .order_by(q!(|r| r.0))
                     .all()
                     .await
@@ -1610,7 +1610,7 @@ fn proptest_cross_topology_oracles() {
                     .join(details.on(|o, l| o.id == l.order_id))
                     .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
                     .group_by(|row| row.0)
-                    .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
+                    .select(|g| (g.key(), g.count(), g.1.sum()))
                     .order_by(|r| r.0)
                     .all()
                     .unwrap(),
@@ -1638,7 +1638,7 @@ fn proptest_cross_topology_oracles() {
                     .join(pg_lines.on(|o, l| o.id == l.order_id))
                     .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
                     .group_by(|row| row.0)
-                    .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
+                    .select(|g| (g.key(), g.count(), g.1.sum()))
                     .order_by(|r| r.0)
                     .all()
                     .await
@@ -1668,7 +1668,7 @@ fn proptest_cross_topology_oracles() {
                 .join(lin_coll.on(|o, l| o.id == l.order_id))
                 .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
                 .group_by(q!(|row| row.0))
-                .select(|g| (g.key, g.count(), g.sum(q!(|row| row.1))))
+                .select(|g| (g.key(), g.count(), g.value(q!(|row| row.1)).sum()))
                 .order_by(q!(|r| r.0))
                 .all()
                 .unwrap();

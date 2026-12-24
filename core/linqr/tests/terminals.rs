@@ -77,7 +77,7 @@ fn direct_answers_on_collections_and_saved_questions() -> Result<(), EvalError> 
     assert_eq!(set.len(), 4);
     assert!(items.query(|i| !i.active).exists()?);
     assert_eq!(active.on(&items).sum(|i| i.price * i.qty)?, 250);
-    let summary = active.aggregate(|g| (g.count(), g.sum(|i| i.score), g.max(|i| i.price)));
+    let summary = active.aggregate(|g| (g.count(), g.score.sum(), g.price.max()));
     assert_eq!(items.as_slice().ask(&summary)?, (4, 220, Some(40)));
     let page = items.order_by(|i| (i.score.desc(), i.id)).seek_after(None, 2).unwrap();
     assert_eq!(page.items.iter().map(|i| i.id).collect::<Vec<_>>(), [42, 50]);
@@ -465,7 +465,7 @@ fn all_materializes_the_final_selection() {
     assert_eq!(ids, named_ids);
     assert_eq!(report.progress, named_report.progress);
     let groups = items.group_by(|x| x.active).all().unwrap();
-    let counts = items.group_by(|x| x.active).select(|g| (g.key, g.count())).all().unwrap();
+    let counts = items.group_by(|x| x.active).select(|g| (g.key(), g.count())).all().unwrap();
     assert_eq!(counts, groups.iter().map(|(k, v)| (*k, v.len() as u64)).collect::<Vec<_>>());
 }
 
@@ -529,7 +529,7 @@ fn requested_memory_totals_count_the_selection_and_groups_know_their_size() {
         .select(|i| i.id).with_total().rows();
     assert_eq!(owned.pull(100).unwrap().unwrap().len() as u64, active - 1);
     assert_eq!(owned.total(), Some(active - 1));
-    let mut grouped = items.group_by(|i| i.active).select(|g| (g.key, g.count())).rows();
+    let mut grouped = items.group_by(|i| i.active).select(|g| (g.key(), g.count())).rows();
     assert!(grouped.next().unwrap().is_some());
     assert_eq!(grouped.total(), Some(2));
     let mut empty = items.query(|i| i.id == 999).with_total().rows();

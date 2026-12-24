@@ -1,12 +1,11 @@
 //! Deferred joins and relationship filters. Each predicate uses a schema with separate field ranges
 //! for the two inputs, including when both occurrences have the same entity type.
-use crate::capture::{capture_predicate, capture_values, Leaf, Val};
 use crate::collections::{try_run, MemSource};
 use crate::entity::NotAColumn;
 use crate::exec::{Answer, AnswerOf, InMemory};
-use crate::group::{SumTotal, Summable};
+use crate::group::{Measure, SumTotal, Summable, TotalOf};
 use crate::ir::*;
-use crate::query::{LinqSource, Query, SelectShape};
+use crate::query::{IntoFilter, IntoSelect, LinqSource, Query};
 use std::any::Any;
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -25,8 +24,8 @@ pub struct Rel<L, R> {
 }
 
 impl<L: Queryable, R: Queryable> Rel<L, R> {
-    pub fn new<O: IntoJoinFilter<Pair<L, R>>>(f: impl Fn(&L::Proxy, &R::Proxy) -> O) -> Self {
-        Self { on: O::lower_pred(|p| f(&p.0, &p.1)), roles: PhantomData }
+    pub fn new<O: IntoFilter<Pair<L, R>>>(f: impl Fn(&L::Proxy, &R::Proxy) -> O) -> Self {
+        Self { on: predicate::<Pair<L, R>, O>(|p| f(&p.0, &p.1)), roles: PhantomData }
     }
 
     /// Bind the right role. The same declaration can be used on other sources.
@@ -53,11 +52,11 @@ pub struct Relationship<I, P, F, C = ()> {
 type Edge<I, L, P, O, C = ()> = Relationship<I, P, fn(&<L as Queryable>::Proxy, &P) -> O, C>;
 
 impl<I, P, F, C> Relationship<I, P, F, C> {
-    fn split<Shape: Queryable, O: IntoJoinFilter<Shape>>(
+    fn split<Shape: Queryable, O: IntoFilter<Shape>>(
         self, apply: impl Fn(&F, &Shape::Proxy) -> O,
     ) -> (I, Result<JoinExpression, EvalError>, C) {
         let on = match self.key {
-            Key::Inline(f) => O::lower_pred(|p| apply(&f, p)),
+            Key::Inline(f) => predicate::<Shape, O>(|p| apply(&f, p)),
             Key::Saved(on) => on,
         };
         (self.input, on, self.criterion)
@@ -447,10 +446,10 @@ where
     }
 }
 
-fn predicate<T: Queryable>(f: impl Fn(&T::Proxy) -> bool) -> Result<JoinExpression, EvalError> {
+fn predicate<T: Queryable, O: IntoFilter<T>>(f: impl Fn(&T::Proxy) -> O) -> Result<JoinExpression, EvalError> {
     let schema = T::schema();
     let mut arena = PlanArena::for_schema(schema);
-    let root = capture_predicate::<T, _>(&mut arena, f);
+    let root = O::lower(&mut arena, f);
     if let Some(error) = arena.capture_error() { return Err(EvalError::Capture(error)); }
     Ok(JoinExpression {
         schema,
@@ -534,100 +533,6 @@ impl JoinExpression {
     }
 }
 
-/// A join filter or `on` predicate may return `bool`, `Val<bool>`, or `q!(|a, b| ..)`.
-pub trait IntoJoinFilter<Shape: Queryable>: Sized {
-    #[doc(hidden)]
-    fn lower_pred(f: impl Fn(&Shape::Proxy) -> Self) -> Result<JoinExpression, EvalError>;
-}
-impl<Shape: Queryable> IntoJoinFilter<Shape> for bool {
-    fn lower_pred(f: impl Fn(&Shape::Proxy) -> Self) -> Result<JoinExpression, EvalError> {
-        predicate::<Shape>(f)
-    }
-}
-impl<Shape: Queryable> IntoJoinFilter<Shape> for Val<bool> {
-    fn lower_pred(f: impl Fn(&Shape::Proxy) -> Self) -> Result<JoinExpression, EvalError> {
-        let schema = Shape::schema();
-        let mut arena = PlanArena::for_schema(schema);
-        let ids = capture_values::<Shape, Self, _, _>(&mut arena, 1, f, |v, sink| {
-            sink(v.term());
-        });
-        if let Some(error) = arena.capture_error() {
-            return Err(EvalError::Capture(error));
-        }
-        Ok(JoinExpression {
-            schema,
-            arena: Arc::new(arena),
-            root: ids[0],
-        })
-    }
-}
-impl<Shape: Queryable> IntoJoinFilter<Shape> for crate::explicit::Q<crate::explicit::Ex<bool>> {
-    fn lower_pred(f: impl Fn(&Shape::Proxy) -> Self) -> Result<JoinExpression, EvalError> {
-        let schema = Shape::schema();
-        let mut arena = PlanArena::for_schema(schema);
-        let root = crate::explicit::run_explicit::<Shape, _, _>(&mut arena, f, crate::explicit::Ex::resolve);
-        if let Some(error) = arena.capture_error() {
-            return Err(EvalError::Capture(error));
-        }
-        Ok(JoinExpression {
-            schema,
-            arena: Arc::new(arena),
-            root,
-        })
-    }
-}
-
-/// A joined projection may return a `SelectShape` (unadorned closure) or `Q<shape>` (`q!`).
-pub trait IntoJoinSelect<Shape: Queryable>: Sized {
-    type Out: FromRow;
-    #[doc(hidden)]
-    fn lower_select(arena: &mut PlanArena, f: impl Fn(&Shape::Proxy) -> Self) -> Vec<ExprId>;
-}
-impl<Shape: Queryable, P: SelectShape> IntoJoinSelect<Shape> for P {
-    type Out = P::Out;
-    fn lower_select(arena: &mut PlanArena, f: impl Fn(&Shape::Proxy) -> Self) -> Vec<ExprId> {
-        capture_values::<Shape, P, _, _>(arena, P::ARITY, f, |v, sink| v.visit(sink))
-    }
-}
-impl<Shape: Queryable, V: crate::explicit::ExShape> IntoJoinSelect<Shape>
-    for crate::explicit::Q<V>
-{
-    type Out = V::Out;
-    fn lower_select(arena: &mut PlanArena, f: impl Fn(&Shape::Proxy) -> Self) -> Vec<ExprId> {
-        crate::explicit::run_explicit::<Shape, _, _>(arena, f, |out, a| out.ids(a))
-    }
-}
-
-/// A joined sum measure may return `Val<V>` (unadorned closure) or `Q<Ex<V>>` (`q!`).
-pub trait IntoJoinMeasure<Shape: Queryable>: Sized {
-    type Value: Summable;
-    #[doc(hidden)]
-    fn lower_measure(f: impl Fn(&Shape::Proxy) -> Self) -> (LogicalPlan<Shape>, ExprId);
-}
-impl<Shape: Queryable, V: crate::group::Measure> IntoJoinMeasure<Shape> for Val<V>
-where
-    V: ColumnType,
-    V::Base: Summable,
-{
-    type Value = V::Base;
-    fn lower_measure(f: impl Fn(&Shape::Proxy) -> Self) -> (LogicalPlan<Shape>, ExprId) {
-        sum_measure::<Shape, V>(f)
-    }
-}
-impl<Shape: Queryable, V: crate::group::Measure> IntoJoinMeasure<Shape>
-    for crate::explicit::Q<crate::explicit::Ex<V>>
-where
-    V: ColumnType,
-    V::Base: Summable,
-{
-    type Value = V::Base;
-    fn lower_measure(f: impl Fn(&Shape::Proxy) -> Self) -> (LogicalPlan<Shape>, ExprId) {
-        let mut plan = Shape::plan().logical;
-        let id = crate::explicit::run_explicit::<Shape, _, _>(&mut plan.data_mut().arena, f, crate::explicit::Ex::resolve);
-        (plan, id)
-    }
-}
-
 #[doc(hidden)]
 #[diagnostic::on_unimplemented(
     message = "cannot implicitly join sources from different backends (`{Self}` vs `{B}`)",
@@ -644,7 +549,7 @@ where
     J::Backend: SameBackend<I::Backend>,
     L: Queryable,
     R: Queryable<Proxy = P>,
-    O: IntoJoinFilter<Pair<L, R>>,
+    O: IntoFilter<Pair<L, R>>,
 {
     type Output = Joined<I::Backend, Pair<L, R>, 2, (InputBranch<I>, InputBranch<J>), (I::Handles, J::Handles)>;
 
@@ -664,7 +569,7 @@ where
     L: Queryable,
     R: Queryable<Proxy = P> + OptionalField,
     R::OptProxy: QProxy,
-    O: IntoJoinFilter<Pair<L, R>>,
+    O: IntoFilter<Pair<L, R>>,
 {
     type Output = Joined<I::Backend, Pair<L, NullableRow<R>>, 2,
         (InputBranch<I>, Branch<R, J::Spec, true>), (I::Handles, J::Handles)>;
@@ -697,7 +602,7 @@ where
     J::Backend: SameBackend<I::Backend>,
     L: Queryable,
     R: Queryable<Proxy = P>,
-    O: IntoJoinFilter<Pair<L, R>>,
+    O: IntoFilter<Pair<L, R>>,
     C: Into<qualify::Test<R>>,
 {
     type Output = RelatedQuery<I, J>;
@@ -719,7 +624,7 @@ where
     I::Backend: RelationshipBackend<I::Source>,
     J: JoinInput<Backend = I::Backend>,
     J::Row: Queryable<Proxy = P>,
-    O: IntoJoinFilter<Pair<I::Row, J::Row>>,
+    O: IntoFilter<Pair<I::Row, J::Row>>,
     C: Into<qualify::Test<J::Row>>,
 {
     let (right, on, criterion) = edge.split::<Pair<I::Row, J::Row>, _>(|f, p| f(&p.0, &p.1));
@@ -802,27 +707,13 @@ impl<B, T, const N: usize, Ps, H> Joined<B, T, N, Ps, H> {
     }
 }
 
-fn sum_measure<T, V>(f: impl Fn(&T::Proxy) -> Val<V>) -> (LogicalPlan<T>, ExprId)
-where
-    T: Queryable,
-    V: ColumnType,
-{
-    let mut plan = T::plan().logical;
-    let ids = capture_values::<T, Val<V>, _, _>(&mut plan.data_mut().arena, 1, f, |v, sink| {
-        sink(v.term())
-    });
-    (plan, ids[0])
-}
-
 macro_rules! joined_scope {
     ($arity:literal, $shape:ty; $($ty:ident => $($field:tt),+);+) => {
-        impl<Backend:JoinBackend, Ps: JoinLeaves<H,Backend=Backend>, H, $($ty: Queryable),+> Joined<Backend, $shape, $arity, Ps,H> {
-            pub fn query<Out: IntoJoinFilter<$shape>>(self, f: impl Fn($(&$ty::Proxy),+) -> Out) -> Self {
-                self.filter(Out::lower_pred(|p| f($(&p$(.$field)+),+)))
-            }
-        }
-
         impl<Backend: JoinBackend, Ps: JoinLeaves<H,Backend=Backend>, H, $($ty: Queryable),+> Joined<Backend, $shape, $arity, Ps,H> {
+            pub fn query<Out: IntoFilter<$shape>>(self, f: impl Fn($(&$ty::Proxy),+) -> Out) -> Self {
+                self.filter(predicate::<$shape, Out>(|p| f($(&p$(.$field)+),+)))
+            }
+
             /// Projects each matching joined tuple into a [`Queryable`] output `P::Out` (a value,
             /// tuple of up to eight columns, or `#[derive(Projection)]` struct), returning an
             /// ordinary [`Query`] stream supporting `.query(..)`, `.group_by(..)`, `.aggregate(..)`,
@@ -832,40 +723,26 @@ macro_rules! joined_scope {
                 f: F,
             ) -> Query<Backend::Source<$shape>, P::Out, Projected, Bound<JoinPlan<$shape,$arity,Ps>,H>>
             where
-                P: IntoJoinSelect<$shape>,
+                P: IntoSelect<$shape>,
                 F: Fn($(&$ty::Proxy),+) -> P,
             {
-                let mut plan = <$shape>::plan();
-                {
-                    let data = plan.logical.data_mut();
-                    let exprs = P::lower_select(&mut data.arena, |p| f($(&p$(.$field)+),+));
-                    data.projections = exprs;
-                }
                 Query::from_input(
                     Bound { spec: self.plan, handles: self.handles },
-                    Plan::from_logical(plan.logical),
+                    <$shape>::plan().select(|p| f($(&p$(.$field)+),+)),
                 )
             }
 
             /// Adds the selected values with checked arithmetic.
-            pub fn sum<M: IntoJoinMeasure<$shape>>(
+            pub fn sum<M: IntoSelect<$shape>>(
                 self,
                 f: impl Fn($(&$ty::Proxy),+) -> M,
-            ) -> AnswerOf<Backend::Source<$shape>, crate::Question<$shape, crate::question::Measures<<M::Value as Summable>::Total>>>
+            ) -> AnswerOf<Backend::Source<$shape>, crate::Question<$shape, crate::question::Measures<TotalOf<M::Out>>>>
             where
-                (): Answer<Backend::Source<$shape>, crate::Question<$shape, crate::question::Measures<<M::Value as Summable>::Total>>>,
+                M::Out: Measure,
+                <M::Out as Measure>::Base: Summable,
+                (): Answer<Backend::Source<$shape>, crate::Question<$shape, crate::question::Measures<TotalOf<M::Out>>>>,
             {
-                let (plan, expr) = M::lower_measure(|p| f($(&p$(.$field)+),+));
-                ().answer(
-                    Backend::into_source::<$shape>(self.into_tree()),
-                    crate::Question::reduce(
-                        plan,
-                        crate::question::Operations::build(|emit| emit(AggregateOp::Sum {
-                            expr,
-                            total: <<M::Value as Summable>::Total as SumTotal>::KIND,
-                        })),
-                    ),
-                )
+                Backend::into_source::<$shape>(self.into_tree()).sum(|p| f($(&p$(.$field)+),+))
             }
 
             pub fn count(
@@ -897,7 +774,7 @@ macro_rules! next_join {
             Backend: JoinBackend,
             I: JoinInput<Row = R, Backend = Backend>,
             R: Queryable<Proxy = P>,
-            O: IntoJoinFilter<Pair<$shape, R>>,
+            O: IntoFilter<Pair<$shape, R>>,
             $($ty: Queryable),+
         {
             type Output = Joined<Backend, Pair<$shape, R>, { $arity + 1 }, ($($ps,)+ InputBranch<I>), ($($h,)+ I::Handles)>;
@@ -915,7 +792,7 @@ macro_rules! next_join {
             I: JoinInput<Row = R, Backend = Backend>,
             R: Queryable<Proxy = P> + OptionalField,
             R::OptProxy: QProxy,
-            O: IntoJoinFilter<Pair<$shape, R>>,
+            O: IntoFilter<Pair<$shape, R>>,
             $($ty: Queryable),+
         {
             type Output = Joined<Backend, Pair<$shape, NullableRow<R>>, { $arity + 1 },

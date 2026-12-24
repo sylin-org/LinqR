@@ -23,8 +23,10 @@ counts as an assignee. Only `None` means unassigned.
 | Check one ticket | `waiting.matches(&ticket)?` |
 | List matching IDs | `waiting.on(&tickets).select(\|t\| t.id).all()?` |
 | Test every row | `tickets.every(waiting.test())?` |
-| Get a count and a sum | `let totals = waiting.aggregate(\|g\| (g.count(), g.sum(\|t\| t.points)));` then `tickets.ask(&totals)?` |
+| Get a count and a sum | `let totals = waiting.aggregate(\|t\| (t.count(), t.points.sum()));` then `tickets.ask(&totals)?` |
 | Reuse those totals under a grant | `tickets.under(&permit).ask(&totals)?` |
+| Count and sum projected numbers | `waiting.select(\|t\| t.points).aggregate(\|n\| (n.count(), n.sum()))` |
+| Count and sum per owner | `tickets.query(\|t\| t.open).group_by(\|t\| t.assignee).select(\|t\| (t.key(), t.count(), t.points.sum())).all()?` |
 | Find newly eligible rows | `let added = proposed.except(&waiting);` then `added.on(&tickets).all()?` |
 | Generate a possible new match (`verify`) | `let possible = added.is_satisfiable();` then `possible.materialize()?`. `Unknown` and `Unsatisfiable` both give `None`. |
 | Ask [a database](PROVIDERS.md#try-the-ticket-queries) | `table.ask(&count).await?` |
@@ -89,7 +91,7 @@ from `scoped` or `under`, borrow it with `(&tenant).query(..)`.
 | `count` | Surviving row count after filters and windows. | `open.take(3).count()?` |
 | `top(n, key)` / `bottom(n, key)` | Highest or lowest `n` rows by `key`. | `table.top(5, \|t\| (t.points, t.id)).await?` |
 | `sum` / `avg` / `min` / `max` | Checked single-measure reductions (associative `i128`/`u128` for integer `sum`). | `open.sum(\|t\| t.points)?` |
-| `aggregate` | Fold multiple measures in one pass or server query. On empty input `count` and `sum` give zero, `min`, `max` and `avg` give `None`. | `open.aggregate(\|g\| (g.count(), g.sum(\|t\| t.points)))?` |
+| `aggregate` | Fold multiple measures in one pass or server query. On empty input `count` and `sum` give zero, `min`, `max` and `avg` give `None`. | `open.aggregate(\|t\| (t.count(), t.points.sum()))?` |
 | `seek_after(cursor, n)` | Return `SeekPage<Out>`. The next cursor encodes order keys and requires unmasked fields. | `ranked.seek_after(cursor.as_ref(), 20).await?` |
 | `ask(&question)` | Run a saved question on a compatible source. | `table.ask(&workload).await?` |
 | `into_source` / `retain_matching` | Move owned rows from `Vec`/`VecDeque` or filter collections in place. | `tickets.retain_matching(\|t\| t.open)?` |

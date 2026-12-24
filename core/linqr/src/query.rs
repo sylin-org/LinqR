@@ -237,23 +237,21 @@ pub trait IntoOrder<T: Queryable>: Sized {
 impl<T: Queryable, K: IntoSortKeys> IntoOrder<T> for K {
     fn lower<F: Fn(&T::Proxy) -> K>(arena: &mut PlanArena, f: F) -> Vec<SortSpec> {
         // Directions are plain Rust values in the key; they must be the same on every path.
-        let dirs = std::cell::RefCell::new(Vec::<SortDir>::with_capacity(K::ARITY));
-        let inconsistent = std::cell::Cell::new(false);
+        let mut dirs = Vec::<SortDir>::with_capacity(K::ARITY);
         let exprs = capture_values::<T, K, F, _>(arena, K::ARITY, f, |k, sink| {
-            let mut dirs = dirs.borrow_mut();
+            let mut inconsistent = false;
             let (first, mut i) = (dirs.is_empty(), 0);
             k.visit(&mut |term, dir| {
                 if first {
                     dirs.push(dir);
                 } else if dirs.get(i) != Some(&dir) {
-                    inconsistent.set(true);
+                    inconsistent = true;
                 }
                 i += 1;
                 sink(term);
             });
+            if inconsistent { Err(CaptureError::RowDependentDirection) } else { Ok(()) }
         });
-        if inconsistent.get() { arena.refuse(CaptureError::RowDependentDirection); }
-        let dirs = dirs.into_inner();
         exprs.into_iter().zip(dirs).map(|(expr, dir)| SortSpec { expr, dir }).collect()
     }
 }
@@ -291,7 +289,10 @@ impl<T: Queryable, P: SelectShape> IntoSelect<T> for P {
 pub(crate) fn lower_selector<T: Queryable, P: SelectShape>(
     arena: &mut PlanArena, f: impl Fn(&T::Proxy) -> P,
 ) -> Vec<ExprId> {
-    capture_values::<T, P, _, _>(arena, P::ARITY, f, |p, sink| p.visit(sink))
+    capture_values::<T, P, _, _>(arena, P::ARITY, f, |p, sink| {
+        p.visit(sink);
+        Ok(())
+    })
 }
 impl<T: Queryable, V: ExShape> IntoSelect<T> for Q<V> {
     fn capture_selector<F: Fn(&T::Proxy) -> Self>(f: F) -> Initial<F> {
@@ -369,7 +370,7 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
 
     // The arena retains the first refusal for the terminal. A later operation
     // cannot probe its closure or install a stage built from a refused value.
-    fn capture<V>(&mut self, build: impl FnOnce(&mut PlanArena) -> V,
+    pub(crate) fn capture<V>(&mut self, build: impl FnOnce(&mut PlanArena) -> V,
         map: impl FnOnce(V, &mut dyn FnMut(ExprId) -> ExprId) -> V,
     ) -> Result<V, CaptureError> {
         self.logical.prepare()?;
@@ -1163,9 +1164,9 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).max(f)
     }
 
-    fn aggregate<Sh: crate::group::SummaryShape>(
+    fn aggregate<Sh: crate::group::PortableGroupShape>(
         self,
-        build: impl FnOnce(&crate::group::Summary<'_, Self::Entity, Self::Entity, WholeRow>) -> Sh,
+        build: impl Fn(crate::group::Group<Self::Entity>) -> Sh,
     ) -> AnswerOf<Self, Question<Self::Entity, Measures<Sh::Out>>>
     where
         (): Answer<Self, Question<Self::Entity, Measures<Sh::Out>>>,

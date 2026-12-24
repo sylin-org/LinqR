@@ -8,7 +8,7 @@ use linqr_fixture::{LedgerLine, LedgerOrder, Product, Tier};
 fn source_filters_do_not_cross_a_group_boundary() {
     let plan = Product::plan()
         .group_by(|p| p.category)
-        .select(|g| (g.key, g.count()))
+        .select(|g| (g.key(), g.count()))
         .query(|r| r.1 >= 2);
     let (tpl, _) = lower_to_physical(None, &plan, Fetch::All).unwrap();
     assert!(tpl.blocks[0].filter.is_some());
@@ -157,7 +157,7 @@ fn checked_group_filter_finishes_before_the_group_projection() {
     let rows = CHECKED_LINES;
     let plan = CheckedLine::plan()
         .group_by(|r| r.id)
-        .select(|g| (g.sum(|r| r.amount), g.sum(|r| r.units)))
+        .select(|g| (g.amount.sum(), g.units.sum()))
         .query(|g| g.0 / g.1 > 0)
         .select(|g| g.0 + 1);
     let (tpl, params) = lower_to_physical(None, &plan, Fetch::All).unwrap();
@@ -302,7 +302,7 @@ fn lower_to_physical_splits_group_segments_and_matches_unfused_oracle() {
     let grouped = Product::plan()
         .query(|p| p.available)
         .group_by(|p| p.category.clone())
-        .select(|g| (g.key, g.count(), g.sum(|p| p.price), g.avg(|p| p.price)))
+        .select(|g| (g.key(), g.count(), g.price.sum(), g.price.avg()))
         .query(|r| r.1 >= 1)
         .order_by(|r| (r.0.clone(), r.2));
 
@@ -564,10 +564,10 @@ fn joined_summary_consumes_whole_and_partial_runs() {
     let summary = plan.aggregate(|g| {
         (
             g.count(),
-            g.sum(|x| *x),
-            g.avg(|x| *x),
-            g.min(|x| *x),
-            g.max(|x| *x),
+            g.sum(),
+            g.avg(),
+            g.min(),
+            g.max(),
         )
     });
     let (tpl, params, _) =
@@ -640,9 +640,9 @@ fn joined_folds_keep_row_checks_and_windows_in_order() {
     let (src, plan) = join()
         .select(|a, _| a.id)
         .group_by(|x| *x)
-        .select(|g| (g.key, g.count()))
+        .select(|g| (g.key(), g.count()))
         .into_parts();
-    let summary = plan.aggregate(|g| (g.count(), g.sum(|r| r.1)));
+    let summary = plan.aggregate(|g| (g.count(), g.1.sum()));
     let (tpl, params, _) =
         lower_join_to_physical(src.tree(), summary.plan(), Fetch::All).unwrap();
     assert_eq!(
@@ -797,12 +797,12 @@ fn branching_join_matches_nested_loops_on_every_input_subset() {
     let page_plan = plan.skip(2).take(3);
     let (page, pp, _) = lower_join_to_physical(src.tree(), &page_plan, Fetch::All).unwrap();
     let summary = page_plan
-        .aggregate(|g| (g.count(), g.sum(|r| r.0 + r.1), g.avg(|r| r.2)));
+        .aggregate(|g| (g.count(), (g.0 + g.1).sum(), g.2.avg()));
     let (measures, mp, _) =
         lower_join_to_physical(src.tree(), summary.plan(), Fetch::All).unwrap();
     let grouped = page_plan
         .group_by(|r| r.2)
-        .select(|g| (g.key, g.count(), g.sum(|r| r.1)));
+        .select(|g| (g.key(), g.count(), g.1.sum()));
     let (groups, gp, _) = lower_join_to_physical(src.tree(), &grouped, Fetch::All).unwrap();
     let fixture = [
         [(1, 1), (3, 1), (2, 2)],
@@ -987,7 +987,7 @@ fn repeated_correlations_preserve_missing_rows_and_counts() {
     let (tpl, params, _) =
         lower_join_to_physical(src.tree(), count.plan(), Fetch::All).unwrap();
     assert_eq!(eval_fused_multi_count(&tpl, &params, &inputs), Ok(2));
-    let summary = plan.aggregate(|g| (g.count(), g.sum(|r| r.1), g.sum(|r| r.2)));
+    let summary = plan.aggregate(|g| (g.count(), g.1.sum(), g.2.sum()));
     let (tpl, params, _) =
         lower_join_to_physical(src.tree(), summary.plan(), Fetch::All).unwrap();
     assert_eq!(
@@ -1260,7 +1260,7 @@ fn sorted_membership_keeps_encounter_order_through_repeated_group_slots() {
         .without(products("excluded").on(|a, b| a.id == b.tenant_id))
         .take(5)
         .group_by(|p| p.tenant_id)
-        .select(|g| (g.count(), g.key, g.key))
+        .select(|g| (g.count(), g.key(), g.key()))
         .order_by(|g| g.0)
         .query(|g| g.0 > 1)
         .select(|g| (g.2, g.0, g.1));
@@ -1293,7 +1293,7 @@ fn membership_before_grouping_stays_in_the_group_input() {
     let q = products("base")
         .with(products("allowed").on(|a, b| a.id == b.tenant_id))
         .group_by(|p| p.tenant_id)
-        .select(|g| (g.key, g.count()));
+        .select(|g| (g.key(), g.count()));
     let (src, plan) = q.into_parts();
     let (tpl, params, names) = lower_relation_to_physical(&src.0, &plan, Fetch::All).unwrap();
     assert_eq!(names, ["base", "allowed"]);
@@ -1479,7 +1479,7 @@ fn multi_relation_join_and_semi_join_templates_are_value_free_and_match_memory_o
                 )
                 .select(|o, l| (o.region.clone(), l.unit_price * l.qty))
                 .group_by(|r| r.0.clone())
-                .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
+                .select(|g| (g.key(), g.count(), g.1.sum()))
                 .order_by(|r| r.0.clone());
             let (src, plan) = q.into_parts();
             lower_join_to_physical(src.tree(), &plan, Fetch::All).unwrap()
@@ -1505,7 +1505,7 @@ fn multi_relation_join_and_semi_join_templates_are_value_free_and_match_memory_o
         )
         .select(|o, l| (o.region.clone(), l.unit_price * l.qty))
         .group_by(|r| r.0.clone())
-        .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
+        .select(|g| (g.key(), g.count(), g.1.sum()))
         .order_by(|r| r.0.clone())
         .all()
         .unwrap();

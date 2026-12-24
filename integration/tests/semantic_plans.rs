@@ -132,7 +132,7 @@ async fn a_join_is_reusable_before_and_after_projection_grouping_and_windowing(
     let saved = joined
         .select(|t, w| (t.team, w.points))
         .group_by(|r| r.0)
-        .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
+        .select(|g| (g.key(), g.count(), g.1.sum()))
         .order_by(|r| r.0)
         .take(1)
         .plan();

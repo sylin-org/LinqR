@@ -33,14 +33,14 @@ impl Owner {
     }
 }
 
-/// A builder can issue slots while another builder is active. Its identity travels
-/// with the slots, which can cross threads in member-retaining queries.
+/// A slot may cross threads after capture. Include the thread that issued
+/// the proxy so identical local capture numbers cannot alias.
 #[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct BuilderId(std::thread::ThreadId, u64);
 
 impl BuilderId {
-    pub(crate) fn new() -> Self { Self(std::thread::current().id(), Owner::next()) }
+    pub(crate) fn current() -> Self { Self(std::thread::current().id(), Owner::current().0) }
 }
 
 pub(crate) struct CaptureScope(Owner);
@@ -262,6 +262,23 @@ pub(crate) fn driver_bind_param(val: Scalar) -> ExprId {
 
 fn build<T: ColumnType>(make: impl FnOnce(&mut PlanArena) -> Ex<T>) -> Val<T> {
     Val::new(DRIVER.with_borrow_mut(|ctx| { let a = ctx.arena(); make(a).resolve(a) }))
+}
+
+pub(crate) fn selected<T: Queryable, P: crate::query::IntoSelect<T>>(
+    owner: BuilderId, f: impl Fn(&T::Proxy) -> P,
+) -> Val<P::Out>
+where
+    P::Out: ColumnType,
+{
+    if owner != BuilderId::current() {
+        return build(|arena| Ex::new(arena.refuse(CaptureError::ForeignCapture)));
+    }
+    let mut selector = PlanArena::for_schema(T::schema());
+    let ids = P::lower(&mut selector, f);
+    build(|arena| Ex::new(match ids.as_slice() {
+        [id] => arena.import_mapped(&selector, *id, FieldMap::Offset(0)),
+        _ => arena.refuse(CaptureError::InvalidReference),
+    }))
 }
 
 fn probe(make: impl FnOnce(&mut PlanArena) -> Ex<bool>) -> bool {
@@ -853,7 +870,7 @@ impl BddTable {
 
 struct Trace<'t, T: Queryable, F, MapOut> {
     f: &'t F,
-    map_out: &'t MapOut,
+    map_out: &'t mut MapOut,
     _entity: PhantomData<fn() -> T>,
 }
 
@@ -861,7 +878,7 @@ impl<T, Out, F, MapOut, Roots> Trace<'_, T, F, MapOut>
 where
     T: Queryable,
     F: Fn(&T::Proxy) -> Out,
-    MapOut: Fn(&Out, &mut BddTable) -> Roots,
+    MapOut: FnMut(Out, &mut BddTable) -> Result<Roots, CaptureError>,
     Roots: AsRef<[BddId]> + AsMut<[BddId]>,
 {
     // A predicate has one root on the stack. A projection carries one per output slot.
@@ -878,7 +895,7 @@ where
 
     // Each call visits one new leaf. The path already contains the false answers
     // we just observed, so only the true siblings require another invocation.
-    fn walk(&self, bdd: &mut BddTable) -> Result<Roots, CaptureError> {
+    fn walk(&mut self, bdd: &mut BddTable) -> Result<Roots, CaptureError> {
         let (depth, proxy) = DRIVER.with_borrow_mut(|ctx| {
             ctx.cursor = 0;
             ctx.decisions = 0;
@@ -892,13 +909,16 @@ where
             if ctx.cursor < depth { return Err(CaptureError::ReplayDrift); }
             Ok(())
         })?;
-        let mut roots = (self.map_out)(&out, bdd);
+        let mut roots = (self.map_out)(out, bdd)?;
         while let Some(atom) = DRIVER.with_borrow_mut(|ctx| {
             if ctx.path.len() == depth { return None; }
             let (atom, choice) = ctx.path.last_mut().unwrap();
             *choice = true;
             Some(*atom)
         }) {
+            // A branch must belong to a row expression. Keys, counts and
+            // retained rows alone have nowhere to preserve a fallible test.
+            if roots.as_ref().is_empty() { return Err(CaptureError::InvalidOperands); }
             let high = self.walk(bdd)?;
             DRIVER.with_borrow_mut(|ctx| ctx.backtrack());
             roots = Self::join_binary(bdd, atom, roots, high);
@@ -911,17 +931,17 @@ fn trace_bdds<T, Out, F, MapOut, Roots>(
     arena: &mut PlanArena,
     bdd: &mut BddTable,
     f: &F,
-    map_out: &MapOut,
+    map_out: &mut MapOut,
 ) -> Result<Roots, CaptureError>
 where
     T: Queryable,
     F: Fn(&T::Proxy) -> Out,
-    MapOut: Fn(&Out, &mut BddTable) -> Roots,
+    MapOut: FnMut(Out, &mut BddTable) -> Result<Roots, CaptureError>,
     Roots: AsRef<[BddId]> + AsMut<[BddId]>,
 {
     let _scope = DriverScope::enter(arena);
 
-    let trace = Trace::<T, F, MapOut> { f, map_out, _entity: PhantomData };
+    let mut trace = Trace::<T, F, MapOut> { f, map_out, _entity: PhantomData };
     trace.walk(bdd)
 }
 
@@ -931,8 +951,8 @@ pub fn capture_predicate<T: Queryable, F: Fn(&T::Proxy) -> bool>(arena: &mut Pla
 
 pub(crate) fn capture_atom<T: Queryable>(arena: &mut PlanArena, f: impl Fn(&T::Proxy) -> LeafTerm) -> Atom {
     let mut bdd = BddTable::new();
-    let roots = trace_bdds::<T, _, _, _, _>(arena, &mut bdd, &f, &|&term, tbl: &mut BddTable| {
-        [tbl.leaf(term)]
+    let roots = trace_bdds::<T, _, _, _, _>(arena, &mut bdd, &f, &mut |term, tbl: &mut BddTable| {
+        Ok([tbl.leaf(term)])
     });
     let roots = match roots {
         Ok(roots) => roots,
@@ -976,18 +996,18 @@ impl<E: QueryableEnum> Leaf for E {
 }
 
 /// Probes `f` over every path and reduces each of its `arity` output slots to one expression.
-pub fn capture_values<T, Out, F, Extract>(arena: &mut PlanArena, arity: usize, f: F, extract: Extract) -> Vec<ExprId>
+pub(crate) fn capture_values<T, Out, F, Extract>(arena: &mut PlanArena, arity: usize, f: F, mut extract: Extract) -> Vec<ExprId>
 where
     T: Queryable,
     F: Fn(&T::Proxy) -> Out,
-    Extract: Fn(&Out, &mut dyn FnMut(LeafTerm)),
+    Extract: FnMut(Out, &mut dyn FnMut(LeafTerm)) -> Result<(), CaptureError>,
 {
     let mut bdd = BddTable::new();
-    let roots = trace_bdds::<T, _, _, _, _>(arena, &mut bdd, &f, &|out: &Out, tbl: &mut BddTable| {
+    let roots = trace_bdds::<T, _, _, _, _>(arena, &mut bdd, &f, &mut |out, tbl: &mut BddTable| {
         let mut ids = Vec::with_capacity(arity);
-        extract(out, &mut |term| ids.push(tbl.leaf(term)));
+        extract(out, &mut |term| ids.push(tbl.leaf(term)))?;
         assert_eq!(ids.len(), arity, "a captured result must supply its declared number of slots");
-        ids
+        Ok(ids)
     });
     let roots = match roots {
         Ok(roots) => roots,

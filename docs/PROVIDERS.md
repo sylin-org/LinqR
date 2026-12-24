@@ -366,7 +366,7 @@ struct Ticket { owner: i64, points: i64 }
 
 let by_owner = Ticket::plan()
     .group_by(|t| t.owner)
-    .select(|g| (g.key, g.avg(|t| t.points)));
+    .select(|g| (g.key(), g.points.avg()));
 
 let error = compile_sqlite(&by_owner).unwrap_err();
 assert!(error.is_refusal());

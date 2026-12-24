@@ -33,7 +33,7 @@ fn main() -> Result<(), linqr::EvalError> {
     assert_eq!(tickets.ask(&count)?, 2);
     assert_eq!(tickets.ask(&ids)?, [41, 43]);
 
-    let workload = waiting.aggregate(|g| (g.count(), g.sum(|t| t.points)));
+    let workload = waiting.aggregate(|t| (t.count(), t.points.sum()));
     let large = Ticket::rule(|t| t.points >= 8);
     assert_eq!(tickets.ask(&workload)?, (2, 16));
     assert_eq!(tickets.under(&large).ask(&workload)?, (1, 13));

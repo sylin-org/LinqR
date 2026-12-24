@@ -291,7 +291,7 @@ fn projections_and_group_totals_are_query_inputs() {
     let ranking: Vec<_> = tickets
         .query(|t| t.open)
         .group_by(|t| t.owner)
-        .select(|g| (g.key, g.count()))
+        .select(|g| (g.key(), g.count()))
         .order_by(|r| (r.1.desc(), r.0))
         .take(3)
         .collect().unwrap();
@@ -299,7 +299,7 @@ fn projections_and_group_totals_are_query_inputs() {
     let groups = tickets
         .select(|t| t.owner)
         .group_by(|owner| *owner)
-        .select(|g| (g.key, g.count()))
+        .select(|g| (g.key(), g.count()))
         .all()
         .unwrap();
     assert_eq!(groups, [(9, 2), (8, 2)]);
@@ -418,7 +418,7 @@ fn optional_filters_aggregates_and_directions() {
     );
     let grouped = large
         .group_by(|_| true)
-        .select(|g| g.sum(|n| *n))
+        .select(|g| g.sum())
         .all();
     assert_eq!(grouped, Err(EvalError::ArithmeticOverflow));
 }
@@ -702,7 +702,7 @@ fn select_fields_projects_scalar_rows_and_prunes_needed_fields() {
 
     let grouped = Ticket::plan()
         .group_by(|t| t.owner)
-        .select(|g| (g.key, g.sum(|t| t.points)));
+        .select(|g| (g.key(), g.points.sum()));
     assert_eq!(grouped.needed_fields(true), vec![Ticket::F_OWNER, Ticket::F_POINTS]);
     assert_eq!(grouped.needed_fields(false), vec![Ticket::F_OWNER, Ticket::F_POINTS]);
 }

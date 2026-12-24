@@ -378,7 +378,7 @@ async fn tracking_refuses_unsupported_stages_with_zero_reads_and_detects_overflo
     let grouped = (&rows)
         .follow(counted_signals())
         .group_by(|t| t.open)
-        .select(|g| (g.key, g.count()));
+        .select(|g| (g.key(), g.count()));
     assert_eq!(
         grouped.changes_by(16, |row| row.0).err(),
         Some(KeyedError::UnsupportedPlan("group_by"))

@@ -18,8 +18,8 @@ as parallel mechanisms leaves unnecessary seams:
 
 1. Whole-query `sum`, `min`, `max`, `avg`, and multi-measure `aggregate` are all keyless
    (`keys = []`) instances of the same aggregate fold.
-2. `group_by(keys).select(|g| ..)` over portable aggregate slots (`g.key`, `g.count()`, `g.sum(..)`,
-   `g.min(..)`, `g.max(..)`, `g.avg(..)`) is a stage transition in the query pipeline: pre-group
+2. `group_by(keys).select(|g| ..)` over portable aggregate slots (`g.key()`, `g.count()`, `g.points.sum()`,
+   `g.points.min()`, `g.points.max()`, `g.points.avg()`) is a stage transition in the query pipeline: pre-group
    stages filter and window the input entity `T`, the group fold partitions surviving rows by `keys`
    into projected aggregate rows `Out`, and post-group stages (`.query(..)` / `HAVING`,
    `.order_by(..)`, `.skip(..)`, `.take(..)`, `.select(..)`) and terminals (`.await`, `.count()`,

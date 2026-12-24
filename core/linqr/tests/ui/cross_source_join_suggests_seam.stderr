@@ -24,7 +24,7 @@ help: the following other types implement trait `linqr::Join<D>`
    | |         where
    | |             Backend: JoinBackend,
 ...  |
-   | |             O: IntoJoinFilter<Pair<$shape, R>>,
+   | |             O: IntoFilter<Pair<$shape, R>>,
    | |             $($ty: Queryable),+
    | |                            ^
    | |                            |

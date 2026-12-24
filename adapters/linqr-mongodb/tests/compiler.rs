@@ -202,7 +202,7 @@ fn values_the_wire_format_cannot_carry_are_refused_at_bind() {
     assert_eq!(got[0], doc! { "$match": { "tenant_id": { "$eq": 7i64 } } });
 
     let selected = Product::plan().query(|p| p.price >= 10)
-        .aggregate(|g| (g.count(), g.sum(|p| p.price)));
+        .aggregate(|g| (g.count(), g.price.sum()));
     let (agg_tpl, _) = lower_to_physical(None, selected.plan(), Fetch::All).unwrap();
     assert_eq!(
         agg_tpl.output_types(),

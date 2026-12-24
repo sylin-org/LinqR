@@ -355,7 +355,7 @@ pub(crate) fn joins<D: ConformanceTarget>(
                 )
                 .select(|o, l| (o.region.clone(), l.unit_price * l.qty))
                 .group_by(|r| r.0.clone())
-                .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
+                .select(|g| (g.key(), g.count(), g.1.sum()))
                 .query(|g| g.1 >= 2)
                 .order_by(|g| g.0.clone());
             let (src2, plan2) = q2.into_parts();
@@ -372,7 +372,7 @@ pub(crate) fn joins<D: ConformanceTarget>(
                 )
                 .select(|o, l| (o.region.clone(), l.unit_price * l.qty))
                 .group_by(|r| r.0.clone())
-                .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
+                .select(|g| (g.key(), g.count(), g.1.sum()))
                 .query(|g| g.1 >= 2)
                 .order_by(|g| g.0.clone())
                 .all()

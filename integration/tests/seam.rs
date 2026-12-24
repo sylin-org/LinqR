@@ -438,7 +438,7 @@ async fn join_windows_restart_after_sort_and_group_boundaries() -> anyhow::Resul
                 .order_by(|row| 12 / row.0)
                 .skip(1)
                 .group_by(|row| row.1)
-                .select(|g| (g.key, g.sum(|row| row.0)))
+                .select(|g| (g.key(), g.0.sum()))
                 .order_by(|row| row.1)
                 .take(1)
         };

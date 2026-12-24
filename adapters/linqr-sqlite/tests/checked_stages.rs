@@ -187,7 +187,7 @@ async fn wide_grouped_sums_keep_numeric_order() -> anyhow::Result<()> {
 
     let p = Line::plan()
         .group_by(|r| r.id < 2)
-        .select(|g| (g.key, g.sum(|r| r.units)))
+        .select(|g| (g.key(), g.units.sum()))
         .order_by(|r| r.1);
     assert_eq!(p.on(table).all().await?, [(true, max + 1), (false, max * 2)]);
     assert_eq!(p.on(table).take(1).sum(|r| r.1).await?, max + 1);
@@ -659,7 +659,7 @@ fn a_fence_guards_grouped_rows_only_from_a_filter_that_can_fail() {
     let grouped = Reading::plan()
         .query(|r| r.id > 0)
         .group_by(|r| r.denominator)
-        .select(|g| (g.key, g.count()));
+        .select(|g| (g.key(), g.count()));
     for (plan, fenced) in [
         (grouped.query(|g| g.0 > 1), false),
         (grouped.query(|g| 10 / g.0 > 1), true),

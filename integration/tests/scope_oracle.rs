@@ -95,9 +95,9 @@ macro_rules! probes {
                 .select(|o| o.id).all());
             record!("sum", (&o).sum(|o| o.n / o.d));
             record!("exists", (&o).query(|o| o.n / o.d > 100).exists());
-            record!("group then filter", (&o).group_by(|o| o.d).select(|g| (g.key, g.count()))
+            record!("group then filter", (&o).group_by(|o| o.d).select(|g| (g.key(), g.count()))
                 .query(|r| 10 / r.0 > 0).order_by(|r| r.0).all());
-            record!("group then filter then count", (&o).group_by(|o| o.d).select(|g| (g.key, g.count()))
+            record!("group then filter then count", (&o).group_by(|o| o.d).select(|g| (g.key(), g.count()))
                 .query(|r| 10 / r.0 > 0).count());
             record!("distinct then filter", (&o).select(|o| o.d).distinct()
                 .query(|d| 10 / *d > 0).order_by(|d| *d).all());
@@ -120,7 +120,7 @@ macro_rules! probes {
             record!("join, sum", (&o).join(l.on(|o, l| o.number == l.order_number))
                 .sum(|_, l| l.n / l.d));
             record!("join, group then filter", (&o).join(l.on(|o, l| o.number == l.order_number))
-                .select(|o, l| (o.id, l.d)).group_by(|r| r.1).select(|g| (g.key, g.count()))
+                .select(|o, l| (o.id, l.d)).group_by(|r| r.1).select(|g| (g.key(), g.count()))
                 .query(|r| 10 / r.0 > 0).order_by(|r| r.0).all());
             record!("three-way join, filter between", (&o)
                 .join(l.on(|o, l| o.number == l.order_number))

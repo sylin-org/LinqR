@@ -121,6 +121,7 @@ common messages.
 | How it is captured | Replays the decisions reached by the closure. Unused flags add no paths. | Rewritten at compile time and called once |
 | Control flow | pure Rust over the supported proxy operations | `&&` `\|\|` `!`, comparisons, arithmetic, `if`/`else`, `match` on unit enums and literals with an `if` guard on any arm but the last, `let`, calls to predicate helpers taking the row (`#[rules]` methods) |
 | Joined bindings | Flat closures (`\|a, b\| ..`) for `join`, `left_join`, `with`, `without`, `select`, `query`, and `sum` | Single- and multi-row `q!(\|a, b\| ..)` across joins and single-source stages |
+| Inside `aggregate` or a group projection | `t.points.sum()` or `(t.points * 2).sum()` | `t.value(q!(\|r\| r.points * 2)).sum()` captures the operand explicitly |
 | Wide entities | Direct proxy fields allow >128-column structs under default recursion limits | Single-pass AST lowering with zero replay budget |
 | Rebinding values | capture a closure with current values | `q!(Ticket => \|t, min: i64\| t.points >= min)` returns a function that builds a rule for each threshold; `Ticket::rule(q!(\|t\| ..))` names an explicit rule |
 
@@ -168,7 +169,7 @@ Neither a rule nor a question caches results.
 <!-- example: summary -->
 ```rust
 let summary = Ticket::rule(|t| t.open)
-    .aggregate(|g| (g.count(), g.sum(|t| t.points)));
+    .aggregate(|t| (t.count(), t.points.sum()));
 assert_eq!(tickets.ask(&summary)?, (4, 29));
 let mut seen = Vec::new();
 tickets
@@ -361,6 +362,33 @@ let first_two: Vec<Ticket> = (&tenant)
 
 ## Group members or compute measures
 
+Count rows with `t.count()`. Put `sum()`, `min()`, `max()` or `avg()` on
+the value you want to measure. A missing estimate still counts as a
+ticket. It contributes nothing to the sum or the average.
+
+<!-- example: measure_inputs -->
+```rust
+let open = Ticket::rule(|t| t.open);
+let workload = open.aggregate(|t| (t.count(), t.points.sum()));
+let points = open.select(|t| t.points);
+let totals = points.aggregate(|n| (n.count(), n.sum()));
+assert_eq!(tickets.ask(&workload)?, (4, 29));
+assert_eq!(tickets.ask(&totals)?, (4, 29));
+
+let doubled = Ticket::value(|t| t.points * 2);
+let estimates = open.aggregate(|t| (t.value(&doubled).sum(), (t.points * 2).max()));
+assert_eq!(tickets.ask(&estimates)?, (58, Some(26)));
+```
+
+Use `value` for a saved selector, a `q!` expression or a plain Boolean
+field, such as `t.value(|row| row.open).max()`. The outer closure may run
+more than once as LinqR traces branches. Choose the value inside the
+branch and apply the measure to the result.
+
+After `group_by`, `g.key()` returns the grouping key. A column named `key`
+remains `g.key`. On a collection, `g.rows()` keeps the members of a group.
+To get all the members without computing measures, collect into `Groups`.
+
 <!-- example: groups -->
 ```rust
 let by_tenant: Groups<u64, &Ticket> = tickets.group_by(|t| t.tenant_id).collect()?;
@@ -383,12 +411,12 @@ Portable measure projections push down server-side across SQLite, PostgreSQL, Js
 let totals: BTreeMap<u64, (u64, i64)> = tickets
     .query(|t| t.points > 1)
     .group_by(|t| t.tenant_id)
-    .select(|g| (g.key, (g.count(), g.sum(|t| t.points))))
+    .select(|g| (g.key(), (g.count(), g.points.sum())))
     .collect()?;
 assert_eq!(totals, BTreeMap::from([(42, (3, 16)), (99, (1, 13))]));
 
 let busiest = tickets.group_by(|t| t.tenant_id)
-    .select(|g| (g.key, g.count()))
+    .select(|g| (g.key(), g.count()))
     .order_by(|r| (r.1.desc(), r.0))
     .first()?;
 assert_eq!(busiest, Some((42, 4)));
@@ -430,7 +458,7 @@ let by_region: Vec<(String, u64, Decimal)> = orders
     .join(lines.on(&items))
     .select(|o, i| (o.region, i.qty * i.unit_price))
     .group_by(|r| r.0)
-    .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
+    .select(|g| (g.key(), g.count(), g.1.sum()))
     .order_by(|r| r.0).all()?;
 assert_eq!(by_region, [("NA".into(), 2, dec("36.00"))]);
 ```

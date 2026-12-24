@@ -163,7 +163,7 @@ fn rebound_membership_matches_null_after_projection_distinct_and_grouping() {
         assert_eq!(plan.on(&rows).all().unwrap(), [None, Some(7), None, Some(7), None]);
     }
 
-    let grouped = Line::plan().group_by(|l| l.owner).select(|g| (g.key, g.count()));
+    let grouped = Line::plan().group_by(|l| l.owner).select(|g| (g.key(), g.count()));
     let nulls = grouped.query(|g| g.0.is_in([None]));
     let explicit_nulls = grouped.query(q!(|g| g.0.is_in([None])));
     for plan in [nulls, explicit_nulls] {

@@ -926,7 +926,7 @@ fn synthetic_column_names_do_not_collide_with_user_fields() {
 
     let plan = Tricky::plan()
         .group_by(|r| r.__gk0 + 1)
-        .select(|g| (g.key, g.count(), g.sum(|r| r.__checked + r.__g0_0)))
+        .select(|g| (g.key(), g.count(), (g.__checked + g.__g0_0).sum()))
         .order_by(|r| r.0);
 
     let expected = plan.on(&seed).all().unwrap();
