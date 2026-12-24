@@ -3,7 +3,8 @@
 //!   - `eval_unfused_rows`: the naive sequential stage interpreter (ground truth)
 //!   - `eval_fused_rows`: the evaluator of the fused multi-block template
 //!   - `SqliteCompiler` and `JsonDocCompiler` artifacts run on SQLite and on the document provider,
-//!     plus live PostgreSQL and MongoDB when reachable, for plans captured by both frontends.
+//!     with Parquet and redb as additional independent storage paths, live PostgreSQL and
+//!     MongoDB for relational cases, and live Qdrant for randomized vector queries.
 
 #[path = "algebra/observable.rs"]
 mod observable;
@@ -279,6 +280,62 @@ fn mongo_database() -> Option<Db<'static, MongoSyncDriver<'static>>> {
     db
 }
 
+// Create one private collection per test. Keep it across proptest cases
+// (including shrinking) and remove only the collection we actually created.
+struct LiveVectors(linqr_qdrant::QdrantDb, String);
+
+impl LiveVectors {
+    fn discover() -> Option<Self> {
+        let uri = std::env::var("LINQR_TEST_QDRANT_URI").ok().filter(|s| !s.trim().is_empty());
+        let required = uri.is_some() || std::env::var_os("LINQR_REQUIRE_QDRANT").is_some()
+            || std::env::var_os("LINQR_REQUIRE_LIVE_DATABASES").is_some();
+        let db = linqr_qdrant::Qdrant::connect(uri.as_deref().unwrap_or("http://127.0.0.1:6333"));
+        if let Err(err) = db.health_check() {
+            assert!(!required, "the live property gate requires Qdrant: {err}");
+            eprintln!("SKIPPED Qdrant vector comparisons (set LINQR_TEST_QDRANT_URI)");
+            return None;
+        }
+        let name = format!("linqr_algebra_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+        db.create_collection_named::<VecDoc>(&name).unwrap();
+        Some(Self(db, name))
+    }
+
+    fn load(&self, docs: &[VecDoc]) -> Dataset<'static, linqr_qdrant::QdrantDriver, VecDoc> {
+        self.0.replace_named(&self.1, docs).unwrap();
+        self.0.dataset_named(&self.1)
+    }
+}
+
+impl Drop for LiveVectors {
+    fn drop(&mut self) {
+        if let Err(err) = self.0.drop_collection(&self.1) {
+            eprintln!("failed to drop {}: {err}", self.1);
+        }
+    }
+}
+
+// Reuse each database across generated cases. Bind both sides of a join
+// to the same driver and run the very same assertions for every provider.
+fn input_stores() -> (linqr_parquet::ParquetDb, linqr_redb::RedbDb) {
+    (linqr_parquet::Parquet::with_row_group_size(2), linqr_redb::Redb::in_memory().unwrap())
+}
+
+macro_rules! check_inputs {
+    ([$($store:ident),+], $($source:ident: $ty:ty = $seed:ident),+ => $checks:block) => {{
+        macro_rules! run {
+            ($db:ident) => {{
+                $(
+                    $db.replace_named(stringify!($seed), &$seed).unwrap();
+                    let $source = &$db.dataset_named::<$ty>(stringify!($seed));
+                )+
+                $checks
+            }};
+        }
+        $(run!($store);)+
+    }};
+}
+
 fn algebra_config() -> ProptestConfig {
     use proptest::test_runner::FileFailurePersistence;
     ProptestConfig {
@@ -363,6 +420,7 @@ fn run_raw_exists<D: SyncDriver>(
 
 #[test]
 fn proptest_pipeline_equivalence() {
+    let (parquet, redb) = input_stores();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -574,6 +632,16 @@ fn proptest_pipeline_equivalence() {
         prop_assert_eq!(run_raw_count(sqlite_db.blocking().driver(), &sql_rel, &bounded, &args), expected.min(bound));
         prop_assert_eq!(run_raw_count(json_db.driver(), &json_rel, &bounded, &args), expected.min(bound));
 
+        check_inputs!([parquet, redb], table: Product = dataset => {
+            for saved in [&plan, &plan_q] {
+                let rows = saved.on(table).all().unwrap();
+                prop_assert!(rows_match_by_order_state(&oracle_a, &rows, order_state), "rows for {steps:?}");
+            }
+            prop_assert_eq!(plan.on(table).count().unwrap(), expected);
+            prop_assert_eq!(plan_q.on(table).exists().unwrap(), expected != 0);
+            prop_assert_eq!(plan.on(table).at_least(bound).unwrap(), expected >= bound);
+        });
+
         if let Some(pg) = &pg {
             let table = &pg.load(0, &dataset).unwrap();
             for saved in [&plan, &plan_q] {
@@ -675,6 +743,7 @@ fn arb_work_step() -> impl Strategy<Value = WorkStep> {
 
 #[test]
 fn proptest_pipeline_equivalence_on_nested_entity() {
+    let (parquet, redb) = input_stores();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let pg = linqr_live::postgres::discover_uri()
         .map(|uri| linqr_live::postgres::Fixture::connect(&rt, &uri).unwrap());
@@ -814,6 +883,16 @@ fn proptest_pipeline_equivalence_on_nested_entity() {
             expected_sum_row,
         );
 
+        check_inputs!([parquet, redb], table: WorkItem = dataset => {
+            for saved in [&plan, &plan_q] {
+                prop_assert!(same(&reference, &saved.on(table).all().unwrap()), "nested rows for {steps:?}");
+                prop_assert_eq!(saved.on(table).sum(|w| w.points).unwrap(), expected_sum);
+            }
+            prop_assert_eq!(selected_q.on(table).all().unwrap(), &expected_points[..]);
+            prop_assert_eq!(plan.on(table).count().unwrap(), reference.len());
+            prop_assert_eq!(plan_q.on(table).exists().unwrap(), !reference.is_empty());
+        });
+
         if let Some(pg) = &pg {
             let table = &pg.load(0, &dataset).unwrap();
             for saved in [&plan, &plan_q] {
@@ -918,6 +997,7 @@ proptest! {
 
 #[test]
 fn proptest_grouped_and_aggregate_oracle_equivalence() {
+    let (parquet, redb) = input_stores();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1116,6 +1196,21 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
         prop_assert_eq!(by_reviewer_q.on(slice).all().unwrap(), expected_reviewers.clone());
         prop_assert_eq!(rt.block_on(async { by_reviewer.on(sqlite_tbl).all().await }).unwrap(), expected_reviewers.clone());
         prop_assert_eq!(by_reviewer_q.on(docs).all().unwrap(), expected_reviewers.clone());
+
+        check_inputs!([parquet, redb], table: WorkItem = dataset => {
+            let summary = base.on(table).summarize(|g| (
+                g.count(), g.sum(|w| w.points), g.min(|w| w.points), g.max(|w| w.points),
+                g.min(|w| w.meta.priority), g.max(|w| w.meta.priority),
+            )).unwrap();
+            prop_assert_eq!(summary, expected_summary);
+            match (expected_avg, base_q.on(table).avg(|w| w.points).unwrap()) {
+                (None, None) => {}
+                (Some(e), Some(a)) => prop_assert!((e - a).abs() <= 1e-11, "avg {a} != {e}"),
+                other => prop_assert!(false, "avg mismatch {other:?}"),
+            }
+            prop_assert_eq!(&grouped.on(table).all().unwrap(), &expected_groups);
+            prop_assert_eq!(&by_reviewer_q.on(table).all().unwrap(), &expected_reviewers);
+        });
 
         if let Some(pg) = &pg {
             let table = &pg.load(0, &dataset).unwrap();
@@ -1388,6 +1483,7 @@ proptest! {
 
 #[test]
 fn proptest_cross_topology_oracles() {
+    let (parquet, redb) = input_stores();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1409,10 +1505,6 @@ fn proptest_cross_topology_oracles() {
     let sq_lines = &sq_lines_owned;
 
     let json_db = JsonDoc::new();
-    let jd_orders_owned = json_db.collection_named::<LedgerOrder>("orders");
-    let jd_lines_owned = json_db.collection_named::<LedgerLine>("lines");
-    let jd_orders = &jd_orders_owned;
-    let jd_lines = &jd_lines_owned;
 
     proptest!(algebra_config(), |(
         orders in prop::collection::vec(0u8..1, 0..=7).prop_flat_map(|slots| {
@@ -1425,8 +1517,6 @@ fn proptest_cross_topology_oracles() {
     )| {
         sqlite_db.replace_rows_named("orders", &orders).unwrap();
         sqlite_db.replace_rows_named("lines", &lines).unwrap();
-        json_db.replace_named("orders", &orders).unwrap();
-        json_db.replace_named("lines", &lines).unwrap();
 
         let zero = linqr::Decimal::ZERO;
 
@@ -1502,29 +1592,31 @@ fn proptest_cross_topology_oracles() {
             expected_rollup.clone()
         );
 
-        prop_assert_eq!(distinct_plan.on(jd_orders).all().unwrap(), expected_regions.clone());
-        prop_assert_eq!(
-            jd_orders
-                .query(q!(|o| o.tenant_id == 1))
-                .without(jd_lines.on(|o, l| o.id == l.order_id))
-                .order_by(q!(|o| o.id))
-                .select(q!(|o| o.id))
-                .all()
-                .unwrap(),
-            expected_without.clone()
-        );
-        prop_assert_eq!(
-            jd_orders
-                .query(move |o| o.tenant_id == 1 && o.customer.contains(needle))
-                .join(jd_lines.on(|o, l| o.id == l.order_id))
-                .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
-                .group_by(|row| row.0)
-                .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
-                .order_by(|r| r.0)
-                .all()
-                .unwrap(),
-            expected_rollup.clone()
-        );
+        check_inputs!([json_db, parquet, redb], headers: LedgerOrder = orders, details: LedgerLine = lines => {
+            prop_assert_eq!(distinct_plan.on(headers).all().unwrap(), expected_regions.clone());
+            prop_assert_eq!(
+                headers
+                    .query(q!(|o| o.tenant_id == 1))
+                    .without(details.on(|o, l| o.id == l.order_id))
+                    .order_by(q!(|o| o.id))
+                    .select(q!(|o| o.id))
+                    .all()
+                    .unwrap(),
+                expected_without.clone()
+            );
+            prop_assert_eq!(
+                headers
+                    .query(move |o| o.tenant_id == 1 && o.customer.contains(needle))
+                    .join(details.on(|o, l| o.id == l.order_id))
+                    .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
+                    .group_by(|row| row.0)
+                    .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
+                    .order_by(|r| r.0)
+                    .all()
+                    .unwrap(),
+                expected_rollup.clone()
+            );
+        });
 
         if let Some(fixture) = &pg {
             let pg_orders_owned = fixture.load(0, &orders).unwrap();
@@ -1595,6 +1687,7 @@ fn proptest_cross_topology_oracles() {
 
 #[test]
 fn proptest_rebuild_operators_and_left_join_across_oracles() {
+    let (parquet, redb) = input_stores();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1616,10 +1709,6 @@ fn proptest_rebuild_operators_and_left_join_across_oracles() {
     let sq_lines = &sq_lines_owned;
 
     let json_db = JsonDoc::new();
-    let jd_orders_owned = json_db.collection_named::<LedgerOrder>("orders");
-    let jd_lines_owned = json_db.collection_named::<LedgerLine>("lines");
-    let jd_orders = &jd_orders_owned;
-    let jd_lines = &jd_lines_owned;
 
     let suffix_strat = prop_oneof![
         Just("Corp"),
@@ -1641,12 +1730,10 @@ fn proptest_rebuild_operators_and_left_join_across_oracles() {
     )| {
         sqlite_db.replace_rows_named("orders", &orders).unwrap();
         sqlite_db.replace_rows_named("lines", &lines).unwrap();
-        json_db.replace_named("orders", &orders).unwrap();
-        json_db.replace_named("lines", &lines).unwrap();
 
         let floor_opt = Some(linqr::Decimal::new(credit_floor, 2));
 
-        // 1. `ends_with` + `Option<Decimal>` ordering (`None < Some(..)`) across all 5 engines & both frontends:
+        // 1. `ends_with` + `Option<Decimal>` ordering (`None < Some(..)`) across all available engines & both frontends:
         let plan_c = LedgerOrder::plan()
             .query(move |o| o.customer.ends_with(suffix) && o.credit >= floor_opt)
             .order_by(|o| (o.credit, o.id))
@@ -1667,8 +1754,6 @@ fn proptest_rebuild_operators_and_left_join_across_oracles() {
         prop_assert_eq!(plan_q.on(&orders).all().unwrap(), expected_ids.clone());
         prop_assert_eq!(plan_c.on(sq_orders).all().unwrap(), expected_ids.clone());
         prop_assert_eq!(plan_q.on(sq_orders).all().unwrap(), expected_ids.clone());
-        prop_assert_eq!(plan_c.on(jd_orders).all().unwrap(), expected_ids.clone());
-        prop_assert_eq!(plan_q.on(jd_orders).all().unwrap(), expected_ids.clone());
 
         // 2. Unicode case-folding (`to_lowercase`, `to_uppercase`, `iends_with`) on Vec, SQLite, JsonDoc, and Postgres:
         let fold_c = LedgerOrder::plan()
@@ -1682,9 +1767,8 @@ fn proptest_rebuild_operators_and_left_join_across_oracles() {
         let expected_folded = fold_c.on(&orders).all().unwrap();
         prop_assert_eq!(fold_q.on(&orders).all().unwrap(), expected_folded.clone());
         prop_assert_eq!(fold_c.on(sq_orders).all().unwrap(), expected_folded.clone());
-        prop_assert_eq!(fold_q.on(jd_orders).all().unwrap(), expected_folded.clone());
 
-        // 3. Composite-key `left_join` with multi-row `q!(|o, l| ..)` and unadorned `|o, l|` across all 5 engines:
+        // 3. Composite-key `left_join` with multi-row `q!(|o, l| ..)` and unadorned `|o, l|` across all available engines:
         let expected_left: Vec<(u64, Option<u64>)> = orders
             .left_join(lines.on(|o, l| o.id == l.order_id && o.tenant_id == l.id))
             .select(|o, l| (o.id, l.id))
@@ -1707,18 +1791,9 @@ fn proptest_rebuild_operators_and_left_join_across_oracles() {
                 .unwrap(),
             expected_left.clone()
         );
-        prop_assert_eq!(
-            jd_orders
-                .left_join(jd_lines.on(q!(|o, l| o.id == l.order_id && o.tenant_id == l.id)))
-                .select(q!(|o, l| (o.id, l.id)))
-                .order_by(q!(|r| (r.0, r.1)))
-                .all()
-                .unwrap(),
-            expected_left.clone()
-        );
 
         // 4. Metamorphic stateless pagination law across chained sorts, intervening filter, and `id.desc()`:
-        //    `concatenate(all seek_after pages) == execute(complete ordered query)` across all 5 engines.
+        //    `concatenate(all seek_after pages) == execute(complete ordered query)` across all available engines.
         let seek_plan = LedgerOrder::plan()
             .order_by(|o| o.id.desc())
             .query(move |o| o.credit >= floor_opt || o.credit.is_none())
@@ -1751,17 +1826,32 @@ fn proptest_rebuild_operators_and_left_join_across_oracles() {
         }
         prop_assert_eq!(&sq_pages, &expected_seek);
 
-        let mut jd_pages = Vec::new();
-        let mut cur = None;
-        loop {
-            let page = seek_plan.on(jd_orders).seek_after(cur.as_ref(), page_size).unwrap();
-            jd_pages.extend(page.items);
-            if !page.has_more {
-                break;
+
+        check_inputs!([json_db, parquet, redb], headers: LedgerOrder = orders, details: LedgerLine = lines => {
+            prop_assert_eq!(plan_c.on(headers).all().unwrap(), expected_ids.clone());
+            prop_assert_eq!(plan_q.on(headers).all().unwrap(), expected_ids.clone());
+            prop_assert_eq!(fold_q.on(headers).all().unwrap(), expected_folded.clone());
+            prop_assert_eq!(
+                headers
+                    .left_join(details.on(q!(|o, l| o.id == l.order_id && o.tenant_id == l.id)))
+                    .select(q!(|o, l| (o.id, l.id)))
+                    .order_by(q!(|r| (r.0, r.1)))
+                    .all()
+                    .unwrap(),
+                expected_left.clone()
+            );
+            let mut pages = Vec::new();
+            let mut cur = None;
+            loop {
+                let page = seek_plan.on(headers).seek_after(cur.as_ref(), page_size).unwrap();
+                pages.extend(page.items);
+                if !page.has_more {
+                    break;
+                }
+                cur = page.next_cursor;
             }
-            cur = page.next_cursor;
-        }
-        prop_assert_eq!(&jd_pages, &expected_seek);
+            prop_assert_eq!(&pages, &expected_seek);
+        });
 
         if let Some(fixture) = &pg {
             let pg_orders_owned = fixture.load(0, &orders).unwrap();
@@ -1933,6 +2023,7 @@ fn proptest_vector_parquet_and_redb_oracles_agree_with_memory() {
     let jd_docs_owned = jsondoc.collection_named::<VecDoc>("vec_docs");
     let jd_docs = &jd_docs_owned;
 
+    let qdrant = LiveVectors::discover();
     let parquet = linqr_parquet::Parquet::with_row_group_size(2);
     let pq_docs_owned = parquet.dataset_named::<VecDoc>("vec_docs");
     let pq_docs = &pq_docs_owned;
@@ -1958,6 +2049,7 @@ fn proptest_vector_parquet_and_redb_oracles_agree_with_memory() {
         jsondoc.replace_named("vec_docs", &docs).unwrap();
         parquet.replace_named("vec_docs", &docs).unwrap();
         redb.replace_named("vec_docs", &docs).unwrap();
+        let live = qdrant.as_ref().map(|fixture| fixture.load(&docs));
 
         // 1. Exact Top-K L2 search with pre-filter exercising Parquet row-group pruning
         //    and Redb B-tree key-range pushdown across both frontends.
@@ -1975,6 +2067,18 @@ fn proptest_vector_parquet_and_redb_oracles_agree_with_memory() {
             .select(q!(|d| (d.id, d.embedding.l2_distance(probe), d.embedding.inner_product(probe))));
 
         let expected_l2 = l2_c.on(&docs).all().unwrap();
+        if let Some(input) = &live {
+            prop_assert_eq!(&l2_c.on(input).all().unwrap(), &expected_l2);
+            prop_assert_eq!(&l2_q.on(input).all().unwrap(), &expected_l2);
+            // A pure nearest-neighbour request is eligible for the vector
+            // endpoint. The distance filter above can require a residual scan.
+            let nearest = VecDoc::plan()
+                .query(|d| d.tenant_id == 1)
+                .order_by(move |d| (d.embedding.l2_distance(probe), d.id))
+                .take(top_k)
+                .select(|d| d.id);
+            prop_assert_eq!(nearest.on(input).all().unwrap(), nearest.on(&docs).all().unwrap());
+        }
         prop_assert_eq!(l2_q.on(&docs).all().unwrap(), expected_l2.clone());
         prop_assert_eq!(l2_c.on(sq_docs).all().unwrap(), expected_l2.clone());
         prop_assert_eq!(l2_q.on(sq_docs).all().unwrap(), expected_l2.clone());
@@ -1984,7 +2088,7 @@ fn proptest_vector_parquet_and_redb_oracles_agree_with_memory() {
         prop_assert_eq!(l2_c.on(rb_docs).all().unwrap(), expected_l2.clone());
         prop_assert_eq!(l2_q.on(rb_docs).all().unwrap(), expected_l2);
 
-        // 2. Cosine distance (including zero-norm `EvalError::NonFiniteFloat` parity) across all 5 oracles.
+        // 2. Cosine distance (including zero-norm `EvalError::NonFiniteFloat` parity) across the available oracles.
         let cos_plan = VecDoc::plan()
             .query(move |d| d.id >= lo_id && d.id <= hi_id)
             .order_by(|d| d.id)
@@ -1996,6 +2100,13 @@ fn proptest_vector_parquet_and_redb_oracles_agree_with_memory() {
         let pq_cos = cos_plan.on(pq_docs).all();
         let rb_cos = cos_plan.on(rb_docs).all();
 
+        if let Some(input) = &live {
+            match (&mem_cos, cos_plan.on(input).all()) {
+                (Ok(want), Ok(got)) => prop_assert_eq!(&got, want),
+                (Err(want), Err(StorageError::Eval(got))) => prop_assert_eq!(&got, want),
+                other => prop_assert!(false, "Qdrant cosine mismatch: {other:?}"),
+            }
+        }
         match mem_cos {
             Ok(want) => {
                 prop_assert_eq!(sq_cos.unwrap(), want.clone());
@@ -2011,12 +2122,15 @@ fn proptest_vector_parquet_and_redb_oracles_agree_with_memory() {
             }
         }
 
-        // 3. Optional `Vector<3>` two-valued equality and nullable distance across all 5 oracles.
+        // 3. Optional `Vector<3>` two-valued equality and nullable distance across the available oracles.
         let opt_plan = VecDoc::plan()
             .query(move |d| d.backup == Some(probe) || d.backup.l2_distance(probe) <= Some(limit))
             .order_by(|d| d.id)
             .select(|d| (d.id, d.backup));
         let expected_opt = opt_plan.on(&docs).all().unwrap();
+        if let Some(input) = &live {
+            prop_assert_eq!(&opt_plan.on(input).all().unwrap(), &expected_opt);
+        }
         prop_assert_eq!(opt_plan.on(sq_docs).all().unwrap(), expected_opt.clone());
         prop_assert_eq!(opt_plan.on(jd_docs).all().unwrap(), expected_opt.clone());
         prop_assert_eq!(opt_plan.on(pq_docs).all().unwrap(), expected_opt.clone());

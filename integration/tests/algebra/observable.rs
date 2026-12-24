@@ -73,6 +73,11 @@ fn proptest_observable_compositions_match_rust() {
     docs.replace_named("lines", &lines).unwrap();
     let js_owned = docs.collection_named::<Line>("lines");
     let js = &js_owned;
+    let (parquet, redb) = super::input_stores();
+    parquet.replace_named("lines", &lines).unwrap();
+    redb.replace_named("lines", &lines).unwrap();
+    let pq = &parquet.dataset_named::<Line>("lines");
+    let rb = &redb.dataset_named::<Line>("lines");
 
     let pg = linqr_live::postgres::discover_uri()
         .map(|uri| linqr_live::postgres::Fixture::connect(&rt, &uri).unwrap());
@@ -95,6 +100,18 @@ fn proptest_observable_compositions_match_rust() {
                 evaluated(plan.on(js).$terminal($($n)?)),
                 expected,
                 "JsonDoc {}",
+                plan.describe()
+            );
+            assert_eq!(
+                evaluated(plan.on(pq).$terminal($($n)?)),
+                expected,
+                "Parquet {}",
+                plan.describe()
+            );
+            assert_eq!(
+                evaluated(plan.on(rb).$terminal($($n)?)),
+                expected,
+                "redb {}",
                 plan.describe()
             );
             assert_eq!(
@@ -490,6 +507,8 @@ fn proptest_observable_compositions_match_rust() {
                 let expected = population.map(|l| l.units).sum::<i64>();
                 assert_eq!(lines.ask(&q).unwrap(), expected);
                 assert_eq!(js.ask(&q).unwrap(), expected);
+                assert_eq!(pq.ask(&q).unwrap(), expected);
+                assert_eq!(rb.ask(&q).unwrap(), expected);
                 assert_eq!(rt.block_on(async { sq.ask(&q).await }).unwrap(), expected);
                 if let Some(pg) = &table { assert_eq!(rt.block_on(async { pg.ask(&q).await }).unwrap(), expected); }
                 if let Some(coll) = &coll { assert_eq!(coll.ask(&q).unwrap(), expected); }
@@ -510,6 +529,8 @@ fn proptest_observable_compositions_match_rust() {
                 let plan = query.plan();
                 assert_eq!(query.all().unwrap(), expected);
                 assert_eq!(plan.on((js, js)).all().unwrap(), expected);
+                assert_eq!(plan.on((pq, pq)).all().unwrap(), expected);
+                assert_eq!(plan.on((rb, rb)).all().unwrap(), expected);
                 assert_eq!(rt.block_on(async { plan.on((sq, sq)).all().await }).unwrap(), expected);
                 if let Some(pg) = &table { assert_eq!(rt.block_on(async { plan.on((pg, pg)).all().await }).unwrap(), expected); }
                 if let Some(coll) = &coll { assert_eq!(plan.on((coll, coll)).all().unwrap(), expected); }
