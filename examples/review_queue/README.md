@@ -9,7 +9,8 @@ cargo run --locked --manifest-path examples/review_queue/Cargo.toml
 
 Start with [follow](examples/follow.rs). A tenant permit supplies the visible
 fields for text discovery and governs the subscription. One selection
-answers `rows.ask(&selection)?` and `selection.change(before, after)?`.
+answers `rows.ask(&selection)?` and supplies edits directly to
+`state.advance(revision, selection.change(before, after)?)?`.
 The example checks entries, edits, hidden changes and exits. A missed revision requires a fresh,
 complete answer before incremental delivery can resume.
 

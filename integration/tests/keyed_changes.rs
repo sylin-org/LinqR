@@ -10,7 +10,7 @@ use linqr::router::Router;
 use linqr_codec::Codec;
 use linqr_sqlite::Sqlite;
 use linqr_stream::{
-    CompleteSnapshot, Follow, KeyedChange, KeyedEdit, KeyedError, KeyedView,
+    CompleteSnapshot, Follow, KeyedChange, KeyedError, KeyedView,
 };
 use linqr_wire::{
     WireDelivery, WireError, WireExecError, WireLimits, WireQuery,
@@ -1302,6 +1302,46 @@ async fn m4_shared_sample_hub_reduces_reads_isolates_grants_and_tears_down_on_la
 }
 
 #[test]
+fn the_same_routed_edit_can_be_visible_to_only_one_listener() {
+    let scope = Ticket::rule(|t| t.tenant_id == 1);
+    let clear: Permit<Ticket> = scope.clone().into();
+    let masked = Permit::new(scope, Guard::allow_unclassified().with(DenySecretVeilAssignee), ());
+    let query = WireQuery::from_json_value(json!({"select":["id", "assignee"]})).unwrap();
+    let before = Ticket {
+        id: 41,
+        tenant_id: 1,
+        open: true,
+        points: 8,
+        assignee: "Ada".into(),
+        secret_note: "private".into(),
+    };
+    let after = Ticket { assignee: "Jo".into(), ..before.clone() };
+    let mut router = Router::new();
+    let mut listeners = BTreeMap::new();
+    for (permit, sees_edit) in [(&clear, true), (&masked, false)] {
+        let selection = permit.keyed(1).compile(&query).unwrap();
+        let id = selection.subscribe(&mut router).unwrap();
+        let mut view = KeyedView::new(1);
+        let rows = std::slice::from_ref(&before).ask(&selection).unwrap();
+        view.reset(CompleteSnapshot::with_revision(rows, 1)).unwrap();
+        listeners.insert(id, (selection, view, sees_edit));
+    }
+    let hits = router.route_pair(Some(&before), Some(&after)).unwrap();
+    assert_eq!(hits.len(), 2);
+    for (id, was, now) in hits {
+        let (selection, mut view, sees_edit) = listeners.remove(&id).unwrap();
+        let change = selection.change(was, now).unwrap();
+        assert_eq!(change.is_some(), sees_edit);
+        let mut fresh = view.clone();
+        let batch = view.advance(2, change).unwrap();
+        let rows = std::slice::from_ref(&after).ask(&selection).unwrap();
+        assert_eq!(batch, fresh.refresh(CompleteSnapshot::with_revision(rows, 2)).unwrap());
+        assert_eq!(batch.is_some(), sees_edit);
+        assert_eq!(view.last_revision(), Some(2));
+    }
+}
+
+#[test]
 fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_gaps() {
     let wq: WireQuery = serde_json::from_value(json!({
         "filter": {
@@ -1370,6 +1410,7 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
 
             // A second consumer deliberately alternates inputs. One source revision
             // produces at most one visible batch, even when changing strategy.
+            let mut refreshed = cdc.clone();
             let mut mixed = cdc.clone();
             let mut mixed_map = cdc_map.clone();
 
@@ -1385,7 +1426,7 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
                 // First cover CDC -> snapshot -> CDC. Then lose history and resume.
                 if step == 4 {
                     let gap_rev = rev + 3;
-                    let outcome = cdc.advance(gap_rev, std::iter::empty()).unwrap_err();
+                    let outcome = cdc.unchanged(gap_rev).unwrap_err();
                     prop_assert_eq!(
                         &outcome,
                         &KeyedError::HistoryLost {
@@ -1393,50 +1434,49 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
                             observed: gap_rev,
                         }
                     );
-                    prop_assert_eq!(mixed.advance(gap_rev, []).unwrap_err(), outcome);
+                    prop_assert_eq!(mixed.unchanged(gap_rev).unwrap_err(), outcome);
                     prop_assert!(!cdc.has_baseline() && !mixed.has_baseline());
                     let recovered_rows = snap.ask(&sel).unwrap();
                     let snapshot = CompleteSnapshot::with_revision(recovered_rows, gap_rev);
-                    cdc.reset(snapshot.clone())
-                        .unwrap()
-                        .apply(&mut cdc_map);
-                    let replacement = mixed.refresh(snapshot).unwrap().unwrap();
+                    let replacement = mixed.refresh(snapshot.clone()).unwrap().unwrap();
+                    prop_assert_eq!(cdc.refresh(snapshot.clone()).unwrap(), Some(replacement.clone()));
+                    prop_assert_eq!(refreshed.reset(snapshot).unwrap(), replacement.clone());
+                    replacement.apply(&mut cdc_map);
                     prop_assert!(replacement.is_baseline());
                     replacement.apply(&mut mixed_map);
                     rev = gap_rev;
                 } else {
                     rev += 1;
                     let mut ops = Vec::new();
-                    let mut hits = Vec::new();
-                    let mut routed = |row: &&Ticket| {
-                        router.route_into(row, &mut hits).unwrap();
-                        hits.contains(&sub_id)
-                    };
                     let ids: std::collections::BTreeSet<_> =
                         prev_by_id.keys().chain(next_by_id.keys()).collect();
                     for id in ids {
                         let before = prev_by_id.get(id).copied();
                         let after = next_by_id.get(id).copied();
-                        let was = before.filter(&mut routed);
-                        let now = after.filter(&mut routed);
+                        let hits = router.route_pair(before, after).unwrap();
                         let qualifies = |t: &Ticket| t.tenant_id == 1 && t.open && t.points >= 8;
-                        prop_assert_eq!(was.is_some(), before.is_some_and(qualifies));
-                        prop_assert_eq!(now.is_some(), after.is_some_and(qualifies));
-                        let direct = sel.change(before, after).unwrap();
-                        prop_assert_eq!(&direct, &sel.change(was, now).unwrap());
-                        ops.extend(direct.map(KeyedEdit::from));
+                        let expected = (before.is_some_and(qualifies), after.is_some_and(qualifies));
+                        prop_assert_eq!(hits.len(), usize::from(expected.0 || expected.1));
+                        let mut routed = None;
+                        for (id, was, now) in hits {
+                            prop_assert_eq!(id, sub_id);
+                            prop_assert_eq!((was.is_some(), now.is_some()), expected);
+                            routed = sel.change(was, now).unwrap();
+                        }
+                        prop_assert_eq!(&routed, &sel.change(before, after).unwrap());
+                        ops.extend(routed);
                     }
 
+                    let snapshot = CompleteSnapshot::with_revision(snap.ask(&sel).unwrap(), rev);
+                    let expected = refreshed.refresh(snapshot.clone()).unwrap();
                     let observed = if step % 2 == 0 {
-                        let rows = snap.ask(&sel).unwrap();
-                        mixed
-                            .refresh(CompleteSnapshot::with_revision(rows, rev))
-                            .unwrap()
+                        mixed.refresh(snapshot).unwrap()
                     } else {
                         mixed.advance(rev, ops.clone()).unwrap()
                     };
                     let control = cdc.advance(rev, ops).unwrap();
-                    prop_assert_eq!(&observed, &control);
+                    prop_assert_eq!(&observed, &expected);
+                    prop_assert_eq!(&control, &expected);
                     if let Some(change) = observed {
                         prop_assert!(!change.is_baseline());
                         change.apply(&mut mixed_map);

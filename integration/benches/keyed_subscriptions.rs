@@ -1311,7 +1311,7 @@ fn wire_watch(
 }
 
 #[derive(Clone, Copy)]
-struct WireCase {
+struct SubscriptionCase {
     workload: Workload,
     rows: usize,
     subs: usize,
@@ -1322,11 +1322,11 @@ struct WireCase {
 }
 
 fn run_wire_refresh_once(
-    case: WireCase,
+    case: SubscriptionCase,
     acquisition: Acquisition,
     measure_memory: bool,
 ) -> RunMetrics {
-    let WireCase {
+    let SubscriptionCase {
         workload,
         rows,
         subs,
@@ -1697,45 +1697,6 @@ fn run_sqlite_shared_sample_once(
 
 // --- Incremental CDC via Router + KeyedSelection::subscribe + KeyedView ---
 
-fn route_membership_pairs<T: Queryable>(
-    router: &Router<T>,
-    pairs: &[(T, T)],
-    before_buf: &mut Vec<SubId>,
-    after_buf: &mut Vec<SubId>,
-    mut on_change: impl FnMut(SubId, Option<&T>, Option<&T>),
-) {
-    for (before, after) in pairs {
-        router.route_into(before, before_buf).expect("route before");
-        router.route_into(after, after_buf).expect("route after");
-        let (mut bi, mut ai) = (0usize, 0usize);
-        while bi < before_buf.len() && ai < after_buf.len() {
-            match before_buf[bi].cmp(&after_buf[ai]) {
-                std::cmp::Ordering::Less => {
-                    on_change(before_buf[bi], Some(before), None);
-                    bi += 1;
-                }
-                std::cmp::Ordering::Greater => {
-                    on_change(after_buf[ai], None, Some(after));
-                    ai += 1;
-                }
-                std::cmp::Ordering::Equal => {
-                    on_change(before_buf[bi], Some(before), Some(after));
-                    bi += 1;
-                    ai += 1;
-                }
-            }
-        }
-        while bi < before_buf.len() {
-            on_change(before_buf[bi], Some(before), None);
-            bi += 1;
-        }
-        while ai < after_buf.len() {
-            on_change(after_buf[ai], None, Some(after));
-            ai += 1;
-        }
-    }
-}
-
 fn run_typed_cdc_once(
     workload: Workload,
     rows: usize,
@@ -1745,217 +1706,24 @@ fn run_typed_cdc_once(
     density: Density,
     measure_memory: bool,
 ) -> RunMetrics {
-    let mut driver = FixtureDriver::new(workload, rows);
-    let max_rows = rows;
-    let mut preparations = 0usize;
-
-    if measure_memory {
-        begin_memory_tracking();
-    }
-
-    let t0 = Instant::now();
-    let mut router = Router::<Ticket>::new();
-    let mut sub_index: BTreeMap<SubId, usize> = BTreeMap::new();
-    let mut cdc_states: Vec<KeyedView<u64, TypedValue>> = Vec::with_capacity(subs);
-    let mut materialized: Vec<BTreeMap<u64, TypedValue>> = Vec::with_capacity(subs);
-    let mut baseline_rows: Vec<Vec<(u64, TypedValue)>> = vec![Vec::new(); subs];
-
-    for i in 0..subs {
-        let filter = Ticket::rule(|t| t.tenant == 0 && t.open && t.points >= 8);
-        let id = router.subscribe(filter).expect("subscribe router");
-        sub_index.insert(id, i);
-        cdc_states.push(KeyedView::new(max_rows));
-        materialized.push(BTreeMap::new());
-        preparations += 1;
-    }
-
-    let mut source_reads = 1usize; // initial baseline scan
-    let mut hits = Vec::new();
-    for row in driver.rows() {
-        router.route_into(row, &mut hits).expect("baseline route");
-        for &sid in &hits {
-            let idx = sub_index[&sid];
-            baseline_rows[idx].push((row.id, (row.id, row.points, row.category)));
-        }
-    }
-    let mut baselines = 0usize;
-    let mut baseline_lens = Vec::with_capacity(subs);
-    for (i, rows_vec) in baseline_rows.into_iter().enumerate() {
-        let base = cdc_states[i]
-            .reset(CompleteSnapshot::with_revision(rows_vec, 0))
-            .expect("baseline");
-        base.apply(&mut materialized[i]);
-        baseline_lens.push(materialized[i].len());
-        baselines += 1;
-    }
-    let ttfa = t0.elapsed();
-
-    let mut before_buf = Vec::new();
-    let mut after_buf = Vec::new();
-    let mut per_sub_ops: Vec<Vec<KeyedEdit<u64, TypedValue>>> = vec![Vec::new(); subs];
-    let mut touched = Vec::new();
-    let mut touched_flag = vec![false; subs];
-
-    let mut step = 0usize;
-    // Synchronized warm-up ticks outside measured samples.
-    for _ in 0..warmup {
-        step += 1;
-        let pairs = driver.step(step, density);
-        route_membership_pairs(
-            &router,
-            &pairs,
-            &mut before_buf,
-            &mut after_buf,
-            |sid, before, after| {
-                let idx = sub_index[&sid];
-                if !touched_flag[idx] {
-                    touched_flag[idx] = true;
-                    touched.push(idx);
-                }
-                match (before, after) {
-                    (Some(b), None) => per_sub_ops[idx].push(KeyedEdit::Exited(b.id)),
-                    (None, Some(a)) => per_sub_ops[idx]
-                        .push(KeyedEdit::Entered(a.id, (a.id, a.points, a.category))),
-                    (Some(b), Some(a)) => per_sub_ops[idx].push(KeyedEdit::Modified {
-                        before_key: b.id,
-                        after_key: a.id,
-                        after_value: (a.id, a.points, a.category),
-                    }),
-                    (None, None) => {}
-                }
-            },
-        );
-        for idx in touched.drain(..) {
-            touched_flag[idx] = false;
-            if let Some(change) = cdc_states[idx]
-                .advance(step as u64, per_sub_ops[idx].drain(..))
-                .expect("warmup cdc batch")
-            {
-                change.apply(&mut materialized[idx]);
-            }
-        }
-        for state in &mut cdc_states {
-            if state.last_revision() != Some(step as u64) {
-                let _ = state
-                    .advance(step as u64, std::iter::empty())
-                    .unwrap();
-            }
-        }
-    }
-
-    let mut batches = 0usize;
-    let mut batch_totals = BatchCounts::default();
-    let mut update_latencies = Vec::with_capacity(refreshes);
-    for _ in 0..refreshes {
-        step += 1;
-        let pairs = driver.step(step, density);
-        let u0 = Instant::now();
-        source_reads += 1;
-        route_membership_pairs(
-            &router,
-            &pairs,
-            &mut before_buf,
-            &mut after_buf,
-            |sid, before, after| {
-                let idx = sub_index[&sid];
-                if !touched_flag[idx] {
-                    touched_flag[idx] = true;
-                    touched.push(idx);
-                }
-                match (before, after) {
-                    (Some(b), None) => per_sub_ops[idx].push(KeyedEdit::Exited(b.id)),
-                    (None, Some(a)) => per_sub_ops[idx]
-                        .push(KeyedEdit::Entered(a.id, (a.id, a.points, a.category))),
-                    (Some(b), Some(a)) => per_sub_ops[idx].push(KeyedEdit::Modified {
-                        before_key: b.id,
-                        after_key: a.id,
-                        after_value: (a.id, a.points, a.category),
-                    }),
-                    (None, None) => {}
-                }
-            },
-        );
-        let mut tick_changes = Vec::with_capacity(touched.len());
-        for idx in touched.drain(..) {
-            touched_flag[idx] = false;
-            if let Some(change) = cdc_states[idx]
-                .advance(step as u64, per_sub_ops[idx].drain(..))
-                .expect("apply cdc batch")
-            {
-                change.apply(&mut materialized[idx]);
-                tick_changes.push((idx, change));
-            }
-        }
-        for state in &mut cdc_states {
-            if state.last_revision() != Some(step as u64) {
-                let out = state
-                    .advance(step as u64, std::iter::empty())
-                    .expect("advance revision");
-                assert_eq!(out, None);
-            }
-        }
-        update_latencies.push(u0.elapsed());
-
-        assert_eq!(tick_changes.len(), subs);
-        for (idx, change) in tick_changes {
-            if let KeyedChange::Batch(ref deltas) = change {
-                assert_steady_batch(
-                    workload,
-                    rows,
-                    density,
-                    baseline_lens[idx],
-                    materialized[idx].len(),
-                    deltas,
-                    &mut batch_totals,
-                );
-                batches += 1;
-            }
-        }
-    }
-
-    // End memory tracking BEFORE constructing the reference check map!
-    let (retained_bytes, peak_bytes) = if measure_memory {
-        finish_memory_tracking()
-    } else {
-        (0, 0)
-    };
-
-    // Final exact equivalence check outside memory tracking and timing.
-    let expected: BTreeMap<u64, TypedValue> = driver
-        .rows()
-        .iter()
-        .filter(|t| t.tenant == 0 && t.open && t.points >= 8)
-        .map(|t| (t.id, (t.id, t.points, t.category)))
-        .collect();
-    assert_eq!(
-        materialized[0], expected,
-        "typed CDC must match fresh query exactly"
-    );
-    assert_eq!(baselines, subs);
-    assert_eq!(batches, subs * refreshes);
-    assert_steady_totals(workload, rows, density, subs, refreshes, batch_totals);
-
-    update_latencies.sort();
-    RunMetrics {
-        scenario: format!(
-            "{}/typed-cdc/{}/identical",
-            workload.label(),
-            density.label()
-        ),
-        rows,
-        subs,
-        samples: refreshes,
-        preparations,
-        source_reads,
-        baselines,
-        batches,
-        dropped_inputs: 0,
-        ttfa,
-        median_update: median(&update_latencies),
-        max_update: *update_latencies.last().unwrap_or(&Duration::ZERO),
-        retained_bytes,
-        peak_bytes,
-    }
+    let visible = |t: &Ticket| (t.id, (t.id, t.points, t.category));
+    run_cdc_once(
+        SubscriptionCase {
+            workload, rows, subs, warmup, refreshes, density, grant_mode: GrantMode::Identical,
+        },
+        "typed-cdc",
+        measure_memory,
+        |router, _| {
+            let rule = Ticket::rule(|t| t.tenant == 0 && t.open && t.points >= 8);
+            (router.subscribe(rule).unwrap(), ())
+        },
+        |(), row| visible(row),
+        |(), before, after| Delta::between(before.map(visible), after.map(visible)),
+        |_, rows| rows.iter()
+            .filter(|t| t.tenant == 0 && t.open && t.points >= 8)
+            .map(visible)
+            .collect(),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -1969,19 +1737,19 @@ fn wire_op(
     before: Option<&Ticket>,
     after: Option<&Ticket>,
     image: BeforeImage,
-) -> WireOp {
-    // This experiment only covers the infallible Ticket fixture. Router matched the row,
-    // and compilation already required every key column to be selected and unveiled.
-    let old_key = before.map(|row| match image {
-        BeforeImage::Full => selection.present(row).unwrap().expect("routed row").0,
-        BeforeImage::KeyOnly => Ticket::schema()
-            .key
-            .iter()
-            .map(|&id| row.field_scalar(id).checked().unwrap())
-            .collect(),
-    });
-    let new = after.map(|row| selection.present(row).unwrap().expect("routed row"));
-    match (old_key, new) {
+) -> Option<WireOp> {
+    if matches!(image, BeforeImage::Full) {
+        return selection.change(before, after).unwrap().map(Into::into);
+    }
+    // Only the infallible Ticket fixture can take this shortcut. Its log
+    // supplies the old key and the selection requires every key unveiled.
+    let old_key = before.map(|row| Ticket::schema()
+        .key
+        .iter()
+        .map(|&id| row.field_scalar(id).checked().unwrap())
+        .collect());
+    let new = after.and_then(|row| selection.present(row).unwrap());
+    Some(match (old_key, new) {
         (Some(key), None) => KeyedEdit::Exited(key),
         (None, Some((key, value))) => KeyedEdit::Entered(key, value),
         (Some(before_key), Some((after_key, after_value))) => KeyedEdit::Modified {
@@ -1990,11 +1758,56 @@ fn wire_op(
             after_value,
         },
         (None, None) => unreachable!("the router only emits matches"),
-    }
+    })
 }
 
-fn run_wire_cdc_once(case: WireCase, image: BeforeImage, measure_memory: bool) -> RunMetrics {
-    let WireCase {
+fn run_wire_cdc_once(case: SubscriptionCase, image: BeforeImage, measure_memory: bool) -> RunMetrics {
+    let label = match image {
+        BeforeImage::Full => "wire-cdc",
+        BeforeImage::KeyOnly => "wire-cdc-key",
+    };
+    let compile = |i| {
+        let permit = make_permit(i, case.grant_mode);
+        let request = make_wire_query(i, case.grant_mode);
+        permit.keyed(case.rows).compile(&request).unwrap()
+    };
+    run_cdc_once(
+        case,
+        label,
+        measure_memory,
+        |router, i| {
+            let selection = compile(i);
+            if matches!(image, BeforeImage::KeyOnly) {
+                assert!(
+                    selection.columns().iter().all(|column| !column.validates),
+                    "key-only control cannot skip fallible projected fields"
+                );
+            }
+            (selection.subscribe(router).unwrap(), selection)
+        },
+        |selection, row| selection.present(row).unwrap().expect("routed row"),
+        |selection, before, after| wire_op(selection, before, after, image),
+        |i, rows| rows.ask(&compile(i)).unwrap().into_iter().collect(),
+    )
+}
+
+// Use identical acquisition, revision, timing and delivery boundaries for
+// typed and wire subscribers. Only registration and presentation differ.
+fn run_cdc_once<K, V, S, E>(
+    case: SubscriptionCase,
+    label: &str,
+    measure_memory: bool,
+    register: impl Fn(&mut Router<Ticket>, usize) -> (SubId, S),
+    present: impl Fn(&S, &Ticket) -> (K, V),
+    edit: impl Fn(&S, Option<&Ticket>, Option<&Ticket>) -> Option<E>,
+    expected: impl Fn(usize, &[Ticket]) -> BTreeMap<K, V>,
+) -> RunMetrics
+where
+    K: Clone + Ord + std::fmt::Debug,
+    V: Clone + PartialEq + std::fmt::Debug,
+    E: Into<KeyedEdit<K, V>>,
+{
+    let SubscriptionCase {
         workload,
         rows,
         subs,
@@ -2015,22 +1828,12 @@ fn run_wire_cdc_once(case: WireCase, image: BeforeImage, measure_memory: bool) -
     let mut router = Router::<Ticket>::new();
     let mut sub_index: BTreeMap<SubId, usize> = BTreeMap::new();
     let mut selections = Vec::with_capacity(subs);
-    let mut cdc_states: Vec<KeyedView<Vec<Scalar>, Value>> = Vec::with_capacity(subs);
-    let mut materialized: Vec<WireMap> = Vec::with_capacity(subs);
-    let mut baseline_rows: Vec<Vec<(Vec<Scalar>, Value)>> = vec![Vec::new(); subs];
+    let mut cdc_states = Vec::with_capacity(subs);
+    let mut materialized = Vec::with_capacity(subs);
+    let mut baseline_rows = vec![Vec::new(); subs];
 
     for i in 0..subs {
-        let wq = make_wire_query(i, grant_mode);
-        let permit = make_permit(i, grant_mode);
-        let sel = permit.keyed(max_rows).compile(&wq)
-            .expect("compile keyed selection");
-        let sid = sel.subscribe(&mut router).expect("subscribe router");
-        if matches!(image, BeforeImage::KeyOnly) {
-            assert!(
-                sel.columns().iter().all(|column| !column.validates),
-                "key-only control cannot skip fallible projected fields"
-            );
-        }
+        let (sid, sel) = register(&mut router, i);
         sub_index.insert(sid, i);
         selections.push(sel);
         cdc_states.push(KeyedView::new(max_rows));
@@ -2044,8 +1847,7 @@ fn run_wire_cdc_once(case: WireCase, image: BeforeImage, measure_memory: bool) -
         router.route_into(row, &mut hits).expect("baseline route");
         for &sid in &hits {
             let idx = sub_index[&sid];
-            let kr = selections[idx].present(row).unwrap().expect("routed row");
-            baseline_rows[idx].push(kr);
+            baseline_rows[idx].push(present(&selections[idx], row));
         }
     }
     let mut baselines = 0usize;
@@ -2060,12 +1862,7 @@ fn run_wire_cdc_once(case: WireCase, image: BeforeImage, measure_memory: bool) -
     }
     let ttfa = t0.elapsed();
 
-    let mut before_buf = Vec::new();
-    let mut after_buf = Vec::new();
-    let mut per_sub_ops: Vec<Vec<WireOp>> = vec![Vec::new(); subs];
-    let mut touched = Vec::new();
-    let mut touched_flag = vec![false; subs];
-
+    let mut per_sub_ops: Vec<Vec<E>> = (0..subs).map(|_| Vec::new()).collect();
     let mut batches = 0usize;
     let mut batch_totals = BatchCounts::default();
     let mut update_latencies = Vec::with_capacity(refreshes);
@@ -2073,37 +1870,17 @@ fn run_wire_cdc_once(case: WireCase, image: BeforeImage, measure_memory: bool) -
         let pairs = driver.step(step, density);
         let u0 = Instant::now();
         source_reads += usize::from(step > warmup);
-        route_membership_pairs(
-            &router,
-            &pairs,
-            &mut before_buf,
-            &mut after_buf,
-            |sid, before, after| {
+        for (old, new) in &pairs {
+            for (sid, before, after) in router.route_pair(Some(old), Some(new)).unwrap() {
                 let idx = sub_index[&sid];
-                if !touched_flag[idx] {
-                    touched_flag[idx] = true;
-                    touched.push(idx);
-                }
-                per_sub_ops[idx].push(wire_op(&selections[idx], before, after, image));
-            },
-        );
-        let mut tick_changes = Vec::with_capacity(touched.len());
-        for idx in touched.drain(..) {
-            touched_flag[idx] = false;
-            if let Some(change) = cdc_states[idx]
-                .advance(step as u64, per_sub_ops[idx].drain(..))
-                .expect("apply cdc batch")
-            {
-                change.apply(&mut materialized[idx]);
-                tick_changes.push((idx, change));
+                per_sub_ops[idx].extend(edit(&selections[idx], before, after));
             }
         }
-        for state in &mut cdc_states {
-            if state.last_revision() != Some(step as u64) {
-                let out = state
-                    .advance(step as u64, std::iter::empty())
-                    .expect("advance revision");
-                assert_eq!(out, None);
+        let mut tick_changes = Vec::with_capacity(subs);
+        for (idx, state) in cdc_states.iter_mut().enumerate() {
+            if let Some(change) = state.advance(step as u64, per_sub_ops[idx].drain(..)).unwrap() {
+                change.apply(&mut materialized[idx]);
+                tick_changes.push((idx, change));
             }
         }
         if step <= warmup {
@@ -2136,17 +1913,7 @@ fn run_wire_cdc_once(case: WireCase, image: BeforeImage, measure_memory: bool) -
     };
 
     for check_idx in [0, subs - 1] {
-        let wq = make_wire_query(check_idx, grant_mode);
-        let permit = make_permit(check_idx, grant_mode);
-        let sel = permit.keyed(max_rows).compile(&wq).unwrap();
-        let expected: BTreeMap<_, _> = driver.rows().ask(&sel)
-            .unwrap()
-            .into_iter()
-            .collect();
-        assert_eq!(
-            materialized[check_idx], expected,
-            "wire CDC sub {check_idx} must match fresh KeyedSelection exactly"
-        );
+        assert_eq!(materialized[check_idx], expected(check_idx, driver.rows()));
     }
     assert_eq!(baselines, subs);
     assert_eq!(batches, subs * refreshes);
@@ -2154,16 +1921,7 @@ fn run_wire_cdc_once(case: WireCase, image: BeforeImage, measure_memory: bool) -
 
     update_latencies.sort();
     RunMetrics {
-        scenario: format!(
-            "{}/{}/{}/{}",
-            workload.label(),
-            match image {
-                BeforeImage::Full => "wire-cdc",
-                BeforeImage::KeyOnly => "wire-cdc-key",
-            },
-            density.label(),
-            grant_mode.label()
-        ),
+        scenario: format!("{}/{label}/{}/{}", workload.label(), density.label(), grant_mode.label()),
         rows,
         subs,
         samples: refreshes,
@@ -2633,8 +2391,8 @@ fn run_steady_validation() {
         let mut exited_ids_sub0: BTreeSet<u64> = BTreeSet::new();
         let mut reentered_count_sub0 = 0usize;
 
-        let mut before_buf = Vec::new();
-        let mut after_buf = Vec::new();
+        let mut full_states = cdc_states.clone();
+        let mut full_ops = vec![Vec::new(); profiles.len()];
         let mut per_sub_ops: Vec<Vec<WireOp>> = vec![Vec::new(); profiles.len()];
 
         for step in 1..=ticks {
@@ -2662,20 +2420,16 @@ fn run_steady_validation() {
                 tx.notify();
             }
 
-            // Route CDC pairs.
-            route_membership_pairs(
-                &router,
-                &pairs,
-                &mut before_buf,
-                &mut after_buf,
-                |sid, before, after| {
+            // Only a full image can suppress a hidden edit before staging.
+            // Both inputs must deliver the same ordered net changes.
+            for (old, new) in &pairs {
+                for (sid, before, after) in router.route_pair(Some(old), Some(new)).unwrap() {
                     let idx = sub_index[&sid];
-                    let presenter = &selections[idx];
-                    let op = wire_op(presenter, before, after, BeforeImage::KeyOnly);
-                    assert_eq!(op, wire_op(presenter, before, after, BeforeImage::Full));
-                    per_sub_ops[idx].push(op);
-                },
-            );
+                    let selection = &selections[idx];
+                    per_sub_ops[idx].extend(wire_op(selection, before, after, BeforeImage::KeyOnly));
+                    full_ops[idx].extend(wire_op(selection, before, after, BeforeImage::Full));
+                }
+            }
 
             for i in 0..profiles.len() {
                 let next_oracle = oracle_snapshot_map(driver.rows(), profiles[i]);
@@ -2716,6 +2470,8 @@ fn run_steady_validation() {
                     panic!("expected CDC Batch variant");
                 };
                 assert_eq!(c_deltas, &expected_deltas);
+                let full = full_states[i].advance(step as u64, full_ops[i].drain(..)).unwrap();
+                assert_eq!(full.as_ref(), Some(&cdc_change));
                 cdc_change.apply(&mut cdc_maps[i]);
                 assert_eq!(cdc_maps[i], next_oracle);
 
@@ -2815,7 +2571,7 @@ fn run_wire_cases(
 ) {
     for density in [Density::Sparse, Density::Dense] {
         for grant_mode in [GrantMode::Identical, GrantMode::Distinct] {
-            let case = WireCase {
+            let case = SubscriptionCase {
                 workload,
                 rows,
                 subs,

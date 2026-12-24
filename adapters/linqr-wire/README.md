@@ -142,6 +142,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+For one listener, `selection.change(before, after)?` compares the authorized
+key and presented values. An edit hidden by the projection or a veil is
+silent. With `linqr-stream`, pass that result directly to
+`view.advance(revision, change)?` for a single-edit revision.
+
+For many listeners enable `router`, register each selection with
+`selection.subscribe(&mut router)?` and iterate
+`router.route_pair(before, after)?`. Each `(id, was, now)` gives the matching
+sides to pass to the corresponding `selection.change(was, now)?`. Collect
+changes per listener and advance every view once per revision. See the
+[queue example](https://github.com/sylin-org/LinqR/blob/main/examples/review_queue/examples/follow.rs)
+for baseline, direct edits and recovery.
+
 ## Wire JSON reference
 
 `WireQuery` accepts the following top-level JSON fields (`deny_unknown_fields`):

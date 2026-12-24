@@ -51,7 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Recover from a missing revision
 
-Start from a complete authorized baseline. Pass an empty batch for a known revision with no relevant changes. If a revision is missing, fetch another complete baseline at a known revision and replace the consumer's view. The missing transitions cannot be reconstructed from current state.
+Start from a complete authorized baseline. Use `state.unchanged(revision)?` for a known revision with no relevant changes. If a revision is missing, fetch another complete baseline at a known revision and replace the consumer's view. The missing transitions cannot be reconstructed from current state.
 
 ```rust
 use linqr_stream::{CompleteSnapshot, KeyedEdit, KeyedError, KeyedView};
@@ -62,7 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut view = BTreeMap::new();
     state.reset(CompleteSnapshot::with_revision(vec![(7, 900)], 10))?
         .apply(&mut view);
-    assert_eq!(state.advance(11, [])?, None);
+    state.unchanged(11)?;
     assert_eq!(
         state.advance(13, [KeyedEdit::Exited(7)]),
         Err(KeyedError::HistoryLost { expected: 12, observed: 13 })

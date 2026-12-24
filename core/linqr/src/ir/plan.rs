@@ -112,12 +112,48 @@ impl WholeRowMode for WholeRow {}
 /// A statically guaranteed filter-only plan over `T`.
 pub type Rule<T> = Plan<T, T, Predicate>;
 
-/// How a row entered, changed within or left a [`Rule`]. See [`Rule::change`].
+/// A change between two visible answers. See [`Rule::change`] and [`Delta::between`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Delta<R> {
     Entered(R),
     Modified { before: R, after: R },
     Exited(R),
+}
+
+impl<R> Delta<R> {
+    /// Compare the answers after membership and presentation. Equal answers
+    /// and two absences are silent.
+    pub fn between(before: Option<R>, after: Option<R>) -> Option<Self>
+    where
+        R: PartialEq,
+    {
+        Self::try_between(before, after, |a, b| Ok::<_, std::convert::Infallible>(a == b))
+            .unwrap_or_else(|never| match never {})
+    }
+
+    pub(crate) fn try_between<E>(
+        before: Option<R>,
+        after: Option<R>,
+        equal: impl FnOnce(&R, &R) -> Result<bool, E>,
+    ) -> Result<Option<Self>, E> {
+        Ok(match (before, after) {
+            (None, Some(row)) => Some(Self::Entered(row)),
+            (Some(row), None) => Some(Self::Exited(row)),
+            (Some(before), Some(after)) if !equal(&before, &after)? => {
+                Some(Self::Modified { before, after })
+            }
+            _ => None,
+        })
+    }
+
+    /// Transform the sides of an already decided change, preserving its kind.
+    pub fn map<U>(self, mut f: impl FnMut(R) -> U) -> Delta<U> {
+        match self {
+            Self::Entered(row) => Delta::Entered(f(row)),
+            Self::Exited(row) => Delta::Exited(f(row)),
+            Self::Modified { before, after } => Delta::Modified { before: f(before), after: f(after) },
+        }
+    }
 }
 
 /// A dynamically-typed row of [`Scalar`] values produced by [`Plan::select_fields`].

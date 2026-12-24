@@ -32,6 +32,7 @@ The records below link each milestone to its implementation or measurements.
 | M11.0 | Smallest vocabulary across 79 consumer scenarios | Design study | [Name what travels](#m110--name-what-travels) |
 | M11.1 | Reuse conditions, ask reviewed questions and compare visible edits directly | Implemented | [Semantic continuity](#m111--semantic-continuity) |
 | M11.2 | Reuse named rules for selection, evidence and verification under sealed grants | Implemented | [Rules and authority](#m112--rules-and-authority) |
+| M11.3 | Compare visible answers across direct edits, routed edits and complete reads | Implemented | [Time](#m113--time), [follow a queue](../examples/review_queue/examples/follow.rs) |
 
 <a id="m5-give-time-an-explicit-meaning"></a>
 
@@ -848,11 +849,51 @@ Each declaration must capture successfully. The combined rule has its
 own expression budget. Check `rule.prepare()?` before distributing a
 large rule. A refused rule remains a refusal, including as a scope.
 
+### M11.3 — Time
+
+**What changed for this listener?** Ask the same selection for a complete
+answer or the effect of one edit. Give each revision to one view.
+
+```text
+let rows = source.ask(&selection)?;
+view.reset(CompleteSnapshot::with_revision(rows, 10))?.apply(&mut queue);
+
+if let Some(batch) = view.advance(11, selection.change(before, after)?)? {
+    batch.apply(&mut queue);
+}
+```
+
+**Where equality belongs.** [`Delta::between`](../core/linqr/src/ir/plan.rs)
+compares two visible answers. A rule compares checked leaf values. A
+[selection](../adapters/linqr-wire/src/exec.rs) compares a permitted key
+and the presented row, including any veils. A private field can contain an
+invalid float without affecting that comparison. A [router](../core/linqr/src/router.rs)
+can identify both matching sides without making a decision about equality.
+
+**What still requires state.** Two changes to one key can cancel. An
+edit can move a row to another key. A log can supply only the previous
+key. The [view](../adapters/linqr-stream/src/keyed.rs) compares the final
+value for each affected key with the listener’s last answer. A refresh
+borrows that previous value and a log can move it into the delivery.
+Only a complete answer proves that an omitted key left. After lost history
+the same `refresh` operation yields a replacement baseline.
+
+| Before | Now |
+| --- | --- |
+| Merge two lists of subscription IDs or compare whole rows before projection | `for (id, was, now) in router.route_pair(before, after)?` and pass the matching sides to the listener’s selection. Use `route_cdc` for whole entities. |
+| `view.advance(rev, change.map(KeyedEdit::from))?` | `view.advance(rev, change)?`. Collect all edits for the revision before advancing when there are several. |
+| `view.advance(rev, [])?` | `view.unchanged(rev)?` for a known empty revision. A typed empty iterator or a selection’s `None` also works with `advance`. |
+
+[Generated histories](../integration/tests/keyed_changes.rs) compare ordered
+deliveries and fresh answers across input switches and recovery. The
+[benchmark](../integration/benches/keyed_subscriptions.rs) checks both full
+images and key-only updates against a separate map. Its consumers no longer
+merge hits or track a second list of subscriptions to advance.
+
 ### Next experiments
 
 | Milestone | Question to settle |
 | --- | --- |
-| M11.3 · Time | Can one visible selection handle single edits, routed edits, refreshes and recovery with one decision about equality? |
 | M11.4 · External questions | Can the same allowed question describe itself, accept text or JSON and present an answer without a second declaration? |
 | M11.5 · Independent use | Give a human and an agent the [reading exercise](#delivery-order) and an unfamiliar domain. Record wrong predictions and what they had to look up. |
 | M11.6 · Ablation | Remove every competing path that failed to earn its place, including helpers hidden in adapters, macros and examples. Recheck the smallest complete programs. |

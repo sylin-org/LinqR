@@ -728,6 +728,17 @@ impl<T: Queryable> Rule<T> {
         before: Option<R>,
         after: Option<R>,
     ) -> Result<Option<Delta<R>>, EvalError> {
+        let (before, after) = self.members(before, after)?;
+        Delta::try_between(before, after, |a, b| {
+            Ok(a.borrow().try_leaf_scalars()? == b.borrow().try_leaf_scalars()?)
+        })
+    }
+
+    pub(crate) fn members<R: std::borrow::Borrow<T>>(
+        &self,
+        before: Option<R>,
+        after: Option<R>,
+    ) -> Result<(Option<R>, Option<R>), EvalError> {
         let matches = self.matcher()?;
         let member = |row: Option<R>| -> Result<_, EvalError> {
             match row {
@@ -735,16 +746,7 @@ impl<T: Queryable> Rule<T> {
                 _ => Ok(None),
             }
         };
-        Ok(match (member(before)?, member(after)?) {
-            (None, Some(row)) => Some(Delta::Entered(row)),
-            (Some(row), None) => Some(Delta::Exited(row)),
-            (Some(before), Some(after))
-                if before.borrow().try_leaf_scalars()? != after.borrow().try_leaf_scalars()? =>
-            {
-                Some(Delta::Modified { before, after })
-            }
-            _ => None,
-        })
+        Ok((member(before)?, member(after)?))
     }
 }
 

@@ -324,12 +324,9 @@ impl<T: Queryable> KeyedSelection<T> {
         Ok(Some(fields.keyed(&ScalarRow(values), &access.projected())))
     }
 
-    /// For one subscription, check each side once without a router pass.
-    /// Compare only presented values, so an invisible edit emits no delta.
-    ///
-    /// If a `Delta::Modified` changes the key, pass it through `KeyedEdit::from`
-    /// and `KeyedView::advance`. Applying a `KeyedChange::Batch` directly to a
-    /// map expects that move to have been split into an exit and an entry.
+    /// Compare only permitted keys and presented values. Accepts a source
+    /// edit or the matching sides returned by `Router::route_pair`.
+    /// Pass the result directly to `KeyedView::advance` to reconcile key moves.
     pub fn change(
         &self,
         before: Option<&T>,
@@ -337,12 +334,7 @@ impl<T: Queryable> KeyedSelection<T> {
     ) -> Result<Option<linqr::ir::Delta<KeyedRow>>, WireExecError<linqr::EvalError>> {
         use linqr::ir::Delta;
         let visible = |row: Option<&T>| row.map_or(Ok(None), |row| self.present(row));
-        Ok(match (visible(before)?, visible(after)?) {
-            (None, Some(row)) => Some(Delta::Entered(row)),
-            (Some(row), None) => Some(Delta::Exited(row)),
-            (Some(before), Some(after)) if before != after => Some(Delta::Modified { before, after }),
-            _ => None,
-        })
+        Ok(Delta::between(visible(before)?, visible(after)?))
     }
 }
 

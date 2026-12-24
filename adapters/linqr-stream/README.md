@@ -19,7 +19,7 @@ Minimum supported Rust version: `1.89` (no async runtime dependency; works with 
 | Append-only stream with explicit UTC timestamps | Rolling count over `(t - window, t]` | `feed.window(duration, capacity).ask(&count)` |
 | Mutable table/source + invalidation signals | Current answer, suppressing equal results | `source.follow(signals).ask(&question)` |
 | Mutable source or snapshots + signals | Entered / modified / exited row deltas | `changes(capacity)?` / `KeyedView::follow` / `KeyedView::snapshots` |
-| Single before/after row pair (or many rules) | Per-edit membership transition | `filter.change(before, after)?` / `Router::route_cdc` (in `linqr` with `router` for routing) |
+| Single before/after row pair (or many rules) | Per-edit membership transition | `rule.change(before, after)?` or `Router::route_cdc` for whole rows. Use `Router::route_pair` before comparing a projection. |
 | Complete reads interleaved with ordered changes | Continue one view across input changes | [`KeyedView::refresh`](#continuing-a-change-log-with-a-complete-answer) |
 | Ordered change log with consecutive revisions | Maintain a keyed view from a baseline and atomic updates | [`KeyedView`](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Watch-a-queue.md#following-a-versioned-change-log) |
 
@@ -103,6 +103,13 @@ See [Watch a queue](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Watch
 If a source can supply both a complete answer and ordered changes, keep one
 `KeyedView` per subscription. The host chooses which input to supply.
 Both must describe the same authorized projection on the same revision timeline.
+
+Pass a single selection’s answer directly to
+`state.advance(revision, selection.change(before, after)?)?`. For several
+edits, collect the visible deltas and advance once for the entire revision.
+Use `KeyedEdit` when the log supplies only the previous key. The view
+delivers the previous value that the listener saw. A known empty revision
+can use `state.unchanged(revision)?`.
 
 ```rust
 use linqr_stream::{CompleteSnapshot, KeyedEdit, KeyedView};

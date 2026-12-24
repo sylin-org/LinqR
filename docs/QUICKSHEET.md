@@ -108,7 +108,7 @@ On vectors whose elements implement `Ord`, call `LinqSource::max(&tickets, |t| t
 | `with` / `without` | Keep each parent once if the relationship holds / fails. Reuse `lines.on(&items)` with `at_least(n)`, `every(rule.test())` or `sum(value).above(n)`. | `orders.with(items.on(\|o, i\| o.id == i.order_id))` |
 | `#[rules]` with `#[must]` and `#[should]` | Collect required (`Must`) and advisory (`Warn`) checks; slice with `policy.only(severity)`. | `let policy = Ticket::policy();` |
 | `Rule` (`feature = "verify"`) | Prove `is_satisfiable`, `implies`, `is_disjoint`, `compare`, materialize concrete `T` counterexamples, and `policy.audit_rules()`. | `critical.implies(&urgent)` |
-| `Router<T>` (`feature = "router"`) | Find matching subscriptions for an event or a change to a row. | `router.route(&event)` or `router.route_cdc(Some(&old), Some(&new))` |
+| `Router<T>` (`feature = "router"`) | Find matching subscriptions for an event or a change to a row. | `router.route(&event)`, `router.route_pair(before, after)` for membership or `router.route_cdc(before, after)` for whole-row changes |
 | `IndexDialect::advise_indexes` | Suggest indexes from logical plans with the `linqr-store` feature `sql`. | `IndexDialect::Postgres.advise_indexes([&plan])` |
 
 ## Defining a rule and asking for index advice

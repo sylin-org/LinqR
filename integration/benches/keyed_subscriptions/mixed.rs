@@ -161,8 +161,6 @@ fn replay(case: Case, policy: Policy, pass: Pass) -> Cost {
         policy,
         Policy::Cdc | Policy::Switch | Policy::Unified | Policy::Mean
     );
-    let mut before = Vec::new();
-    let mut after = Vec::new();
     let initial = archive.map(|db| db.snapshot(0, None, filtered));
     for i in 0..case.subs {
         let p = case.profile(i);
@@ -296,10 +294,12 @@ fn replay(case: Case, policy: Policy, pass: Pass) -> Cost {
             }
         }
         if !gap && next_log {
-            route_membership_pairs(&router, &edits, &mut before, &mut after, |sid, b, a| {
-                let sub = &mut group[routes[&sid]];
-                sub.ops.push(wire_op(&sub.selection, b, a, BeforeImage::KeyOnly));
-            });
+            for (old, new) in edits.iter() {
+                for (sid, b, a) in router.route_pair(Some(old), Some(new)).unwrap() {
+                    let sub = &mut group[routes[&sid]];
+                    sub.ops.extend(wire_op(&sub.selection, b, a, BeforeImage::KeyOnly));
+                }
+            }
         }
         for (i, sub) in group.iter_mut().enumerate() {
             let rows = samples[case.profile(i).tenant as usize]
@@ -310,7 +310,7 @@ fn replay(case: Case, policy: Policy, pass: Pass) -> Cost {
                 // history regardless of what the size heuristic recommends.
                 if log {
                     assert_eq!(
-                        sub.state.advance(rev, []).unwrap_err(),
+                        sub.state.unchanged(rev).unwrap_err(),
                         KeyedError::HistoryLost {
                             expected: previous + 1,
                             observed: rev

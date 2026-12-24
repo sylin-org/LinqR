@@ -844,7 +844,7 @@ fn keyed_cdc_state_reconciles_suppresses_hidden_detects_gaps_and_enforces_limits
 
     // Stale revision (7 -> 6) fails with StaleRevision and clears state.
     assert_eq!(
-        cdc.advance(6, []),
+        cdc.unchanged(6),
         Err(KeyedError::StaleRevision {
             previous: 7,
             observed: 6,
@@ -935,11 +935,11 @@ fn untagged_refresh_keeps_stale_check_but_cannot_anchor_cdc() {
     assert!(!stale.has_baseline());
     let mut resumed = state.clone();
     assert_eq!(resumed.refresh(tagged(10)), Ok(None));
-    assert_eq!(resumed.advance(11, []), Ok(None));
+    assert_eq!(resumed.unchanged(11), Ok(()));
     for observed in [6, 8] {
         let mut untagged = state.clone();
         assert_eq!(
-            untagged.advance(observed, []),
+            untagged.unchanged(observed),
             Err(KeyedError::HistoryLost {
                 expected: 8,
                 observed
@@ -980,7 +980,7 @@ fn invalid_complete_answers_after_cdc_discard_state_and_require_a_new_baseline()
         assert!(state.is_empty());
         assert_eq!(state.last_revision(), None);
         assert_eq!(
-            state.advance(3, []),
+            state.unchanged(3),
             Err(KeyedError::HistoryLost {
                 expected: 0,
                 observed: 3
@@ -1023,6 +1023,33 @@ async fn one_shot_baselines_and_unchanged_refreshes_do_not_clone_values() {
     assert_eq!(clones.get(), 2, "only the new value needs a second owner");
     state.advance(5, [KeyedEdit::Exited(1)]).unwrap();
     assert_eq!(clones.get(), 2, "an exit moves the previous value");
+}
+
+#[test]
+fn full_edits_deliver_only_the_net_change_from_the_last_visible_answer() {
+    let mut view = KeyedView::new(2);
+    view.reset(CompleteSnapshot::with_revision(vec![(1, "one"), (3, "three")], 1)).unwrap();
+    let mut refresh = view.clone();
+    let edit = |before, after| Delta::Modified { before, after };
+    let moved = view.advance(2, [
+        edit((3, "ignored"), (2, "two")),
+        edit((1, "one"), (1, "intermediate")),
+        edit((1, "intermediate"), (1, "final")),
+    ]).unwrap();
+    assert_eq!(moved, Some(KeyedChange::Batch(vec![
+        Delta::Exited((3, "three")),
+        edit((1, "one"), (1, "final")),
+        Delta::Entered((2, "two")),
+    ])));
+    let snapshot = CompleteSnapshot::with_revision(vec![(2, "two"), (1, "final")], 2);
+    assert_eq!(refresh.refresh(snapshot).unwrap(), moved);
+    let cancelled = [edit((2, "two"), (4, "temp")), edit((4, "temp"), (2, "two"))];
+    assert_eq!(view.advance(3, cancelled), Ok(None));
+    assert_eq!(view.advance(4, Delta::between(Some((2, "two")), Some((2, "two")))), Ok(None));
+    assert_eq!(view.last_revision(), Some(4));
+    assert_eq!(view.advance(5, [Delta::Exited((1, "ignored"))]), Ok(Some(
+        KeyedChange::Batch(vec![Delta::Exited((1, "final"))])
+    )));
 }
 
 #[test]

@@ -447,10 +447,17 @@ reversed between runs. With just seven samples, the data supports a consistent
 sparse improvement on this fixture and leaves the dense benefit uncertain.
 Tenant-shared refresh beat both CDC variants on both dense grant sets.
 
-The [mixed-input property test](../integration/tests/keyed_changes.rs) switches from CDC
-to a complete snapshot and back, then injects a gap. It checks the ordered batches
-against continuous CDC and the materialized view against a fresh authorized query.
-It measures correctness only. The table above excludes switching and reseeding costs.
+The [mixed-input property test](../integration/tests/keyed_changes.rs) checks 96 histories.
+It compares direct edits with routed edits and ordered deliveries from continuous
+CDC, complete reads and alternating inputs. It injects a gap, compares replacement
+baselines and checks the materialized views against fresh authorized queries.
+A [two-listener test](../integration/tests/keyed_changes.rs) routes the same
+assignment to a clear and a veiled selection. Both advance to revision two.
+Only the clear listener receives a batch. [Presentation tests](../adapters/linqr-wire/tests/wire.rs)
+distinguish a hidden non-finite value from an invalid projected value. The benchmark’s `--validate` run
+compares full-image and key-only deliveries against an independent map after
+each revision. These inputs can stage different numbers of edits.
+These checks establish correctness only. The table above excludes switching and reseeding costs.
 
 ### Historical growth workload (`--workload growth`, 100,000 rows, 50 subscriptions, 7 refreshes)
 

@@ -53,7 +53,7 @@ Start with the smallest interface the caller needs.
 | Keyed snapshots and ordered changes | [`Changes`, `changes(capacity)?`, `KeyedView::follow`, `KeyedView`](../adapters/linqr-stream/src/keyed.rs) | One visible map per subscription, bounded by `max_rows`. An initial `Baseline` precedes atomic batches (exits first, then entries and modifications in key order). Watches coalesce pending invalidations. Hosts can [alternate complete answers and CDC](../adapters/linqr-stream/README.md#continuing-a-change-log-with-a-complete-answer). A CDC gap reports `HistoryLost`. |
 | Explicit-time sliding window counts | [`Feed::window`](../adapters/linqr-stream/src/window.rs) | Caller-supplied UTC `Timestamp` arrivals and monotonic ticks over `(t - window, t]`, identical across `Feed::new` and `Feed::replay`, refusing late arrivals, clock regression, budget overflow, and missing final ticks |
 | Membership of an edited entity | `rule.change(before, after)?` or `selection.change(before, after)?` | A rule compares whole rows. A keyed wire selection compares visible keys and presented values. |
-| Many filters over the same change | [`Router::route_cdc`](../core/linqr/src/router.rs) | The router indexes standing filters and checks candidate matches |
+| Many filters over the same change | [`Router::route_pair`](../core/linqr/src/router.rs) | Get the matching sides per subscription. Use `route_cdc` for whole-row changes. |
 | Membership of a directory | [`Entries` and filesystem changes](SCENARIOS.md#16-which-rust-files-change) | The adapter maintains an inventory keyed by relative path |
 
 `running()`, `window(duration, capacity)` and `follow(signals)` supply the
@@ -71,11 +71,20 @@ The watch still records the new revision.
 
 The router keeps the selected index triggers for each filter and uses them
 both to register and to remove it. Single rows and change pairs share candidate
-selection. Exact matching still checks the filter. `route_cdc` compares whole
-entities. A single keyed selection handles snapshots and edits directly.
-For many listeners, route membership for each side and let each interested
-selection compare the permitted values after projection. The router owns
-the index. The selection owns the grant and projection.
+selection. `route_pair` checks both sides against each candidate rule in
+subscription order. A hit can contain two equal rows. Pass the matching
+sides to `selection.change(was, now)?`. The selection checks the actual
+rows against its grant and compares only the permitted key and presented
+values. `route_cdc` compares whole entities, including fields a projection
+could omit. A single listener can skip routing entirely.
+
+[`Delta::between`](../core/linqr/src/ir/plan.rs) classifies absence, entry,
+exit and modification. For one source edit, pass the result directly to
+`view.advance(rev, selection.change(before, after)?)?`. For a transaction,
+collect the changes per listener and advance every view once. The final
+comparison per key suppresses edits that cancel and splits key moves into
+an exit and an entry. A view with no matching edits still accepts the
+revision via `view.unchanged(rev)?`.
 
 For a keyed subscription the host chooses the read **before acquisition**. Only the
 host knows whether a complete answer is already available, whether the log covers

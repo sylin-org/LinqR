@@ -2755,5 +2755,27 @@ fn selection_changes_compare_only_the_authorized_presentation() {
     assert!(matches!(change(&a, &b), Some(Delta::Modified { .. })));
     assert!(matches!(change(&b, &hidden), Some(Delta::Exited(_))));
     assert!(change(&hidden, &hidden).is_none());
-    assert!(change(&a, &row(1, "a", f64::NAN)).is_none());
+    let unseen = row(1, "a", f64::NAN);
+    assert!(change(&a, &unseen).is_none());
+    let all = WireQuery::from_json_value(json!({"select":["id", "label", "private"]})).unwrap();
+    let detailed = permit.keyed(4).compile(&all).unwrap();
+    assert!(detailed.change(Some(&a), Some(&unseen)).is_err());
+    #[cfg(feature = "router")]
+    {
+        let mut router = linqr::router::Router::new();
+        let id = watch.subscribe(&mut router).unwrap();
+        // A whole-entity comparison observes the changed float. The listener never does.
+        assert!(matches!(
+            router.route_cdc(Some(&a), Some(&unseen)).unwrap().as_slice(),
+            [(_, Delta::Modified { .. })]
+        ));
+        let pairs = router.route_pair(Some(&a), Some(&unseen)).unwrap();
+        assert_eq!(pairs.len(), 1);
+        let (hit, before, after) = pairs[0];
+        assert_eq!(hit, id);
+        assert!(before.is_some() && after.is_some());
+        assert!(watch.change(before, after).unwrap().is_none());
+        let moved = Row { id: 2, ..row(1, "a", f64::NAN) };
+        assert!(matches!(change(&a, &moved), Some(Delta::Modified { .. })));
+    }
 }

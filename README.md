@@ -34,7 +34,7 @@ Jump straight to: [Architecture](docs/ARCHITECTURE.md) · [Providers & conforman
 | SQLite, PostgreSQL (`sqlx` + `pgvector`), MongoDB, Parquet, Redb, Qdrant | `Table` / `Collection` / `Dataset`, [`locally`](docs/PROVIDERS.md#joining-different-sources) | `linqr-sqlite`, `linqr-sqlx`, `linqr-mongodb`, `linqr-parquet`, `linqr-redb`, `linqr-qdrant` |
 | Append-only arrival streams & running counts | `Feed::new`, `.rows()`, `.running().ask(&q)` | `linqr-stream` |
 | Signal-driven refresh & keyed snapshot diffs | `follow(signals)`, `changes(capacity)?`, `KeyedView::follow` | `linqr-stream` |
-| Ordered change data capture (CDC) | `Router`, [`KeyedView`](docs/wiki/Watch-a-queue.md#following-a-versioned-change-log) | `linqr` with `router`, `linqr-stream` |
+| Ordered change data capture (CDC) | [`view.advance(revision, edits)?`](docs/wiki/Watch-a-queue.md#following-a-versioned-change-log) | `linqr-stream`, optionally `linqr` with `router` for many listeners |
 | Guarded JSON / MCP / operator text consoles | `WireQuery`, `WirePermit`, `WireLimits`, `Codec` | `linqr-wire`, `linqr-codec` |
 
 ---
@@ -233,6 +233,8 @@ When Jo picks up ticket 41, the arrival count above stays at 2 even though only 
 let change = waiting.change(Some(&before), Some(&after))?;
 // result: Some(Delta::Exited(&before))
 ```
+
+A [keyed selection](examples/review_queue/examples/follow.rs) compares the fields the listener sees. If only a private note changed, `view.advance(rev, selection.change(before, after)?)?` records the revision without sending an update. For many listeners, `router.route_pair(before, after)?` finds whose rules match either side.
 
 If you only receive an external notification that a table changed, [`follow`](docs/wiki/Watch-a-queue.md#you-only-know-that-something-changed) re-runs the count on each signal, and [`changes(capacity)?`](adapters/linqr-stream/README.md#tracking-mutable-state) diffs matching rows by key.
 

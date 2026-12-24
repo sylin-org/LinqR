@@ -404,6 +404,7 @@ mod wiki {
         let tickets = backlog();
         example!(wiki_edit);
         example!(wiki_router);
+        example!(wiki_visible_edit);
         example!(wiki_queue_cdc);
         assert_eq!(state.last_revision(), Some(11));
         assert!(matches!(changes.as_slice(), [

@@ -3,7 +3,7 @@
 //! Register thousands of [`Rule<T>`] subscriptions once with [`Router::subscribe`], then match
 //! incoming domain events in sub-linear time via [`Router::route`] / [`Router::route_into`], or
 //! classify `(before, after)` change-data-capture pairs into per-subscription [`Delta`] transitions
-//! via [`Router::route_cdc`].
+//! via [`Router::route_cdc`]. Use [`Router::route_pair`] for projected answers.
 //!
 //! Indexing is 100% sound with respect to LinqR's two-valued null and checked-arithmetic semantics:
 //! selective equality, `InSet`, nullness, range (`<`, `<=`, `>`, `>=`), and string prefix
@@ -359,22 +359,44 @@ impl<T: Queryable> Router<T> {
         Ok(())
     }
 
-    /// Routes a `(before, after)` CDC pair across all active subscriptions, returning
-    /// `(SubId, Delta<&'a T>)` transitions (`Entered`, `Modified`, `Exited`) in subscription order.
+    /// Return only the sides that match each subscription, in subscription order.
+    /// A pair of matching rows need not differ. Let the listener compare its
+    /// own presentation without reading unrelated fields for equality.
+    pub fn route_pair<'a>(
+        &self,
+        before: Option<&'a T>,
+        after: Option<&'a T>,
+    ) -> Result<Vec<(SubId, Option<&'a T>, Option<&'a T>)>, EvalError> {
+        let mut out = Vec::new();
+        for (id, rule) in self.pair_candidates(before, after) {
+            let (was, now) = rule.members(before, after)?;
+            if was.is_some() || now.is_some() {
+                out.push((id, was, now));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Compare whole entities for each matching subscription, in subscription order.
+    /// For listeners with their own projection use [`Self::route_pair`].
     pub fn route_cdc<'a>(
         &self,
         before: Option<&'a T>,
         after: Option<&'a T>,
     ) -> Result<Vec<(SubId, Delta<&'a T>)>, EvalError> {
-        let mut candidates = Vec::new();
-        self.candidates(before.into_iter().chain(after), &mut candidates);
         let mut out = Vec::new();
-        for id in candidates {
-            if let Some(delta) = self.subs[&id].filter.change(before, after)? {
+        for (id, rule) in self.pair_candidates(before, after) {
+            if let Some(delta) = rule.change(before, after)? {
                 out.push((id, delta));
             }
         }
         Ok(out)
+    }
+
+    fn pair_candidates(&self, before: Option<&T>, after: Option<&T>) -> impl Iterator<Item = (SubId, &Rule<T>)> {
+        let mut ids = Vec::new();
+        self.candidates(before.into_iter().chain(after), &mut ids);
+        ids.into_iter().map(|id| (id, &self.subs[&id].filter))
     }
 
     fn candidates<'a>(&self, events: impl IntoIterator<Item = &'a T>, out: &mut Vec<SubId>)
@@ -884,6 +906,15 @@ mod tests {
         };
 
         // `before` (800) -> `after` (1500): enters `whale_sub`, exits `small_sub`!
+        assert_eq!(
+            router.route_pair(Some(&before), Some(&after)).unwrap(),
+            [(whale_sub, None, Some(&after)), (small_sub, Some(&before), None)]
+        );
+        assert_eq!(
+            router.route_pair(Some(&after), Some(&after)).unwrap(),
+            [(whale_sub, Some(&after), Some(&after))]
+        );
+        assert!(router.route_cdc(Some(&after), Some(&after)).unwrap().is_empty());
         let deltas = router.route_cdc(Some(&before), Some(&after)).unwrap();
         assert_eq!(
             deltas,

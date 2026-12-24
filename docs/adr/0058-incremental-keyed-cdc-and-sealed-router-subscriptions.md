@@ -41,7 +41,10 @@ three distinct bottlenecks:
   checks the projection before any snapshot, direct edit or registration.
 - `selection.change(before, after)?` compares the two permitted presentations.
   With `linqr-wire/router`, `selection.subscribe(&mut router)?` returns the routing
-  ID. `selection.present(&row)?` checks the actual row against the scope and
+  ID. `router.route_pair(before, after)?` returns the matching sides for
+  each ID. Equality belongs to the selection. Whole-entity `route_cdc`
+  can report a modification to a field this listener never sees.
+  `selection.present(&row)?` checks the actual row against the scope and
   filter before reading projected fields. A match yields the same masked pair
   as a snapshot. A miss returns `None`.
 
@@ -51,7 +54,9 @@ three distinct bottlenecks:
   maintains one subscription's visible keyed map across trusted, ordered `(before, after)` CDC
   batches and complete answers. `Changes` uses the same state for snapshot streams.
   A sparse refresh moves just the changed rows into the existing map.
-  CDC stages only touched keys.
+  CDC stages only touched keys. `advance` accepts the selection’s deltas
+  directly or `KeyedEdit` when the old value is unavailable. Both paths
+  compare net values with the retained answer via `Delta::between`.
   `refresh` reconciles a complete answer against the current view. A tagged answer
   establishes the revision for further CDC even when the visible result is unchanged.
   An untagged answer preserves the lower bound for future snapshots and suspends CDC.

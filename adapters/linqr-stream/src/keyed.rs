@@ -19,6 +19,7 @@ use linqr::exec::{AllOp, ExecAsync};
 use linqr::ir::{Delta, LogicalStage};
 use linqr::prelude::*;
 use linqr::query::StagedMode;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt;
@@ -122,7 +123,10 @@ impl<K, V> KeyedChange<K, V> {
                         Delta::Entered((k, v)) => {
                             state.insert(k.clone(), v.clone());
                         }
-                        Delta::Modified { after: (k, v), .. } => {
+                        Delta::Modified { before: (old, _), after: (k, v) } => {
+                            if old != k {
+                                state.remove(old);
+                            }
                             state.insert(k.clone(), v.clone());
                         }
                     }
@@ -230,6 +234,17 @@ fn ordered_snapshot<K: Ord, V>(
     Ok(incoming)
 }
 
+// A refresh borrows the previous value. A log can move it out of the
+// committed slot. Compare before cloning in either case.
+fn upsert<K: Clone, V: PartialEq + Clone>(
+    key: &K,
+    previous: Option<Cow<'_, V>>,
+    current: &V,
+) -> Option<Delta<(K, V)>> {
+    Delta::between(previous, Some(Cow::Borrowed(current)))
+        .map(|change| change.map(|value| (key.clone(), value.into_owned())))
+}
+
 // Merge in key order and move only changed values into a sparse update.
 fn reconcile<K: Ord + Clone, V: PartialEq + Clone>(
     state: &mut BTreeMap<K, V>,
@@ -245,18 +260,11 @@ fn reconcile<K: Ord + Clone, V: PartialEq + Clone>(
         while let Some((k, v)) = old.next_if(|(k, _)| *k < key) {
             exits.push(Delta::Exited((k.clone(), v.clone())));
         }
-        if let Some((k, v)) = old.next_if(|(k, _)| *k == key) {
-            if v == value {
-                continue;
-            }
-            changes.push(Delta::Modified {
-                before: (k.clone(), v.clone()),
-                after: (key.clone(), value.clone()),
-            });
-        } else {
-            changes.push(Delta::Entered((key.clone(), value.clone())));
+        let previous = old.next_if(|(k, _)| *k == key).map(|(_, v)| Cow::Borrowed(v));
+        if let Some(change) = upsert(key, previous, value) {
+            changes.push(change);
+            upserts.push(i);
         }
-        upserts.push(i);
     }
     exits.extend(old.map(|(k, v)| Delta::Exited((k.clone(), v.clone()))));
     exits.extend(changes);
@@ -431,7 +439,16 @@ where
         Ok(self.commit(snapshot.revision, deltas))
     }
 
+    /// Accept a consecutive log revision known to contain no visible edits.
+    pub fn unchanged(&mut self, revision: u64) -> Result<(), KeyedError> {
+        self.advance(revision, std::iter::empty::<KeyedEdit<K, V>>()).map(|_| ())
+    }
+
     /// Applies one atomic, ordered CDC batch at `revision`.
+    ///
+    /// Pass a selection's `Option<Delta<(K, V)>>` directly, a batch of such
+    /// deltas, or [`KeyedEdit`]s when the log only has the previous key.
+    /// The stored answer supplies previous values, even for key moves.
     ///
     /// - Rejects `revision <= last_revision` with [`KeyedError::StaleRevision`] and clears state.
     /// - Discards incremental state and returns [`KeyedError::HistoryLost`] on any revision
@@ -441,7 +458,7 @@ where
     pub fn advance(
         &mut self,
         revision: u64,
-        ops: impl IntoIterator<Item = KeyedEdit<K, V>>,
+        ops: impl IntoIterator<Item = impl Into<KeyedEdit<K, V>>>,
     ) -> Result<Option<KeyedChange<K, V>>, KeyedError> {
         let (Some(prev_rev), Some(state)) = (self.last_revision(), &mut self.state) else {
             let expected = self.watermark.map_or(0, |rev| rev.saturating_add(1));
@@ -482,7 +499,7 @@ where
             present
         };
         for op in ops {
-            let duplicate = match op {
+            let duplicate = match op.into() {
                 KeyedEdit::Exited(key) => {
                     stage(key, None);
                     continue;
@@ -533,18 +550,19 @@ where
                 }
                 continue;
             };
-            if let Some(current) = state.get_mut(&key) {
-                let old = std::mem::replace(current, value);
-                if old != *current {
-                    entries_and_mods.push(Delta::Modified {
-                        before: (key.clone(), old),
-                        after: (key, current.clone()),
-                    });
+            use std::collections::btree_map::Entry;
+            let change = match state.entry(key) {
+                Entry::Occupied(mut slot) => {
+                    let old = slot.insert(value);
+                    upsert(slot.key(), Some(Cow::Owned(old)), slot.get())
                 }
-            } else {
-                state.insert(key.clone(), value.clone());
-                entries_and_mods.push(Delta::Entered((key, value)));
-            }
+                Entry::Vacant(slot) => {
+                    let entered = upsert(slot.key(), None, &value);
+                    slot.insert(value);
+                    entered
+                }
+            };
+            entries_and_mods.extend(change);
         }
         exits.extend(entries_and_mods);
         Ok(self.commit(Some(revision), exits))
