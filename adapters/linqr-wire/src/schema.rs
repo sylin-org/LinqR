@@ -195,20 +195,20 @@ fn scalar_value_schema_for_column(col: &ColumnDef, include_nullable: bool) -> Va
 
 fn filter_branches_for_column(col: &ColumnDef, name: &str) -> Vec<Value> {
     let mut branches = Vec::new();
-    let scalar_ops: &[&str] = match col.ty {
-        ColType::Bool | ColType::Vector(_) => &["eq", "ne"],
-        _ => &["eq", "ne", "lt", "le", "gt", "ge"],
-    };
-    branches.push(json!({
+    let scalar = |ops: &[&str], nullable| json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["field", "op", "value"],
         "properties": {
             "field": { "const": name },
-            "op": { "type": "string", "enum": scalar_ops },
-            "value": scalar_value_schema_for_column(col, true),
+            "op": { "type": "string", "enum": ops },
+            "value": scalar_value_schema_for_column(col, nullable),
         }
-    }));
+    });
+    branches.push(scalar(&["eq", "ne"], true));
+    if !matches!(col.ty, ColType::Bool | ColType::Vector(_)) {
+        branches.push(scalar(&["lt", "le", "gt", "ge"], false));
+    }
 
     branches.push(json!({
         "type": "object",
@@ -518,10 +518,10 @@ fn describe_answers(
         let branches: Vec<Value> = names
             .iter()
             .map(|&name| {
-                if name == "distinct" {
+                if matches!(name, "distinct" | "page") {
                     json!({
-                        "required": ["distinct"],
-                        "properties": { "distinct": { "const": true } }
+                        "required": [name],
+                        "properties": { (name): { "const": true } }
                     })
                 } else if name == "order_by" {
                     json!({
@@ -556,7 +556,9 @@ fn describe_answers(
             "then": forbid_props(&["terminal", "summarize", "select", "distinct", "page", "cursor"])
         },
         {
-            "if": { "anyOf": [{ "required": ["cursor"] }, { "required": ["page"] }] },
+            "if": { "anyOf": [{ "required": ["cursor"] }, {
+                "required": ["page"], "properties": { "page": { "const": true } }
+            }] },
             "then": {
                 "required": ["order_by"],
                 "properties": { "order_by": { "minItems": 1 }, "take": { "minimum": 1 } },
@@ -595,7 +597,7 @@ fn describe_answers(
                 "aggregates": agg_map_schema,
                 "skip": { "type": "integer", "minimum": 0 },
                 "take": take_schema,
-                "page": { "const": true },
+                "page": { "type": "boolean", "default": false },
                 "cursor": { "type": "string" }
             },
             "$defs": {

@@ -758,6 +758,9 @@ pub(crate) fn resolve_group_specs(
         let Some(slot_idx) = out_names.iter().position(|n| n == &sort.field) else {
             return Err(WireError::UnknownField(sort.field.clone()));
         };
+        if order.iter().any(|&(slot, _)| slot == slot_idx) {
+            return Err(WireError::DuplicateSort(sort.field.clone()));
+        }
         order.push((slot_idx, sort.dir.into()));
     }
 

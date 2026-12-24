@@ -107,12 +107,24 @@ pub struct PreparedAnswer<T: Queryable> {
     nested: bool,
 }
 
+struct RowInput<T: Queryable> {
+    base: Plan<T>,
+    skip: Option<usize>,
+    take: usize,
+}
+
+impl<T: Queryable> RowInput<T> {
+    fn project(&self, fields: &Projection) -> Result<Question<T, RowOp>, WireError> {
+        Ok(fields.project(self.base.clone())?.skip_opt(self.skip).take(self.take).all())
+    }
+}
+
 enum Intent<T: Queryable> {
     Count(Question<T, RowCount>),
     Exists(Question<T, Exists>),
     Summary(Question<T, Measures<ScalarRow>>, Vec<String>),
     Groups(Question<T, RowOp>, Vec<String>),
-    Rows(Question<T, RowOp>, Projection, Option<Plan<T>>),
+    Rows(Question<T, RowOp>, Projection, Option<RowInput<T>>),
     Page(Question<T, PageOp>, Projection, Option<Plan<T>>, Option<Cursor>, usize),
 }
 
@@ -159,15 +171,22 @@ impl<T: Queryable> Requests<T, WireLimits> {
             let plan = if order.is_empty() { plan } else { plan.order_by(|_| Q(order.as_slice())) };
             let fields = Projection::resolve::<T>(request.select.as_deref(), &mut rec, false)?;
             let take = resolve_take(request.take, self.limit)?;
-            let projected = fields.project(plan.clone())?;
             if request.page || request.cursor.is_some() {
+                if request.order_by.is_empty() {
+                    return Err(map_seek_error::<std::convert::Infallible>(SeekError::RequiresOrderBy));
+                }
+                if take == 0 {
+                    return Err(map_seek_error::<std::convert::Infallible>(SeekError::ZeroLimit));
+                }
+                let projected = fields.project(plan.clone())?;
                 let cursor = request.cursor.as_deref().map(|s| Cursor::from_str(s).expect("infallible"));
                 let question = projected.seek_after(cursor.as_ref(), take);
                 Intent::Page(question, fields, request.select.is_none().then_some(plan), cursor, take)
             } else {
-                let rows = projected.skip_opt(request.skip).take(take);
-                let base = fields.implicit.then(|| plan.skip_opt(request.skip).take(take));
-                Intent::Rows(rows.all(), fields, base)
+                let input = RowInput { base: plan, skip: request.skip, take };
+                let question = input.project(&fields)?;
+                let base = fields.implicit.then_some(input);
+                Intent::Rows(question, fields, base)
             }
         };
         Ok(PreparedAnswer { permit: self.permit.clone(), demands: rec.finish(), intent, nested: false })
@@ -195,7 +214,7 @@ impl<T: Queryable> PreparedAnswer<T> {
         Ok(match &self.intent {
             Intent::Rows(_, fields, Some(base)) => {
                 let Some(fields) = fields.narrow(access)? else { return Ok(None) };
-                Some(Intent::Rows(fields.project(base.clone())?.all(), fields, None))
+                Some(Intent::Rows(base.project(&fields)?, fields, None))
             }
             Intent::Page(_, fields, Some(base), cursor, take) => {
                 let Some(fields) = fields.narrow(access)? else { return Ok(None) };
@@ -639,3 +658,11 @@ row_read!(
     Value,
     |fields, source| { (source, (fields.project(Plan::<T>::new())?.all(), fields, ())) }
 );
+
+#[test]
+fn implicit_projection_keeps_an_unwindowed_input_for_narrowing() {
+    let request = WireQuery { skip: Some(1), take: Some(2), ..WireQuery::default() };
+    let prepared = Permit::<u64>::unrestricted().answers(WireLimits::default()).compile(&request).unwrap();
+    let Intent::Rows(_, _, Some(input)) = prepared.intent else { panic!("missing row input") };
+    assert!(input.base.stages().is_empty());
+}

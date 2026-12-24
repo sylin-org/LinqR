@@ -1100,6 +1100,13 @@ fn analytical_wire_terminals_distinct_summarize_group_by_and_mcp_output_schema()
     assert_eq!(groups[1]["state"], json!("Closed"));
     assert_eq!(groups[1]["pts"], json!(20));
 
+    let mut duplicate = q_grp.clone();
+    duplicate.order_by.push(duplicate.order_by[0].clone());
+    assert!(matches!(
+        permit.answers(limits).compile(&duplicate),
+        Err(WireError::DuplicateSort(field)) if field == "pts"
+    ));
+
     // 5. Unpermitted column AND veiled column in group_by are denied.
     for col in ["secret_token", "customer_email"] {
         let q_denied = WireQuery::from_json_value(json!({
@@ -2480,7 +2487,22 @@ fn rule_key_precedence_and_schema_runtime_agreement() {
     // 6. Query tool descriptor rejects analytical contradictions identically to `ask`.
     let query_desc = Permit::<Composite>::unrestricted().answers(limits).describe_tool("query_comp");
     let query_schema = &query_desc["inputSchema"];
+    let answers = Permit::<Ticket>::unrestricted().answers(limits);
+    let schema = &answers.describe_tool("tickets")["inputSchema"];
+    for op in ["eq", "ne", "lt", "le", "gt", "ge"] {
+        let raw = json!({"filter":{"field":"note", "op":op, "value":null}});
+        let request = WireQuery::from_json_value(raw.clone()).unwrap();
+        let expected = matches!(op, "eq" | "ne");
+        assert_eq!(answers.compile(&request).is_ok(), expected, "{raw}");
+        assert_eq!(schema_accepts(schema, schema, &raw), expected, "{raw}");
+    }
+
     let query_cases: &[(Value, bool)] = &[
+        (json!({"page":false}), true),
+        (json!({"page":false, "terminal":"count"}), true),
+        (json!({"page":true, "order_by":[]}), false),
+        (json!({"cursor":"abc"}), false),
+        (json!({"page":true,"order_by":[{"field":"k1"}],"take":0}), false),
         (json!({ "take": 0 }), true),
         (json!({ "page": true, "order_by": [{"field": "k1"}], "take": 1 }), true),
         (json!({ "page": true, "skip": 1 }), false),
@@ -2608,4 +2630,56 @@ fn rule_key_precedence_and_schema_runtime_agreement() {
         ),
         "narrowed outputSchema must reject unprojectable column `k2`"
     );
+}
+
+#[test]
+fn narrowing_and_explicit_projection_agree_on_skipped_and_visible_errors() {
+    #[derive(Queryable)]
+    struct Reading { id: i64, value: f64, private: bool }
+    struct Private;
+    impl GuardContributor<()> for Private {
+        fn check_column(&self, col: &ColumnDef, _: ColumnUsage, _: &()) -> AccessDecision {
+            if col.path == ["private"] {
+                AccessDecision::Deny("hidden".into())
+            } else {
+                AccessDecision::Abstain
+            }
+        }
+    }
+    let guard = Guard::allow_unclassified().with(Private);
+    let grant = guard.on(&());
+    let answers = Permit::<Reading>::unrestricted().answers(WireLimits::default());
+    let request = WireQuery { skip: Some(1), take: Some(1), ..WireQuery::default() };
+    let implicit = answers.compile(&request).unwrap();
+    let explicit = answers.compile(&WireQuery {
+        select: Some(vec!["id".into(), "value".into()]), ..request
+    }).unwrap();
+    for value in [1.0, f64::INFINITY] {
+        let seed = vec![
+            Reading { id: 1, value: f64::NAN, private: true },
+            Reading { id: 2, value, private: false },
+        ];
+        let source = (&seed).under(&grant);
+        let narrowed = (&source).ask(&implicit);
+        let direct = (&source).ask(&explicit);
+        assert_eq!(format!("{narrowed:?}"), format!("{direct:?}"));
+        if value.is_finite() {
+            assert_eq!(items(narrowed.unwrap()), [json!({"id":2, "value":1.0})]);
+        } else {
+            assert!(narrowed.is_err());
+        }
+    }
+}
+
+#[test]
+fn invalid_pages_are_refused_at_compile_time() {
+    let answers = Permit::<Ticket>::unrestricted().answers(WireLimits::default());
+    for raw in [
+        json!({"page": true}),
+        json!({"cursor":"abc", "order_by":[]}),
+        json!({"page": true, "order_by":[{"field":"id"}], "take":0}),
+    ] {
+        let request = WireQuery::from_json_value(raw.clone()).unwrap();
+        assert!(matches!(answers.compile(&request), Err(WireError::InvalidCursor(_))), "{raw}");
+    }
 }
