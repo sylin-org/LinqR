@@ -15,8 +15,8 @@ use linqr_store::sql::{
 use linqr_store::{
     canonical_finite_f64, decode_from_access, enum_value, exact_int_to_f64, ArtifactCache,
     AsyncDriver, BoxFuture, Db, Decimal, DecodeError, DriverBase, ExecutionPlan, ExplainFuture,
-    FromRow, PhysicalRequest, PhysicalTemplate, PlanCompiler, PlanStep, RowAccess, Scalar, Schema,
-    StepKind, StorageError, ValueKind, ValueType,
+    FromRow, PhysicalRequest, PhysicalTemplate, PlanCompiler, RowAccess, Scalar, Schema,
+    StorageError, ValueKind, ValueType,
 };
 use sqlx::sqlite::SqliteRow;
 use sqlx::{QueryBuilder, Row, SqliteConnection, SqlitePool, TypeInfo, ValueRef};
@@ -449,21 +449,7 @@ impl<'a> DriverBase for SqlxSqliteDriver<'a> {
             let mut steps = Vec::with_capacity(rows.len());
             for row in rows {
                 let detail: String = row.try_get(3).map_err(map_sqlx_error)?;
-                let kind = if detail.contains("SEARCH")
-                    || detail.contains("USING INDEX")
-                    || detail.contains("USING COVERING INDEX")
-                    || detail.contains("USING INTEGER PRIMARY KEY")
-                    || detail.contains("USING PRIMARY KEY")
-                {
-                    StepKind::Index
-                } else if detail.contains("SCAN") {
-                    StepKind::Scan
-                } else if detail.contains("USE TEMP B-TREE") {
-                    StepKind::Sort
-                } else {
-                    StepKind::Other
-                };
-                steps.push(PlanStep::new(detail, kind));
+                steps.push(linqr_store::sql::sqlite_plan_step(&detail));
             }
             Ok(ExecutionPlan {
                 engine: "SQLite (sqlx)",

@@ -929,3 +929,26 @@ async fn cloned_sqlx_pools_share_database_identity_and_distinct_pools_suggest_lo
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn explain_redacts_mandatory_scope_and_storage_names() -> anyhow::Result<()> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await?;
+    sqlx::query("CREATE TABLE private_records (id INTEGER, tenant INTEGER, name TEXT, points INTEGER)")
+        .execute(&pool).await?;
+    sqlx::query("CREATE INDEX private_access ON private_records (tenant)")
+        .execute(&pool).await?;
+    let db = SqlxSqlite::pool(&pool);
+    let table = db.table_named::<Record>("private_records");
+    let scoped = table.under(&Record::rule(|r| r.tenant == 741926));
+    let plan = scoped.select(|r| r.id).explain().await?;
+    assert!(!plan.steps.is_empty());
+    for step in &plan.steps {
+        for secret in ["private_records", "tenant", "private_access", "741926"] {
+            assert!(!step.operation.contains(secret), "{step:?}");
+        }
+    }
+    Ok(())
+}

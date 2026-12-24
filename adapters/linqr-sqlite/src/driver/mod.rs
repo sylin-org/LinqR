@@ -6,8 +6,8 @@ use crate::{
 use linqr::{AsyncAdapter, AsyncCursor, BoxFuture, Queryable, RunFacts, SyncCursor};
 use linqr_store::{
     canonical_finite_f64, enum_value, exact_int_to_f64, AsyncDriver, ColType, DriverBase,
-    ExecutionPlan, FieldId, PhysicalRequest, PhysicalTemplate, PlanStep, Scalar, Schema,
-    StepKind, StorageError, SyncDriver, Table, ValueKind, ValueType,
+    ExecutionPlan, FieldId, PhysicalRequest, PhysicalTemplate, Scalar, Schema,
+    StorageError, SyncDriver, Table, ValueKind, ValueType,
 };
 use rusqlite::{types::Value as SqlValue, Connection};
 
@@ -406,35 +406,7 @@ impl<F: 'static> DriverBase for SqliteDriver<F> {
         let mut steps = Vec::new();
         for row in rows {
             let detail = row.map_err(engine)?;
-            let (name, kind) = if detail.starts_with("USE TEMP B-TREE FOR ORDER BY")
-                || detail.starts_with("USE TEMP B-TREE FOR LAST ")
-            {
-                ("USE TEMP B-TREE FOR ORDER BY", StepKind::Sort)
-            } else if detail.starts_with("SEARCH ") || detail.starts_with("SCAN ") {
-                let search = detail.starts_with("SEARCH ");
-                if detail.contains(" USING ")
-                    && (detail.contains("INDEX ") || detail.contains("PRIMARY KEY"))
-                {
-                    (
-                        if search {
-                            "SEARCH USING INDEX"
-                        } else {
-                            "SCAN USING INDEX"
-                        },
-                        StepKind::Index,
-                    )
-                } else if search {
-                    ("SEARCH", StepKind::Other)
-                } else {
-                    ("SCAN", StepKind::Scan)
-                }
-            } else {
-                (
-                    detail.split_whitespace().next().unwrap_or("OTHER"),
-                    StepKind::Other,
-                )
-            };
-            steps.push(PlanStep::new(name, kind));
+            steps.push(linqr_store::sql::sqlite_plan_step(&detail));
         }
         Ok(ExecutionPlan {
             engine: "SQLite",

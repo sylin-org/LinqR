@@ -8,6 +8,7 @@
 //! [`table_name`] and [`column_name`] supply default names. Place `#[relational(..)]` or
 //! `#[sql(..)]` above `#[derive(Queryable)]` to override them.
 
+use crate::{PlanStep, StepKind};
 use linqr::entity::{ColumnDef, Schema};
 
 pub mod advisor;
@@ -204,4 +205,40 @@ pub fn verify_sqlite_catalog(
         }
     }
     Ok(())
+}
+
+/// Classify a SQLite EXPLAIN QUERY PLAN row without exposing storage names
+/// or the predicates added by a mandatory scope.
+pub fn sqlite_plan_step(detail: &str) -> PlanStep {
+    let (name, kind) = if detail.starts_with("USE TEMP B-TREE FOR ORDER BY")
+        || detail.starts_with("USE TEMP B-TREE FOR LAST ")
+    {
+        ("USE TEMP B-TREE FOR ORDER BY", StepKind::Sort)
+    } else if detail.starts_with("SEARCH ") || detail.starts_with("SCAN ") {
+        let search = detail.starts_with("SEARCH ");
+        if detail.contains(" USING ")
+            && (detail.contains("INDEX ") || detail.contains("PRIMARY KEY"))
+        {
+            (
+                if search {
+                    "SEARCH USING INDEX"
+                } else {
+                    "SCAN USING INDEX"
+                },
+                StepKind::Index,
+            )
+        } else if search {
+            ("SEARCH", StepKind::Other)
+        } else {
+            ("SCAN", StepKind::Scan)
+        }
+    } else {
+        let operation = match detail.split_whitespace().next() {
+            Some("CO-ROUTINE") => "CO-ROUTINE",
+            Some("MATERIALIZE") => "MATERIALIZE",
+            _ => "OTHER",
+        };
+        (operation, StepKind::Other)
+    };
+    PlanStep::new(name, kind)
 }
