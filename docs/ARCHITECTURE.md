@@ -176,8 +176,10 @@ or unwind. A custom `Field` builds a proxy with `Val::field(FieldId(base))`
 and leaves expression interning to capture.
 
 `Rule<T>` is a plan in predicate mode. Sorting or windowing changes its
-mode, so only a condition can be applied to one row. `rule.on(source)`
-binds its existing stages. `rule.test()` imports the captured expression
+mode, so only a condition can be applied to one row. `source.matching(&rule)`
+uses its existing plan directly. After a window or projection, `matching`
+appends the rule at that point using `then`. A file pattern supplies a
+rule through `IntoRule<FileEntry>`. `rule.test()` imports the captured expression
 into a predicate position. Domain methods and saved rules use the same
 field mapping. Each referenced field is shifted to its row in a join or
 replaced by its expression after a projection. `T::value` supplies selector

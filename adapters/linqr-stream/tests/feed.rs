@@ -39,7 +39,7 @@ fn callback_failure_stops_at_the_delivered_row_and_cancels_once() {
         assert!(index < 3, "polled past the failed write");
         Poll::Ready(Some(Event { id: 7, visible: index != 1 }))
     });
-    let query = Event::rule(|e| e.visible).on(Feed::new(incoming)).select(|e| e.id);
+    let query = Feed::new(incoming).matching(Event::rule(|e| e.visible)).select(|e| e.id);
     let handler = query.with_total().observe(Monitor::new()
         .on_progress(|p| assert_eq!(p.output_percent(), None))
         .on_finish(|_| panic!("a failed write is not exhaustion"))
@@ -107,7 +107,7 @@ fn capture_refusal_never_opens_or_polls_a_feed() {
         assert!(matches!(result, Err(linqr::guard::GuardedError::Source(e)) if e == refused));
     }
     assert_eq!(
-        plan.on(Feed::new(never_poll()))
+        Feed::new(never_poll()).matching(&plan)
             .take(0)
             .count()
             .into_future()
@@ -116,7 +116,7 @@ fn capture_refusal_never_opens_or_polls_a_feed() {
         Err(refused.clone())
     );
     assert_eq!(
-        plan.on(Feed::new(never_poll()))
+        Feed::new(never_poll()).matching(&plan)
             .at_least(0)
             .into_future()
             .now_or_never()
@@ -133,7 +133,7 @@ fn capture_refusal_never_opens_or_polls_a_feed() {
         Err(refused.clone())
     );
     assert_eq!(
-        plan.on(Feed::new(stream::empty()))
+        Feed::new(stream::empty()).matching(&plan)
             .exists()
             .into_future()
             .now_or_never()
@@ -141,7 +141,7 @@ fn capture_refusal_never_opens_or_polls_a_feed() {
         Err(refused.clone())
     );
     assert_eq!(
-        plan.on(Feed::new(never_poll()))
+        Feed::new(never_poll()).matching(&plan)
             .sum(|event| event.id)
             .into_future()
             .now_or_never()
@@ -154,14 +154,14 @@ fn capture_refusal_never_opens_or_polls_a_feed() {
         .on_item(|_: &Event, _| panic!("a refused query never yields items"))
         .on_finish(|_| panic!("a refused query never finishes"))
         .on_error(|_, _| errored.store(true, std::sync::atomic::Ordering::Relaxed));
-    let mut rows = plan.on(Feed::new(never_poll())).observe(mon).rows();
+    let mut rows = Feed::new(never_poll()).matching(&plan).observe(mon).rows();
     assert_eq!(
         rows.next().now_or_never().unwrap(),
         Err(linqr::PageError::Source(refused.clone()))
     );
     assert!(errored.load(std::sync::atomic::Ordering::Relaxed));
 
-    let mut pages = plan.on(Feed::new(never_poll()))
+    let mut pages = Feed::new(never_poll()).matching(&plan)
         .select(|event| event.id)
         .pages(1).unwrap();
     assert!(matches!(

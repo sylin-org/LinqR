@@ -69,14 +69,14 @@ fn sample_items() -> Vec<Item> {
 fn direct_answers_on_collections_and_saved_questions() -> Result<(), EvalError> {
     let items = sample_items();
     let active = Item::rule(|i| i.active);
-    let rows = active.on(&items).all()?;
+    let rows = items.matching(&active).all()?;
     assert_eq!(rows.len(), 4);
     assert!(std::ptr::eq(rows[0], &items[0]));
-    assert_eq!(active.on(&items).order_by(|i| i.id).first()?.unwrap().id, 10);
+    assert_eq!(items.matching(&active).order_by(|i| i.id).first()?.unwrap().id, 10);
     let set: BTreeSet<&Item> = items.query(|i| i.score >= 30).collect()?;
     assert_eq!(set.len(), 4);
     assert!(items.query(|i| !i.active).exists()?);
-    assert_eq!(active.on(&items).sum(|i| i.price * i.qty)?, 250);
+    assert_eq!(items.matching(&active).sum(|i| i.price * i.qty)?, 250);
     let summary = active.aggregate(|g| (g.count(), g.score.sum(), g.price.max()));
     assert_eq!(items.as_slice().ask(&summary)?, (4, 220, Some(40)));
     let page = items.order_by(|i| (i.score.desc(), i.id)).seek_after(None, 2).unwrap();
@@ -504,7 +504,7 @@ fn first_respects_the_source_and_its_rules() -> Result<(), EvalError> {
     let inactive = Item::rule(|i| !i.active);
     assert_eq!(rows.ask(&Item::plan().first())?, rows.first());
     assert_eq!(rows.query(|i| !i.active).first()?, Some(&rows[2]));
-    assert_eq!(inactive.on(&rows).first()?, Some(&rows[2]));
+    assert_eq!(rows.matching(&inactive).first()?, Some(&rows[2]));
     assert_eq!(rows.scoped(|i| !i.active).first()?, Some(&rows[2]));
     #[cfg(feature = "guard")]
     {

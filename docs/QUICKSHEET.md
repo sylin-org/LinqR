@@ -11,8 +11,7 @@ To reuse a question, save it before choosing a source.
 <!-- example: quick_ask -->
 ```rust
 let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
-let count = waiting.count();
-let now = tickets.ask(&count)?;
+let now = tickets.matching(&waiting).count()?;
 ```
 
 On the [four tickets](wiki/Home.md), `now` is `2`. An empty string still
@@ -21,19 +20,20 @@ counts as an assignee. Only `None` means unassigned.
 | I need to | Write |
 | --- | --- |
 | Check one ticket | `waiting.matches(&ticket)?` |
-| List matching IDs | `waiting.on(&tickets).select(\|t\| t.id).all()?` |
+| List matching IDs | `tickets.matching(&waiting).select(\|t\| t.id).all()?` |
 | Test every row | `tickets.every(waiting.test())?` |
-| Get a count and a sum | `let totals = waiting.aggregate(\|t\| (t.count(), t.points.sum()));` then `tickets.ask(&totals)?` |
-| Reuse those totals under a grant | `tickets.under(&permit).ask(&totals)?` |
+| Get a count and a sum | `tickets.matching(&waiting).aggregate(\|t\| (t.count(), t.points.sum()))?` |
+| Reuse those totals under a grant | `let totals = waiting.aggregate(\|t\| (t.count(), t.points.sum()));` then `tickets.under(&permit).ask(&totals)?` |
 | Count and sum projected numbers | `waiting.select(\|t\| t.points).aggregate(\|n\| (n.count(), n.sum()))` |
 | Count and sum per owner | `tickets.query(\|t\| t.open).group_by(\|t\| t.assignee).select(\|t\| (t.key(), t.count(), t.points.sum())).all()?` |
-| Find newly eligible rows | `let added = proposed.except(&waiting);` then `added.on(&tickets).all()?` |
+| Find newly eligible rows | `let added = proposed.except(&waiting);` then `tickets.matching(&added).all()?` |
 | Generate a possible new match (`verify`) | `let possible = added.is_satisfiable();` then `possible.materialize()?`. `Unknown` and `Unsatisfiable` both give `None`. |
-| Ask [a database](PROVIDERS.md#try-the-ticket-queries) | `table.ask(&count).await?` |
+| Ask [a database](PROVIDERS.md#try-the-ticket-queries) | `table.matching(&waiting).count().await?` |
 | Name a Boolean calculation | `let is_open = Ticket::value(\|t\| t.open); tickets.query(&is_open).count()?` |
 
 ## Follow changes
 
+Save `let count = waiting.count();` to follow the same count across sources.
 Import `linqr_stream::{Follow, Track}` for signals and keyed changes.
 To hand a watch to a caller, return the stream. The first poll reads the
 table. Collecting the stream waits for every signal, which can take forever.
@@ -42,7 +42,7 @@ table. Collecting the stream waits for every signal, which can take forever.
 | --- | --- | --- |
 | [Arrivals](wiki/Follow-a-count.md) | Running count, including repeated deliveries | `feed.running().ask(&count)` |
 | [Refresh signals](wiki/Watch-a-queue.md) | Initial count and each different total | `table.follow(signals).ask(&count)` |
-| Refresh signals | Which tickets changed, even if the total stayed equal | `table.follow(signals).query(waiting.test()).changes(64)?` |
+| Refresh signals | Which tickets changed, even if the total stayed equal | `table.follow(signals).matching(&waiting).changes(64)?` |
 | Old and new row | What changed in the whole matching row | `Delta::matching(&waiting, Some(&before), Some(&after))?` |
 | Old and new row | What a caller can see in a keyed selection | `selection.change(Some(&before), Some(&after))?` |
 
@@ -53,6 +53,7 @@ Read each row independently. `open` stands for `tickets.query(|t| t.open)`.
 | Operator | What it does | Example |
 | --- | --- | --- |
 | `query` | Keep rows that satisfy a closure, `q!` or `rule.test()`. Compare optional columns with `Some(...)` and check list membership with `is_in(&values)`. | `tickets.query(\|t\| t.open && t.id.is_in(&ids))` |
+| `matching` | Keep rows that satisfy a saved rule at this point in the query. | `tickets.matching(&waiting)` |
 | `and` / `or` | Require an additional condition or allow an alternative to a saved rule. | `waiting.and(\|t\| t.points >= 8)` |
 | `then` / `on` | Compose two detached plans or bind a plan to a source. | `let work = backlog.then(&ranked);` then `work.on(&tickets)` |
 | `contains_at_least` | Require a minimum number of matching search terms. | `tickets.query(\|t\| t.title.contains_at_least(terms, 2))` |
@@ -90,7 +91,7 @@ from `scoped` or `under`, borrow it with `(&tenant).query(..)`.
 | `at_least(n)` / `exactly(n)` | Test whether at least `n` rows or exactly `n` rows survive. Earlier sorts and groups still run. | `open.at_least(2)?` |
 | `count` | Surviving row count after filters and windows. | `open.take(3).count()?` |
 | `top(n, key)` / `bottom(n, key)` | Highest or lowest `n` rows by `key`. | `table.top(5, \|t\| (t.points, t.id)).await?` |
-| `sum` / `avg` / `min` / `max` | Checked single-measure reductions (associative `i128`/`u128` for integer `sum`). | `open.sum(\|t\| t.points)?` |
+| `sum` / `avg` / `min` / `max` | `sum` gives zero for no values. `min`, `max` and `avg` return `Option` even for required fields. | `open.sum(\|t\| t.points)?` |
 | `aggregate` | Fold multiple measures in one pass or server query. On empty input `count` and `sum` give zero, `min`, `max` and `avg` give `None`. | `open.aggregate(\|t\| (t.count(), t.points.sum()))?` |
 | `seek_after(cursor, n)` | Return `SeekPage<Out>`. The next cursor encodes order keys and requires unmasked fields. | `ranked.seek_after(cursor.as_ref(), 20).await?` |
 | `ask(&question)` | Run a saved question on a compatible source. | `table.ask(&workload).await?` |
@@ -127,7 +128,7 @@ On vectors whose elements implement `Ord`, call `LinqSource::max(&tickets, |t| t
 | `Rule::matches`, `Delta::matching` | Evaluate a `Rule<T>` on one row or classify `(before, after)` into a `Delta`. | `Delta::matching(&active, Some(&old), Some(&new))?` |
 | `#[rules]` with `#[must]` and `#[should]` | Collect required (`Must`) and advisory (`Warn`) checks. Slice with `policy.only(severity)`. | `let policy = Ticket::policy();` |
 | `policy.rule(code)` | Borrow the condition that passes a named check. A missing code gives `None`. | `policy.rule("size").map(\|rule\| rule.failing())` |
-| `passing` / `failing` | Select rows meeting all required checks or failing at least one. | `policy.failing().on(&tickets).count()?` |
+| `passing` / `failing` | Select rows meeting all required checks or failing at least one. | `tickets.matching(policy.failing()).count()?` |
 | `validate` / `validate_batch` | Accept the original input or return it with violations or an evaluation error. | `policy.validate(ticket)?` |
 | `triage` | Split a batch into accepted and rejected rows with rejection indices. | `policy.triage(&tickets)?` |
 | `audit(&policy)` | Explain rows violating any rule (`Must` or `Warn`), pushed down to the source. Narrow with `policy.only(RuleSeverity::Must)`. | `tickets.audit(&policy)?` |

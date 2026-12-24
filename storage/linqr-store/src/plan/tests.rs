@@ -52,7 +52,7 @@ fn planners_stop_at_the_same_checked_conjunct_even_inside_a_nested_and() {
             Err(EvalError::DivisionByZero)
         };
         assert_eq!(filter.matches(&row), expected);
-        assert_eq!(filter.on(&vec![row.clone()]).exists(), expected);
+        assert_eq!(vec![row.clone()].matching(&filter).exists(), expected);
         let mut router = Router::new();
         router.subscribe(filter.clone()).unwrap();
         assert_eq!(router.route(&row).map(|ids| !ids.is_empty()), expected);

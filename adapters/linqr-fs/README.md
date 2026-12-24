@@ -20,11 +20,8 @@ The walk classifies each path before opening a directory by name. If another pro
 use linqr_fs::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // `fs` is imported by `linqr_fs::prelude::*`. Inventory reads start at the terminal.
-    let rust = fs.files("src").matching("**/*.rs").plan();
-
-    let files = rust.on(&fs.files("src")).count()?;
-    let bytes = rust.on(&fs.files("src")).sum(|f| f.size)?;
+    let (files, bytes) = fs.files("src").matching("**/*.rs")
+        .aggregate(|f| (f.count(), f.size.sum()))?;
     println!("{files} Rust files, {bytes} bytes");
     Ok(())
 }

@@ -12,8 +12,7 @@ A support team has four tickets. Which ones still need an owner?
 <!-- example: wiki_count -->
 ```rust
 let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
-let ids = waiting.select(|t| t.id).all();
-let queue = tickets.ask(&ids)?;
+let queue = tickets.matching(&waiting).select(|t| t.id).all()?;
 ```
 
 The answer is `[41, 43]`. Jo already owns 42 and ticket 44 is closed.

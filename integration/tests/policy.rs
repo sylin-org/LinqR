@@ -152,10 +152,10 @@ async fn rules_partition_vec_feed_and_sqlite_and_seal_the_scope() -> anyhow::Res
         (policy.passing(), compliant),
         (policy.failing(), violating),
     ] {
-        let local: Vec<i64> = plan.on(&invoices)
+        let local: Vec<i64> = invoices.matching(&plan)
             .select(|invoice| invoice.id)
             .all()?;
-        let database: Vec<i64> = plan.on(sqlite)
+        let database: Vec<i64> = sqlite.matching(&plan)
             .order_by(|invoice| invoice.id)
             .select(|invoice| invoice.id)
             .all()
@@ -264,7 +264,7 @@ async fn live_mongo_matches_policy_audits_and_enforces_validator_and_scope() -> 
         (policy.passing(), &expected_compliant),
         (policy.failing(), &expected_violating),
     ] {
-        let selected: Vec<i64> = plan.on(mongo)
+        let selected: Vec<i64> = mongo.matching(&plan)
             .order_by(|invoice| invoice.id)
             .select(|invoice| invoice.id)
             .all()

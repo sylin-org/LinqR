@@ -7,11 +7,13 @@ Which unassigned ticket has the highest estimate? Start with the original four t
 <!-- example: wiki_first -->
 ```rust
 let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
-let first = waiting.on(&tickets).order_by(|t| t.points.desc()).take(1).all()?;
-println!("Next ticket: {}", first[0].id);
+let first = tickets.matching(&waiting).order_by(|t| t.points.desc()).first()?;
+if let Some(ticket) = first {
+    println!("Next ticket: {}", ticket.id);
+}
 ```
 
-Ticket 43 wins with 13 points. Ticket 41 has three.
+Ticket 43 wins with 13 points. If nobody is waiting, `first` is `None`.
 
 ## Saving an ordering
 

@@ -40,11 +40,9 @@ fn backlog() -> Vec<Ticket> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tickets = backlog();
     let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
-    let count = waiting.count();
-    let ids = waiting.select(|t| t.id).all();
 
-    println!("Waiting: {}", tickets.ask(&count)?);
-    println!("Queue: {:?}", tickets.ask(&ids)?);
+    println!("Waiting: {}", tickets.matching(&waiting).count()?);
+    println!("Queue: {:?}", tickets.matching(&waiting).select(|t| t.id).all()?);
     Ok(())
 }
 ```
@@ -58,11 +56,16 @@ Queue: [41, 43]
 
 ## Reusing the rule for a count and a list
 
-`waiting` decides which rows qualify. `count` and `ids` save two questions.
-Each `ask` reads the vector. To try a handoff, insert these lines before `Ok(())`.
+What changes when Jo takes ticket 41? Save both questions and ask them
+before and after the handoff. Insert these lines before `Ok(())`.
 
 <!-- example: wiki_reuse -->
 ```rust
+let count = waiting.count();
+let ids = waiting.select(|t| t.id).all();
+assert_eq!(tickets.ask(&count)?, 2);
+assert_eq!(tickets.ask(&ids)?, [41, 43]);
+
 let mut edited = backlog();
 edited[0].assignee = Some("Jo".into());
 assert_eq!(edited.ask(&count)?, 1);
@@ -100,7 +103,7 @@ Ticket 44 also has no owner. It passes because it's closed.
 
 For a one-off answer, `tickets.query(|t| t.open).count()?` counts all
 three open tickets immediately. To reuse just the rule, start with
-`waiting.on(&tickets)` and add `.all()?` to collect the matching tickets.
+`tickets.matching(&waiting)` and add `.all()?` to collect the matching tickets.
 
 Keep query closures pure. LinqR can replay them while recording branches.
 Log results in the code that reads them.

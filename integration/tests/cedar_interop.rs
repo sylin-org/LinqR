@@ -133,7 +133,7 @@ async fn cedar_partial_authorization_matches_vec_sqlite_and_live_mongodb() -> an
     let sqlite_db = Sqlite::in_memory()?;
     let sqlite_table = sqlite_db.create_table::<Record>()?;
     sqlite_db.insert(&rows)?;
-    let sql: Vec<i64> = plan.on(&sqlite_table)
+    let sql: Vec<i64> = sqlite_table.matching(&plan)
         .order_by(|p| p.id)
         .select(|p| p.id)
         .all()
@@ -142,7 +142,7 @@ async fn cedar_partial_authorization_matches_vec_sqlite_and_live_mongodb() -> an
 
     if let Some(db) = live::database() {
         let mongo = live::Scratch::seeded(db, &rows)?;
-        let docs: Vec<i64> = plan.on(&mongo.0)
+        let docs: Vec<i64> = mongo.0.matching(&plan)
             .order_by(|p| p.id)
             .select(|p| p.id)
             .all()?;
@@ -219,7 +219,7 @@ fn a_policy_when_clause_preserves_rule_selection_and_string_literals() -> anyhow
     let plan = policy.passing();
     let clause = when(&plan)?;
     let cedar: PolicySet = format!("permit (principal, action, resource) {clause};").parse()?;
-    let expected: Vec<i64> = plan.on(&rows).select(|p| p.id).all()?;
+    let expected: Vec<i64> = rows.matching(&plan).select(|p| p.id).all()?;
     assert_eq!(expected.len(), 3);
     assert_eq!(allowed_ids(&cedar, &entities(&rows), &rows), expected);
     Ok(())
@@ -507,12 +507,12 @@ fn nested_presence_is_a_resource_rooted_path() -> anyhow::Result<()> {
     ] {
         let clause = when(&question)?;
         let cedar: PolicySet = format!("permit (principal, action, resource) {clause};").parse()?;
-        let local: Vec<i64> = question.on(&rows).select(|c| c.id).all()?;
+        let local: Vec<i64> = rows.matching(&question).select(|c| c.id).all()?;
         assert_eq!(local, expected, "{clause}");
         assert_eq!(decided(&cedar), expected, "{clause}");
         let partial = Authorizer::new().is_authorized_partial(&request(), &cedar, &Entities::empty());
         let lifted = authorized::<Customer>(&partial)?;
-        let lifted_ids: Vec<i64> = lifted.on(&rows).select(|c| c.id).all()?;
+        let lifted_ids: Vec<i64> = rows.matching(&lifted).select(|c| c.id).all()?;
         assert_eq!(lifted_ids, expected, "{clause}");
     }
 

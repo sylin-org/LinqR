@@ -81,7 +81,7 @@ fn both_frontends_and_a_saved_filter_agree() {
     let saved = Order::rule(q!(|o| o.total >= 500 && o.tenant_id == 1));
     assert_eq!(by_closure, [2]);
     assert_eq!(by_macro, by_closure);
-    assert_eq!(saved.on(&rows).select(|o| o.id).all().unwrap(), by_closure);
+    assert_eq!(rows.matching(&saved).select(|o| o.id).all().unwrap(), by_closure);
 }
 
 #[test]
@@ -179,7 +179,7 @@ fn a_name_reserved_in_2024_stays_usable() {
     let rows = vec![Turbine { id: 1, gen: 40 }, Turbine { id: 2, gen: -3 }];
     assert_eq!(rows.query(|gen| gen.gen > 0).select(|gen| gen.id).all().unwrap(), [1]);
     assert_eq!(rows.query(q!(|gen| gen.gen > 0 && gen.gen())).select(q!(|gen| gen.id)).all().unwrap(), [1]);
-    assert_eq!(Turbine::rule(q!(|gen| gen.gen > 0)).on(&rows).count().unwrap(), 1);
+    assert_eq!(rows.matching(Turbine::rule(q!(|gen| gen.gen > 0))).count().unwrap(), 1);
     assert_eq!(
         rows.select(q!(|t| Reading { gen: t.gen })).all().unwrap(),
         [Reading { gen: 40 }, Reading { gen: -3 }]

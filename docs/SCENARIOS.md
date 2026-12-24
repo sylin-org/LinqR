@@ -90,17 +90,18 @@ Tickets 3 and 4 tie at eight points. Ascending ID breaks the tie, giving `[3, 4]
 ```rust
 let open = Ticket::rule(|t| t.open);
 let priority_backlog = open.and(|t| t.points >= 8);
-let here = priority_backlog.on(&tickets).count()?;
-let elsewhere = priority_backlog.on(&other_queue).exists()?;
+let here = tickets.matching(&priority_backlog).count()?;
+let elsewhere = other_queue.matching(&priority_backlog).exists()?;
 ```
 
-Two tickets qualify here. None qualify in the other queue. Save the ordering
-and window too if you always want the biggest ticket first.
+Two tickets qualify here. None qualify in the other queue. Which one
+should we tackle first? Pick the largest estimate, then the lowest ID.
 
 <!-- example: next_id -->
 ```rust
-let top_open = priority_backlog.order_by(|t| (t.points.desc(), t.id)).take(1);
-let next_id = top_open.on(&tickets).select(|t| t.id).first()?;
+let next_id = tickets.matching(&priority_backlog)
+    .order_by(|t| (t.points.desc(), t.id))
+    .select(|t| t.id).first()?;
 ```
 
 ### Which tickets would a lower cutoff add?
@@ -328,7 +329,7 @@ let rules = Ticket::policy()
 
 let triage = rules.triage(&tickets)?;
 let audit = db.audit(&rules).await?;
-let archived = rules.failing().on(&db).all().await?;
+let archived = db.matching(rules.failing()).all().await?;
 ```
 
 ## 13. Check a plan before sending it to a provider
@@ -390,16 +391,16 @@ let mut changes = rust.changes().rows();
 let next = changes.pull(1).await?;
 ```
 
-Save the plan to total the bytes and print the first ten changes to nonempty Rust files.
+Use the same pattern to total the bytes and print the first ten changes to nonempty Rust files.
 
 <!-- example: files -->
 ```rust
 use linqr_fs::prelude::*;
 
-let rust = fs.files(root).matching("**/*.rs").plan();
-let bytes = rust.on(&fs.files(root)).sum(|f| f.size)?;
+let rust = "**/*.rs";
+let bytes = fs.files(root).matching(rust).sum(|f| f.size)?;
 
-rust.on(&fs.files(root))
+fs.files(root).matching(rust)
     .query(|f| f.size > 0)
     .changes()
     .take(10)
@@ -431,7 +432,7 @@ let (rows, _) = ranked
 <!-- example: rate -->
 ```rust
 let rate = Invoice::rule(|i| i.quantity > 0 && i.total / i.quantity > 0);
-let rejected_ids = rate.failing().on(&invoices).select(|i| i.id).all()?;
+let rejected_ids = invoices.matching(rate.failing()).select(|i| i.id).all()?;
 let rules = Invoice::policy().must("rate", "Unit price must be positive", rate.test())?;
 let violations = db.audit(&rules).await?;
 ```
@@ -464,7 +465,7 @@ while let Some(n) = answers.try_next().await? {
 let lines = Rel::<Order, OrderItem>::new(|o, i| o.id == i.order_id);
 let value = OrderItem::value(|i| i.item_value * i.item_count);
 let shipped = OrderItem::rule(|i| i.shipped);
-let large = orders.with(lines.on(&items).query(shipped.test()).sum(value).above(30));
+let large = orders.with(lines.on(items.matching(&shipped)).sum(value).above(30));
 let ready = orders.with(lines.on(&items).every(|i| i.ready));
 let packed = orders.with(lines.on(&items)).with(lines.on(&items).every(|i| i.ready));
 ```

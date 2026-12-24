@@ -12,6 +12,24 @@ fn tickets() -> Vec<Ticket> {
 }
 
 #[test]
+fn matching_uses_the_current_rows_and_the_same_plan_as_an_inline_condition() {
+    let rows = vec![Ticket { points: 0, cost: 0.0 }, Ticket { points: 2, cost: 1.0 }];
+    let positive = Ticket::rule(|t| t.points > 0);
+    let saved = rows.matching(&positive).plan();
+    let inline = rows.query(|t| t.points > 0).plan();
+    assert_eq!(saved.stages(), inline.stages());
+    assert_eq!(saved.params_unredacted(), inline.params_unredacted());
+    assert_eq!(saved.to_string(), inline.to_string());
+
+    assert_eq!(rows.take(1).matching(&positive).count(), Ok(0));
+    assert_eq!(rows.matching(&positive).take(1).count(), Ok(1));
+    let over_three = i64::rule(|p| *p > 3);
+    assert_eq!(rows.select(|t| t.points + 2).matching(over_three).all(), Ok(vec![4]));
+    assert_eq!(rows.under(&positive).matching(positive.or(|_| true)).count(), Ok(1));
+    assert_eq!(rows.into_source().matching(positive).count(), Ok(1));
+}
+
+#[test]
 fn composition_preserves_guards_in_both_field_orders() {
     let rows = tickets();
     let project = Ticket::plan().select(q!(|t| Ratio { score: 9 / t.points, points: t.points }));
@@ -46,16 +64,17 @@ fn refused_queries_stay_refused_without_probing_subsequent_steps() {
     let bad = Ticket::rule(|t| ids.iter().any(|&id| t.points == id));
     let rows = tickets();
     let expected = Err(EvalError::Capture(CaptureError::DecisionsPerProbe));
-    assert_eq!(bad.on(&rows).count(), expected);
+    assert_eq!(rows.matching(&bad).count(), expected);
     assert_eq!(rows.query(bad.test()).count(), expected);
     assert_eq!(rows.take(0).query(bad.test()).count(), expected);
-    assert_eq!((!&bad).on(&rows).count(), expected);
-    assert_eq!((Rule::empty() | &bad).on(&rows).count(), expected);
+    assert_eq!(rows.take(0).matching(&bad).count(), expected);
+    assert_eq!(rows.matching(!&bad).count(), expected);
+    assert_eq!(rows.matching(Rule::empty() | &bad).count(), expected);
     assert_eq!(Ticket::plan().then(&bad).on(&rows).count(), expected);
     let probed = std::cell::Cell::new(false);
     let totals = bad.aggregate(|t| { probed.set(true); t.count() });
     assert_eq!(rows.ask(&totals).unwrap_err(), EvalError::Capture(CaptureError::DecisionsPerProbe));
-    let grouped = bad.on(&rows).group_by(|t| t.points)
+    let grouped = rows.matching(&bad).group_by(|t| t.points)
         .select(|t| { probed.set(true); (t.key(), t.count()) });
     assert_eq!(grouped.count(), expected);
     let _ = bad.and(|_| { probed.set(true); true });

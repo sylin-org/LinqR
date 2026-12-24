@@ -4,6 +4,12 @@
 
 ## Test coverage
 
+Run `cargo test --locked -p linqr-integration --test business_flows` for
+[20 requests](../integration/tests/business_flows.rs) covering invoices,
+shipping and stock. A customer with two overdue invoices appears once.
+Paying an invoice changes the next month's balance. A repeated stockout
+counts twice on an arrival feed and once in the current inventory.
+
 The [parcel study](ROADMAP.md#what-the-parcel-exercise-revealed) separates
 first attempts from corrected code. Three regression checks carry its
 findings forward.

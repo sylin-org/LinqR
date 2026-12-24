@@ -66,7 +66,7 @@ fn detached_matches_validates_capture_but_skips_excluded_row_arithmetic() {
     let expected = refused.validate().unwrap_err();
     for result in [
         excluded.matches(&refused, &rows[0]),
-        refused.on(&rows.under(&excluded)).exists(),
+        rows.under(&excluded).matching(&refused).exists(),
     ] {
         assert!(matches!(result, Err(GuardedError::Source(e)) if e == expected));
     }
@@ -389,7 +389,7 @@ fn scoped_collections_defeat_or_broadening_and_window_slot_leakage() {
         .all()
         .unwrap();
     assert_eq!(widener, vec![3, 4]);
-    assert_eq!(Rule::empty().on(&tenant_42).count().unwrap(), 3);
+    assert_eq!(tenant_42.matching(Rule::empty()).count().unwrap(), 3);
     assert_eq!((&tenant_42).sum(|i| i.price).unwrap(), 120);
 
     // Chained `.scoped(..)` narrows monotonically and never exposes unscoped input total:

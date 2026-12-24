@@ -34,8 +34,8 @@
 //!     ])?;
 //!
 //!     let unassigned = Ticket::rule(|t| t.open && t.assignee.is_none());
-//!     let ids = unassigned.on(&tickets).order_by(|t| t.id).select(|t| t.id).all()?;
-//!     let points = unassigned.on(&tickets).sum(|t| t.points)?;
+//!     let ids = tickets.matching(&unassigned).order_by(|t| t.id).select(|t| t.id).all()?;
+//!     let points = tickets.matching(&unassigned).sum(|t| t.points)?;
 //!
 //!     assert_eq!((ids, points), (vec![41, 43], 16));
 //!     Ok(())

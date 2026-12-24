@@ -399,7 +399,7 @@ fn named_relationships_compose_with_captured_filters() -> Result<(), EvalError> 
 
     let min_qty = 2_i64;
     let filtered = orders
-        .join(order_lines.on(&lines).query(|l| l.qty >= min_qty))
+        .join(order_lines.on(lines.query(|l| l.qty >= min_qty)))
         .select(|o, l| (o.id, l.qty))
         .all()?;
     assert_eq!(filtered, vec![(10, 2)]);

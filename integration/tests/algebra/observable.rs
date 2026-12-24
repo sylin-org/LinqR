@@ -89,40 +89,41 @@ fn proptest_observable_compositions_match_rust() {
     macro_rules! check {
         ($plan:expr, $terminal:ident $(($n:expr))?, $expected:expr) => {{
             let plan = $plan;
+            let question = plan.$terminal($($n)?);
             let expected = $expected;
             assert_eq!(
-                plan.on(&lines).$terminal($($n)?),
+                lines.ask(&question),
                 expected,
                 "Vec {}",
                 plan.describe()
             );
             assert_eq!(
-                evaluated(plan.on(js).$terminal($($n)?)),
+                evaluated(js.ask(&question)),
                 expected,
                 "JsonDoc {}",
                 plan.describe()
             );
             assert_eq!(
-                evaluated(plan.on(pq).$terminal($($n)?)),
+                evaluated(pq.ask(&question)),
                 expected,
                 "Parquet {}",
                 plan.describe()
             );
             assert_eq!(
-                evaluated(plan.on(rb).$terminal($($n)?)),
+                evaluated(rb.ask(&question)),
                 expected,
                 "redb {}",
                 plan.describe()
             );
             assert_eq!(
-                evaluated(rt.block_on(async { plan.on(sq).$terminal($($n)?).await })),
+                evaluated(rt.block_on(async { sq.ask(&question).await })),
                 expected,
                 "SQLite {}",
                 plan.describe()
             );
             if let Some(pg) = &table {
                 assert_eq!(
-                    evaluated(rt.block_on(async { plan.on(pg).$terminal($($n)?).await })),
+                    evaluated(rt.block_on(async { pg.ask(&question).await })),
                     expected,
                     "PostgreSQL {}",
                     plan.describe()
@@ -130,7 +131,7 @@ fn proptest_observable_compositions_match_rust() {
             }
             if let Some(mongo) = &coll {
                 assert_eq!(
-                    evaluated(plan.on(mongo).$terminal($($n)?)),
+                    evaluated(mongo.ask(&question)),
                     expected,
                     "MongoDB {}",
                     plan.describe()
@@ -521,7 +522,7 @@ fn proptest_observable_compositions_match_rust() {
                     else { peers.all(|r| !r.exempt) }
                 }).map(|l| l.id).collect::<Vec<_>>();
                 let same_units = Rel::<Line, Line>::new(|l, r| l.units == r.units);
-                let peers = same_units.on(range(lo, hi).on(&lines));
+                let peers = same_units.on(lines.matching(range(lo, hi)));
                 let matches = if shape == 13 { peers.at_least(take) }
                     else if shape == 14 { peers.sum(|r| r.id).above(delta) }
                     else { peers.every(q!(|r| !r.exempt)) };

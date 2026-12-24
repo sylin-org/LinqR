@@ -27,11 +27,8 @@ fn main() -> Result<(), linqr::EvalError> {
     ];
 
     let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
-    let count = waiting.count();
-    let ids = waiting.select(|t| t.id).all();
-
-    assert_eq!(tickets.ask(&count)?, 2);
-    assert_eq!(tickets.ask(&ids)?, [41, 43]);
+    assert_eq!(tickets.matching(&waiting).count()?, 2);
+    assert_eq!(tickets.matching(&waiting).select(|t| t.id).all()?, [41, 43]);
 
     let workload = waiting.aggregate(|t| (t.count(), t.points.sum()));
     let large = Ticket::rule(|t| t.points >= 8);
@@ -51,6 +48,8 @@ then just the one worth at least eight points.
 
 Only 43 still needs an owner. The arrival count stays at two. A [live queue](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Watch-a-queue.md)
 can report that 41 left with `Delta::matching(&waiting, Some(&before), Some(&after))?`.
+
+Save the count with `let count = waiting.count();` to ask across sources.
 
 | To ask | Use |
 | --- | --- |

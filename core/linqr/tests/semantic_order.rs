@@ -18,7 +18,7 @@ fn enum_rank_belongs_to_the_column() {
     let explicit = Case::rule(q!(|r| r.p > Priority::Low));
     for f in [plain, explicit, Case::rule(|r| Priority::Low < r.p),
               Case::rule(|r| r.p > r.other), Case::rule(q!(|r| matches!(r.p, Priority::High)))] {
-        assert_eq!(f.on(&rows).select(|r| r.id).all().unwrap(), [2]);
+        assert_eq!(rows.matching(&f).select(|r| r.id).all().unwrap(), [2]);
     }
 }
 
@@ -95,14 +95,14 @@ fn a_decision_does_not_depend_on_the_block_containing_the_next_error() {
             assert_eq!(masks.nth(bad - 1), Some((bad, Err(EvalError::DivisionByZero))));
             let scoped = rows.under(&checked);
             let demand = Row::plan().query(|r| r.id >= 0);
-            assert_eq!(checked.on(&rows).exists(), Ok(true));
+            assert_eq!(rows.matching(&checked).exists(), Ok(true));
             assert_eq!(demand.on(&scoped).exists(), Ok(true));
             assert_eq!(demand.on(&scoped).take(0).count(), Ok(0));
             assert_eq!(demand.on(&scoped).take(bad).sum(|r| r.x), Ok(bad as i64));
             assert_eq!(demand.on(&scoped).at_least(bad + 1), Err(EvalError::DivisionByZero));
-            assert_eq!(checked.on(&rows).count(), Err(EvalError::DivisionByZero));
-            assert_eq!(checked.on(&rows).skip(bad).exists(), Err(EvalError::DivisionByZero));
-            assert_eq!(checked.on(&rows).at_least(bad), Ok(true));
+            assert_eq!(rows.matching(&checked).count(), Err(EvalError::DivisionByZero));
+            assert_eq!(rows.matching(&checked).skip(bad).exists(), Err(EvalError::DivisionByZero));
+            assert_eq!(rows.matching(&checked).at_least(bad), Ok(true));
         }
     }
 }
@@ -199,7 +199,7 @@ fn scopes_observe_the_same_barriers_and_zero_demand_as_explicit_stages() {
         assert_eq!((&scoped).take(1).order_by(|r| r.id).exists(), Ok(true));
         assert_eq!((&scoped).order_by(|r| r.id).exists(), Err(EvalError::DivisionByZero));
         assert_eq!((&scoped).order_by(|r| r.id).at_least(1),
-            f.on(&rows).order_by(|r| r.id).at_least(1));
+            rows.matching(&f).order_by(|r| r.id).at_least(1));
     }
     let bad = Row::rule(|r| (0..65).filter(|_| r.id >= 0).count() >= 2);
     let refused = EvalError::Capture(CaptureError::DecisionsPerProbe);

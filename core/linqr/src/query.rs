@@ -545,8 +545,8 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
         Plan::from_logical(self.logical)
     }
 }
-impl<T: Queryable, O, M> Plan<T, O, M> {
-    /// Ask a source to use this rule or selection. The original stays reusable.
+impl<T: Queryable, O, M: StagedMode<Staged = M>> Plan<T, O, M> {
+    /// Bind a saved pipeline to a source. For a row rule use [`LinqSource::matching`].
     pub fn on<S: LinqSource<Entity = T>>(&self, source: S) -> Query<S, O, M> {
         Query::start(source, self.clone())
     }
@@ -908,6 +908,20 @@ impl<S: LinqSource, Out, M, I: QueryInput<S>> Query<S, Out, M, I> {
     }
 }
 
+/// A condition that can select rows of `T`. Adapters can supply domain-specific
+/// inputs, such as a path pattern for a file entry.
+pub trait IntoRule<T: Queryable> {
+    fn into_rule(self) -> Rule<T>;
+}
+
+impl<T: Queryable> IntoRule<T> for &Rule<T> {
+    fn into_rule(self) -> Rule<T> { self.clone() }
+}
+
+impl<T: Queryable> IntoRule<T> for Rule<T> {
+    fn into_rule(self) -> Rule<T> { self }
+}
+
 pub trait LinqSource: Sized {
     type Entity: Queryable;
 
@@ -938,6 +952,11 @@ pub trait LinqSource: Sized {
         -> Query<Self, Self::Entity, WholeRow, Self, crate::monitor::Reporting<crate::Monitor<'p>>>
     {
         Query::start(self, Plan::new()).on_progress(f)
+    }
+
+    /// Select rows that meet a saved condition, e.g. `invoices.matching(&overdue).count()?`.
+    fn matching(self, condition: impl IntoRule<Self::Entity>) -> Query<Self, Self::Entity> {
+        Query::start(self, condition.into_rule().into())
     }
 
     fn query<R, F>(self, f: F) -> Query<Self, Self::Entity>
@@ -1202,7 +1221,7 @@ pub trait LinqSource: Sized {
 ///
 /// Borrowed standard collections keep their own methods. For a vector,
 /// `tickets.first()` gives an `Option<&Ticket>`. To ask for the first match,
-/// use `tickets.query(|t| t.open).first()?` or `open.on(&tickets).first()?`.
+/// use `tickets.query(|t| t.open).first()?` or `tickets.matching(&open).first()?`.
 /// Generic sources can use `source.ask(&T::plan().first())`.
 pub trait FirstRow: LinqSource {
     /// Return the first matching row, or `None` if there is no match.
@@ -1215,6 +1234,11 @@ pub trait FirstRow: LinqSource {
 }
 
 impl<S: LinqSource, O: Queryable, M, I: QueryInput<S>> Query<S, O, M, I> {
+    /// Match the rows at this point, after any earlier window or projection.
+    pub fn matching(self, condition: impl IntoRule<O>) -> Self {
+        self.then(&condition.into_rule())
+    }
+
     /// Appends an ordered `Filter` stage. Takes an unadorned closure or `q!(|p| ..)`.
     pub fn query<R, F>(mut self, f: F) -> Self
     where

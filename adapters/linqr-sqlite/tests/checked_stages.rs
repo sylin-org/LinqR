@@ -445,7 +445,7 @@ async fn inspection_uses_the_prepared_question_or_its_refusal() -> anyhow::Resul
     let policy = Policy::<Issue>::new().must("valid", "id != 2", |r| r.id != 2)?;
     let saved = Issue::plan().audit(&policy);
     let direct = db.blocking().table::<Issue>();
-    let expected = policy.failing().on(&table).explain().await?;
+    let expected = table.matching(policy.failing()).explain().await?;
     let actual = table.explain(&saved).await?;
     assert_eq!(actual.steps, expected.steps);
     assert_ne!(actual.steps, table.explain(&Issue::plan().all()).await?.steps);

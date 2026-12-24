@@ -277,7 +277,7 @@ and still waiting for an assignee? Apply the rule on SQLite and join by ID.
 ```rust
 use linqr::prelude::*;
 let shortlist = vec![42_i64, 43];
-let (waiting_tickets, ids) = locally((waiting.on(&table), &shortlist), 4);
+let (waiting_tickets, ids) = locally((table.matching(&waiting), &shortlist), 4);
 let matching = waiting_tickets.join(ids.on(|ticket, id| ticket.id == *id))
     .select(|ticket, _| ticket.id)
     .all().await?;

@@ -6,7 +6,7 @@ Use when an application asks several questions over the same rows. Start with `l
 
 | If the caller changes... | Save | Bind |
 | --- | --- | --- |
-| The answer (count, list, audit) | `Ticket::rule(...)` | `rule.on(source)` |
+| The answer (count, list, audit) | `Ticket::rule(...)` | `source.matching(&rule)` |
 | The source of an ordered or projected list | `Ticket::rule(...)` followed by stages | `plan.on(source)` |
 | The source of a total or summary | A terminal on a detached rule or plan | `source.ask(&question)` |
 
@@ -70,13 +70,13 @@ fn main() -> Result<(), linqr::EvalError> {
     let tenant = tickets.under(&tenant_rule);
     assert_eq!((&tenant).ask(&workload)?, (3, 24));
 
-    let summaries = unassigned.on(&tenant)
+    let summaries = tenant.matching(&unassigned)
         .order_by(|t| t.points.desc())
         .select(|t| Summary(t.id, t.points)).all()?;
     assert_eq!(summaries, vec![Summary { id: 3, points: 13 }, Summary { id: 1, points: 3 }]);
 
     // q! captures multi-branch expressions and struct literals in one AST pass.
-    let added = newly_included.on(&tenant)
+    let added = tenant.matching(&newly_included)
         .select(q!(|t| Summary {
             id: t.id,
             points: if t.priority == Priority::Critical { t.points * 2 } else { t.points },
@@ -86,7 +86,7 @@ fn main() -> Result<(), linqr::EvalError> {
     assert!(tickets[0].non_negative());
     let policy = Ticket::policy();
     let points = policy.rule("POINTS").expect("declared above");
-    assert!(!points.failing().on(&tenant).exists()?);
+    assert!(!tenant.matching(points.failing()).exists()?);
     assert!((&tenant).audit(&policy)?.is_empty());
     Ok(())
 }

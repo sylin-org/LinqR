@@ -22,18 +22,6 @@ pub struct RelatedSum<I: JoinInput, P, F, V> {
 }
 
 impl<I: JoinInput, P, F> Relationship<I, P, F> {
-    /// Limit related rows, preserving every input role for later rebinding.
-    pub fn query<R: IntoFilter<I::Row>>(
-        self, f: impl Fn(&<I::Row as Queryable>::Proxy) -> R,
-    ) -> Relationship<Query<I::Source, I::Row, WholeRow, Bound<I::Spec, I::Handles>>, P, F> {
-        let (branch, handles) = self.input.into_branch();
-        let input = Query::from_input(
-            Bound { spec: branch.input, handles },
-            Plan::<I::Row>::from_logical(branch.plan).query(f),
-        );
-        Relationship { input, key: self.key, criterion: (), proxy: PhantomData }
-    }
-
     fn require(self, criterion: Test<I::Row>) -> Relationship<I, P, F, Test<I::Row>> {
         Relationship { input: self.input, key: self.key, criterion, proxy: PhantomData }
     }

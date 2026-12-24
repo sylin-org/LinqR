@@ -11,9 +11,7 @@ metadata:
 
 # Build with LinqR
 
-Start with the answer. A `Rule` decides which rows qualify. A saved
-question fixes what to return. Ask once for the current answer or follow it
-over time.
+How many open tickets need an owner? Start with the tickets and ask for the count.
 
 ```rust
 use linqr::prelude::*;
@@ -23,9 +21,8 @@ struct Ticket { id: i64, open: bool, assignee: Option<String> }
 
 fn main() -> Result<(), EvalError> {
     let tickets = vec![Ticket { id: 41, open: true, assignee: None }];
-    let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
-    let count = waiting.count();
-    assert_eq!(tickets.ask(&count)?, 1);
+    let waiting = tickets.query(|t| t.open && t.assignee.is_none()).count()?;
+    assert_eq!(waiting, 1);
     Ok(())
 }
 ```
@@ -51,6 +48,9 @@ matches the task. CI runs the examples against `linqr 0.2.0`.
 - Check the resolved version and features with `cargo tree -p linqr`.
   Keep all LinqR dependencies on one source and release or Git revision.
   Use `cargo doc --no-deps` for the local API.
+- Reusing the condition? Save `let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());`
+  and use `tickets.matching(&waiting)`. To repeat the whole count across
+  sources, save `let count = waiting.count();`.
 - Use `tickets.ask(&count)?` on a collection or `table.ask(&count).await?`
   on an async table. For several measures, use
   `waiting.aggregate(|t| (t.count(), t.points.sum()))`. Count rows and

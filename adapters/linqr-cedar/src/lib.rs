@@ -37,7 +37,7 @@
 //!         Ticket { id: 41, open: true, points: 3 },
 //!         Ticket { id: 42, open: true, points: 8 },
 //!     ];
-//!     assert_eq!(allowed.on(&tickets).select(|t| t.id).all()?, [42]);
+//!     assert_eq!(tickets.under(&allowed).select(|t| t.id).all()?, [42]);
 //!     Ok(())
 //! }
 //! ```
@@ -178,7 +178,7 @@ mod tests {
         ];
 
         for filter in &filters {
-            let expected: Vec<i64> = filter.on(&rows).select(|p| p.id).all().unwrap();
+            let expected: Vec<i64> = rows.matching(filter).select(|p| p.id).all().unwrap();
             let clause = when(filter).unwrap();
             let cedar: PolicySet =
                 format!("permit (principal, action, resource) {clause};")
@@ -193,7 +193,7 @@ mod tests {
                 &Entities::empty(),
             );
             let lifted = authorized::<Item>(&partial).unwrap();
-            let actual: Vec<i64> = lifted.on(&rows).select(|p| p.id).all().unwrap();
+            let actual: Vec<i64> = rows.matching(&lifted).select(|p| p.id).all().unwrap();
             assert_eq!(actual, expected);
         }
 
@@ -209,7 +209,7 @@ mod tests {
             &Entities::empty(),
         );
         let lifted = authorized::<Item>(&partial).unwrap();
-        let actual: Vec<i64> = lifted.on(&rows).select(|p| p.id).all().unwrap();
+        let actual: Vec<i64> = rows.matching(&lifted).select(|p| p.id).all().unwrap();
         assert_eq!(actual, vec![1]);
 
         // Unsupported `like` patterns (suffix, prefix, multi-wildcard, exact) cleanly refuse to lift:

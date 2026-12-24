@@ -2,7 +2,7 @@
 
 [Run your first query](wiki/Run-the-example.md) · [Operator quicksheet](QUICKSHEET.md) · [Recipes](SCENARIOS.md) · [Provider support](PROVIDERS.md)
 
-Stages run in the order you write them. `query` filters rows and `select` chooses the output for each row. See [why stage order matters](wiki/Build-a-queue.md#why-stage-order-matters) for an example with `take(2)`.
+Stages run in the order you write them. Filter with `query` for an inline condition or `matching` for a saved rule. Use `select` to choose the output for each row. See [why stage order matters](wiki/Build-a-queue.md#why-stage-order-matters) for an example with `take(2)`.
 
 - [Save a rule, plan or question](#rules-plans-and-questions) and [compare two rules](#bind-and-compare-rules)
 - [Order and page results](#order-windows-and-keyset-pagination), [stream rows incrementally](#reading-rows-and-pages), or [observe progress](#observe-a-run-with-monitor)
@@ -108,7 +108,7 @@ let by_closure = tickets.query(|t| t.open && t.points >= min).all()?;
 let by_macro = tickets.query(q!(|t| t.open && t.points >= min)).all()?;
 
 let urgent = Ticket::rule(q!(|t| t.meta.priority >= Priority::High));
-let urgent_open = urgent.and(|t| t.open).on(&tickets).all()?;
+let urgent_open = tickets.matching(urgent.and(|t| t.open)).all()?;
 ```
 
 ### Differences between the frontends
@@ -129,7 +129,7 @@ common messages.
 
 A **rule** decides whether one row qualifies. Capture it once with
 `let open = Ticket::rule(|t| t.open);`. Check a ticket with `open.matches(&ticket)?`
-or use `open.on(&tickets)` to start a query. Narrow it with
+or use `tickets.matching(&open)` to start a query. Narrow it with
 `let urgent = open.and(|t| t.points >= 8);`. Both rules stay available.
 
 - `urgent.or(|t| t.id == 7)` accepts urgent tickets and ticket 7.
@@ -159,7 +159,7 @@ A **plan** can also contain ordering, windows or projections. For example,
 describes a selection whose membership depends on other rows. It cannot test
 one ticket. Use `top.on(&tickets)`, or append a saved selection after a stage
 with `then(&next)`. Later predicates see the surviving rows in the current shape.
-Bind a one-shot feed by value, as in `open.on(feed)`. A bound query consumes that input when you ask for an answer.
+Bind a one-shot feed by value, as in `feed.matching(&open)`. A bound query consumes that input when you ask for an answer.
 
 A **question** fixes the answer shape. Save `let count = urgent.count();`
 and reuse `tickets.ask(&count)?` or `table.ask(&count).await?`.
@@ -251,7 +251,7 @@ The verifier supports Booleans, unit enums, `InSet`, signed and unsigned integer
 floats, `Date`, `Timestamp`, `Uuid`, `char`, `String` prefixes/suffixes and ordering, byte strings,
 field-to-field inequality chains, `Witness::materialize()`, and `policy.audit_rules()`.
 
-Define `let added = after.except(&before);` once. Count newly admitted rows with `tickets.ask(&added.count())?`. Reverse the operands for rows leaving the set. The [rule change example](../examples/tickets/examples/rule_change.rs) runs one question across `Vec`, SQLite, and a `Feed`.
+Define `let added = after.except(&before);` once. Count newly admitted rows with `tickets.matching(&added).count()?`. Reverse the operands for rows leaving the set. The [rule change example](../examples/tickets/examples/rule_change.rs) runs one question across `Vec`, SQLite, and a `Feed`.
 
 To search for a distinguishing row without data, use `added.is_satisfiable()`. Calling `materialize()` constructs an entity that satisfies `after` and fails `before`, filling unconstrained required fields of nested structs with valid defaults while leaving independent optional fields `None`. Inspect the verdict before calling `materialize()` if you need to tell `Unsatisfiable` apart from `Unknown`, since both return `Ok(None)`.
 
@@ -354,7 +354,7 @@ A source carrying column checks cannot become a join input.
 ```rust
 let tenant = sqlite.scoped(|t| t.tenant_id == 42);
 let any_status = Ticket::rule(|t| t.open).or(|t| !t.open);
-let widened: Vec<Ticket> = any_status.on(&tenant)
+let widened: Vec<Ticket> = tenant.matching(any_status)
     .order_by(|t| t.id).all().await?;
 let first_two: Vec<Ticket> = (&tenant)
     .order_by(|t| (t.points, SortDir::Desc)).take(2).all().await?;
@@ -364,11 +364,25 @@ let first_two: Vec<Ticket> = (&tenant)
 
 Count rows with `t.count()`. Put `sum()`, `min()`, `max()` or `avg()` on
 the value you want to measure. A missing estimate still counts as a
-ticket. It contributes nothing to the sum or the average.
+ticket. It contributes nothing to the sum or the average. `min` and `max`
+return an `Option` even for required fields. An empty selection has no extrema.
+
+For double credit on estimates of eight points or more, use an ordinary `if`.
 
 <!-- example: measure_inputs -->
 ```rust
 let open = Ticket::rule(|t| t.open);
+let credit = tickets.matching(&open).aggregate(|t| {
+    let earned = if t.points >= 8 { t.points * 2 } else { t.points };
+    (t.points.sum(), earned.sum())
+})?;
+assert_eq!(credit, (29, 50));
+assert_eq!(tickets.take(0).max(|t| t.points)?, None);
+
+let missing = [None::<i64>, None];
+let estimates = missing.aggregate(|n| (n.count(), n.sum(), n.max()))?;
+assert_eq!(estimates, (2, 0, None));
+
 let workload = open.aggregate(|t| (t.count(), t.points.sum()));
 let points = open.select(|t| t.points);
 let totals = points.aggregate(|n| (n.count(), n.sum()));
@@ -463,7 +477,7 @@ let by_region: Vec<(String, u64, Decimal)> = orders
 assert_eq!(by_region, [("NA".into(), 2, dec("36.00"))]);
 ```
 
-`lines.on(&items).query(shipped.test())` limits the children **before**
+`lines.on(items.matching(&shipped))` limits the children **before**
 counting or summing. `every` holds for an empty set, and both `at_least(0)`
 and `sum(value).above(-1)` admit a parent with no matching children.
 See [per-parent tests](SCENARIOS.md#20-which-orders-have-enough-qualifying-items).
@@ -567,7 +581,7 @@ checks column access and skips the caller predicate on excluded rows.
 
 A reusable business rule becomes a mandatory restriction only when the
 host seals it on a source or in a grant. `tickets.under(&policy.passing())`
-restricts rows. `policy.passing().on(&tickets)` is a caller selection.
+restricts rows. `tickets.matching(policy.passing())` is a caller selection.
 Keep the unrestricted source with the host.
 
 To review a saved question, use `let checked = question.under(&permit)?;`.

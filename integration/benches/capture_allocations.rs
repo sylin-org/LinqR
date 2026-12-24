@@ -159,7 +159,7 @@ fn main() {
     let search = filter.exists();
     let first_q = filter.first();
     let total = filter.sum(|t| t.points);
-    let saved = count(|_| filter.on(black_box(&tickets)).exists().unwrap());
+    let saved = count(|_| black_box(&tickets).matching(&filter).exists().unwrap());
     let hit = count(|_| black_box(&tickets).ask(&search).unwrap());
     let one = count(|_| black_box(&tickets).ask(&first_q).unwrap());
     let found = count(|_| black_box(&tickets).find(42).unwrap());

@@ -57,7 +57,7 @@ async fn detached_questions_reuse_native_terminals() -> anyhow::Result<()> {
         assert_eq!(table.ask(&values).await?, expected);
         assert_eq!(table.ask(&total).await?, expected.iter().sum::<i64>());
         assert_eq!(ranked.on(&rows).sum(amount)?, rows.ask(&total)?);
-        assert_eq!(table.query(urgent.test()).count().await?, urgent.on(&rows).count()?);
+        assert_eq!(table.query(urgent.test()).count().await?, rows.matching(&urgent).count()?);
     }
     assert_eq!(rows.ask(&cost)?, 11);
     assert_eq!(db.blocking().table::<Ticket>().ask(&cost)?, 11);
@@ -134,7 +134,7 @@ async fn one_question_over_arrivals_and_replacements() -> anyhow::Result<()> {
     let edit = |id, points| Ticket { id, points, open: true };
     let arrivals = || Feed::replay([edit(1, 8), edit(1, 8), edit(2, 13)]);
     assert_eq!(arrivals().running().ask(&cost).await?, [8, 16, 29]);
-    assert_eq!(arrivals().running().query(open.test()).count().await?, [1, 2, 3]);
+    assert_eq!(arrivals().running().matching(&open).count().await?, [1, 2, 3]);
 
     let db = Sqlite::in_memory()?;
     let table = db.create_table::<Ticket>()?;
@@ -148,7 +148,7 @@ async fn one_question_over_arrivals_and_replacements() -> anyhow::Result<()> {
     });
 
     db.insert(&first)?;
-    let totals = (&table).follow(signals()).query(open.test()).sum(|t| t.points);
+    let totals = (&table).follow(signals()).matching(&open).sum(|t| t.points);
     assert_eq!(edits.get(), 0);
     assert_eq!(totals.await?, [21, 13]);
     assert_eq!(edits.get(), 2);
@@ -173,7 +173,7 @@ async fn one_question_over_arrivals_and_replacements() -> anyhow::Result<()> {
     let signals = stream::poll_fn(move |cx| rx.poll_recv(cx));
     let mut watch = (&table)
         .follow(signals)
-        .query(open.test())
+        .matching(&open)
         .select(|t| (t.id, t.points))
         .changes_by(2, |t| t.0)?;
     let mut changes = vec![watch.try_next().await?.unwrap()];
@@ -192,7 +192,7 @@ async fn one_question_over_arrivals_and_replacements() -> anyhow::Result<()> {
     let mut visible = std::collections::BTreeMap::new();
     for (rows, change) in [first.as_slice(), &replacement, &last].into_iter().zip(changes) {
         change.apply(&mut visible);
-        let expected = open.on(rows).order_by(|t| t.id).select(|t| (t.id, t.points)).all()?;
+        let expected = rows.matching(&open).order_by(|t| t.id).select(|t| (t.id, t.points)).all()?;
         assert_eq!(visible.values().copied().collect::<Vec<_>>(), expected);
     }
     Ok(())
@@ -240,11 +240,11 @@ async fn arguments_are_independent_of_literals_and_other_bindings() -> anyhow::R
         assert_eq!(rows.ask(&question)?, expected);
         assert_eq!(table.ask(&question).await?, expected);
         assert_eq!(
-            minimum(lo).on(&rows).count()?,
+            rows.matching(minimum(lo)).count()?,
             rows.iter().filter(|t| t.points >= lo).count()
         );
     }
-    assert_eq!(original.on(&rows).count()?, 1);
+    assert_eq!(rows.matching(&original).count()?, 1);
     Ok(())
 }
 
@@ -326,7 +326,7 @@ async fn groups_qualify_the_right_input_without_changing_left_multiplicity() -> 
     let margin = Item::value(|i| i.qty - 5);
     check!(rows.with(lines.on(&items).sum(margin).above(-5)), [0, 2, 3, 4]);
     check!(rows.without(lines.on(&items).sum(margin).above(-5)), [1]);
-    check!(rows.with(lines.on(&items).query(ready.test()).sum(qty).above(2)), [2]);
+    check!(rows.with(lines.on(items.matching(&ready)).sum(qty).above(2)), [2]);
     Ok(())
 }
 
@@ -528,8 +528,8 @@ fn wide_queries_cross_mask_boundaries_without_probing() -> anyhow::Result<()> {
         });
         let q = test(n);
         let expected = rows.count();
-        assert_eq!(q.on(&sample).count()?, expected);
-        assert_eq!(q.on(&sample).exists()?, expected != 0);
+        assert_eq!(sample.matching(&q).count()?, expected);
+        assert_eq!(sample.matching(&q).exists()?, expected != 0);
     }
     assert_eq!(sample.query(q!(|w| w.owner.is_none())).count()?, 65);
     assert_eq!(

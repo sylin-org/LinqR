@@ -4,6 +4,11 @@
 
 LinqR turns application rules into typed queries that people and programs can inspect and run. The application controls what each caller can see.
 
+How many tickets are still open? `tickets.query(|t| t.open).count()?`
+is the whole answer. Name the condition when someone needs it again.
+Save the count when you need to ask more than one source. Follow it
+when someone needs to know that the answer changed.
+
 [**Rules, Questions and Answers**](docs/SCENARIOS.md#rules-questions-and-answers)
 describe the same [ticket queue](README.md) from three angles.
 
@@ -115,7 +120,7 @@ For `1.0.0`, an application that depends only on `linqr` should be able to upgra
 6. **Reuse mechanisms.** Give each responsibility one owner and share the implementation when two features need the same behavior. For example, `Rows` paging reads the same progress counters that `Monitor` reports.
 7. **Break and rebuild throughout Prelude.** Backward compatibility carries no weight before `1.0.0`. Replace misaligned designs across the workspace in one change, updating callers, tests, and docs together and deleting old shims.
 8. **One intent, one plan.** A shorthand belongs in the API when it names a common intent and expands to an ordinary query. Field, row, and source spellings preserve stage position, expression, and bound values, so they share evaluation, traversal, caching, subscriptions, and optimizations. See [ADR 0029](docs/adr/0029-canonical-predicates-and-filesystem-changes.md).
-9. **Intent without scaffolding.** Read the call without its implementation. A person or an agent should be able to name the rule, the question, the answer shape and when work happens. Keep choices that change authority, completeness, ownership or cost visible. Remove any step that only repeats what the preceding expression already established.
+9. **Start with the business requirement.** The simplest expression of a business requirement should be the most natural way to write it in LinqR. Each additional concept must earn its place through an additional requirement. A new reader should be able to reconstruct the request from the code alone. Keep choices that change authority, completeness, ownership, timing or cost visible.
 
 ## When to stop generalizing
 

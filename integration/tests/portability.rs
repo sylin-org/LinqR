@@ -86,15 +86,15 @@ fn reused_filter_snapshots_its_binding_and_observes_each_source() {
         let plan = scored_below(limit);
         let expected: Vec<_> = data.iter().filter(|i| i.score < limit).map(|i| i.id).collect();
         assert_eq!(ids(&four_engines(&data, &plan.order_by(|i| i.id))), expected);
-        assert_eq!(saved.on(&data).count().unwrap(), 2);
+        assert_eq!(data.matching(&saved).count().unwrap(), 2);
     }
     let changed = vec![Incident {
         score: 0,
         ..data[0].clone()
     }];
-    assert!(saved.on(&changed).exists().unwrap());
-    assert_eq!(saved.on(&changed).sum(|i| i.score).unwrap(), 0);
-    assert_eq!(saved.on(&data).sum(|i| i.score).unwrap(), 15);
+    assert!(changed.matching(&saved).exists().unwrap());
+    assert_eq!(changed.matching(&saved).sum(|i| i.score).unwrap(), 0);
+    assert_eq!(data.matching(&saved).sum(|i| i.score).unwrap(), 15);
 }
 
 /// Runs one plan on the four engines and requires the same sequence from each:

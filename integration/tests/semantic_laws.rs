@@ -788,7 +788,7 @@ async fn a_warning_can_fail_an_audit_but_cannot_change_a_decision() -> anyhow::R
     assert!(matches!(table.ask(&audit).await,
         Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))));
     assert_eq!(rules.triage(&rows)?.accepted.len(), 2);
-    assert_eq!(rules.failing().on(&table).select(|t| t.id).all().await?, [5]);
+    assert_eq!(table.matching(rules.failing()).select(|t| t.id).all().await?, [5]);
     let accepted = rules.validate(&rows[0]).unwrap();
     assert!(std::ptr::eq(accepted, &rows[0]));
     assert!(matches!(rules.validate(&rows[1]), Err(Rejected::Violations { value, violations })

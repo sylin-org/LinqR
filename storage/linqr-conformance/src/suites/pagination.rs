@@ -47,8 +47,7 @@ pub(crate) fn pagination<D: ConformanceTarget>(
         ) {
             let mut cursor: Option<linqr::Cursor> = None;
             loop {
-                let mem_page = plan.on(seed)
-                    .seek_after(cursor.as_ref(), page_size)
+                let mem_page = seed.ask(&plan.seek_after(cursor.as_ref(), page_size))
                     .expect("reference seek_after succeeded");
                 let prepared = plan
                     .prepare_seek(cursor.as_ref(), page_size)

@@ -1947,7 +1947,7 @@ fn wildcard_oracle<T: Eq>(
 
 #[test]
 fn proptest_wildcards_agree_across_paths_plans_and_streams() {
-    use linqr_fs::prelude::{EntryKind, ExplicitPathMatches, FileEntry, Matching, PathMatches};
+    use linqr_fs::prelude::{EntryKind, ExplicitPathMatches, FileEntry, PathMatches};
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
     proptest!(algebra_config(), |(
         path in "[abé/]{1,12}",

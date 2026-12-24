@@ -40,20 +40,20 @@ fn the_complement_includes_null_and_respects_set_algebra() {
     let value = above(20);
     let open = Row::rule(|row| row.open);
     let both = &value & &open;
-    assert_eq!(both.on(&rows).count().unwrap(), 1);
-    assert_eq!((!&both).on(&rows).count().unwrap(), 3);
+    assert_eq!(rows.matching(&both).count().unwrap(), 1);
+    assert_eq!(rows.matching(!&both).count().unwrap(), 3);
     let de_morgan = !&value | !&open;
-    assert_eq!(de_morgan.on(&rows).count().unwrap(), 3);
+    assert_eq!(rows.matching(&de_morgan).count().unwrap(), 3);
     let commuted = !&open | !&value;
     let complemented = !&both;
     assert_eq!(de_morgan.to_string(), commuted.to_string());
     assert_eq!(de_morgan.to_string(), complemented.to_string());
-    assert_eq!((!Rule::<Row>::empty()).on(&rows).count().unwrap(), 0);
+    assert_eq!(rows.matching(!Rule::<Row>::empty()).count().unwrap(), 0);
     assert!(matches!(
         Rule::try_from(both.take(1)),
         Err(PlanAlgebraError::ExpectedFilterOnly)
     ));
-    let query = both.on(&rows).skip(None).take(Some(1))
+    let query = rows.matching(&both).skip(None).take(Some(1))
         .when(false, |_| false)
         .when_some(None::<i64>, |r, n| r.value == Some(n));
     assert_eq!(query.count().unwrap(), 1);
@@ -147,13 +147,13 @@ fn typed_filter_composes_infallibly_and_widens_on_sort_or_window() {
     let complement: Rule<Row> = !&conj;
     let de_morgan: Rule<Row> = !high | !&open;
     assert_eq!(complement.to_string(), de_morgan.to_string());
-    assert_eq!(conj.on(&rows).count().unwrap(), 1);
-    assert_eq!(complement.on(&rows).count().unwrap(), 3);
+    assert_eq!(rows.matching(&conj).count().unwrap(), 1);
+    assert_eq!(rows.matching(&complement).count().unwrap(), 3);
 
     // Borrowing rows (`&Row`), `group_by`, and dead-sort pruning work directly on `Rule<Row>`:
-    let borrowed: Vec<&Row> = open.on(&rows).all().unwrap();
+    let borrowed: Vec<&Row> = rows.matching(&open).all().unwrap();
     assert_eq!(borrowed.len(), 3);
-    let grouped: Vec<(bool, u64)> = open.on(&rows)
+    let grouped: Vec<(bool, u64)> = rows.matching(&open)
         .group_by(|r| r.open)
         .select(|g| (g.key(), g.count()))
         .all()
@@ -267,10 +267,10 @@ fn disjunction_is_part_of_a_rule_before_it_joins_the_query() {
     ];
     let either = Row::rule(|r| r.value == Some(1)).or(|r| r.value == Some(2));
     let open = Row::rule(|r| r.open);
-    assert_eq!((&open & &either).on(&rows).count(), Ok(2));
-    assert_eq!(open.on(&rows).then(&either).count(), Ok(2));
-    assert_eq!(open.on(&rows).take(1).then(&either).count(), Ok(1));
-    assert_eq!(open.or(|r| r.value == Some(2)).on(&rows).count(), Ok(3));
+    assert_eq!(rows.matching(&open & &either).count(), Ok(2));
+    assert_eq!(rows.matching(&open).then(&either).count(), Ok(2));
+    assert_eq!(rows.matching(&open).take(1).then(&either).count(), Ok(1));
+    assert_eq!(rows.matching(open.or(|r| r.value == Some(2))).count(), Ok(3));
 }
 
 #[test]

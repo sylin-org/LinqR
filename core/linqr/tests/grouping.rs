@@ -116,7 +116,7 @@ fn one_row_vocabulary_for_the_depot_a_dock_and_a_projected_scalar() -> Result<()
         assert_eq!(rows.under(&local).ask(question)?, (2, 60));
         assert_eq!(Vec::<Parcel>::new().ask(question)?, (0, 0));
     }
-    let by_dock = bulky.on(&rows).group_by(|p| p.dock)
+    let by_dock = rows.matching(&bulky).group_by(|p| p.dock)
         .select(|p| (p.key(), p.key.min(), p.count(), p.kg.sum()))
         .order_by(|r| r.0).all()?;
     assert_eq!(by_dock, [(1, Some(3), 2, 60), (2, Some(9), 1, 90)]);

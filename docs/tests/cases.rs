@@ -96,7 +96,7 @@ mod readme {
         ));
 
         example!(net_diff);
-        assert_eq!(proposed.on(&tickets).count()?, count);
+        assert_eq!(tickets.matching(&proposed).count()?, count);
         example!(net_moves);
         assert_eq!((added, removed), (vec![42], vec![41]));
         example!(net_witness);
@@ -139,8 +139,8 @@ mod readme {
         use linqr_stream::Feed;
 
         let tickets = backlog();
-        example!(readme_rule);
-        assert_eq!(now, 2);
+        example!(readme_queue);
+        assert_eq!(queue, [41, 43]);
         example!(alert_rule);
 
         // Only tickets 41 through 43 have arrived. The stream never yields 44 or EOF.
@@ -175,8 +175,8 @@ mod readme {
             tickets
         };
         let tickets = backlog();
-        example!(readme_rule);
-        assert_eq!(now, 2);
+        example!(readme_queue);
+        assert_eq!(queue, [41, 43]);
         example!(alert_rule);
         let incoming = futures_util::stream::iter(arrivals());
         let mut received = Vec::new();
@@ -226,8 +226,8 @@ mod readme {
             assert!(README.contains(&row.replace('—', "None")));
             assert!(COMPARISON.contains(&row));
         }
-        example!(readme_rule);
-        answers("readme_rule", &[&format!("result: {now}")]);
+        example!(readme_now);
+        answers("readme_now", &[&format!("result: {now}")]);
         example!(readme_queue);
         answers("readme_queue", &[&format!("result: {queue:?}")]);
         assert_eq!((now, queue), (2, vec![41, 43]));
@@ -250,7 +250,7 @@ mod readme {
         edited[2].assignee = Some("Jo".into());
         db.driver().replace_rows(&edited)?;
         assert_eq!(updates.try_next().await?, None);
-        assert_eq!(waiting.on(&edited).select(|t| t.id).all()?, [41]);
+        assert_eq!(edited.matching(&waiting).select(|t| t.id).all()?, [41]);
 
         example!(readme_proposed);
         assert_eq!(total, now);
@@ -356,10 +356,7 @@ mod wiki {
         let tickets = backlog();
         example!(wiki_count);
         assert_eq!(queue, [41, 43]);
-        let count = waiting.count();
         example!(wiki_reuse);
-        assert_eq!(tickets.ask(&count)?, 2);
-        assert_eq!(tickets.ask(&ids)?, queue);
         example!(wiki_handoff);
         let flagged: Vec<_> = findings.iter().map(|(t, _)| t.id).collect();
         assert_eq!(flagged, [41, 43]);
@@ -381,8 +378,7 @@ mod wiki {
     fn stage_order_and_errors() -> anyhow::Result<()> {
         let tickets = backlog();
         example!(wiki_first);
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].id, 43);
+        assert_eq!(first.map(|t| t.id), Some(43));
         example!(wiki_rank);
         example!(wiki_windows);
         assert_eq!(open_in_top_two, [43]);
@@ -787,7 +783,7 @@ mod scenarios {
             let witness = possible.materialize()?.expect("a lower cutoff admits a ticket");
             assert!(proposed.matches(&witness)? && !priority_backlog.matches(&witness)?);
             assert_eq!((here, visible), (1, 0));
-            assert_eq!(added.on(&tickets).select(|t| t.id).all()?, [2]);
+            assert_eq!(tickets.matching(&added).select(|t| t.id).all()?, [2]);
 
             let mut revised = backlog_rows();
             revised[1].points = 8;
@@ -1195,7 +1191,7 @@ mod diagnostics {
         let products: Vec<Product> = [(1, true, false, 50), (2, true, false, 250), (3, false, true, 900)]
             .map(|(id, available, adult_only, price)| Product { id, available, adult_only, price })
             .into();
-        let matching = |rule: &Rule<Product>| rule.on(&products).count();
+        let matching = |rule: &Rule<Product>| products.matching(rule).count();
 
         example!(diagnostic_terminal);
         assert_eq!(count, 3);
@@ -1224,7 +1220,7 @@ mod diagnostics {
         struct Record { tag: OpaqueId }
         let records = vec![Record { tag: OpaqueId(1) }, Record { tag: OpaqueId(2) }];
         example!(diagnostic_flag);
-        assert_eq!(exact.on(&records).count()?, 1);
+        assert_eq!(records.matching(&exact).count()?, 1);
         example!(diagnostic_inline);
         assert_eq!((matching(&half_price)?, matching(&above_five)?), (2, 3));
         example!(diagnostic_projection);

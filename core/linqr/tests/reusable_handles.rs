@@ -101,8 +101,8 @@ fn row_scopeted_and_guarded_handles_are_reusable_without_borrows_and_seal_scopes
 
     // The alternative matches a row outside the grant. Neither binding can expose it.
     let either = Invoice::rule(|i| i.id == 2).or(|i| i.tenant_id == 2);
-    assert_eq!(either.on(&invoices).count().unwrap(), 2);
-    assert_eq!(either.on(&tenant_invoices).select(|i| i.id).all().unwrap(), [2]);
+    assert_eq!(invoices.matching(&either).count().unwrap(), 2);
+    assert_eq!(tenant_invoices.matching(&either).select(|i| i.id).all().unwrap(), [2]);
     assert_eq!(tenant_invoices.query(either.test()).count().unwrap(), 1);
     assert_eq!(
         tenant_invoices

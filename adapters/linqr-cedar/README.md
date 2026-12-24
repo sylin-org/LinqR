@@ -45,7 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ticket { id: 41, open: true, points: 3 },
         Ticket { id: 42, open: true, points: 8 },
     ];
-    assert_eq!(allowed.on(&tickets).select(|t| t.id).all()?, [42]);
+    assert_eq!(tickets.under(&allowed).select(|t| t.id).all()?, [42]);
     Ok(())
 }
 ```

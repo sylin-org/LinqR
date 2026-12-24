@@ -107,10 +107,10 @@ In LinqR, `Ticket::rule` names a condition independently of the collection.
 ```rust
 let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
 
-let badge = waiting.on(&tickets).count()?;
+let badge = tickets.matching(&waiting).count()?;
 // result: 2
 
-let queue = waiting.on(&tickets).all()?;
+let queue = tickets.matching(&waiting).all()?;
 // result: tickets 41 and 43
 ```
 
@@ -135,7 +135,7 @@ let stored = table.ask(&reviews).await?;
 // result: 2
 ```
 
-`waiting.count()` borrows the rule. `waiting.on(&tickets).all()?` still returns the matching rows.
+`waiting.count()` borrows the rule. `tickets.matching(&waiting).all()?` still returns the matching rows.
 
 ## Refreshing a saved query on change signals
 
@@ -188,10 +188,10 @@ Applying those derived rules to the backlog shows which tickets move:
 
 <!-- example: net_moves -->
 ```rust
-let added = joining.on(&tickets).select(|t| t.id).all()?;
+let added = tickets.matching(&joining).select(|t| t.id).all()?;
 // result: [42]
 
-let removed = leaving.on(&tickets).select(|t| t.id).all()?;
+let removed = tickets.matching(&leaving).select(|t| t.id).all()?;
 // result: [41]
 ```
 

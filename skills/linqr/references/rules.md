@@ -23,7 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Reading { online: true, temp_c: 80 },
         Reading { online: false, temp_c: 76 },
     ];
-    assert!(joining.on(&rows).all()?.is_empty());
+    assert!(rows.matching(&joining).all()?.is_empty());
 
     match joining.is_satisfiable() {
         Satisfiability::Satisfiable(w) => {

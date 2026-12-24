@@ -149,7 +149,7 @@ fn m5_live_replay_and_fresh_bounded_collection_query_agree_at_every_tick() {
                     TimedInput::Tick(tick_at) => {
                         let cutoff = Timestamp::from_micros(tick_at.micros() - window_us);
                         let tick_ts = *tick_at;
-                        let fresh_count = filter.on(&seen_rows)
+                        let fresh_count = seen_rows.matching(&filter)
                             .query(move |r| r.at > cutoff && r.at <= tick_ts)
                             .count()
                             .unwrap();

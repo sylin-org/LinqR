@@ -39,6 +39,7 @@ The records below link each milestone to its implementation or measurements.
 | M12.0 | Teach rules, questions and answers through a changing queue | Implemented | [Public documentation](#m120--public-documentation), [ticket tour](wiki/Home.md) |
 | M12.1 | Give each operation one owner across totals, edits and rule differences | Implemented | [Semantic ownership](#m121--semantic-ownership), [reader study](#what-the-parcel-exercise-revealed) |
 | M12.2 | Count rows and reduce values in totals and groups | Implemented | [Measures on values](#m122--measures-on-values), [query guide](QUERY.md#group-members-or-compute-measures) |
+| M12.3 | Start with the business request and add concepts as the request grows | Implemented | [Business workflows](#m123--business-workflows), [20 requests](../integration/tests/business_flows.rs) |
 
 <a id="m5-give-time-an-explicit-meaning"></a>
 
@@ -135,15 +136,15 @@ let qualifies = urgent.matches(&ticket)?;
 let count = urgent.count();
 let here = tickets.ask(&count)?;
 let there = table.ask(&count).await?;
-let next = urgent.on(&tickets).order_by(|t| (t.points.desc(), t.id)).take(5).all()?;
+let next = tickets.matching(&urgent).order_by(|t| (t.points.desc(), t.id)).take(5).all()?;
 ```
 
 | Previous call | Current call | What changes |
 | --- | --- | --- |
 | `Ticket::filter(…)` or `filter!(Ticket => …)` | `Ticket::rule(…)` | One constructor accepts an ordinary closure or `q!(…)`. Use `try_rule` for immediate capture errors. |
-| `tickets.apply(&urgent)` | `urgent.on(&tickets)` | Bind a saved rule or selection. Pass a one-shot feed by value. |
+| `tickets.apply(&urgent)` | `tickets.matching(&urgent)` | Select rows by a saved rule. Pass a one-shot feed by value. |
 | `queue.apply(&suffix)` | `queue.then(&suffix)` | Append stages at the current position. The suffix sees the current output type. |
-| `tickets.query(a).or(b)` | `Ticket::rule(a).or(b).on(&tickets)` | Alternatives belong to conditions. A window has no single-row truth value. |
+| `tickets.query(a).or(b)` | `tickets.matching(Ticket::rule(a).or(b))` | Alternatives belong to conditions. A window has no single-row truth value. |
 | `policy.must_filter(code, text, &open)` | `policy.must(code, text, open.test())` | Lend an existing rule to a predicate position. `warn` accepts the same input. |
 | `open.clone().take(2).count()` | `open.take(2).count()` | Derive another question without consuming the saved rule. Bound reads still consume their input. |
 
@@ -174,7 +175,7 @@ to capture local choices, change sources or test a whole group of children.
 | Parents missing items | `orders.without(lines.on(&items))` | Included |
 | At least two items | `orders.with(lines.on(&items).at_least(2))` | Count is zero |
 | Every item ready | `orders.with(lines.on(&items).every(ready.test()))` | Included |
-| Shipped value above 30 | `orders.with(lines.on(&items).query(shipped.test()).sum(value).above(30))` | Sum is zero |
+| Shipped value above 30 | `orders.with(lines.on(items.matching(&shipped)).sum(value).above(30))` | Sum is zero |
 
 Membership preserves each qualifying parent occurrence. `every` checks for the
 absence of a failing child. Count and sum use the existing grouped right input.
@@ -261,7 +262,7 @@ count equal. A keyed view delivers the exit and entry together.
 
 | Before | Now | Meaning |
 | --- | --- | --- |
-| `feed.changes(&count)` | `feed.running().ask(&count)` | The same fold answers inline questions such as `feed.running().query(open.test()).count()`. |
+| `feed.changes(&count)` | `feed.running().ask(&count)` | The same fold answers inline questions such as `feed.running().matching(&open).count()`. |
 | `feed.sliding_window_count(&open, minute, capacity)` | `feed.window(minute, capacity).ask(&count)` | Explicit ticks count matches in `(t − minute, t]`. Capacity limits retained timestamps. A page cannot define membership. |
 | `table.watch_on(&points, signals)` | `table.follow(signals).ask(&points)` | One initial read plus one serialized read per signal. Suppress equal answers after reading. |
 | `rule.classify(before, after)` or `rule.transition(before, after)` | `Delta::matching(&rule, before, after)?` | Match `Some(Delta::Entered(row))`, `Modified`, `Exited` or `None` directly. The router uses the same operation. |
@@ -388,8 +389,8 @@ let open   = Ticket::rule(|t| t.open);
 let urgent = open.and(|t| t.points >= 8);
 
 let qualifies = urgent.matches(&ticket)?;
-let count     = urgent.on(&table).count().await?;
-let next      = urgent.on(&table).top(5, |t| t.points).await?;
+let count     = table.matching(&urgent).count().await?;
+let next      = table.matching(&urgent).top(5, |t| t.points).await?;
 let proof     = urgent.implies(&open);
 ```
 
@@ -459,7 +460,7 @@ A capacity is never a `take`.
 
 Each row is a separate example. For the numbered ticket cases, use the
 [four tickets](SCENARIOS.md) in fixture order.
-Here `tickets` is local, `table` is async, `queue = open.on(&tickets)`
+Here `tickets` is local, `table` is async, `queue = tickets.matching(&open)`
 and `ordered_ids` is the ordering and projection in **03** without the limit.
 `paid` is the local paid order selection. `paid_rule` is its saved rule.
 `lines` is the [order relationship](#m103--relationships). `ranked` is the async text search in
@@ -471,35 +472,35 @@ before relying on a particular first row.
 | Case | Intent | Proposed Rust | Expected outcome |
 | --- | --- | --- | --- |
 | 01 | Any open tickets? | `tickets.query(\|t\| t.open).exists()?` | True at ticket 2. Stop there. False on empty input. |
-| 02 | Open points | `open.on(&tickets).sum(\|t\| t.points)?` | 21. An empty sum is zero. |
+| 02 | Open points | `tickets.matching(&open).sum(\|t\| t.points)?` | 21. An empty sum is zero. |
 | 03 | First two IDs by priority | `queue.order_by(\|t\| (t.points.desc(), t.id)).take(2).select(\|t\| t.id).all()?` | [3, 4]. Ascending ID breaks the tie. Ranking by points alone makes a weaker promise. |
-| 04 | Same priority rule elsewhere | `urgent.on(&other).exists()?` | False there. Here, `urgent.on(&tickets).count()?` gives 2. Neither read consumes the rule. |
+| 04 | Same priority rule elsewhere | `other.matching(&urgent).exists()?` | False there. Here, `tickets.matching(&urgent).count()?` gives 2. Neither read consumes the rule. |
 | 05 | Work per owner | `queue.group_by(\|t\| t.owner).select(\|g\| (g.key(), g.count(), g.points.sum())).all()?` | Owner 7 has two tickets worth 13. Owner 9 has one worth 8. |
 | 06 | Paid item value | `paid.join(items.on(\|o, i\| o.id == i.order_id)).sum(\|_, i\| i.item_value * i.item_count)?` | 35. Every matching pair contributes, including duplicate items. |
 | 09 | One consistent total | `queue.aggregate(\|g\| (g.count(), g.points.sum()))?` | (3, 21) in one answer. No second read. |
 | 10 | Paid orders awaiting items | `paid.without(items.on(\|o, i\| o.id == i.order_id)).select(\|o\| o.id).all()?` | Each qualifying parent ID once per parent, regardless of other parents’ item counts. |
 | 11 | Name a calculation | `let value = OrderItem::value(\|i\| i.item_value * i.item_count);` | Use `items.select(&value).all()?` or `items.sum(&value)?`. No proxy type. |
-| 20 | Shipped value above 30 | `orders.with(lines.on(&items).query(shipped.test()).sum(&value).above(30)).all()?` | Only shipped value counts. Exactly 30 and no items both fail. Group by the declared relationship. |
+| 20 | Shipped value above 30 | `orders.with(lines.on(items.matching(&shipped)).sum(&value).above(30)).all()?` | Only shipped value counts. Exactly 30 and no items both fail. Group by the declared relationship. |
 
 #### Reading over time
 
 | Case | Intent | Proposed Rust | Expected outcome |
 | --- | --- | --- | --- |
-| 07 | Watch open IDs arrive | `open.on(arrivals).select(\|t\| t.id).on_progress(report).for_each(show).await?` | Each matching arrival, even a repeated ID. Report delivery even when the total is unknown. |
+| 07 | Watch open IDs arrive | `arrivals.matching(&open).select(\|t\| t.id).on_progress(report).for_each(show).await?` | Each matching arrival, even a repeated ID. Report delivery even when the total is unknown. |
 | 08 | Pull two IDs at a time | `let mut pages = ordered_ids.pages(2)?;` | `pages.next()?` gives [3, 4], then [2], then end. No automatic drain. |
 | 16 | Watch Rust files | `fs.files(root).matching("**/*.rs").changes().for_each(show).await?` | Initial matching inventory, then file changes. An empty directory waits. |
-| 19 | Keep open points current | `let mut totals = table.follow(signals).query(open.test()).sum(\|t\| t.points);` | First poll reads 21. A signal yielding 21 stays silent. The next changed sum is delivered. |
+| 19 | Keep open points current | `let mut totals = table.follow(signals).matching(&open).sum(\|t\| t.points);` | First poll reads 21. A signal yielding 21 stays silent. The next changed sum is delivered. |
 
 #### Trust and evidence
 
 | Case | Intent | Proposed Rust | Expected outcome |
 | --- | --- | --- | --- |
-| 12 | Validate now and later | `let split = rules.triage(&batch)?; let rejected = rules.failing().on(&saved).all().await?;` | Only mandatory failures reject. `saved.audit(&rules).await?` also explains warnings. |
+| 12 | Validate now and later | `let split = rules.triage(&batch)?; let rejected = saved.matching(rules.failing()).all().await?;` | Only mandatory failures reject. `saved.audit(&rules).await?` also explains warnings. |
 | 13 | Review before sending | `let checked = question.under(&permit)?; let preview = checked.describe(); let ids = table.ask(&checked).await?;` | Deny forbidden fields locally. Describe the allowed shape without literals. Execute the checked question. |
 | 14 | Audit inside my SQLx statement | `sql.push_filter(&rules.failing())?;` | Append a bound predicate to the caller’s builder. The caller supplies the transaction and owns commit. |
 | 15 | Bridge to Cedar | `let condition = linqr_cedar::when(&rules.passing())?; let allowed = linqr_cedar::authorized::<Ticket>(&partial)?;` | Emit a condition. Independently lift a partial authorization response. Refuse unsupported residuals. |
 | 17 | Will this search use an index? | `let plan = ranked.explain().await?; let (rows, run) = ranked.measure().all().await?;` | Predict access before the read. Only a measurement can report deliveries and elapsed time. |
-| 18 | Which invoices fail? | `rate.failing().on(&invoices).select(\|i\| i.id).all()?` | Guarded zero quantity fails the rule. Unguarded division by zero stops with an evaluation error. |
+| 18 | Which invoices fail? | `invoices.matching(rate.failing()).select(\|i\| i.id).all()?` | Guarded zero quantity fails the rule. Unguarded division by zero stops with an evaluation error. |
 
 #### Rules and reusable questions
 
@@ -525,7 +526,7 @@ before relying on a particular first row.
 | A5 | Look up an entity | `tenant_tickets.find((tenant, id)).await?` | Optional row by the declared composite key. A hidden row is absent. |
 | A6 | Are all items ready? | `orders.with(lines.on(&items).every(\|i\| i.ready)).all()?` | An empty set satisfies every. Also require `with(lines.on(&items))` for nonempty orders. |
 | A7 | No measurements | `samples.aggregate(\|g\| (g.reading.min(), g.reading.max(), g.reading.avg()))?` | Three absent values on empty input. No fabricated zero. |
-| A8 | Keep rows or move them | `let rows = open.on(&tickets).all()?;` | Borrowed tickets stay borrowed. `open.on(tickets.into_source()).all()?` moves owned matches. |
+| A8 | Keep rows or move them | `let rows = tickets.matching(&open).all()?;` | Borrowed tickets stay borrowed. `tickets.into_source().matching(&open).all()?` moves owned matches. |
 | A9 | Edit this collection | `tickets.retain_matching(open.test())?;` | An explicit mutation. The caller keeps the same collection. On error leave it unchanged. |
 | A10 | Collect a set | `queue.select(\|t\| t.owner).collect::<BTreeSet<_>>()?` | The caller chooses the destination and its ordering. Choose a map for the last value per key in the requested order, or groups to retain all members. |
 | A11 | Keep the unmatched left row | `orders.left_join(lines.on(&items)).select(\|o, i\| (o.id, i.item_value)).all()?` | One absent right side for a parent with no items. A present zero is distinct. |
@@ -547,15 +548,15 @@ before relying on a particular first row.
 
 | Case | Intent | Proposed Rust | Expected outcome |
 | --- | --- | --- | --- |
-| E1 | Read one more row | `let mut rows = open.on(&table).rows(); let row = rows.next().await?;` | A cancelled wait can resume. Only exhaustion means end. A failed source cannot look empty. |
-| E2 | Pay for a percentage | `open.on(&table).with_total().on_progress(render).for_each(show).await?` | Compute the exact selected total only on request where supported. Unknown totals give no invented percentage. |
-| E3 | Stop on a write failure | `open.on(&table).try_for_each(save).await?` | Return the first failure. Release the cursor and distinguish cancellation from success. |
-| E4 | Observe without retaining | `open.on(&table).observe(&mut observer).for_each(send).await?` | One lifecycle per execution. Observe progress and the final outcome without collecting rows. |
-| L1 | Count arrivals so far | `feed.running().query(open.test()).count()` | A repeated match increments twice. No rescan or assumed initial table. |
+| E1 | Read one more row | `let mut rows = table.matching(&open).rows(); let row = rows.next().await?;` | A cancelled wait can resume. Only exhaustion means end. A failed source cannot look empty. |
+| E2 | Pay for a percentage | `table.matching(&open).with_total().on_progress(render).for_each(show).await?` | Compute the exact selected total only on request where supported. Unknown totals give no invented percentage. |
+| E3 | Stop on a write failure | `table.matching(&open).try_for_each(save).await?` | Return the first failure. Release the cursor and distinguish cancellation from success. |
+| E4 | Observe without retaining | `table.matching(&open).observe(&mut observer).for_each(send).await?` | One lifecycle per execution. Observe progress and the final outcome without collecting rows. |
+| L1 | Count arrivals so far | `feed.running().matching(&open).count()` | A repeated match increments twice. No rescan or assumed initial table. |
 | L2 | Count the last minute | `feed.window(minute, capacity).count()` | At time t include (t − minute, t]. Replay uses the same supplied time. Refuse a backwards clock. |
 | L3 | Classify a change | `Delta::matching(&urgent, Some(&old), Some(&new))?` | An edit from 5 to 8 on an open ticket enters. Closing it exits. |
 | L4 | Find interested subscribers | `router.route(&event)?` | Return matching subscriptions. A routed insert is still subject to its checked presentation. |
-| L5 | Observe a complete selection | `table.follow(signals).query(urgent.test()).changes(capacity)?` | Initial keyed baseline, then visible differences after each refresh. Require a stable key and a complete result. |
+| L5 | Observe a complete selection | `table.follow(signals).matching(&urgent).changes(capacity)?` | Initial keyed baseline, then visible differences after each refresh. Require a stable key and a complete result. |
 | L6 | Compare complete snapshots | `view.refresh(snapshot)?` | A missing key exits. An unchanged projected value stays silent. A page cannot stand in for a snapshot. |
 | L7 | Continue an ordered log | `view.advance(revision, edits)?` | Apply a whole consecutive batch atomically. Hidden-only edits advance the revision without delivery. |
 | L8 | Recover after loss | `view.reset(snapshot)?` | After 3 → 5 request a fresh baseline at 5. Never publish a partial diff. New authority requires a new view. |
@@ -583,11 +584,11 @@ before relying on a particular first row.
 | D2 | Check drift | `table.verify().await?` | Report incompatible nullability, keys or collation before accepting traffic. No implicit schema changes. |
 | D3 | Review index suggestions | `postgres.advise_indexes(&workload)?` | Suggestions only. No DDL, promise of use or measured speedup. |
 | D4 | Search by text | `tickets.query(\|t\| t.title.contains_at_least(terms, 2)).all()?` | Two matching terms suffice with or without an index. Apply other filters before ranking. |
-| D5 | Nearest neighbours | `visible.on(&docs).order_by(\|d\| (d.embedding.l2_distance(q), d.id)).take(5).all().await?` | Exact nearest five in scope. Approximation needs explicit consent. Keep secondary ordering and the limit. |
+| D5 | Nearest neighbours | `docs.matching(&visible).order_by(\|d\| (d.embedding.l2_distance(q), d.id)).take(5).all().await?` | Exact nearest five in scope. Approximation needs explicit consent. Keep secondary ordering and the limit. |
 | D6 | Cross a database boundary | `orders.join_locally(tiers.on(by_tier), budget).all().await?` | Make data movement and its bound visible. Preserve both grants. Refuse when the limit would be exceeded. |
 | D7 | Reuse a key index | `let by_order = items.index_by(\|i\| i.order_id)?;` | Repeated membership checks share the caller’s chosen index. Never build an implicit global cache. |
-| D8 | Replay recorded data | `Feed::replay(events).running().query(open.test()).count()` | Same delivered sequence as live input. No wall clock or runtime supplied by core. |
-| D9 | Expose a native reader | `open.on(source).select(\|t\| t.id).first()?` | The driver supplies native rows. Borrow only fields read. Stop after the first match when ordering allows. |
+| D8 | Replay recorded data | `Feed::replay(events).running().matching(&open).count()` | Same delivered sequence as live input. No wall clock or runtime supplied by core. |
+| D9 | Expose a native reader | `source.matching(&open).select(\|t\| t.id).first()?` | The driver supplies native rows. Borrow only fields read. Stop after the first match when ordering allows. |
 | D10 | Certify an adapter | `linqr_conformance::certify(&driver)?` | Exercise supported answers, first errors and explicit refusals through public calls. A passed scan alone proves no other operation. |
 
 ### What disappears
@@ -618,7 +619,7 @@ earns a place by being shorter alone.
 **Inference decided M10.2.** The original `tickets.query(&urgent)` sketch
 required changing the closure argument bound. The [closure regression](../core/linqr/tests/ui/naive_arg_trait_loses_closure_inference.rs)
 shows why the blanket argument trait loses inference for `|t| t.open`.
-Use `urgent.on(&tickets)` to bind a rule directly. Use `urgent.test()`
+Use `tickets.matching(&urgent)` to bind a rule directly. Use `urgent.test()`
 when a larger expression needs a predicate. Inline calls retain the
 direct `Fn` bound. The sketches above use the shipped spelling.
 
@@ -773,8 +774,7 @@ let updates   = table.follow(signals).ask(&checked);
 uses the same closure as `select`, `every` and a policy clause. Capture it
 as a rule when its inputs must stay fixed. If the minimum rises from
 five to six, a five-point ticket can still pass the saved rule and fail
-the next use of the calculation. A captured rule already has `on` for
-binding and `test()` for lending its predicate inside another expression.
+the next use of the calculation. Use `tickets.matching(&urgent)` to select rows and `urgent.test()` to lend the predicate inside another expression.
 Keep those meanings distinct. A blanket argument trait for `query(&rule)`
 [loses untyped closure inference](../core/linqr/tests/ui/naive_arg_trait_loses_closure_inference.rs).
 The [frontend tests](../core/linqr/tests/frontend_parity.rs) cover the
@@ -1166,6 +1166,71 @@ reuses the original code, so it tests those guesses once they were known.
 A fresh trial would tell us what readers try next. The
 [grouping tests](../core/linqr/tests/grouping.rs) cover both forms,
 empty input, fields named `key` and conditional operands.
+
+## M12.3 — Business workflows
+
+Start with the question someone asks at work. A new reader should be
+able to recover that question just by reading the call. The
+[design principle](../VISION.md#principles) applies to the everyday API,
+the first example and the tests that keep them honest.
+
+| What the order desk needs | What to write |
+| --- | --- |
+| How many orders are open? | `orders.query(\|o\| o.open).count()?` |
+| Does this invoice qualify? | `overdue.matches(&invoice)?` |
+| What do customers owe on overdue invoices? | `invoices.matching(&overdue).sum(\|i\| i.balance)?` |
+| How many can this manager see? | `invoices.under(&access).matching(&overdue).count()?` |
+| What did we have outstanding at each close? | `let exposure = overdue.sum(\|i\| i.balance);` then `march.ask(&exposure)?` and `april.ask(&exposure)?` |
+| When does the stockout count change? | `stock.follow(signals).matching(&out_of_stock).count()` |
+
+The [20 requests](../integration/tests/business_flows.rs) started as
+business examples before the API review. They include the cases where a
+shorter call could hide a different answer. Two unpaid bills count twice
+toward debt and once toward the number of customers. A reminder policy
+can admit a possible invoice even when no such invoice is on file.
+A repeat delivery changes a running count and can leave a snapshot unchanged.
+
+### What the dive exercise showed
+
+At `f7899e8`, Codex, Claude and GLM each attempted six tasks without
+example calls. All three predicted the underlying numbers and IDs. None
+of the 18 submissions compiled. In fresh sessions with self-directed
+access to public documentation, all 18 passed unchanged on four datasets.
+Neither group had compiler feedback. These were three model families
+attempting related tasks, with no human participants.
+
+Every reader who used the docs reached for `q!` to award conditional
+credit and expressed uncertainty about optional extrema. The
+[guide](QUERY.md#group-members-or-compute-measures) now shows an ordinary
+`if` and the result of a count, sum and maximum when both estimates
+are missing. The exercise predates this change. A fresh first-read test
+would measure how much readers can infer from a single working count.
+
+### Migrating saved conditions
+
+| Before | Now |
+| --- | --- |
+| `overdue.on(&invoices)` | `invoices.matching(&overdue)` |
+| `overdue.on(feed)` | `feed.matching(&overdue)` |
+| `lines.on(&items).query(shipped.test())` | `lines.on(items.matching(&shipped))` |
+| `files.query(\|f\| f.matching(pattern))` | `files.matching(pattern)` or `files.query(\|f\| f.matches(pattern))` |
+
+`matching` accepts a borrowed rule or consumes an owned one. On a source
+it starts an ordinary whole-row query. After a window or projection it
+applies the rule to the rows at that point. A mandatory `under` scope
+still runs first. Inline closures keep `query` and their inferred types.
+Use `rule.test()` where a predicate is needed, such as `every` or `must`.
+
+A saved ordering, window or projection still binds with `plan.on(source)`.
+Generic code accepting both rules and staged plans can save the answer
+shape and use `source.ask(&plan.count())`. Code that needs `on` on a
+generic plan requires `M: StagedMode<Staged = M>`.
+
+The separate relationship filter and `linqr_fs::Matching` are gone.
+A file pattern supplies a `Rule<FileEntry>` through `linqr::query::IntoRule`.
+The [composition tests](../core/linqr/tests/composition.rs) and
+[file tests](../adapters/linqr-fs/tests/files.rs) check stage order,
+bound values and matching results through the existing plan.
 
 ## Path to 1.0.0
 

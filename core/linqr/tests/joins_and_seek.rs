@@ -607,9 +607,9 @@ fn related_queries_keep_their_inputs_across_filters_and_terminals() {
     let orders = sample_orders();
     let lines = sample_lines();
     let items = Rel::<Order, Line>::new(|o, l| o.tenant == l.tenant && o.id == l.order_id);
-    let chosen = orders.with(items.on(&lines).query(|l| l.qty > 1).query(|l| l.qty < 5)).plan();
+    let chosen = orders.with(items.on(lines.query(|l| l.qty > 1).query(|l| l.qty < 5))).plan();
     let sources = (&orders, &lines);
-    let empty = orders.with(items.on(&lines).query(|l| l.qty > 1).query(|l| l.qty < 2)).plan();
+    let empty = orders.with(items.on(lines.query(|l| l.qty > 1).query(|l| l.qty < 2))).plan();
     assert!(!sources.ask(&empty.exists()).unwrap());
     assert_eq!(sources.ask(&chosen.count()).unwrap(), 2);
     assert_eq!(sources.ask(&chosen.skip(None).take(Some(1)).count()).unwrap(), 1);

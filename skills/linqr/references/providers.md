@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(expected, 1);
     assert_eq!(table.ask(&count)?, expected);
     let _plan = table.explain(&count)?;
-    assert_eq!(ready.on(&table).select(|j| j.id).all()?, [2]);
+    assert_eq!(table.matching(&ready).select(|j| j.id).all()?, [2]);
     Ok(())
 }
 ```

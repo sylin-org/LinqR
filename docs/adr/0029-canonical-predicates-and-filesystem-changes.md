@@ -22,7 +22,7 @@ fs.files("src").query(|f| f.matches("**/*.rs"))
 fs.files("src").matching("**/*.rs")
 ```
 
-The row form also accepts `f.matching(pattern)` through the same `Matching` trait.
+A row uses `f.matches(pattern)`. The adapter translates a pattern into a `Rule<FileEntry>` for `matching` on a source or query.
 The entry's natural field is its relative path. The file source owns the literal root,
 which kinds to enumerate, path normalization and the choice of separator. The plan owns
 the predicate and its captured value. Core defines a whole-text, case-sensitive operation
@@ -32,7 +32,7 @@ matches zero or more components. Other characters are literal. This also works o
 text or dot-separated names, independently of files.
 
 A source can answer `count()` and `exists()` with no predicate. Both are defaults on
-`Terminals` and dispatch an empty plan to the existing implementation. The same rule
+`LinqSource` and dispatch an empty plan to the existing implementation. The same rule
 applies to a collection, a feed and a directory.
 
 A filesystem walk is a finite metadata source. The filesystem adapter controls traversal,

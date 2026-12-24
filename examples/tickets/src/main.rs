@@ -31,7 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ];
     let open = Ticket::rule(|t| t.open);
     let urgent = open.and(|t| t.points >= 8);
-    assert_eq!(urgent.on(&tickets).count()?, 1);
+    assert_eq!(tickets.matching(&urgent).count()?, 1);
 
     let search = open.and(|t| t.title.contains_at_least(["Fix", "login"], 2))
         .order_by(|t| (t.points.desc(), t.id))

@@ -752,7 +752,7 @@ mod tests {
                 .unwrap();
                 let mut router = Router::new();
                 let sub = router.subscribe(filter.clone()).unwrap();
-                let selected = filter.on(&rows).all().unwrap();
+                let selected = rows.matching(&filter).all().unwrap();
                 for (row, hit) in rows.iter().zip(expected) {
                     assert_eq!(filter.matches(row), Ok(hit));
                     assert_eq!(selected.contains(&row), hit);

@@ -268,12 +268,12 @@ fn dynamic_capture_refusal_survives_staging_and_an_empty_source() {
     // 8 independent binary decisions visit 256 leaves, exactly 2,048 reads.
     for terms in [&keywords[..7], &keywords[..8]] {
         let plan = Ticket::try_rule(|t| terms.iter().filter(|kw| t.title.contains(kw)).count() >= 2).unwrap();
-        assert_eq!(plan.on(&rows).count(), Ok(3));
+        assert_eq!(rows.matching(&plan).count(), Ok(3));
     }
     assert!(matches!(Ticket::try_rule(wanted), Err(CaptureError::TotalDecisions)));
     assert_eq!(rows.query(wanted).count(), Err(EvalError::Capture(CaptureError::TotalDecisions)));
     let plan = Ticket::rule(wanted);
-    assert_eq!(plan.on(&rows[..0]).take(0).count(), Err(EvalError::Capture(CaptureError::TotalDecisions)));
+    assert_eq!(rows[..0].matching(&plan).take(0).count(), Err(EvalError::Capture(CaptureError::TotalDecisions)));
     assert_eq!(rows.query(|t| t.open).then(&plan).exists(), Err(EvalError::Capture(CaptureError::TotalDecisions)));
     assert_eq!(rows.query(wanted).select(|t| t.id).count(), Err(EvalError::Capture(CaptureError::TotalDecisions)));
     assert_eq!(rows.query(|t| t.open).count(), Ok(3));
@@ -330,8 +330,8 @@ fn named_predicate_reuses_its_plan_and_original_bound_values() {
     let urgent = Ticket::rule(|t| t.points >= minimum);
     minimum = 16;
     let newer = Ticket::rule(|t| t.points >= minimum);
-    assert_eq!(urgent.on(&rows).count(), Ok(3));
-    assert_eq!(newer.on(&rows).count(), Ok(1));
+    assert_eq!(rows.matching(&urgent).count(), Ok(3));
+    assert_eq!(rows.matching(&newer).count(), Ok(1));
     assert_eq!(rows.query(|t| t.open).then(&urgent).count(), Ok(2));
     assert_eq!(rows.take(2).then(&urgent).count(), Ok(0));
 }
@@ -476,7 +476,7 @@ fn computed_membership_uses_the_same_operand_in_both_frontends() {
         Product::rule(|p| p.name.trim().is_in(["GPU".to_owned()])),
         Product::rule(q!(|p| p.name.trim().is_in(["GPU".to_owned()]))),
     ] {
-        assert_eq!(plan.on(&rows).count(), Ok(expected));
+        assert_eq!(rows.matching(&plan).count(), Ok(expected));
     }
 }
 
@@ -600,8 +600,8 @@ fn direct_comparisons_keep_their_binding_order_when_the_tree_grows() {
     let late = by_threshold(949);
     for (filter, value) in [(&early, 299), (&late, 949), (&early, 299)] {
         let expected = rows.iter().filter(|p| p.price > value).count();
-        assert_eq!(filter.on(&rows).count(), Ok(expected));
-        assert_eq!(filter.on(&rows).query(|p| p.available).count(),
+        assert_eq!(rows.matching(filter).count(), Ok(expected));
+        assert_eq!(rows.matching(filter).query(|p| p.available).count(),
             Ok(rows.iter().filter(|p| p.price > value && p.available).count()));
     }
 }
@@ -616,7 +616,7 @@ fn compact_predicates_retain_both_replay_outcomes() {
         t.points > 7 && t.points >= 8
     });
     assert_eq!(calls.get(), 2);
-    assert_eq!(direct.on(&rows).count(), Ok(3));
+    assert_eq!(rows.matching(&direct).count(), Ok(3));
     assert_eq!(rows.query(|t| !(t.points > 7)).count(), Ok(2));
     assert_eq!(rows.query(|t| if t.points > 7 { t.open } else { !t.open }).count(),
         Ok(rows.iter().filter(|t| (t.points > 7) == t.open).count()));
@@ -629,17 +629,17 @@ fn single_measure_and_checked_fallback_observe_the_same_rows() {
     let rows = tickets();
     let open = Ticket::rule(|t| t.open);
     let calls = Cell::new(0);
-    let sum = open.on(&rows).sum(|t| {
+    let sum = rows.matching(&open).sum(|t| {
         calls.set(calls.get() + 1);
         t.points
     });
     assert_eq!(calls.get(), 1);
-    assert_eq!(sum, open.on(&rows).sum(q!(|t| t.points)));
-    assert_eq!(open.on(&rows).sum(|t| 9 / t.points), Err(EvalError::DivisionByZero));
-    assert_eq!(open.on(&rows).sum(q!(|t| 9 / t.points)), Err(EvalError::DivisionByZero));
-    let guarded = open.on(&rows).sum(|t| if t.points > 0 { 9 / t.points } else { t.points });
+    assert_eq!(sum, rows.matching(&open).sum(q!(|t| t.points)));
+    assert_eq!(rows.matching(&open).sum(|t| 9 / t.points), Err(EvalError::DivisionByZero));
+    assert_eq!(rows.matching(&open).sum(q!(|t| 9 / t.points)), Err(EvalError::DivisionByZero));
+    let guarded = rows.matching(&open).sum(|t| if t.points > 0 { 9 / t.points } else { t.points });
     assert_eq!(guarded, Ok(1));
-    assert_eq!(guarded, open.on(&rows).sum(q!(|t| if t.points > 0 { 9 / t.points } else { t.points })));
+    assert_eq!(guarded, rows.matching(&open).sum(q!(|t| if t.points > 0 { 9 / t.points } else { t.points })));
 }
 
 #[test]
@@ -662,7 +662,7 @@ fn proxy_fields_are_local_to_their_capture() {
         assert_eq!(Key::plan().order_by(|_| o.points).capture_error(), Some(rejected));
         o.open && keys.query(|k| k.id == 2).exists().unwrap()
     }).unwrap();
-    assert_eq!(outer.on(&rows).count(), Ok(3));
+    assert_eq!(rows.matching(&outer).count(), Ok(3));
     assert_eq!(rows.with(keys.on(|a, b| a.id == b.id)).select(|r| r.id).all(), Ok(vec![2]));
 }
 

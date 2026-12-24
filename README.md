@@ -9,27 +9,11 @@
 
 How many open tickets still need an owner?
 
-<!-- example: readme_rule -->
+<!-- example: readme_now -->
 ```rust
-let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
-let count = waiting.count();
-
-let now = tickets.ask(&count)?;
+let now = tickets.query(|t| t.open && t.assignee.is_none()).count()?;
 // result: 2
 ```
-
-`waiting` decides which tickets qualify. `count` saves the question.
-`ask` reads the collection. You can ask SQLite the same question once or keep a dashboard up to date.
-
-<!-- example: readme_database -->
-```rust
-use linqr_stream::Follow;
-
-let stored = table.ask(&count).await?;
-let mut updates = table.follow(signals).ask(&count);
-```
-
-SQLite returns `2`. The stream reads the table on its first poll and again on each signal from your application. It skips unchanged counts.
 
 [Run the example](docs/wiki/Run-the-example.md) · [Try SQLite](docs/wiki/Follow-a-count.md) · [Find a recipe](docs/SCENARIOS.md) · [Coming from .NET?](docs/LINQ-COMPARISON.md)
 
@@ -56,13 +40,17 @@ struct Ticket { id: i64, open: bool, assignee: Option<String>, points: i64 }
 | 43 | Yes | None | 13 |
 | 44 | No | None | 21 |
 
+Give the condition a name when the queue and dashboard both need it.
+
 <!-- example: readme_queue -->
 ```rust
-let queue = waiting.on(&tickets).select(|t| t.id).all()?;
+let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
+let queue = tickets.matching(&waiting).select(|t| t.id).all()?;
 // result: [41, 43]
 ```
 
-Count the waiting tickets and add their points. Ask the same question again with an eight-point minimum.
+How much work is waiting? Save the count and total points as one question.
+Ask it across the full queue and again for tickets worth at least eight points.
 
 <!-- example: readme_totals -->
 ```rust
@@ -77,6 +65,19 @@ let visible = tickets.under(&large).ask(&workload)?;
 [Rank tickets](docs/wiki/Build-a-queue.md) · [Group by owner](docs/SCENARIOS.md#5-how-is-open-work-split-between-owners) · [Count and sum together](docs/SCENARIOS.md#9-count-the-backlog-and-its-points-in-one-result)
 
 ## Following a stream
+
+Save the count to read it from SQLite and follow it as tickets change.
+
+<!-- example: readme_database -->
+```rust
+use linqr_stream::Follow;
+
+let count = waiting.count();
+let stored = table.ask(&count).await?;
+let mut updates = table.follow(signals).ask(&count);
+```
+
+SQLite returns `2`. The stream reads the table on its first poll and again on each signal from your application. It skips unchanged counts.
 
 Jo takes ticket 41. Two unassigned tickets arrived. Only one is still waiting.
 
@@ -95,12 +96,12 @@ Go back to the original four tickets. What if the team reviewed every open ticke
 <!-- example: readme_proposed -->
 ```rust
 let proposed = Ticket::rule(|t| t.open && t.points >= 8);
-let total = tickets.ask(&proposed.count())?;
+let total = tickets.matching(&proposed).count()?;
 // result: 2
 
-let joins = proposed.except(&waiting).on(&tickets).select(|t| t.id).all()?;
+let joins = tickets.matching(proposed.except(&waiting)).select(|t| t.id).all()?;
 // result: [42]
-let leaves = waiting.except(&proposed).on(&tickets).select(|t| t.id).all()?;
+let leaves = tickets.matching(waiting.except(&proposed)).select(|t| t.id).all()?;
 // result: [41]
 ```
 

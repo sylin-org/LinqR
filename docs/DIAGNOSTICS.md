@@ -109,7 +109,7 @@ Inside `.query(..)`, the row type comes from the source. For a reusable conditio
 <!-- example: diagnostic_named -->
 ```rust
 let cheap = Product::rule(q!(|p| p.price < 300));
-let count = cheap.on(&products).count()?;
+let count = products.matching(&cheap).count()?;
 ```
 
 ## A value has a different type from its column

@@ -271,6 +271,22 @@ async fn a_served_page_can_be_followed_on_a_key_that_refuses_a_filter() -> anyho
         }
     }
     assert_eq!(seen, [1, 2]);
+
+    // A saved condition still filters the key, even after projection and an empty window.
+    let after_one = Record::rule(|r| r.id > 1);
+    let projected = i64::rule(|id| *id > 1);
+    assert!(matches!(
+        rows.under(&permit).matching(&after_one).count(),
+        Err(GuardedError::Denied(ref d)) if d.field == "id" && d.usage == ColumnUsage::Filter
+    ));
+    assert!(matches!(
+        table.under(&permit).matching(&after_one).count().await,
+        Err(GuardedError::Denied(ref d)) if d.field == "id" && d.usage == ColumnUsage::Filter
+    ));
+    assert!(matches!(
+        table.under(&permit).select(|r| r.id).take(0).matching(projected).count().await,
+        Err(GuardedError::Denied(ref d)) if d.field == "id" && d.usage == ColumnUsage::Filter
+    ));
     let filtered = table
         .under(&permit)
         .query(|r| r.id > 1)

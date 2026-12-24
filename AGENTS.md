@@ -58,7 +58,7 @@ bridge can use `linqr` directly. The core is what the project is measured by.
    `IntoSelect`). Do not move the trait onto the argument: an untyped `|p|` then loses its
    parameter type and fails with `E0282`. Guard:
    `core/linqr/tests/ui/naive_arg_trait_loses_closure_inference.rs`.
-   Bind a saved rule with `rule.on(source)`. In a predicate position, `rule.test()`
+   Bind a saved rule with `source.matching(&rule)`. In a predicate position, `rule.test()`
    lends the captured condition through the existing closure bound. Keep field
    offsets and parameter rebinding in expression import. Avoid a second set of
    overloads for named conditions.
@@ -117,10 +117,16 @@ bridge can use `linqr` directly. The core is what the project is measured by.
   APIs, duplicate representations and compatibility shims. Update all affected tiers, examples,
   tests and documentation in the same change. Communicate breaking changes to
   downstream users with a before/after example and any change in meaning.
-- **Design from the call site.** Write the consumer's [rule, question and
-  expected answer](VISION.md#thesis) before choosing a signature. Include a
-  case that would expose a wrong reading. Name and delete the competing path.
-  If the existing design wins, delete the experiment.
+- **Start with the business requirement.** The simplest expression of that
+  requirement should be the most natural way to write it in LinqR. Each new
+  concept must earn its place through a new requirement. Write the everyday
+  call and its expected result before inspecting the implementation. Read
+  it aloud. Could a new reader reconstruct the request, its scope and when
+  it runs? Start with one source and one answer. Introduce a saved rule for
+  reuse, a saved question for repeated reads, and observation when the
+  answer must stay current. Keep limits, authority and costs visible.
+  Test a case that exposes a wrong reading. Delete the competing path
+  or discard the experiment. See [the vision](VISION.md#principles).
 - **Share the mechanics. Give each semantic decision a single owner.**
   Before adding a path, name the decision, the tier that has the facts to make it,
   and which existing mechanism can do the work. Try removing a duplicate path first.

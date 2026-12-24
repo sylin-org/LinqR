@@ -14,8 +14,7 @@
 //! use linqr_fs::prelude::*;
 //!
 //! fn inspect() -> Result<(), linqr_fs::FeedError> {
-//!     let rust = fs.files("src").matching("**/*.rs").plan();
-//!     let bytes = rust.on(&fs.files("src")).sum(|f| f.size)?;
+//!     let bytes = fs.files("src").matching("**/*.rs").sum(|f| f.size)?;
 //!     println!("{bytes} bytes");
 //!     Ok(())
 //! }
@@ -42,7 +41,7 @@ pub use source::FsCursor;
 pub mod prelude {
     pub use crate::{
         fs, Change, ChangeKind, FileChanges, DeltaStream, Deltas, Entries, EntryKind,
-        ExplicitPathMatches, FileEntry, FileSystem, FsSignals, Matching, PathMatches,
+        ExplicitPathMatches, FileEntry, FileSystem, FsSignals, PathMatches,
         ScopedEntries,
     };
     pub use linqr::prelude::*;
@@ -280,37 +279,17 @@ impl FileEntryProxy {
     pub fn __linqr_q_matches(&self, pattern: &str) -> Q<Ex<bool>> {
         (q!(FileEntry => |f| f.path.matches(pattern)))(self)
     }
-    #[doc(hidden)]
-    pub fn __linqr_q_matching(&self, pattern: &str) -> Q<Ex<bool>> {
-        self.__linqr_q_matches(pattern)
+}
+
+impl linqr::query::IntoRule<FileEntry> for &str {
+    fn into_rule(self) -> Rule<FileEntry> {
+        FileEntry::rule(|file| file.matches(self))
     }
 }
 
-/// A row or a selection can name the same path predicate.
-pub trait Matching {
-    type Output;
-    fn matching(self, pattern: &str) -> Self::Output;
-}
-impl Matching for &FileEntryProxy {
-    type Output = bool;
-    fn matching(self, pattern: &str) -> bool {
-        self.matches(pattern)
-    }
-}
-impl<S: WatchInput> Matching for S {
-    type Output = Query<Self, FileEntry>;
-    fn matching(self, pattern: &str) -> Self::Output {
-        self.query(|f| f.matches(pattern))
-    }
-}
-impl<S, M, I> Matching for Query<S, FileEntry, M, I>
-where
-    S: LinqSource<Entity = FileEntry>,
-    I: linqr::join::QueryInput<S>,
-{
-    type Output = Self;
-    fn matching(self, pattern: &str) -> Self {
-        self.query(|f| f.matches(pattern))
+impl linqr::query::IntoRule<FileEntry> for &String {
+    fn into_rule(self) -> Rule<FileEntry> {
+        self.as_str().into_rule()
     }
 }
 

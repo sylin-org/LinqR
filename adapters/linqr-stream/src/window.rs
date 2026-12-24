@@ -171,7 +171,7 @@ where
     ///     TimedInput::tick(t(70)), // 10s <= 70s - 60s, expires without an arrival
     /// ];
     /// let counts = Feed::replay(inputs)
-    ///     .window(Duration::from_secs(60), 16).query(filter.test()).count()
+    ///     .window(Duration::from_secs(60), 16).matching(&filter).count()
     ///     .await?;
     /// assert_eq!(
     ///     counts,

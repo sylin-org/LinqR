@@ -41,12 +41,12 @@ fn first_on_a_file_inventory_handles_empty_and_populated_directories() {
 fn narrowing_a_source_preserves_each_handle() {
     let dir = tree();
     let entries = fs.files(dir.path());
-    let rust = (&entries).scoped(|f| f.matching("**/*.rs"));
-    let nested = rust.scoped(|f| f.matching("nested/**"));
+    let rust = (&entries).scoped(|f| f.matches("**/*.rs"));
+    let nested = rust.scoped(|f| f.matches("nested/**"));
     assert_eq!(entries.count().unwrap(), 5);
     assert_eq!(nested.count().unwrap(), 2);
 
-    let filter = Permit::from(FileEntry::rule(|f| f.matching("nested/**")));
+    let filter = Permit::from(FileEntry::rule(|f| f.matches("nested/**")));
     let restricted = rust.under(&Permit::unrestricted()).under(&filter);
     assert_eq!((&restricted).sum(|f| f.size).unwrap(), 6);
     let summary = restricted
@@ -61,7 +61,7 @@ async fn buffered_questions_match_the_same_inventory_in_memory() {
     let dir = tree();
     let entries = fs.files(dir.path());
     let rows = (&entries).all().unwrap();
-    let scope = FileEntry::rule(|f| f.matching("**/*.rs"));
+    let scope = FileEntry::rule(|f| f.matches("**/*.rs"));
     let memory = rows.under(&scope);
     let files = (&entries).under(&scope);
     let plan = FileEntry::plan().order_by(|f| f.path).skip(1);
@@ -87,14 +87,13 @@ async fn one_predicate_across_every_spelling_and_destination() {
     let files_handle = fs.files(dir.path());
     let files = || &files_handle;
     assert!(files().exists().unwrap());
-    assert!(files().exists().unwrap());
     assert_eq!(files().count().unwrap(), 5);
 
     let pat = "**/*.rs";
     let reference = files().query(|f| f.path.matches(pat)).plan();
     for other in [
         files().query(|f| f.matches(pat)).plan(),
-        files().query(|f| f.matching(pat)).plan(),
+        files().matching(FileEntry::rule(|f| f.matches(pat))).plan(),
         files().matching(pat).plan(),
     ] {
         assert_same(&reference, &other);
@@ -114,7 +113,6 @@ async fn one_predicate_across_every_spelling_and_destination() {
         .unwrap());
     let explicit = files().query(q!(|f| f.path.matches(pat))).plan();
     assert_same(&explicit, &files().query(q!(|f| f.matches(pat))).plan());
-    assert_same(&explicit, &files().query(q!(|f| f.matching(pat))).plan());
     // Import the reachable expressions to ignore unused proxy handles.
     assert_same(&FileEntry::plan().then(&reference), &FileEntry::plan().then(&explicit));
     assert_eq!(reference.describe(), explicit.describe());
@@ -122,6 +120,8 @@ async fn one_predicate_across_every_spelling_and_destination() {
     let captured: Vec<_> = files().matching(pat).all().unwrap();
     assert_eq!(captured.len(), 3);
     let all = files().all().unwrap();
+    let pattern = String::from(pat);
+    assert_eq!(all.matching(&pattern).count().unwrap(), 3);
     assert_eq!(reference.on(&all).count().unwrap(), 3);
     assert_eq!(reference.on(files()).count().unwrap(), 3);
     assert_eq!(files().matching("*.rs").count().unwrap(), 1);
@@ -297,7 +297,7 @@ async fn live_changes_reconcile_membership_on_every_spelling() {
         let query = match spelling {
             0 => source.matching("**/*.rs"),
             1 => source.query(|f| f.matches("**/*.rs")),
-            2 => source.query(|f| f.matching("**/*.rs")),
+            2 => source.matching(FileEntry::rule(|f| f.matches("**/*.rs"))),
             _ => source.query(|f| f.path.matches("**/*.rs")),
         };
         let mut seen = vec![];
@@ -578,7 +578,7 @@ fn a_file_dated_outside_the_nanosecond_range_is_listed_without_a_time() {
 
     let entries = &fs.files(dir.path());
     // A query that never looks at the file, or at its time, is not disturbed by it.
-    assert_eq!(entries.query(|f| f.matching("**/*.rs")).count().unwrap(), 3);
+    assert_eq!(entries.query(|f| f.matches("**/*.rs")).count().unwrap(), 3);
     assert_eq!(entries.count().unwrap(), 5);
     // The time is neither before nor after any moment, and can be asked for by its absence.
     let undated = entries.query(|f| f.modified_ns.is_none()).select(|f| f.path).all().unwrap();

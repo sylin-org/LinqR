@@ -436,7 +436,7 @@ fn questions() {
         black_box(&data).iter().filter(|t| t.points >= t.limit).count() as i64
     });
     measure("Saved field pair", 20, expected, || {
-        pair.on(black_box(&data)).count().unwrap() as i64
+        black_box(&data).matching(&pair).count().unwrap() as i64
     });
     let expected = data.iter().filter(|t| t.text.starts_with("op")).count() as i64;
     measure("Rust prefix", 50, expected, || {
@@ -446,7 +446,7 @@ fn questions() {
             .count() as i64
     });
     measure("Saved prefix", 20, expected, || {
-        text.on(black_box(&data)).count().unwrap() as i64
+        black_box(&data).matching(&text).count().unwrap() as i64
     });
 }
 

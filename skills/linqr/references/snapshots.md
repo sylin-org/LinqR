@@ -5,7 +5,7 @@ Use when the application tracks current state rather than cumulative arrivals; r
 | You receive | You need | Use |
 | --- | --- | --- |
 | A signal to read a source again | A current total, suppressing consecutive equal answers | `source.follow(signals).ask(&question)` with `linqr_stream::Follow` |
-| A signal and a cloneable source | Membership and projected changes | `source.follow(signals).query(rule.test()).changes(capacity)?` with `linqr_stream::{Follow, Track}` |
+| A signal and a cloneable source | Membership and projected changes | `source.follow(signals).matching(&rule).changes(capacity)?` with `linqr_stream::{Follow, Track}` |
 | A complete inventory on each poll | A baseline and subsequent changes | `KeyedView::snapshots` over complete snapshots |
 | A signal and an application-owned async collector | A fresh complete snapshot on demand | `KeyedView::follow` |
 | A complete baseline and ordered, consecutive change batches | Incremental visible membership and values | `KeyedView` with one `advance` per revision |

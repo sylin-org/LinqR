@@ -164,7 +164,7 @@ fn a_rule_keeps_its_inputs_and_a_calculation_captures_them_per_question() -> Res
     assert_eq!(rows.query(&explicit).count()?, rows.query(&qualifies).count()?);
     assert_eq!(rows.ask(&initial)?, 10);
     assert_eq!(rows.ask(&eligible.sum(&adjusted))?, 11);
-    assert_eq!(eligible.on(&rows).select(&adjusted).all()?, [11]);
+    assert_eq!(rows.matching(&eligible).select(&adjusted).all()?, [11]);
     Ok(())
 }
 
@@ -179,7 +179,7 @@ fn one_condition_works_in_predicate_positions_and_keeps_the_right_join_role() ->
     let urgent = open.and(|t| t.points >= 8);
     assert!(urgent.matches(&tickets[1])?);
     assert!(!urgent.matches(&tickets[2])?);
-    assert_eq!(open.on(&tickets).count()?, 2);
+    assert_eq!(tickets.matching(&open).count()?, 2);
     assert!(!tickets.every(urgent.test())?);
     assert!(tickets.take(1).none(urgent.test())?);
     let qualifies = Ticket::value(|t| t.open && t.points >= 8);
@@ -195,7 +195,7 @@ fn one_condition_works_in_predicate_positions_and_keeps_the_right_join_role() ->
         .all()?;
     assert_eq!(peers, [2]);
     let hidden = Ticket::rule(|t| !t.open);
-    assert_eq!(urgent.or(hidden.test()).on(&tickets).count()?, 2);
+    assert_eq!(tickets.matching(urgent.or(hidden.test())).count()?, 2);
     let window = open.order_by(|t| t.id).take(2);
     let amounts = window.select(|t| t.points);
     let high = i64::rule(|p| *p >= 8);
@@ -224,23 +224,23 @@ fn named_rules_and_boolean_algebra_compose_cleanly() {
     let closed = !&a;
     for eligible in [b.clone(), Ticket::rule(q!(|t| t.points >= 5))] {
         assert_eq!(
-            eligible.except(&a).on(&rows)
+            rows.matching(eligible.except(&a))
                 .select(|t| t.id)
                 .all(),
             Ok(vec![3])
         );
         assert_eq!(
-            a.except(&eligible).on(&rows)
+            rows.matching(a.except(&eligible))
                 .select(|t| t.id)
                 .all(),
             Ok(vec![1])
         );
-        assert_eq!(a.except(&a).on(&rows).count(), Ok(0));
+        assert_eq!(rows.matching(a.except(&a)).count(), Ok(0));
     }
 
-    assert_eq!(both.on(&rows).select(|t| t.id).all().unwrap(), vec![2]);
-    assert_eq!(either.on(&rows).select(|t| t.id).all().unwrap(), vec![1, 2, 3]);
-    assert_eq!(closed.on(&rows).select(|t| t.id).all().unwrap(), vec![3, 4]);
+    assert_eq!(rows.matching(&both).select(|t| t.id).all().unwrap(), vec![2]);
+    assert_eq!(rows.matching(&either).select(|t| t.id).all().unwrap(), vec![1, 2, 3]);
+    assert_eq!(rows.matching(&closed).select(|t| t.id).all().unwrap(), vec![3, 4]);
 }
 
 // ============================================================================
@@ -402,7 +402,7 @@ mod policy_tests {
         assert!(warn_only.rule("ORD_POS").is_none());
         assert!(std::ptr::eq(warn_only.rule("ORD_LARGE").unwrap(), size));
         let review = policy.passing().except(size);
-        assert_eq!(review.on(&orders).select(|o| o.id).all().unwrap(), [2]);
+        assert_eq!(orders.matching(&review).select(|o| o.id).all().unwrap(), [2]);
         let warn_audited = orders.audit(&warn_only).unwrap();
         assert_eq!(warn_audited.len(), 1);
         assert_eq!(warn_audited[0].0.id, 2);
@@ -955,19 +955,19 @@ fn epic_2_1_closed_frontend_parity_gaps() {
     let f_rev_closure = ParityRow::rule(|r| 5u64 < r.id && 2usize < r.count);
     let f_rev_q = ParityRow::rule(q!(|r| 5u64 < r.id && 2usize < r.count));
     assert_eq!(
-        f_rev_closure.on(&rows).select(|r| r.id).all().unwrap(),
-        f_rev_q.on(&rows).select(|r| r.id).all().unwrap()
+        rows.matching(&f_rev_closure).select(|r| r.id).all().unwrap(),
+        rows.matching(&f_rev_q).select(|r| r.id).all().unwrap()
     );
-    assert_eq!(f_rev_closure.on(&rows).count().unwrap(), 1);
+    assert_eq!(rows.matching(&f_rev_closure).count().unwrap(), 1);
 
     // 2. bool ordering in both frontends
     let f_bool_closure = ParityRow::rule(|r| r.flag_a < r.flag_b);
     let f_bool_q = ParityRow::rule(q!(|r| r.flag_a < r.flag_b));
     assert_eq!(
-        f_bool_closure.on(&rows).select(|r| r.id).all().unwrap(),
+        rows.matching(&f_bool_closure).select(|r| r.id).all().unwrap(),
         vec![10]
     );
-    assert_eq!(f_bool_q.on(&rows).select(|r| r.id).all().unwrap(), vec![10]);
+    assert_eq!(rows.matching(&f_bool_q).select(|r| r.id).all().unwrap(), vec![10]);
 
     // 3. &Option<String> equality without breaking bare `== None`
     let target: Option<String> = Some("alpha".into());
@@ -978,7 +978,7 @@ fn epic_2_1_closed_frontend_parity_gaps() {
     let f_some_closure = ParityRow::rule(|r| r.label.is_some_and(|s| s.starts_with("al")));
     let f_some_q = ParityRow::rule(q!(|r| r.label.is_some_and(|s| s.starts_with("al"))));
     assert_eq!(format!("{f_some_closure}"), format!("{f_some_q}"));
-    assert_eq!(f_some_q.on(&rows).select(|r| r.id).all().unwrap(), vec![10]);
+    assert_eq!(rows.matching(&f_some_q).select(|r| r.id).all().unwrap(), vec![10]);
 
     // 5. usize in Measure, Summable, and VecElement; QueryableEnum VecElement::as_rows
     assert_eq!(rows.sum(|r| r.count).unwrap(), 10u64);
@@ -989,10 +989,10 @@ fn epic_2_1_closed_frontend_parity_gaps() {
 
     // 6. q! typed arguments for Date, Timestamp, Uuid, Decimal, usize
     let by_date = q!(ParityRow => |r, d: linqr::Date, min_c: usize| r.created >= d && r.count >= min_c);
-    assert_eq!(by_date(d2, 5).on(&rows).select(|r| r.id).all().unwrap(), vec![2]);
+    assert_eq!(rows.matching(by_date(d2, 5)).select(|r| r.id).all().unwrap(), vec![2]);
     let by_dec = q!(ParityRow => |r, amt: linqr::Decimal| r.amount >= amt);
     assert_eq!(
-        by_dec(linqr::Decimal::try_new(150, 1).unwrap()).on(&rows).count().unwrap(),
+        rows.matching(by_dec(linqr::Decimal::try_new(150, 1).unwrap())).count().unwrap(),
         1
     );
 }
@@ -1017,7 +1017,7 @@ fn rust_decimal_reversed_division_and_argument_parity() {
     assert_eq!(by_q, vec![1]);
 
     let parameterized = q!(PriceRow => |r, min_p: rust_decimal::Decimal| r.price >= min_p);
-    assert_eq!(parameterized(three).on(&rows).select(|r| r.id).all().unwrap(), vec![2]);
+    assert_eq!(rows.matching(parameterized(three)).select(|r| r.id).all().unwrap(), vec![2]);
 }
 
 #[test]
@@ -1194,10 +1194,10 @@ fn policy_composition_is_ordinary_rule_composition_with_independent_bindings() {
     assert_eq!(triage.rejected.iter().map(|(i, _)| *i).collect::<Vec<_>>(), rejected);
     assert!(matches!(rules.validate_batch(&rows), Err(Rejected::Violations { violations, .. })
         if violations == triage.violations));
-    assert_eq!(rules.failing().on(&rows).count().unwrap(), rejected.len());
+    assert_eq!(rows.matching(rules.failing()).count().unwrap(), rejected.len());
     for advisory in [large, Ticket::policy()] {
-        assert_eq!(advisory.passing().on(&rows).count().unwrap(), rows.len());
-        assert!(!advisory.failing().on(&rows).exists().unwrap());
+        assert_eq!(rows.matching(advisory.passing()).count().unwrap(), rows.len());
+        assert!(!rows.matching(advisory.failing()).exists().unwrap());
         assert!(advisory.validate_batch(&rows).is_ok());
     }
 }
@@ -1218,10 +1218,10 @@ fn a_derived_policy_keeps_the_original_rules_and_refuses_duplicates() {
     let sized = Ticket::policy().must("sized", "Size", |t| t.points > 10).unwrap();
     let stricter = rules.and(&sized).unwrap();
     let sample = [Ticket { open: true, points: 3, id: 1 }];
-    assert!(saved.on(&sample).exists().unwrap());
-    assert!(!failures.on(&sample).exists().unwrap());
-    assert!(stricter.failing().on(&sample).exists().unwrap());
-    assert!(!stricter.passing().on(&sample).exists().unwrap());
+    assert!(sample.matching(&saved).exists().unwrap());
+    assert!(!sample.matching(&failures).exists().unwrap());
+    assert!(sample.matching(stricter.failing()).exists().unwrap());
+    assert!(!sample.matching(stricter.passing()).exists().unwrap());
 }
 
 #[test]
@@ -1260,8 +1260,8 @@ fn reversed_text_char_bytes_and_borrowed_defaults_match_the_macro() {
         ($e:ident, $predicate:expr) => {{
             let plain = Entry::rule(|$e| $predicate);
             let explicit = Entry::rule(q!(|$e| $predicate));
-            assert_eq!(plain.on(&rows).count().unwrap(), 1);
-            assert_eq!(explicit.on(&rows).count().unwrap(), 1);
+            assert_eq!(rows.matching(&plain).count().unwrap(), 1);
+            assert_eq!(rows.matching(&explicit).count().unwrap(), 1);
         }};
     }
     both!(e, "foo" == e.name);

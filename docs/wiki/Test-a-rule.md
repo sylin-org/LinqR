@@ -11,10 +11,10 @@ Add these lines before `Ok(())` in [the first program](Run-the-example.md), usin
 let current = Ticket::rule(|t| t.open && t.assignee.is_none());
 let proposed = Ticket::rule(|t| t.open && t.points >= 8);
 
-let today = current.on(&tickets).count()?;
+let today = tickets.matching(&current).count()?;
 // result: 2
 
-let tomorrow = proposed.on(&tickets).count()?;
+let tomorrow = tickets.matching(&proposed).count()?;
 // result: 2
 
 println!("Current {today}, proposed {tomorrow}");
@@ -34,10 +34,10 @@ let leaving = current.except(&proposed);
 
 <!-- example: wiki_ids -->
 ```rust
-let added = entering.on(&tickets).select(|t| t.id).all()?;
+let added = tickets.matching(&entering).select(|t| t.id).all()?;
 // result: [42]
 
-let removed = leaving.on(&tickets).select(|t| t.id).all()?;
+let removed = tickets.matching(&leaving).select(|t| t.id).all()?;
 // result: [41]
 
 println!("Entering {added:?}, leaving {removed:?}");

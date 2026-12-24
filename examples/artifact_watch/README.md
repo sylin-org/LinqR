@@ -31,7 +31,7 @@ In `--signing-only` mode, the query filters for unsigned releases and hands each
 let releases = Feed::new(incoming).query(|a| a.release);
 let unsigned = Artifact::rule(|a| !a.signed);
 
-releases.query(unsigned.test()).for_each(check_signature).await?;
+releases.matching(&unsigned).for_each(check_signature).await?;
 ```
 
 Inside the [poller](src/main.rs), `stream!` decodes each JSON page into `Artifact` values and yields unseen IDs one at a time:

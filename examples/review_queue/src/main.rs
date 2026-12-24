@@ -461,8 +461,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         v
     };
     let authorized = snap0.as_slice().under(&tenant1_permit);
-    let closure_rows = to_sorted(review.on(&authorized).select(|t| (t.id, t.points)).all()?);
-    let q_rows = to_sorted(review_q.on(&authorized).select(q!(|t| (t.id, t.points))).all()?);
+    let closure_rows = to_sorted(authorized.matching(&review).select(|t| (t.id, t.points)).all()?);
+    let q_rows = to_sorted(authorized.matching(&review_q).select(q!(|t| (t.id, t.points))).all()?);
     let codec_rows = to_sorted(
         (&snap0).ask(&keyed_from_codec)?
             .into_iter()
