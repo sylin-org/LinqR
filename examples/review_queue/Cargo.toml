@@ -10,7 +10,7 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 futures-util = "0.3"
-linqr = { path = "../../core/linqr", features = ["guard", "verify"] }
+linqr = { path = "../../core/linqr", features = ["guard", "router", "verify"] }
 linqr-codec = { path = "../../adapters/linqr-codec" }
 linqr-stream = { path = "../../adapters/linqr-stream" }
 linqr-wire = { path = "../../adapters/linqr-wire" }

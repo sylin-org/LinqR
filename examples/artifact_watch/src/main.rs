@@ -4,7 +4,7 @@ mod demo;
 use async_stream::stream;
 use futures_util::{Stream, StreamExt};
 use linqr::prelude::*;
-use linqr_stream::{Feed, FeedError};
+use linqr_stream::Feed;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use std::{error::Error, time::Duration};
@@ -18,9 +18,8 @@ struct Artifact {
     size_mb: u64,
 }
 
-async fn check_signature(artifact: Artifact) -> Result<(), FeedError> {
+async fn check_signature(artifact: Artifact) {
     println!("Signing: {} is unsigned", artifact.name);
-    Ok(())
 }
 
 fn check_size(artifact: &Artifact) {
@@ -37,7 +36,7 @@ async fn watch(
 
     if signing_only {
         releases.query(unsigned.test())
-            .try_for_each(check_signature)
+            .for_each(check_signature)
             .await?;
         return Ok(());
     }
@@ -53,7 +52,7 @@ async fn watch(
             check_size(&artifact);
         }
         if matches.contains(&signing) {
-            check_signature(artifact).await?;
+            check_signature(artifact).await;
         }
     }
     Ok(())

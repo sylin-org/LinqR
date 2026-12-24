@@ -718,3 +718,49 @@ fn m0_decoded_queries_preserve_all_clauses_and_reject_unhandled_host_clauses() {
         })
     ));
 }
+
+#[test]
+fn restricted_fields_are_absent_from_discovery_lookup_hints_and_suggestions() {
+    let codec = Codec::builder()
+        .entity_with_aliases::<Service>("services", &["svc"])
+        .build_allowed(|entity, col| entity == "services" && col.path != ["owner_tenant"])
+        .unwrap();
+    assert!(codec.schema("services").is_none());
+    assert!(codec.proto_schema("svc", None).is_none());
+    assert!(codec.describe().entities[0].columns.iter().all(|c| c.name != "owner_tenant"));
+    for query in ["select owner_tenant", "where OWNER_TENANT = 1", "order_by owner_tenan"] {
+        let err = codec.decode_for("svc", query).unwrap_err();
+        let CodecError::UnknownField { valid_fields, suggestion, .. } = err else {
+            panic!("{err}");
+        };
+        assert!(valid_fields.iter().any(|v| v == "name"));
+        assert!(valid_fields.iter().all(|v| v != "owner_tenant"));
+        assert_ne!(suggestion.as_deref(), Some("owner_tenant"));
+    }
+    for cmd in ["svc select", "svc order_by", "svc select owner_tenan"] {
+        assert!(!codec.parse(cmd).unwrap_err().to_string().contains("owner_tenant"));
+    }
+}
+
+#[test]
+fn relational_parsing_checks_host_clauses_even_on_cache_hits() {
+    let codec = Codec::builder().entity::<Service>("svc").flag("details", &[]).build().unwrap();
+    let argv = ["svc", "select", "id", "details"].map(String::from);
+    assert!(codec.parse_for("svc", "select id").is_ok());
+    assert!(codec.parse_for("svc", "details").is_err());
+    assert!(codec.parse_tokens(&argv[..3]).is_ok());
+    assert!(codec.parse_tokens_for("svc", &argv[1..3]).is_ok());
+    for err in [
+        codec.parse_tokens(&argv).unwrap_err(),
+        codec.parse_tokens_for("svc", &argv[1..]).unwrap_err(),
+    ] {
+        assert!(err.to_string().contains("unhandled host clause"));
+    }
+    let hot = HotCodecCache::new(codec, 4);
+    hot.decode_hot("svc", "details", 1).unwrap();
+    hot.decode_command_hot("svc details", 1).unwrap();
+    assert!(hot.parse_hot("svc", "details", 1).is_err());
+    assert!(hot.parse_command_hot("svc details", 1).is_err());
+    assert_eq!(hot.stats().hits, 2);
+    assert!(hot.parse_command_hot("svc select id", 1).is_ok());
+}

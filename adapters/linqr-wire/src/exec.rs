@@ -55,11 +55,12 @@ pub struct Projection {
     columns: Cols,
     keys: Vec<usize>,
     implicit: bool,
+    nested: bool,
 }
 
 impl Projection {
     fn resolve<T: Queryable>(
-        fields: Option<&[String]>,
+        fields: Option<&[impl AsRef<str>]>,
         rec: &mut DemandRecorder<'_>,
         keyed: bool,
     ) -> Result<Self, WireError> {
@@ -69,23 +70,27 @@ impl Projection {
             let (ids, columns) = resolve_projection(T::schema(), fields, rec, false)?;
             (ids, columns, Vec::new())
         };
-        Ok(Self { ids, columns, keys, implicit: fields.is_none() })
+        Ok(Self { ids, columns, keys, implicit: fields.is_none(), nested: false })
     }
 
     fn narrow<T: Queryable>(&self, columns: &Columns<'_, T>) -> Result<Option<Self>, WireError> {
         if !self.implicit || self.columns.iter().all(|c| columns.allows(c, ColumnUsage::Project)) {
             return Ok(None);
         }
-        Self::resolve::<T>(None, &mut DemandRecorder::new(columns), !self.keys.is_empty()).map(Some)
+        let mut fields = Self::resolve::<T>(
+            None::<&[&str]>, &mut DemandRecorder::new(columns), !self.keys.is_empty(),
+        )?;
+        fields.nested = self.nested;
+        Ok(Some(fields))
     }
 
     fn project<T: Queryable>(&self, plan: Plan<T>) -> Result<Plan<T, ScalarRow, Projected>, WireError> {
         plan.select_fields(&self.ids).map_err(|_| WireError::EmptyProjection)
     }
 
-    fn keyed(&self, row: &ScalarRow, veil: &dyn ScalarPresenter, nested: bool) -> KeyedRow {
+    fn keyed(&self, row: &ScalarRow, veil: &dyn ScalarPresenter) -> KeyedRow {
         let key = self.keys.iter().map(|&i| row[i].clone()).collect();
-        (key, present_row(&self.columns, row, veil, nested))
+        (key, present_row(&self.columns, row, veil, self.nested))
     }
 }
 
@@ -104,7 +109,6 @@ pub struct PreparedAnswer<T: Queryable> {
     permit: Permit<T>,
     demands: Vec<WireColumnDemand>,
     intent: Intent<T>,
-    nested: bool,
 }
 
 struct RowInput<T: Queryable> {
@@ -165,7 +169,7 @@ impl<T: Queryable> Requests<T, WireLimits> {
                 .skip_opt(request.skip)
                 .take(take);
             // Changing a distinct tuple would change membership. Keep its full demands.
-            Intent::Rows(rows.all(), Projection { ids, columns, keys: Vec::new(), implicit: false }, None)
+            Intent::Rows(rows.all(), Projection { ids, columns, keys: Vec::new(), implicit: false, nested: false }, None)
         } else {
             let order = resolve_sort_specs(schema, &request.order_by, &mut rec)?;
             let plan = if order.is_empty() { plan } else { plan.order_by(|_| Q(order.as_slice())) };
@@ -189,13 +193,15 @@ impl<T: Queryable> Requests<T, WireLimits> {
                 Intent::Rows(question, fields, base)
             }
         };
-        Ok(PreparedAnswer { permit: self.permit.clone(), demands: rec.finish(), intent, nested: false })
+        Ok(PreparedAnswer { permit: self.permit.clone(), demands: rec.finish(), intent })
     }
 }
 
 impl<T: Queryable> PreparedAnswer<T> {
     pub fn nested(mut self) -> Self {
-        self.nested = true;
+        if let Intent::Rows(_, fields, _) | Intent::Page(_, fields, ..) = &mut self.intent {
+            fields.nested = true;
+        }
         self
     }
 
@@ -236,7 +242,6 @@ pub struct KeyedSelection<T: Queryable> {
     fields: Projection,
     question: Question<T, RowOp>,
     max_rows: usize,
-    nested: bool,
 }
 
 impl<T: Queryable> Requests<T, usize> {
@@ -252,7 +257,6 @@ impl<T: Queryable> Requests<T, usize> {
             fields,
             question,
             max_rows: self.limit,
-            nested: false,
         })
     }
 }
@@ -266,7 +270,7 @@ impl<T: Queryable> KeyedSelection<T> {
     }
 
     pub fn nested(mut self) -> Self {
-        self.nested = true;
+        self.fields.nested = true;
         self
     }
 
@@ -291,18 +295,16 @@ impl<T: Queryable> KeyedSelection<T> {
         Ok(Subscription {
             id,
             fields,
-            nested: self.nested,
             rule: AuthorizedRule { permit: permit.clone(), filter: self.rule.filter.clone() },
         })
     }
 }
 
-/// A routing ID is a hint. Only this checked projection can release an insert.
+/// A routing ID is a hint. This checked projection controls visible delivery.
 pub struct Subscription<T: Queryable> {
     id: linqr::router::SubId,
     rule: AuthorizedRule<T>,
     fields: Projection,
-    nested: bool,
 }
 
 impl<T: Queryable> Subscription<T> {
@@ -326,7 +328,24 @@ impl<T: Queryable> Subscription<T> {
             .collect::<Result<Vec<_>, _>>()
             .map_err(GuardedError::Source)?;
         let veil = self.rule.permit.columns().projected();
-        Ok(Some(self.fields.keyed(&ScalarRow(values), &veil, self.nested)))
+        Ok(Some(self.fields.keyed(&ScalarRow(values), &veil)))
+    }
+
+    /// For one subscription, check each side once without a router pass.
+    /// Compare only presented values, so an invisible edit emits no delta.
+    pub fn present_change(
+        &self,
+        before: Option<&T>,
+        after: Option<&T>,
+    ) -> Result<Option<linqr::ir::Delta<KeyedRow>>, GuardedError<linqr::EvalError>> {
+        use linqr::ir::Delta;
+        let visible = |row: Option<&T>| row.map_or(Ok(None), |row| self.present(row));
+        Ok(match (visible(before)?, visible(after)?) {
+            (None, Some(row)) => Some(Delta::Entered(row)),
+            (Some(row), None) => Some(Delta::Exited(row)),
+            (Some(before), Some(after)) if before != after => Some(Delta::Modified { before, after }),
+            _ => None,
+        })
     }
 }
 
@@ -371,11 +390,11 @@ macro_rules! dispatch {
             Intent::Groups(q, names) => Reply::Groups(q.clone().$exec(source, ()), names.clone()),
             Intent::Rows(q, fields, _) => {
                 let cols = source.columns().clone();
-                Reply::Rows(q.clone().$exec(source, ()), fields.columns.clone(), cols, $this.nested)
+                Reply::Rows(q.clone().$exec(source, ()), fields.columns.clone(), cols, fields.nested)
             }
             Intent::Page(q, fields, ..) => {
                 let cols = source.columns().clone();
-                Reply::Page(q.clone().$exec(source, ()), fields.columns.clone(), cols, $this.nested)
+                Reply::Page(q.clone().$exec(source, ()), fields.columns.clone(), cols, fields.nested)
             }
         })
     }};
@@ -513,7 +532,7 @@ where
 
 /// Choose the output paths of a restricted source before asking for its rows.
 pub trait SelectFields<'g, S: NarrowScope> {
-    fn select_fields(self, paths: &[String]) -> Result<Fields<'g, S>, WireError>;
+    fn select_fields(self, paths: &[impl AsRef<str>]) -> Result<Fields<'g, S>, WireError>;
 }
 
 pub struct Fields<'g, S: NarrowScope> {
@@ -522,7 +541,7 @@ pub struct Fields<'g, S: NarrowScope> {
 }
 
 impl<'g, S: NarrowScope + 'g> SelectFields<'g, S> for Restricted<'g, S> {
-    fn select_fields(self, paths: &[String]) -> Result<Fields<'g, S>, WireError> {
+    fn select_fields(self, paths: &[impl AsRef<str>]) -> Result<Fields<'g, S>, WireError> {
         let fields =
             Projection::resolve::<S::Entity>(Some(paths), &mut DemandRecorder::new(self.columns()), false)?;
         Ok(Fields { source: self.into_owned(), fields })
@@ -530,6 +549,12 @@ impl<'g, S: NarrowScope + 'g> SelectFields<'g, S> for Restricted<'g, S> {
 }
 
 impl<'g, S: NarrowScope + 'g> Fields<'g, S> {
+    /// Present dotted fields as nested objects.
+    pub fn nested(mut self) -> Self {
+        self.fields.nested = true;
+        self
+    }
+
     pub fn all(self) -> AnswerOf<OwnedRestricted<'g, S>, Projection>
     where
         (): Answer<OwnedRestricted<'g, S>, Projection>,
@@ -546,35 +571,35 @@ pub struct ProjectedRows<'g, T: Queryable, F, K> {
     kind: K,
 }
 
-type Snapshot = (usize, bool);
+type Snapshot = usize;
 
 impl<T: Queryable, E> ProjectedRows<'_, T, Raw<Vec<ScalarRow>, E>, Snapshot> {
     fn finish(self) -> Delivered<Vec<KeyedRow>, E> {
         let (rows, report) = self.rows.map_err(failure)?;
-        let (max_rows, nested) = self.kind;
+        let max_rows = self.kind;
         if rows.len() > max_rows {
             return Err(WireError::SnapshotCapacityExceeded { max_rows }.into());
         }
         let veil = self.presenter.projected();
-        Ok((rows.iter().map(|row| self.fields.keyed(row, &veil, nested)).collect(), report))
+        Ok((rows.iter().map(|row| self.fields.keyed(row, &veil)).collect(), report))
     }
 }
 
 impl<T: Queryable, E> ProjectedRows<'_, T, Raw<Vec<ScalarRow>, E>, ()> {
     fn finish(self) -> Delivered<Vec<Value>, E> {
         let (rows, report) = self.rows.map_err(failure)?;
-        Ok((encode(&self.fields.columns, &self.presenter, false, &rows), report))
+        Ok((encode(&self.fields.columns, &self.presenter, self.fields.nested, &rows), report))
     }
 }
 
 impl<T: Queryable> KeyedSelection<T> {
     fn read(&self, access: &Columns<'_, T>) -> Result<(Question<T, RowOp>, Projection, Snapshot), WireError> {
         let Some(fields) = self.narrow(access)? else {
-            return Ok((self.question.clone(), self.fields.clone(), (self.max_rows, self.nested)));
+            return Ok((self.question.clone(), self.fields.clone(), self.max_rows));
         };
         let q =
             fields.project(self.rule.filter.clone().into_plan())?.take(self.max_rows.saturating_add(1)).all();
-        Ok((q, fields, (self.max_rows, self.nested)))
+        Ok((q, fields, self.max_rows))
     }
 }
 

@@ -694,6 +694,19 @@ impl CodecBuilder {
     /// Validates all registered entities and clauses and freezes an immutable,
     /// O(1)-indexed [`Codec`].
     pub fn build(self) -> Result<Codec, CodecBuildError> {
+        self.build_allowed(|_, _| true)
+    }
+
+    /// Index only fields visible to this audience. The predicate sees the
+    /// canonical entity name, even for queries using aliases. Discovery,
+    /// parsing, completion hints and typo suggestions share this index.
+    ///
+    /// Build a separate codec and cache per visibility set. Still compile
+    /// requests under the caller's permit to enforce usage and row rules.
+    pub fn build_allowed(
+        self,
+        visible: impl Fn(&str, &ColumnDef) -> bool,
+    ) -> Result<Codec, CodecBuildError> {
         // 1. Validate and index entities + their columns.
         let mut entities: Vec<EntityEntry> = Vec::with_capacity(self.entities.len());
         let mut entity_index: HashMap<String, usize> = HashMap::new();
@@ -729,6 +742,9 @@ impl CodecBuilder {
             let mut columns = Vec::with_capacity(pending.schema.columns.len());
             let mut column_index = HashMap::with_capacity(pending.schema.columns.len());
             for col in &pending.schema.columns {
+                if !visible(&pending.name, col) {
+                    continue;
+                }
                 let canonical = col.path.join(".");
                 let cidx = columns.len();
                 column_index.insert(canonical.to_ascii_lowercase(), cidx);
@@ -873,11 +889,32 @@ impl Codec {
     /// explicit host handler and cannot silently disappear into a question.
     pub fn parse(&self, input: &str) -> Result<DecodedQuery, CodecError> {
         let command = self.decode(input)?;
-        command.clauses.reject_unhandled(&[]).map_err(|clause| CodecError::Syntax {
-            message: format!("unhandled host clause `{clause}`"),
-            span: Span::new(0, input.len()),
-            hint: None,
-        })?;
+        command.require_relational(input.len())?;
+        Ok(command)
+    }
+
+    /// Parse a relational command for a known entity or alias.
+    pub fn parse_for(&self, entity: &str, input: &str) -> Result<DecodedQuery, CodecError> {
+        let command = self.decode_for(entity, input)?;
+        command.require_relational(input.len())?;
+        Ok(command)
+    }
+
+    /// Parse a relational command including the entity from CLI arguments.
+    pub fn parse_tokens(&self, tokens: &[String]) -> Result<DecodedQuery, CodecError> {
+        let command = self.decode_tokens(tokens)?;
+        command.require_relational(argv_len(tokens))?;
+        Ok(command)
+    }
+
+    /// Parse relational CLI arguments for a known entity or alias.
+    pub fn parse_tokens_for(
+        &self,
+        entity: &str,
+        tokens: &[String],
+    ) -> Result<DecodedQuery, CodecError> {
+        let command = self.decode_tokens_for(entity, tokens)?;
+        command.require_relational(argv_len(tokens))?;
         Ok(command)
     }
 
@@ -924,7 +961,7 @@ impl Codec {
     }
 
     /// Generates a `syntax = "proto3";` schema document for `entity` (canonical
-    /// name or alias), with an optional Protobuf `package` declaration.
+    /// name or alias) when every field is visible, with an optional `package`.
     pub fn proto_schema(&self, entity: &str, package: Option<&str>) -> Option<String> {
         self.schema(entity)
             .map(|schema| wire::protobuf::schema_to_proto3(schema, package))
@@ -983,11 +1020,14 @@ impl Codec {
         }
     }
 
-    /// Returns the static LinqR [`Schema`] registered for `entity` (canonical name or alias).
+    /// Returns the static LinqR [`Schema`] only when every field is visible.
+    /// For partial schemas use [`Self::describe`].
     pub fn schema(&self, entity: &str) -> Option<&'static Schema> {
         self.entity_index
             .get(&entity.to_ascii_lowercase())
-            .map(|&idx| self.entities[idx].schema)
+            .map(|&idx| &self.entities[idx])
+            .filter(|e| e.columns.len() == e.schema.columns.len())
+            .map(|e| e.schema)
     }
 
     /// Resolves an entity name or alias to its canonical registered name.
@@ -1110,4 +1150,19 @@ pub(crate) fn closest_match<'a>(
         }
     }
     best.map(|(c, _)| c.to_owned())
+}
+
+fn argv_len(tokens: &[String]) -> usize {
+    tokens.iter().map(String::len).sum::<usize>() + tokens.len().saturating_sub(1)
+}
+
+impl DecodedQuery {
+    fn require_relational(&self, len: usize) -> Result<(), CodecError> {
+        self.clauses.reject_unhandled(&[]).map_err(|clause| CodecError::Syntax {
+            message: format!("unhandled host clause `{clause}`"),
+            span: Span::new(0, len),
+            hint: None,
+        })?;
+        Ok(())
+    }
 }

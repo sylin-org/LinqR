@@ -366,7 +366,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Setup: tenant permit + column guard + codec + permission-aware discovery
     // -------------------------------------------------------------------------
     let guard = Guard::allow_unclassified().with(SupportGuard);
-    let tenant1_permit = Permit::new(Ticket::rule(|t| t.tenant_id == 1), guard, ());
+    let tenant = Ticket::rule(|t| t.tenant_id == 1);
+    let tenant1_permit = Permit::new(tenant.clone(), guard, ());
     let limits = WireLimits {
         default_take: 25,
         max_take: 100,
@@ -376,11 +377,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .entity_with_aliases::<Ticket>("tickets", &["t"])
         .flag("watch", &[])
         .clause_doc("watch", "Subscribe to complete keyed snapshot changes")
-        .build()?;
+        .build_allowed(|_, col| {
+            [ColumnUsage::Filter, ColumnUsage::Sort, ColumnUsage::Project]
+                .into_iter()
+                .any(|usage| tenant1_permit.columns().allows(col, usage))
+        })?;
 
     let manifest = codec.describe();
     assert_eq!(manifest.entities.len(), 1);
     assert_eq!(manifest.entities[0].name, "tickets");
+    assert!(manifest.entities[0].columns.iter().all(|c| c.name != "secret_note"));
+    let typo = codec.parse("t select secret_not").unwrap_err();
+    assert!(!typo.to_string().contains("secret_note"));
 
     let answers = tenant1_permit.answers(limits);
     let watch = tenant1_permit.keyed(16);
@@ -409,14 +417,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ticket(99, 2, true, 34, 9, "Other tenant incident", "ken"),
     ];
 
-    let plan_closure = Ticket::plan()
-        .query(|t| t.open && t.points >= 8)
-        .select(|t| (t.id, t.points));
-    let plan_q = Ticket::plan()
-        .query(q!(|t| t.open && t.points >= 8))
-        .select(q!(|t| (t.id, t.points)));
+    let review = Ticket::rule(|t| t.open && t.points >= 8);
+    let review_q = Ticket::rule(q!(|t| t.open && t.points >= 8));
 
     let decoded = codec.decode("tickets where open = true and points >= 8 select id, points watch")?;
+    assert_eq!(decoded.entity, "tickets");
     assert!(decoded.clauses.has_flag("watch"));
     decoded.clauses.reject_unhandled(&["watch"])?;
 
@@ -454,14 +459,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         v.sort_by_key(|(id, _)| *id);
         v
     };
-    let closure_rows = to_sorted(
-        plan_closure.on(&(&snap0).under(&tenant1_permit))
-            .all()?,
-    );
-    let q_rows = to_sorted(
-        plan_q.on(&(&snap0).under(&tenant1_permit))
-            .all()?,
-    );
+    let authorized = snap0.as_slice().under(&tenant1_permit);
+    let closure_rows = to_sorted(review.on(&authorized).select(|t| (t.id, t.points)).all()?);
+    let q_rows = to_sorted(review_q.on(&authorized).select(q!(|t| (t.id, t.points))).all()?);
     let codec_rows = to_sorted(
         (&snap0).ask(&keyed_from_codec)?
             .into_iter()
@@ -547,7 +547,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Contrast 1: Append-only `Feed::running` folds arrivals monotonically in one pass.
     let arrival_counts: Vec<usize> = Feed::replay(snap0.clone())
-        .scoped(|t| t.tenant_id == 1)
+        .under(&tenant)
         .running().query(|t| t.open && t.points >= 8).count()
         .await?;
     assert_eq!(arrival_counts, vec![1, 2]);
@@ -555,7 +555,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Contrast 2: Scalar `follow` driven through the EXACT SAME 4 live snapshots (including the
     // 42 -> 41 same-count replacement!). It executes 4 provider reads (1 initial + 3 signals) and
     // emits only `[2]` because the count stays 2 across the replacement and points edit.
-    let count_q = Ticket::plan().query(|t| t.open && t.points >= 8).count();
+    let count_q = review.into_plan().count();
     let scalar_step = Arc::new(AtomicUsize::new(0));
     let scalar_provider_reads = Arc::new(AtomicUsize::new(0));
     let scalar_provider = LiveTicketProvider {
@@ -567,7 +567,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scalar_stream = stream::unfold(scalar_rx, |mut rx| async move {
         rx.recv().await.map(|()| ((), rx))
     });
-    let mut scalar_watch = scalar_provider.scoped(|t| t.tenant_id == 1)
+    let mut scalar_watch = scalar_provider.under(&tenant)
         .follow(scalar_stream).ask(&count_q);
     assert_eq!(scalar_watch.next().await.unwrap()?, 2);
     for next_step in 1..=3 {

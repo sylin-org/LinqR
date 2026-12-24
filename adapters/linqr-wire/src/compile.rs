@@ -452,7 +452,7 @@ impl From<PlanAlgebraError> for WireError {
 /// An implicit selection is every column the bound source lets the caller project.
 pub(crate) fn resolve_projection(
     schema: &'static Schema,
-    select: Option<&[String]>,
+    select: Option<&[impl AsRef<str>]>,
     rec: &mut DemandRecorder<'_>,
     distinct: bool,
 ) -> Result<(Vec<FieldId>, Vec<&'static ColumnDef>), WireError> {
@@ -464,9 +464,10 @@ pub(crate) fn resolve_projection(
             let mut ids = Vec::with_capacity(fields.len());
             let mut cols = Vec::with_capacity(fields.len());
             for name in fields {
+                let name = name.as_ref();
                 let (fid, col) = rec.resolve_column(schema, name, ColumnUsage::Project)?;
                 if ids.contains(&fid) {
-                    return Err(WireError::DuplicateProjection(name.clone()));
+                    return Err(WireError::DuplicateProjection(name.to_owned()));
                 }
                 ids.push(fid);
                 cols.push(col);
@@ -532,7 +533,7 @@ pub(crate) fn validate(wire: &WireQuery, delivery: WireDelivery) -> Result<(), W
 /// key column.
 pub(crate) fn resolve_keyed_projection(
     schema: &'static Schema,
-    select: Option<&[String]>,
+    select: Option<&[impl AsRef<str>]>,
     rec: &mut DemandRecorder<'_>,
 ) -> Result<(Vec<FieldId>, Vec<&'static ColumnDef>, Vec<usize>), WireError> {
     if schema.key.is_empty() {

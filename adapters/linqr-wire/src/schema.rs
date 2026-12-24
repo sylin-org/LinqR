@@ -300,7 +300,12 @@ fn projected_row_json_schema_inner(
 impl<T: Queryable> Requests<T, WireLimits> {
     /// Describe the accepted request shapes and the presented response envelope.
     pub fn describe_tool(&self, name: &str) -> Value {
-        describe_answers(T::NAME, T::schema(), name, &format!("Query {}", T::NAME),
+        self.describe_tool_with(name, &format!("Query {}", T::NAME))
+    }
+
+    /// Describe this tool in the host's vocabulary, preserving the permitted schema.
+    pub fn describe_tool_with(&self, name: &str, description: &str) -> Value {
+        describe_answers(T::NAME, T::schema(), name, description,
             self.permit.columns(), self.limit.max_take)
     }
 }
@@ -673,7 +678,12 @@ fn describe_answers(
 impl<T: Queryable> Requests<T, usize> {
     /// An unavailable key yields a schema that accepts no request and names no hidden key.
     pub fn describe_tool(&self, name: &str) -> Value {
-        describe_keyed(T::NAME, T::schema(), name, &format!("Watch {}", T::NAME),
+        self.describe_tool_with(name, &format!("Watch {}", T::NAME))
+    }
+
+    /// Describe this tool in the host's vocabulary, preserving the permitted schema.
+    pub fn describe_tool_with(&self, name: &str, description: &str) -> Value {
+        describe_keyed(T::NAME, T::schema(), name, description,
             self.permit.columns(), self.limit)
     }
 }
@@ -691,7 +701,7 @@ fn describe_keyed(
     };
     let entity_schema = entity_json_schema_inner(entity_name, schema, access);
     let keyed_available = compile::resolve_keyed_projection(
-        schema, None, &mut compile::DemandRecorder::new(access)
+        schema, None::<&[&str]>, &mut compile::DemandRecorder::new(access)
     ).is_ok();
 
     if !keyed_available {

@@ -78,6 +78,29 @@ impl HotCodecCache {
         Arc::clone(&self.codec)
     }
 
+    /// Parse a cached relational query for an entity, rejecting host clauses on hits too.
+    pub fn parse_hot(
+        &self,
+        entity: &str,
+        input: &str,
+        epoch: u64,
+    ) -> Result<Arc<DecodedQuery>, CodecError> {
+        let command = self.decode_hot(entity, input, epoch)?;
+        command.require_relational(input.len())?;
+        Ok(command)
+    }
+
+    /// Parse a cached relational command including its entity name.
+    pub fn parse_command_hot(
+        &self,
+        input: &str,
+        epoch: u64,
+    ) -> Result<Arc<DecodedQuery>, CodecError> {
+        let command = self.decode_command_hot(input, epoch)?;
+        command.require_relational(input.len())?;
+        Ok(command)
+    }
+
     /// Decodes a query targeting `entity` (canonical name or alias) under the
     /// given `epoch`, returning a cached `Arc<DecodedQuery>` on hit.
     pub fn decode_hot(

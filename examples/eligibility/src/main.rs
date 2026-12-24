@@ -62,11 +62,7 @@ async fn main() -> anyhow::Result<()> {
         let eligible = policy.passing();
         let ids = eligible.select(|i| i.id);
         let local: Vec<i64> = ids.on(&invoices).all()?;
-        let mut arrivals = Vec::new();
-        ids.on(Feed::replay(invoices.iter().cloned()))
-            .observe(Monitor::new().on_item(|id: &i64, _| arrivals.push(*id)))
-            .all()
-            .await?.0;
+        let arrivals = ids.on(Feed::replay(invoices.iter().cloned())).all().await?;
 
         let historical = backfill(&eligible, batch, false)?
             .build_query_scalar::<i64>()

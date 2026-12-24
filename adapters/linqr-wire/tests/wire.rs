@@ -235,8 +235,14 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
 
     let fields = query.select.as_ref().unwrap();
     assert_eq!(seed.under(&strict_permit).select_fields(fields).unwrap().all().unwrap(), atomic_flat);
+    assert_eq!(
+        seed.under(&strict_permit)
+            .select_fields(&["id", "title", "customer_email", "meta.region"])
+            .unwrap().nested().all().unwrap(),
+        atomic_nested
+    );
     for field in ["missing", "secret_token"] {
-        assert!(seed.under(&strict_permit).select_fields(&[field.into()]).is_err());
+        assert!(seed.under(&strict_permit).select_fields(&[field]).is_err());
     }
     let flat_json = items(seed.under(&permit).ask(&plan).unwrap());
     assert_eq!(
@@ -2682,4 +2688,44 @@ fn invalid_pages_are_refused_at_compile_time() {
         let request = WireQuery::from_json_value(raw.clone()).unwrap();
         assert!(matches!(answers.compile(&request), Err(WireError::InvalidCursor(_))), "{raw}");
     }
+}
+
+#[test]
+fn host_descriptions_only_change_the_mcp_description() {
+    let permit = Permit::<Ticket>::unrestricted();
+    let rows = permit.answers(WireLimits::default());
+    let changes = permit.keyed(16);
+    for (mut default, custom) in [
+        (rows.describe_tool("query"), rows.describe_tool_with("query", "Review incidents")),
+        (changes.describe_tool("watch"), changes.describe_tool_with("watch", "Review incidents")),
+    ] {
+        default["description"] = json!("Review incidents");
+        assert_eq!(default, custom);
+    }
+}
+
+#[test]
+fn subscription_changes_compare_only_the_authorized_presentation() {
+    use linqr::ir::Delta;
+    #[derive(Queryable)]
+    struct Row {
+        #[linqr(key)]
+        id: u64,
+        tenant: u64,
+        label: String,
+        private: f64,
+    }
+    let permit: Permit<Row> = Row::rule(|r| r.tenant == 1).into();
+    let query = WireQuery::from_json_value(json!({"select":["id", "label"]})).unwrap();
+    let watch = permit.keyed(4).compile(&query).unwrap().subscribe(&mut linqr::router::Router::new()).unwrap();
+    let row = |tenant, label: &str, private| Row { id: 1, tenant, label: label.into(), private };
+    let hidden = row(2, "b", 0.0);
+    let a = row(1, "a", 0.0);
+    let b = row(1, "b", 0.0);
+    let change = |before, after| watch.present_change(Some(before), Some(after)).unwrap();
+    assert!(matches!(change(&hidden, &a), Some(Delta::Entered(_))));
+    assert!(matches!(change(&a, &b), Some(Delta::Modified { .. })));
+    assert!(matches!(change(&b, &hidden), Some(Delta::Exited(_))));
+    assert!(change(&hidden, &hidden).is_none());
+    assert!(change(&a, &row(1, "a", f64::NAN)).is_none());
 }

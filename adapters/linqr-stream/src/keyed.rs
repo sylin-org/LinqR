@@ -298,6 +298,18 @@ pub enum KeyedEdit<K, V> {
     },
 }
 
+impl<K, V> From<Delta<(K, V)>> for KeyedEdit<K, V> {
+    fn from(change: Delta<(K, V)>) -> Self {
+        match change {
+            Delta::Entered((key, value)) => Self::Entered(key, value),
+            Delta::Exited((key, _)) => Self::Exited(key),
+            Delta::Modified { before: (before_key, _), after: (after_key, after_value) } => {
+                Self::Modified { before_key, after_key, after_value }
+            }
+        }
+    }
+}
+
 /// Per-subscription state for complete snapshots and trusted, ordered CDC batches.
 ///
 /// Both inputs update one visible map. Use [`Self::refresh`] for complete
