@@ -29,7 +29,7 @@ linqr-qdrant.workspace = true
 rusqlite.workspace = true
 linqr-stream.workspace = true
 linqr-fs.workspace = true
-linqr-wire.workspace = true
+linqr-wire = { workspace = true, features = ["router"] }
 linqr-codec.workspace = true
 futures-util = "0.3"
 mongodb.workspace = true

@@ -311,11 +311,10 @@ impl<T: Queryable> Router<T> {
     pub fn subscribe_permitted(
         &mut self,
         permit: &crate::guard::Grant<'_, T>,
-        filter: Rule<T>,
+        filter: &Rule<T>,
     ) -> Result<SubId, crate::guard::GuardedError<EvalError>> {
         permit.check(filter.exists().plan())?;
-        let effective = permit.scoped_filter(&filter);
-        self.subscribe(effective)
+        self.subscribe(permit.scoped_filter(filter))
             .map_err(crate::guard::GuardedError::Source)
     }
 
@@ -1067,7 +1066,7 @@ mod tests {
         let sub = {
             let context = String::from("reviewer");
             let grant = Guard::allow_unclassified().on(&context);
-            router.subscribe_permitted(&grant, Item::rule(|i| i.id == 7)).unwrap()
+            router.subscribe_permitted(&grant, &Item::rule(|i| i.id == 7)).unwrap()
         };
         assert_eq!(router.route(&Item { id: 7 }).unwrap(), vec![sub]);
     }
@@ -1103,13 +1102,13 @@ mod tests {
 
         let mut router = Router::<Item>::new();
         // Denied column is refused before registering anything.
-        let denied = router.subscribe_permitted(&narrowed, Item::rule(|i| i.secret > 0));
+        let denied = router.subscribe_permitted(&narrowed, &Item::rule(|i| i.secret > 0));
         assert!(matches!(denied, Err(GuardedError::Denied(_))));
         assert!(router.is_empty());
 
         // Fallible user predicate must never run on out-of-scope rows.
         let sub = router
-            .subscribe_permitted(&narrowed, Item::rule(|i| 100 / i.divisor > 10))
+            .subscribe_permitted(&narrowed, &Item::rule(|i| 100 / i.divisor > 10))
             .unwrap();
         assert_eq!(
             router

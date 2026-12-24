@@ -29,6 +29,8 @@ The records below link each milestone to its implementation or measurements.
 | M10.7 | Discover, compile and present permitted requests | Implemented | [Requests](#m107--requests) |
 | M10.8 | Bounded local joins, mapped schema checks, SQL rules and shared provider execution | Implemented | [Providers](#m108--providers), [source guide](PROVIDERS.md) |
 | M10.9 | Permission-aware discovery, parsing and keyed updates | Implemented | [Integration](#m109--integration), [review queue](../examples/review_queue/examples/follow.rs) |
+| M11.0 | Smallest vocabulary across 79 consumer scenarios | Design study | [Name what travels](#m110--name-what-travels) |
+| M11.1 | Reuse conditions, ask reviewed questions and compare visible edits directly | Implemented | [Semantic continuity](#m111--semantic-continuity) |
 
 <a id="m5-give-time-an-explicit-meaning"></a>
 
@@ -197,7 +199,7 @@ the caller may ask and see.
 | `source.scoped_filter(&rule)` | `source.under(&rule)` | Seal a row constraint before caller stages, independently on each join role. |
 | `source.permit(&permit)` or `source.guarded(&guard, &ctx)` | `source.under(&permit)` or `source.under(&guard.on(&ctx))` | Borrowed and owned contexts use the same grant checks. |
 | `source.scoped_permit(&permit)` | Removed | A full grant cannot be converted to a row-only join input. Supply a separately authorized row rule or refuse the join. |
-| `guard.check(&plan, &ctx)` before an unrelated execution | `let checked = question.under(&permit)?;` | Review terminal demand and retain the permit through `checked.on(&table).await?`. |
+| `guard.check(&plan, &ctx)` before an unrelated execution | `let checked = question.under(&permit)?;` | Review terminal demand and retain the permit through `table.ask(&checked).await?`. |
 | Compile a WHERE fragment and append it | `sql.push_filter(&rules.failing())?` | SQLx selects the dialect and binds values on the caller's statement. |
 | `emit_when` and `lift_authorization` | `linqr_cedar::when(&rule)` and `linqr_cedar::authorized::<Ticket>(&partial)` | Emit only a rule. Lift only supported residuals. Wrap the rule in `Permit::new` when column checks are needed. |
 
@@ -300,7 +302,7 @@ format.write(&answer, sink)?;
 | `compile_keyed_selection` and `mcp_keyed_subscription_descriptor` | `let watch = permit.keyed(capacity); watch.describe_tool("watch"); watch.compile(&request)?` | The same policy describes and checks complete membership. Overflow refuses the snapshot. |
 | `codec.decode(text)?.clauses.reject_unhandled(&[])?` | `let command = codec.parse(text)?;` | Dispatch by `command.entity` and compile `&command.query`. Hosts implementing extensions explicitly decode and claim their clauses. |
 | `codec.encode_rows(entity, &rows, format)?` | `format.write(&answer, sink)?` | One complete answer per JSON, NDJSON, SSE or CBOR record. Schema-specific Protobuf rows use `wire::protobuf::encode_protobuf_rows`. |
-| `selection.subscribe_router(&mut router, None)?` | `let sub = selection.subscribe(&mut router)?; sub.present(&row)?` | Check the actual row before projecting. Prepend additional source authority with `selection.under(&extra)`. |
+| `selection.subscribe_router(&mut router, None)?` | `let id = selection.subscribe(&mut router)?; selection.present(&row)?` | Check the actual row before projecting. Prepend additional source authority with `selection.under(&extra)?`. |
 
 [Request tests](../adapters/linqr-wire/tests/wire.rs) count provider reads on refusal.
 [Boundary tests](../integration/tests/keyed_changes.rs) compare console, JSON, discovery,
@@ -356,7 +358,7 @@ and capacity across the initial answer, updates and recovery.
 | Offer only visible fields | `Codec::builder().build_allowed(...)` | Parser errors, suggestions and help expose the same fields. Rebuild when permissions change. |
 | Accept a relational question | `codec.parse_for("tickets", text)?` or `cache.parse_hot("tickets", text, epoch)?` | Reject host clauses even after a permissive cache hit. Use `decode` for host extensions. |
 | Describe an authorized watch | `let watch = permit.keyed(capacity);` then `watch.describe_tool_with(name, description)` | The tool and `watch.compile(&request.query)?` use the same budget and grants. Explicit selections include every key. |
-| Present one subscriber’s edit | `subscription.present_change(before, after)` | A hidden edit produces no visible delta. A gap requires a fresh complete snapshot. |
+| Present one subscriber’s edit | `selection.change(before, after)?` | A hidden edit produces no visible delta. A gap requires a fresh complete snapshot. |
 
 See the [command example](../examples/review_queue/src/main.rs) for host clauses
 and the [artifact watcher](../examples/artifact_watch/README.md) for subscription tests.
@@ -484,7 +486,7 @@ before relying on a particular first row.
 | Case | Intent | Proposed Rust | Expected outcome |
 | --- | --- | --- | --- |
 | 12 | Validate now and later | `let split = rules.triage(&batch)?; let rejected = rules.failing().on(&saved).all().await?;` | Only mandatory failures reject. `saved.audit(&rules).await?` also explains warnings. |
-| 13 | Review before sending | `let checked = question.under(&permit)?; let preview = checked.describe(); let ids = checked.on(&table).await?;` | Deny forbidden fields locally. Describe the allowed shape without literals. Execute the checked question. |
+| 13 | Review before sending | `let checked = question.under(&permit)?; let preview = checked.describe(); let ids = table.ask(&checked).await?;` | Deny forbidden fields locally. Describe the allowed shape without literals. Execute the checked question. |
 | 14 | Audit inside my SQLx statement | `sql.push_filter(&rules.failing())?;` | Append a bound predicate to the caller’s builder. The caller supplies the transaction and owns commit. |
 | 15 | Bridge to Cedar | `let condition = linqr_cedar::when(&rules.passing())?; let allowed = linqr_cedar::authorized::<Ticket>(&partial)?;` | Emit a condition. Independently lift a partial authorization response. Refuse unsupported residuals. |
 | 17 | Will this search use an index? | `let plan = ranked.explain().await?; let (rows, run) = ranked.measure().all().await?;` | Predict access before the read. Only a measurement can report deliveries and elapsed time. |
@@ -562,7 +564,7 @@ before relying on a particular first row.
 | W6 | Tell an agent what it can ask | `let tool = permit.keyed(capacity).describe_tool("watch");` | Discovery and execution share the same restrictions. A hidden field is neither offered nor accepted. |
 | W7 | Read a console command | `let command = catalog.parse(text)?;` | JSON and parsed commands converge on the same question. Unknown or unconsumed host clauses fail closed. |
 | W8 | Choose an output format | `format.write(&answer, sink)?;` | One permitted answer can be encoded for different transports. Never re-read hidden fields or repeat the query. |
-| W9 | Route checked inserts | `let subscription = selection.subscribe(&mut router)?;` | Only matching, permitted inserts reach the keyed presenter. A raw routing hit alone grants no access. |
+| W9 | Route checked inserts | `let id = selection.subscribe(&mut router)?;` | Only matching, permitted inserts reach the keyed presenter. A raw routing hit alone grants no access. |
 
 #### Providers and extensions
 
@@ -741,50 +743,63 @@ names and crate boundaries.
 | What changed? | Apply the same question to arrivals or refreshed state. Compare visible answers by identity when needed. | A swap preserves a count. A hidden edit can advance a revision silently. A gap requires recovery. Routing finds interested listeners. | 16, 19, L1–L9, W9, D8 |
 | Can this source do the work? | Bind, inspect, run and compare against the same reference answer. | Index advice cannot tell you how many rows a run delivered. An unsupported operation must fail before an implicit unbounded transfer. | 17, D1–D3, D9–D10 |
 
-### Where the sentence breaks
+### M11.1 — Semantic continuity
 
-These are **replacement experiments**. Compare the sketches with the
-[current calls](QUICKSHEET.md). Start fresh with `count = open.count()`
-and `checked = count.under(&permit)?`. Change one fact at a time.
+**Implemented.** Change one thing at a time. Name a condition, keep its
+current inputs, choose the answer, review access and follow that answer.
 
 ```text
-tickets.query(|t| t.open).count()?       // inline
-tickets.query(&open).count()?            // name the condition
-tickets.ask(&count)?                     // name the question
-tickets.under(&permit).ask(&count)?      // narrow the source
-tickets.ask(&checked)?                   // review first
+let qualifies = Ticket::value(|t| t.open && t.points >= minimum);
+let here      = tickets.query(&qualifies).count()?;
+let urgent    = Ticket::rule(&qualifies);
+let count     = urgent.count();
+let checked   = count.under(&permit)?;
+
+let local     = tickets.ask(&checked)?;
+let stored    = table.ask(&checked).await?;
+let updates   = table.follow(signals).ask(&checked);
 ```
 
-1. **Naming a condition should change only the condition.** Today a caller
-   chooses between `open.on(&tickets)` and `tickets.query(open.test())`.
-   A [named calculation](SCENARIOS.md#11-give-a-calculation-a-name) already
-   fits `select(&value)` and `sum(&value)`. Try the same substitution for
-   `every`, a policy clause, a self-join and a filter after `take`. Keep
-   untyped closure inference, field offsets and current bindings. Reject
-   a second set of operators. A window still cannot test a row.
-2. **Review should leave a question askable.** Today
-   [a checked question](../core/linqr/src/guard/restricted.rs) changes the
-   verb to `checked.on(&tickets)`. Ask it like a saved or compiled question.
-   Keep review before I/O, intersect both grants at execution and refuse
-   denied fields before reading. Remove the alternate execution path if this wins.
-3. **One listener should need no dispatcher.** In the
-   [review queue](../examples/review_queue/examples/follow.rs) the host
-   registers a subscription solely to present a pair of rows. Try
-   `queue.change(before, after)?` on the same authorized selection that
-   answers `rows.ask(&queue)?`. Compare presented values under the effective
-   grant. Keep routing for finding *which* listeners care. Test a masked
-   edit, a moved key, a narrower source and a missing revision.
+**Naming.** The [Boolean calculation](QUERY.md#rules-plans-and-questions)
+uses the same closure as `select`, `every` and a policy clause. Capture it
+as a rule when its inputs must stay fixed. If the minimum rises from
+five to six, a five-point ticket can still pass the saved rule and fail
+the next use of the calculation. A captured rule already has `on` for
+binding and `test()` for lending its predicate inside another expression.
+Keep those meanings distinct. A blanket argument trait for `query(&rule)`
+[loses untyped closure inference](../core/linqr/tests/ui/naive_arg_trait_loses_closure_inference.rs).
+The [frontend tests](../core/linqr/tests/frontend_parity.rs) cover the
+capture point, stage order and self-join roles.
 
-The same test applies at the wire. Compiling a rule, a bounded
-answer or complete membership makes a different promise. Let the host
-choose that promise once for discovery and checking. Collapsing all three
-into `permit.compile(&request)` would leave a filter-only request ambiguous.
+**Review.** The [checked handle](../core/linqr/src/guard/restricted.rs)
+binds its permit to the source at execution and delegates to the ordinary
+question. It never exposes the unrestricted question. Two small forwarding
+implementations cover synchronous and asynchronous sources.
+[Refresh](../adapters/linqr-stream/src/changes.rs) repeats an async read
+without unpacking the question. A [reviewed sum](../integration/tests/questions.rs)
+survives a replacement with the same total, then falls to zero.
+A [compiled page](../integration/tests/keyed_changes.rs) is read twice
+and delivered once. The source still checks narrower grants before reading.
+
+**Edits.** A [keyed selection](../adapters/linqr-wire/src/exec.rs) owns one
+rule and projection across the baseline and each edit. It compares visible
+pairs, including their keys. A single listener needs no registration.
+For fan-out, the router owns the index and returns an ID. The selection
+still checks the actual row. The [review queue](../examples/review_queue/examples/follow.rs)
+builds without the router feature.
+
+| Before | Now | Meaning |
+| --- | --- | --- |
+| `checked.on(&table).await?` | `table.ask(&checked).await?` | Review once. Intersect the grant with source restrictions on every read. |
+| `table.follow(signals).ask(&make_question())` | `let q = make_question(); table.follow(signals).ask(&q)` | A saved question stays borrowed for the stream lifetime. Inline terminals own their question. |
+| `selection.under(&extra)` | `selection.under(&extra)?` | Check demands immediately. Bind the same source restrictions before both the snapshot and the edits. |
+| `subscription.present_change(before, after)?` | `selection.change(before, after)?` | Advance even a silent revision. Both `change` and `present` report `WireExecError<EvalError>` so authorization and row errors remain distinct. |
+| `subscription.id()` and `subscription.present(&row)?` | `let id = selection.subscribe(&mut router)?; selection.present(&row)?` | Enable `linqr-wire/router` only for routing. Direct core registration borrows the filter with `router.subscribe_permitted(&permit, &rule)?`. |
 
 ### Next experiments
 
 | Milestone | Question to settle |
 | --- | --- |
-| M11.1 · Transitions | Can a reader name, move, restrict and follow one question by changing only the relevant part of each call? Start with the three breaks above. |
 | M11.2 · Rules and authority | Which combinations can share an operation while keeping mandatory scope, field use and diagnostics intact? |
 | M11.3 · Time | Can one visible selection handle single edits, routed edits, refreshes and recovery with one decision about equality? |
 | M11.4 · External questions | Can the same allowed question describe itself, accept text or JSON and present an answer without a second declaration? |

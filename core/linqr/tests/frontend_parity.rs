@@ -145,7 +145,9 @@ struct Ticket {
 fn a_rule_keeps_its_inputs_and_a_calculation_captures_them_per_question() -> Result<(), EvalError> {
     let rows = vec![Ticket { id: 1, open: true, points: 5 }];
     let n = std::rc::Rc::new(std::cell::Cell::new(5));
-    let eligible = Ticket::rule(|t| t.points >= n.get());
+    let qualifies = Ticket::value(|t| t.points >= n.get());
+    let eligible = Ticket::rule(&qualifies);
+    assert!(rows.query(&qualifies).exists()?);
     // Owning the input makes this selector non-Copy. Both questions borrow it.
     let input = std::rc::Rc::clone(&n);
     let adjusted = Ticket::value(move |t| t.points + input.get());
@@ -154,7 +156,12 @@ fn a_rule_keeps_its_inputs_and_a_calculation_captures_them_per_question() -> Res
     n.set(6);
     assert!(eligible.matches(&rows[0])?);
     assert!(rows.every(eligible.test())?);
-    assert!(!rows.query(|t| t.points >= n.get()).exists()?);
+    assert!(!rows.query(&qualifies).exists()?);
+    assert!(!rows.every(&qualifies)?);
+    assert_eq!(rows.select(&qualifies).all()?, [false]);
+    let explicit = Ticket::value(q!(|t| t.points >= 6));
+    assert!(!rows.query(&explicit).exists()?);
+    assert_eq!(rows.query(&explicit).count()?, rows.query(&qualifies).count()?);
     assert_eq!(rows.ask(&initial)?, 10);
     assert_eq!(rows.ask(&eligible.sum(&adjusted))?, 11);
     assert_eq!(eligible.on(&rows).select(&adjusted).all()?, [11]);
@@ -175,6 +182,9 @@ fn one_condition_works_in_predicate_positions_and_keeps_the_right_join_role() ->
     assert_eq!(open.on(&tickets).count()?, 2);
     assert!(!tickets.every(urgent.test())?);
     assert!(tickets.take(1).none(urgent.test())?);
+    let qualifies = Ticket::value(|t| t.open && t.points >= 8);
+    assert_eq!(tickets.take(1).query(&qualifies).count()?, 0);
+    assert_eq!(tickets.query(&qualifies).take(1).count()?, 1);
     assert_eq!(tickets.unless(urgent.test()).count()?, 2);
     assert_eq!(tickets.scoped(urgent.test()).query(|_| true).count()?, 1);
     let right = urgent.test();
@@ -1129,6 +1139,9 @@ fn a_derived_policy_keeps_the_original_rules_and_refuses_duplicates() {
     use linqr::policy::RuleError;
     let open = Ticket::rule(|t| t.open);
     let rules = Ticket::policy().must("open", "Open", open.test()).unwrap();
+    let is_open = Ticket::value(|t| t.open);
+    let same = Ticket::policy().must("open", "Open", &is_open).unwrap();
+    assert_eq!(same.passing().to_string(), rules.passing().to_string());
     let saved = rules.passing();
     let failures = rules.failing();
     assert!(matches!(rules.clone().warn("open", "Size", |t| t.points > 0), Err(RuleError::DuplicateCode)));

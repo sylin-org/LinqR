@@ -1668,6 +1668,29 @@ fn m1_reusable_prepared_answer_and_keyed_selection_enforce_current_authority_and
         Err(WireError::MissingKeyColumn { ref field, .. }) if field == "tenant_id"
     ));
 
+    // Bind source authority once for both acquisition paths. Hidden columns
+    // disappear from implicit output and veiled changes compare equal.
+    let narrower = Permit::new(
+        Ticket::rule(|t| t.tenant_id == 1),
+        Guard::allow_unclassified().with(DenyColumn("open")).with(VeilColumn("assignee")),
+        (),
+    );
+    let all = Permit::<Ticket>::unrestricted().keyed(4).compile(&WireQuery::default()).unwrap();
+    let expected = snap_a.under(&narrower).ask(&all).unwrap();
+    let queue = all.under(&narrower).unwrap();
+    assert_eq!(snap_a.ask(&queue).unwrap(), expected);
+    assert_eq!(queue.present(&snap_a[0]).unwrap().as_ref(), expected.first());
+    assert_eq!(queue.present(&snap_a[2]).unwrap(), None);
+    assert!(!queue.columns().iter().any(|c| c.path == ["open"]));
+    let mut edited = Ticket { assignee: "new".into(), open: false, ..snap_a[0].clone() };
+    assert_eq!(queue.change(Some(&snap_a[0]), Some(&edited)).unwrap(), None);
+    edited.id = 44;
+    assert!(matches!(queue.change(Some(&snap_a[0]), Some(&edited)).unwrap(),
+        Some(Delta::Modified { before, after })
+            if before == expected[0] && after.0 == [Scalar::U64(1), Scalar::U64(44)]
+                && after.1["assignee"] == "***"));
+    assert!(matches!(queue.change(Some(&edited), None).unwrap(), Some(Delta::Exited(_))));
+
     // Revoking or veiling a key column dynamically at bind time refuses immediately.
     let deny_id = Guard::allow_unclassified().with(DenyColumn("id"));
     assert!(matches!(
@@ -1679,8 +1702,11 @@ fn m1_reusable_prepared_answer_and_keyed_selection_enforce_current_authority_and
         (&snap_a).under(&veil_id.on(&())).ask(&keyed),
         Err(WireExecError::Wire(WireError::MissingKeyColumn { ref field, .. })) if field == "id"
     ));
+    assert!(matches!(keyed.under(&Permit::from_guard(veil_id, ())),
+        Err(WireError::MissingKeyColumn { ref field, .. }) if field == "id"));
 }
 
+#[cfg(feature = "router")]
 #[test]
 fn router_and_full_refresh_apply_source_scope_before_compiled_scope() {
     use linqr::router::Router;
@@ -1702,8 +1728,10 @@ fn router_and_full_refresh_apply_source_scope_before_compiled_scope() {
         let selection = compiled.keyed(4).compile(&WireQuery::default()).unwrap();
         let full = rows.under(source).ask(&selection);
         let mut router = Router::new();
-        let subscription = selection.under(source).subscribe(&mut router).unwrap();
-        assert_eq!(subscription.present(&rows[0]).is_err(), expect_error);
+        let selection = selection.under(source).unwrap();
+        assert_eq!(selection.present(&rows[0]).is_err(), expect_error);
+        assert_eq!(selection.change(None, Some(&rows[0])).is_err(), expect_error);
+        selection.subscribe(&mut router).unwrap();
         let routed = router.route(&rows[0]);
         let inserted = router.route_cdc(None, Some(&rows[0]));
         if expect_error {
@@ -2705,7 +2733,7 @@ fn host_descriptions_only_change_the_mcp_description() {
 }
 
 #[test]
-fn subscription_changes_compare_only_the_authorized_presentation() {
+fn selection_changes_compare_only_the_authorized_presentation() {
     use linqr::ir::Delta;
     #[derive(Queryable)]
     struct Row {
@@ -2717,12 +2745,12 @@ fn subscription_changes_compare_only_the_authorized_presentation() {
     }
     let permit: Permit<Row> = Row::rule(|r| r.tenant == 1).into();
     let query = WireQuery::from_json_value(json!({"select":["id", "label"]})).unwrap();
-    let watch = permit.keyed(4).compile(&query).unwrap().subscribe(&mut linqr::router::Router::new()).unwrap();
+    let watch = permit.keyed(4).compile(&query).unwrap();
     let row = |tenant, label: &str, private| Row { id: 1, tenant, label: label.into(), private };
     let hidden = row(2, "b", 0.0);
     let a = row(1, "a", 0.0);
     let b = row(1, "b", 0.0);
-    let change = |before, after| watch.present_change(Some(before), Some(after)).unwrap();
+    let change = |before, after| watch.change(Some(before), Some(after)).unwrap();
     assert!(matches!(change(&hidden, &a), Some(Delta::Entered(_))));
     assert!(matches!(change(&a, &b), Some(Delta::Modified { .. })));
     assert!(matches!(change(&b, &hidden), Some(Delta::Exited(_))));

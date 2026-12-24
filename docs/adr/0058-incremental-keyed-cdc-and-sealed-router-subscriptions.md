@@ -31,19 +31,19 @@ three distinct bottlenecks:
 
 ### 2. Sealed-scope router subscriptions (`core/linqr` + `linqr-wire`)
 
-- `Permit::and_permit` narrows two permits by intersecting their sealed row scopes and concatenating
+- `Permit::and` narrows two permits by intersecting their sealed row scopes and concatenating
   their column guards and veils without exposing either scope publicly.
-- `Router::subscribe_permitted(&mut self, permit, filter)` (gated on `feature = "guard"` inside
+- `router.subscribe_permitted(&permit, &filter)` (gated on `feature = "guard"` inside
   `feature = "router"`) checks column access on the user filter and prepends `permit`'s sealed
   mandatory scope ahead of user filter stages inside `core/linqr`. Mandatory scopes remain private
   (Invariant 4) and short-circuit before fallible user expressions can evaluate on out-of-scope rows.
-- `selection.subscribe(&mut router)?` rechecks the demands and registers the
-  permitted filter. Use `selection.under(&source_permit)` to prepend any
-  mandatory source scope, in the same order as a complete refresh.
-- `subscription.id()` identifies a routing hit. `subscription.present(&row)?`
-  checks the actual row against the scope and filter before reading projected
-  fields. It returns `None` for a miss and the same masked pair as a snapshot
-  for a match.
+- `selection.under(&source_permit)?` prepends mandatory source scope and
+  checks the projection before any snapshot, direct edit or registration.
+- `selection.change(before, after)?` compares the two permitted presentations.
+  With `linqr-wire/router`, `selection.subscribe(&mut router)?` returns the routing
+  ID. `selection.present(&row)?` checks the actual row against the scope and
+  filter before reading projected fields. A match yields the same masked pair
+  as a snapshot. A miss returns `None`.
 
 ### 3. Per-subscription incremental CDC state with explicit gap reporting (`linqr-stream`)
 

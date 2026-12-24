@@ -10,7 +10,7 @@ use linqr::router::Router;
 use linqr_codec::Codec;
 use linqr_sqlite::Sqlite;
 use linqr_stream::{
-    CompleteSnapshot, KeyedChange, KeyedEdit, KeyedError, KeyedView,
+    CompleteSnapshot, Follow, KeyedChange, KeyedEdit, KeyedError, KeyedView,
 };
 use linqr_wire::{
     WireDelivery, WireError, WireExecError, WireLimits, WireQuery,
@@ -143,6 +143,10 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
     assert_eq!(entries.load(Ordering::SeqCst), 0);
     assert_eq!(provider().ask(&page).await.unwrap(), answer);
     assert_eq!(entries.load(Ordering::SeqCst), 1);
+    let refresh = provider().follow(stream::iter([()])).ask(&page);
+    assert_eq!(entries.load(Ordering::SeqCst), 1);
+    assert_eq!(refresh.await.unwrap(), [answer.clone()]);
+    assert_eq!(entries.load(Ordering::SeqCst), 3);
     let WireResponse::Page(first) = &answer else { panic!("page") };
     assert_eq!(first.items, [json!({"id":41, "assignee":"redacted"})]);
     let token = first.next_cursor.as_ref().unwrap();
@@ -155,7 +159,7 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
         format.write(&answer, &mut bytes).unwrap();
         assert_eq!(serde_json::from_slice::<WireResponse>(&bytes).unwrap(), answer);
     }
-    assert_eq!(entries.load(Ordering::SeqCst), 1);
+    assert_eq!(entries.load(Ordering::SeqCst), 3);
     for request in [
         json!({ "terminal": "count" }),
         json!({ "terminal": "exists" }),
@@ -227,12 +231,12 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
     let keyed_codec = watch.compile(&decoded.query).unwrap();
     let keyed_json = watch.compile(&json_query).unwrap();
     let mut router = Router::new();
-    let subscription = keyed_json.subscribe(&mut router).unwrap();
-    assert!(router.route(&tickets[0]).unwrap().contains(&subscription.id()));
+    let id = keyed_json.subscribe(&mut router).unwrap();
+    assert!(router.route(&tickets[0]).unwrap().contains(&id));
     // Even with a valid routing hit, swapping in another row grants nothing.
-    assert_eq!(subscription.present(&tickets[2]).unwrap(), None);
-    assert_eq!(subscription.present(&tickets[3]).unwrap(), None);
-    assert_eq!(subscription.present(&tickets[0]).unwrap().unwrap().1, json!({"id":42,"points":8}));
+    assert_eq!(keyed_json.present(&tickets[2]).unwrap(), None);
+    assert_eq!(keyed_json.present(&tickets[3]).unwrap(), None);
+    assert_eq!(keyed_json.present(&tickets[0]).unwrap().unwrap().1, json!({"id":42,"points":8}));
     let small = tenant1_permit.keyed(1).compile(&json_query).unwrap();
     assert!(matches!(replay().ask(&small).await,
         Err(WireExecError::Wire(WireError::SnapshotCapacityExceeded { max_rows: 1 }))));
@@ -1318,13 +1322,12 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
         Permit::from_guard(Guard::allow_unclassified().with(DenyColumn("points")), ());
     let mut router = Router::<Ticket>::new();
     assert!(matches!(
-        permit.keyed(64).compile(&wq).unwrap().under(&deny_points).subscribe(&mut router),
+        permit.keyed(64).compile(&wq).unwrap().under(&deny_points),
         Err(WireError::AccessDenied(_))
     ));
     assert!(router.is_empty());
 
-    let presenter = sel.subscribe(&mut router).unwrap();
-    let sub_id = presenter.id();
+    let sub_id = sel.subscribe(&mut router).unwrap();
 
     let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
         cases: 96,
@@ -1370,13 +1373,14 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
             let mut mixed = cdc.clone();
             let mut mixed_map = cdc_map.clone();
 
-            let mut prev_by_id: BTreeMap<u64, Ticket> =
-                snapshots[0].iter().cloned().map(|t| (t.id, t)).collect();
+            fn by_id(rows: &[Ticket]) -> BTreeMap<u64, &Ticket> {
+                rows.iter().map(|t| (t.id, t)).collect()
+            }
+            let mut prev_by_id = by_id(&snapshots[0]);
             let mut rev = 0u64;
 
             for (step, snap) in snapshots.iter().enumerate().skip(1) {
-                let next_by_id: BTreeMap<u64, Ticket> =
-                    snap.iter().cloned().map(|t| (t.id, t)).collect();
+                let next_by_id = by_id(snap);
 
                 // First cover CDC -> snapshot -> CDC. Then lose history and resume.
                 if step == 4 {
@@ -1403,48 +1407,24 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
                 } else {
                     rev += 1;
                     let mut ops = Vec::new();
-                    let mut before_buf = Vec::new();
-                    let mut after_buf = Vec::new();
-
-                    // All keys in union of prev and next.
-                    let mut all_ids: Vec<u64> = prev_by_id
-                        .keys()
-                        .chain(next_by_id.keys())
-                        .copied()
-                        .collect();
-                    all_ids.sort_unstable();
-                    all_ids.dedup();
-                    for id in all_ids {
-                        let b = prev_by_id.get(&id);
-                        let a = next_by_id.get(&id);
-                        let was_in = b.is_some_and(|row| {
-                            router.route_into(row, &mut before_buf).unwrap();
-                            before_buf.contains(&sub_id)
-                        });
-                        let now_in = a.is_some_and(|row| {
-                            router.route_into(row, &mut after_buf).unwrap();
-                            after_buf.contains(&sub_id)
-                        });
-                        match (was_in, now_in) {
-                            (true, false) => {
-                                let (key, _) = presenter.present(b.unwrap()).unwrap().expect("routed row");
-                                ops.push(KeyedEdit::Exited(key));
-                            }
-                            (false, true) => {
-                                let (key, value) = presenter.present(a.unwrap()).unwrap().expect("routed row");
-                                ops.push(KeyedEdit::Entered(key, value));
-                            }
-                            (true, true) => {
-                                let (before_key, _) = presenter.present(b.unwrap()).unwrap().expect("routed row");
-                                let (after_key, after_value) = presenter.present(a.unwrap()).unwrap().expect("routed row");
-                                ops.push(KeyedEdit::Modified {
-                                    before_key,
-                                    after_key,
-                                    after_value,
-                                });
-                            }
-                            (false, false) => {}
-                        }
+                    let mut hits = Vec::new();
+                    let mut routed = |row: &&Ticket| {
+                        router.route_into(row, &mut hits).unwrap();
+                        hits.contains(&sub_id)
+                    };
+                    let ids: std::collections::BTreeSet<_> =
+                        prev_by_id.keys().chain(next_by_id.keys()).collect();
+                    for id in ids {
+                        let before = prev_by_id.get(id).copied();
+                        let after = next_by_id.get(id).copied();
+                        let was = before.filter(&mut routed);
+                        let now = after.filter(&mut routed);
+                        let qualifies = |t: &Ticket| t.tenant_id == 1 && t.open && t.points >= 8;
+                        prop_assert_eq!(was.is_some(), before.is_some_and(qualifies));
+                        prop_assert_eq!(now.is_some(), after.is_some_and(qualifies));
+                        let direct = sel.change(before, after).unwrap();
+                        prop_assert_eq!(&direct, &sel.change(was, now).unwrap());
+                        ops.extend(direct.map(KeyedEdit::from));
                     }
 
                     let observed = if step % 2 == 0 {

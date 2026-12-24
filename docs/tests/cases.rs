@@ -540,6 +540,8 @@ mod reference {
         assert_eq!(ids(by_closure), [1, 2, 5]);
         assert_eq!(ids(by_macro), [1, 2, 5]);
         assert_eq!(ids(urgent_open), [2, 4, 5]);
+        example!(named_condition);
+        assert_eq!((count, everyone), (2, false));
         example!(summary);
         example!(verify);
         example!(sort);

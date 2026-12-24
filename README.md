@@ -139,7 +139,7 @@ row restriction into execution.
 let permit = Permit::from(rules.passing());
 let question = Ticket::plan().select(|t| t.id).all();
 let checked = question.under(&permit)?;
-let eligible = checked.on(&tickets)?;
+let eligible = tickets.ask(&checked)?;
 // result: [41, 43]
 ```
 

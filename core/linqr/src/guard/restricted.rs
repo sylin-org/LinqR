@@ -1,5 +1,5 @@
 use super::*;
-use crate::exec::{Answer, AnswerOf};
+use crate::exec::{ExecAsync, ExecSync};
 
 /// Execution family marker for boundary [`Restricted`] handles.
 #[doc(hidden)]
@@ -272,17 +272,39 @@ impl<T: Queryable, K: Terminal> Question<T, K> {
     }
 }
 
-impl<'q, T: Queryable, K: Terminal> Checked<'q, T, K> {
+impl<T: Queryable, K: Terminal> Checked<'_, T, K> {
     pub fn describe(&self) -> String {
         self.question.describe()
     }
+}
 
-    pub fn on<'s, S>(&self, source: S) -> AnswerOf<OwnedRestricted<'s, S::Base>, &'q Question<T, K>>
-    where
-        'q: 's,
-        S: IntoRestricted<Entity = T> + 's,
-        (): Answer<OwnedRestricted<'s, S::Base>, &'q Question<T, K>>,
-    {
-        source.into_restricted(self.permit).ask(self.question)
+// Bind the reviewed grant before the ordinary question reaches the executor.
+// Keep the checked handle opaque. A bare Binding would expose the unguarded question.
+impl<'a, T: Queryable, K, S, O, E: Display> ExecSync<S> for &'a Checked<'_, T, K>
+where
+    S: IntoRestricted<Entity = T> + 'a,
+    &'a Question<T, K>: ExecSync<OwnedRestricted<'a, S::Base>, Output = O, Error = E>,
+{
+    type Item = ();
+    type Output = O;
+    type Error = E;
+
+    fn exec_sync(self, source: S, _: ()) -> Result<(O, RunReport), E> {
+        self.question.exec_sync(source.into_restricted(self.permit), ())
+    }
+}
+
+impl<'a, T: Queryable, K, S, O, E: Display> ExecAsync<S> for &'a Checked<'_, T, K>
+where
+    S: IntoRestricted<Entity = T> + 'a,
+    &'a Question<T, K>: ExecAsync<OwnedRestricted<'a, S::Base>, Output = O, Error = E>,
+{
+    type Item = ();
+    type Output = O;
+    type Error = E;
+    type Fut = <&'a Question<T, K> as ExecAsync<OwnedRestricted<'a, S::Base>>>::Fut;
+
+    fn exec_async(self, source: S, _: ()) -> Self::Fut {
+        self.question.exec_async(source.into_restricted(self.permit), ())
     }
 }

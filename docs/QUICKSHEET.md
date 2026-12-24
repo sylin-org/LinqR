@@ -12,6 +12,7 @@ These snippets follow the [waiting queue](wiki/Home.md) from an in-memory list t
 | --- | --- |
 | List IDs | `let ids = tickets.select(\|t\| t.id).all()?;` |
 | Keep open tickets | `let open = tickets.query(\|t\| t.open).all()?;` |
+| Name a Boolean calculation | `let is_open = Ticket::value(\|t\| t.open); tickets.query(&is_open).count()?` |
 | Name a rule | `let waiting = Ticket::rule(\|t\| t.open && t.assignee.is_none());` |
 | Check one row | `let qualifies = waiting.matches(&ticket)?;` |
 | Test every row | `let all_waiting = tickets.every(waiting.test())?;` |
@@ -23,6 +24,7 @@ These snippets follow the [waiting queue](wiki/Home.md) from an in-memory list t
 | Follow [arrivals](wiki/Follow-a-count.md) | `let updates = feed.running().ask(&reviews);` |
 | Refresh after [an edit](wiki/Watch-a-queue.md) | `let counts = table.follow(signals).ask(&reviews);` |
 | Follow a keyed selection | `let changes = table.follow(signals).query(waiting.test()).changes(64)?;` |
+| Compare visible fields | `selection.change(Some(&before), Some(&after))?` on a compiled keyed selection |
 | Classify the edit | `let change = waiting.change(Some(&before), Some(&after))?;` |
 
 Import `linqr_stream::{Follow, Track}` for signals and keyed changes.
@@ -49,7 +51,7 @@ In the remaining tables, `open` stands for `tickets.query(|t| t.open)` and each 
 | `distinct` | Deduplicate rows or projected values. | `open.select(\|t\| t.owner).distinct()` |
 | `scoped` / `under` | Seal a mandatory row rule ahead of caller stages, including on a join input. | `table.under(&tenant)` |
 | `under` with a grant | Enforce a row scope and column checks. Borrow a request context with `guard.on(&ctx)`. | `table.under(&permit)` |
-| `under` on a question | Review a question without reading rows. The reviewed question retains the permit. | `let checked = question.under(&permit)?; checked.on(&tickets)?` |
+| `under` on a question | Review a question without reading rows. The reviewed question retains the permit. | `let checked = question.under(&permit)?; tickets.ask(&checked)?` |
 
 ## Execute a terminal
 

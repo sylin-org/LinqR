@@ -655,17 +655,17 @@
 
         let calls = Arc::new(AtomicUsize::new(0));
         let db = AsyncMockSource::new(orders.clone(), calls.clone()).under(&guard.on(&low));
-        let denied = block_on_ready(checked.on(db).into_future());
+        let denied = block_on_ready(db.ask(&checked).into_future());
         assert!(matches!(denied, Err(GuardedError::Denied(Denied { usage: ColumnUsage::Project, .. }))));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(high.order_audits.load(Ordering::SeqCst), 0);
 
         let restricted = orders.under(&guard.on(&high)).under(&grant);
-        assert_eq!(checked.on(&restricted).unwrap(), [orders[1].budget]);
+        assert_eq!(restricted.ask(&checked).unwrap(), [orders[1].budget]);
         assert_eq!(high.order_audits.load(Ordering::SeqCst), 1);
         let us = orders.under(&Order::rule(|o| o.region == "NA"));
-        assert!(checked.on(&us).unwrap().is_empty());
+        assert!(us.ask(&checked).unwrap().is_empty());
         let db = AsyncMockSource::new(orders.clone(), calls.clone());
-        assert_eq!(block_on_ready(checked.on(db).into_future()).unwrap(), [orders[1].budget]);
+        assert_eq!(block_on_ready(db.ask(&checked).into_future()).unwrap(), [orders[1].budget]);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }

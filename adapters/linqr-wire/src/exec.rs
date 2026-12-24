@@ -88,6 +88,10 @@ impl Projection {
         plan.select_fields(&self.ids).map_err(|_| WireError::EmptyProjection)
     }
 
+    fn snapshot<T: Queryable>(&self, filter: &Rule<T>, capacity: usize) -> Result<Question<T, RowOp>, WireError> {
+        Ok(self.project(filter.clone().into_plan())?.take(capacity.saturating_add(1)).all())
+    }
+
     fn keyed(&self, row: &ScalarRow, veil: &dyn ScalarPresenter) -> KeyedRow {
         let key = self.keys.iter().map(|&i| row[i].clone()).collect();
         (key, present_row(&self.columns, row, veil, self.nested))
@@ -250,7 +254,7 @@ impl<T: Queryable> Requests<T, usize> {
         let mut rec = DemandRecorder::new(self.permit.columns());
         let filter = compile_user_filter::<T>(request, &mut rec)?;
         let fields = Projection::resolve::<T>(request.select.as_deref(), &mut rec, true)?;
-        let question = fields.project(filter.clone().into_plan())?.take(self.limit.saturating_add(1)).all();
+        let question = fields.snapshot(&filter, self.limit)?;
         Ok(KeyedSelection {
             rule: AuthorizedRule { permit: self.permit.clone(), filter },
             demands: rec.finish(),
@@ -274,10 +278,14 @@ impl<T: Queryable> KeyedSelection<T> {
         self
     }
 
-    /// Prepend an additional mandatory source grant before routing or asking.
-    pub fn under(mut self, source: &Permit<T>) -> Self {
+    /// Seal the source grant before using the same selection for snapshots and edits.
+    pub fn under(mut self, source: &Permit<T>) -> Result<Self, WireError> {
         self.rule.permit = source.and(&self.rule.permit);
-        self
+        if let Some(fields) = self.narrow(self.rule.permit.columns())? {
+            self.question = fields.snapshot(&self.rule.filter, self.max_rows)?;
+            self.fields = fields;
+        }
+        Ok(self)
     }
 
     fn narrow(&self, access: &Columns<'_, T>) -> Result<Option<Projection>, WireError> {
@@ -285,50 +293,35 @@ impl<T: Queryable> KeyedSelection<T> {
         self.fields.narrow(access)
     }
 
-    pub fn subscribe(&self, router: &mut linqr::router::Router<T>) -> Result<Subscription<T>, WireError> {
+    /// Register interest only. A routing hit never authorizes a row.
+    #[cfg(feature = "router")]
+    pub fn subscribe(&self, router: &mut linqr::router::Router<T>) -> Result<linqr::router::SubId, WireError> {
         let permit = &self.rule.permit;
-        let fields = self.narrow(permit.columns())?.unwrap_or_else(|| self.fields.clone());
-        let id = router.subscribe_permitted(permit, self.rule.filter.clone()).map_err(|err| match err {
+        check_wire_demands(&self.demands, permit.columns())?;
+        router.subscribe_permitted(permit, &self.rule.filter).map_err(|err| match err {
             GuardedError::Denied(denied) => WireError::AccessDenied(denied),
             GuardedError::Source(eval) => WireError::QueryComplexity(eval.to_string()),
-        })?;
-        Ok(Subscription {
-            id,
-            fields,
-            rule: AuthorizedRule { permit: permit.clone(), filter: self.rule.filter.clone() },
         })
     }
-}
 
-/// A routing ID is a hint. This checked projection controls visible delivery.
-pub struct Subscription<T: Queryable> {
-    id: linqr::router::SubId,
-    rule: AuthorizedRule<T>,
-    fields: Projection,
-}
-
-impl<T: Queryable> Subscription<T> {
-    pub fn id(&self) -> linqr::router::SubId {
-        self.id
-    }
     pub fn columns(&self) -> &[&'static ColumnDef] {
         &self.fields.columns
     }
 
     /// Check membership even when the caller supplies a different row from the routing hit.
-    pub fn present(&self, row: &T) -> Result<Option<KeyedRow>, GuardedError<linqr::EvalError>> {
-        if !self.rule.matches(row)? {
+    pub fn present(&self, row: &T) -> Result<Option<KeyedRow>, WireExecError<linqr::EvalError>> {
+        let access = self.rule.permit.columns();
+        let narrowed = self.narrow(access)?;
+        let fields = narrowed.as_ref().unwrap_or(&self.fields);
+        if !self.rule.matches(row).map_err(failure)? {
             return Ok(None);
         }
-        let values = self
-            .fields
-            .ids
+        let values = fields.ids
             .iter()
             .map(|&id| row.field_scalar(id).checked())
             .collect::<Result<Vec<_>, _>>()
-            .map_err(GuardedError::Source)?;
-        let veil = self.rule.permit.columns().projected();
-        Ok(Some(self.fields.keyed(&ScalarRow(values), &veil)))
+            .map_err(WireExecError::Source)?;
+        Ok(Some(fields.keyed(&ScalarRow(values), &access.projected())))
     }
 
     /// For one subscription, check each side once without a router pass.
@@ -337,11 +330,11 @@ impl<T: Queryable> Subscription<T> {
     /// If a `Delta::Modified` changes the key, pass it through `KeyedEdit::from`
     /// and `KeyedView::advance`. Applying a `KeyedChange::Batch` directly to a
     /// map expects that move to have been split into an exit and an entry.
-    pub fn present_change(
+    pub fn change(
         &self,
         before: Option<&T>,
         after: Option<&T>,
-    ) -> Result<Option<linqr::ir::Delta<KeyedRow>>, GuardedError<linqr::EvalError>> {
+    ) -> Result<Option<linqr::ir::Delta<KeyedRow>>, WireExecError<linqr::EvalError>> {
         use linqr::ir::Delta;
         let visible = |row: Option<&T>| row.map_or(Ok(None), |row| self.present(row));
         Ok(match (visible(before)?, visible(after)?) {
@@ -601,8 +594,7 @@ impl<T: Queryable> KeyedSelection<T> {
         let Some(fields) = self.narrow(access)? else {
             return Ok((self.question.clone(), self.fields.clone(), self.max_rows));
         };
-        let q =
-            fields.project(self.rule.filter.clone().into_plan())?.take(self.max_rows.saturating_add(1)).all();
+        let q = fields.snapshot(&self.rule.filter, self.max_rows)?;
         Ok((q, fields, self.max_rows))
     }
 }

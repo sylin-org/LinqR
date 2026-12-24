@@ -154,6 +154,18 @@ async fn one_question_over_arrivals_and_replacements() -> anyhow::Result<()> {
     assert_eq!(edits.get(), 2);
     assert_eq!(table.ask(&cost).await?, 13);
 
+    // Review once. Both a direct read and each refresh keep the same scope.
+    let permit = Permit::from(Ticket::rule(|t| t.id != 2));
+    let checked = cost.under(&permit)?;
+    db.driver().replace_rows(&first)?;
+    assert_eq!(first.ask(&checked)?, 8);
+    assert_eq!(db.blocking().table::<Ticket>().ask(&checked)?, 8);
+    assert_eq!(table.ask(&checked).await?, 8);
+    let totals = (&table).follow(signals()).ask(&checked);
+    assert_eq!(edits.get(), 2);
+    assert_eq!(totals.await?, [8, 0]);
+    assert_eq!(edits.get(), 4);
+
     db.driver().replace_rows(&first)?;
     // Wait for each delivery before the next write. A burst of invalidations
     // during a pending read may coalesce and skip the intermediate snapshot.

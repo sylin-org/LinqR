@@ -622,6 +622,6 @@ mod exec;
 
 pub use schema::WirePermit;
 use present::{present_row, scalar_to_json};
-pub use exec::{AuthorizedRule, Fields, KeyedRow, KeyedSelection, PreparedAnswer, Requests, SelectFields, Subscription};
+pub use exec::{AuthorizedRule, Fields, KeyedRow, KeyedSelection, PreparedAnswer, Requests, SelectFields};
 use compile::ColumnAccess;
 use schema::field_name;

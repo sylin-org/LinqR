@@ -139,6 +139,20 @@ or use `open.on(&tickets)` to start a query. Narrow it with
   Both `tickets.select(&price).all()?` and `tickets.sum(&price)?` infer the input type.
   Each use captures the calculation with its current inputs.
 
+A Boolean calculation can go straight into any predicate position. Use
+`Ticket::rule(&qualifies)` when you want to keep the inputs it has now.
+
+<!-- example: named_condition -->
+```rust
+let qualifies = Ticket::value(|t| t.open && t.points >= 8);
+let count = tickets.query(&qualifies).count()?;
+let everyone = tickets.every(&qualifies)?;
+
+let urgent = Ticket::rule(&qualifies);
+let total = urgent.count();
+assert_eq!(tickets.ask(&total)?, count);
+```
+
 A **plan** can also contain ordering, windows or projections. For example,
 `let top = urgent.order_by(|t| (t.points.desc(), t.id)).take(2);`
 describes a selection whose membership depends on other rows. It cannot test
@@ -511,7 +525,7 @@ leaves `Progress::seen` unset on scoped collections. `permit.matches(&rule, &row
 checks column access and skips the caller predicate on excluded rows.
 
 To review a saved question, use `let checked = question.under(&permit)?;`.
-`checked.describe()` redacts parameters. `checked.on(&table).await?` runs
+`checked.describe()` redacts parameters. `table.ask(&checked).await?` runs
 with the same permit, checking current grants before reading. Review alone
 publishes no access events. For joins, `orders.under(&buyer)` and
 `items.under(&seller)` each take a row rule, even in a self-join.

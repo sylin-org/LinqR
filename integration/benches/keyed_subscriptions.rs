@@ -43,7 +43,7 @@ use linqr_stream::{
     CompleteSnapshot, KeyedEdit, KeyedView, KeyedChange, Changes,
     KeyedError,
 };
-use linqr_wire::{WirePermit, KeyedRow, Subscription, KeyedSelection, WireQuery};
+use linqr_wire::{WirePermit, KeyedRow, KeyedSelection, WireQuery};
 use serde_json::{Value, json};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1965,22 +1965,22 @@ enum BeforeImage {
 }
 
 fn wire_op(
-    presenter: &Subscription<Ticket>,
+    selection: &KeyedSelection<Ticket>,
     before: Option<&Ticket>,
     after: Option<&Ticket>,
     image: BeforeImage,
 ) -> WireOp {
     // This experiment only covers the infallible Ticket fixture. Router matched the row,
-    // and subscribe already required every key column to be selected and unveiled.
+    // and compilation already required every key column to be selected and unveiled.
     let old_key = before.map(|row| match image {
-        BeforeImage::Full => presenter.present(row).unwrap().expect("routed row").0,
+        BeforeImage::Full => selection.present(row).unwrap().expect("routed row").0,
         BeforeImage::KeyOnly => Ticket::schema()
             .key
             .iter()
             .map(|&id| row.field_scalar(id).checked().unwrap())
             .collect(),
     });
-    let new = after.map(|row| presenter.present(row).unwrap().expect("routed row"));
+    let new = after.map(|row| selection.present(row).unwrap().expect("routed row"));
     match (old_key, new) {
         (Some(key), None) => KeyedEdit::Exited(key),
         (None, Some((key, value))) => KeyedEdit::Entered(key, value),
@@ -2014,7 +2014,7 @@ fn run_wire_cdc_once(case: WireCase, image: BeforeImage, measure_memory: bool) -
     let t0 = Instant::now();
     let mut router = Router::<Ticket>::new();
     let mut sub_index: BTreeMap<SubId, usize> = BTreeMap::new();
-    let mut presenters: Vec<Subscription<Ticket>> = Vec::with_capacity(subs);
+    let mut selections = Vec::with_capacity(subs);
     let mut cdc_states: Vec<KeyedView<Vec<Scalar>, Value>> = Vec::with_capacity(subs);
     let mut materialized: Vec<WireMap> = Vec::with_capacity(subs);
     let mut baseline_rows: Vec<Vec<(Vec<Scalar>, Value)>> = vec![Vec::new(); subs];
@@ -2024,16 +2024,15 @@ fn run_wire_cdc_once(case: WireCase, image: BeforeImage, measure_memory: bool) -
         let permit = make_permit(i, grant_mode);
         let sel = permit.keyed(max_rows).compile(&wq)
             .expect("compile keyed selection");
-        let presenter = sel.subscribe(&mut router).expect("subscribe router");
-        let sid = presenter.id();
+        let sid = sel.subscribe(&mut router).expect("subscribe router");
         if matches!(image, BeforeImage::KeyOnly) {
             assert!(
-                presenter.columns().iter().all(|column| !column.validates),
+                sel.columns().iter().all(|column| !column.validates),
                 "key-only control cannot skip fallible projected fields"
             );
         }
         sub_index.insert(sid, i);
-        presenters.push(presenter);
+        selections.push(sel);
         cdc_states.push(KeyedView::new(max_rows));
         materialized.push(BTreeMap::new());
         preparations += 1;
@@ -2045,7 +2044,7 @@ fn run_wire_cdc_once(case: WireCase, image: BeforeImage, measure_memory: bool) -
         router.route_into(row, &mut hits).expect("baseline route");
         for &sid in &hits {
             let idx = sub_index[&sid];
-            let kr = presenters[idx].present(row).unwrap().expect("routed row");
+            let kr = selections[idx].present(row).unwrap().expect("routed row");
             baseline_rows[idx].push(kr);
         }
     }
@@ -2085,7 +2084,7 @@ fn run_wire_cdc_once(case: WireCase, image: BeforeImage, measure_memory: bool) -
                     touched_flag[idx] = true;
                     touched.push(idx);
                 }
-                per_sub_ops[idx].push(wire_op(&presenters[idx], before, after, image));
+                per_sub_ops[idx].push(wire_op(&selections[idx], before, after, image));
             },
         );
         let mut tick_changes = Vec::with_capacity(touched.len());
@@ -2570,7 +2569,6 @@ fn run_steady_validation() {
         let mut router = Router::<Ticket>::new();
         let mut sub_index: BTreeMap<SubId, usize> = BTreeMap::new();
         let mut selections: Vec<Arc<KeyedSelection<Ticket>>> = Vec::with_capacity(profiles.len());
-        let mut presenters: Vec<Subscription<Ticket>> = Vec::with_capacity(profiles.len());
         let mut cdc_states: Vec<KeyedView<Vec<Scalar>, Value>> =
             Vec::with_capacity(profiles.len());
         let mut cdc_maps: Vec<WireMap> = Vec::with_capacity(profiles.len());
@@ -2584,11 +2582,9 @@ fn run_steady_validation() {
             let wq = make_wire_query_for(prof.min_points, prof.select_assignee);
             let permit = make_permit_for(prof.tenant, prof.veil_assignee);
             let sel = Arc::new(permit.keyed(rows).compile(&wq).unwrap());
-            let presenter = sel.subscribe(&mut router).unwrap();
-            let sid = presenter.id();
+            let sid = sel.subscribe(&mut router).unwrap();
             sub_index.insert(sid, i);
             selections.push(Arc::clone(&sel));
-            presenters.push(presenter);
             cdc_states.push(KeyedView::new(rows));
             cdc_maps.push(BTreeMap::new());
 
@@ -2674,7 +2670,7 @@ fn run_steady_validation() {
                 &mut after_buf,
                 |sid, before, after| {
                     let idx = sub_index[&sid];
-                    let presenter = &presenters[idx];
+                    let presenter = &selections[idx];
                     let op = wire_op(presenter, before, after, BeforeImage::KeyOnly);
                     assert_eq!(op, wire_op(presenter, before, after, BeforeImage::Full));
                     per_sub_ops[idx].push(op);

@@ -339,7 +339,7 @@ let permit = Permit::from_guard(guard, context);
 let question = Ticket::rule(|t| t.open).select(|t| t.id).all();
 let checked = question.under(&permit)?;
 let summary = checked.describe();
-let ids = checked.on(&db).await?;
+let ids = db.ask(&checked).await?;
 ```
 
 ## 14. Add a rule audit to a caller-owned SQLx transaction

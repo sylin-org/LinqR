@@ -1,7 +1,6 @@
 //! The host owns the rows, grant and revision numbers. One checked selection
 //! supplies both complete answers and the membership test for new arrivals.
 use linqr::prelude::*;
-use linqr::router::Router;
 use linqr::guard::ColumnUsage;
 use linqr_codec::{Codec, CodecError};
 use linqr_stream::{CompleteSnapshot, KeyedEdit, KeyedError, KeyedView};
@@ -89,10 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [&json!({"id":1, "points":9})]
     );
 
-    // One subscriber can check a pair directly. No separate routing pass.
-    let mut router = Router::new();
-    let subscription = selection.subscribe(&mut router)?;
-    let edit = |before: &Ticket, after: &Ticket| subscription.present_change(Some(before), Some(after))
+    let edit = |before: &Ticket, after: &Ticket| selection.change(Some(before), Some(after))
         .map(|change| change.map(KeyedEdit::from));
 
     // Enter, modify, edit a hidden field, then leave the visible set.

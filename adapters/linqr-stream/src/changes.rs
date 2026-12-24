@@ -1,6 +1,6 @@
 //! Successive answers, independent of transport and of the population being observed.
 use futures_core::Stream;
-use linqr::exec::{Answer, Binding, ExecAsync};
+use linqr::exec::{Answer, ExecAsync};
 use linqr::prelude::*;
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
@@ -182,24 +182,19 @@ impl<S: LinqSource, Sig> LinqSource for Following<S, Sig> {
 
 impl<S: LinqSource, Sig> linqr::FirstRow for Following<S, Sig> {}
 
-impl<S, Sig, Q, K> Answer<Following<S, Sig>, Q, Following<S, Sig>> for ()
+impl<S, Sig, Q> Answer<Following<S, Sig>, Q, Following<S, Sig>> for ()
 where
     S: LinqSource + Clone,
     Sig: Stream,
-    Q: Binding<Entity = S::Entity, Op = K>,
-    K: Clone,
-    Question<S::Entity, K>: ExecAsync<S, Output: Clone + PartialEq>,
+    Q: Clone + ExecAsync<S, Output: Clone + PartialEq>,
 {
-    type Output = Changes<
-        Reads<S, Sig, Question<S::Entity, K>>,
-        Option<<Question<S::Entity, K> as ExecAsync<S>>::Output>,
-    >;
+    type Output = Changes<Reads<S, Sig, Q>, Option<Q::Output>>;
 
     fn answer(self, input: Following<S, Sig>, question: Q) -> Self::Output {
         Changes::new(Reads {
             source: input.source,
             signals: Box::pin(input.signals),
-            question: question.detach(),
+            question,
             initial: true,
             active: None,
         })

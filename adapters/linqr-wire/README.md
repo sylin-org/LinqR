@@ -133,6 +133,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let question = permit.answers(limits).compile(&ok)?;
     let WireResponse::Rows(rows) = tickets.ask(&question)? else { unreachable!() };
     assert_eq!(rows, [json!({ "id": 1, "customer_email": "***@example.com" })]);
+
+    let selection = permit.keyed(10).compile(&ok)?;
+    let baseline = tickets.ask(&selection)?;
+    let inserted = selection.change(None, Some(&tickets[0]))?;
+    assert_eq!(inserted, Some(Delta::Entered(baseline[0].clone())));
     Ok(())
 }
 ```
@@ -170,7 +175,11 @@ Import `linqr_wire::WirePermit`. Use the authenticated caller's permit for both 
 
 An answer carries `kind` and `data`. The kind is `rows`, `page`, `count`, `exists`, `summary` or `groups`. A page contains `items`, `next_cursor` and `has_more`. For nested row objects, call `.nested()` on the compiled question. [`linqr-codec`](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-codec/README.md) can write the same answer to multiple sinks.
 
-A keyed request accepts only a filter and a selection containing every unmasked identity field. Use `let watch = permit.keyed(capacity);` for both `watch.describe_tool("watch")` and `watch.compile(&request)?`. For inserts, `selection.subscribe(&mut router)?` returns a subscription with `id()` and `present(&row)?`. A row outside the scope or predicate returns `None`. Apply `selection.under(&source_permit)` before registration when the source imposes more restrictions.
+A keyed request accepts only a filter and a selection containing every unmasked identity field. Use `let watch = permit.keyed(capacity);` for both `watch.describe_tool("watch")` and `watch.compile(&request)?`. When the source imposes additional restrictions, bind them once with `let selection = selection.under(&source_permit)?;` before taking a baseline or processing edits.
+
+Use `rows.ask(&selection)?` for the baseline and `selection.change(before, after)?` for edits. Pass `Some(&row)` for each available version and `None` for a missing side. A change to a hidden field stays silent.
+
+For multiple listeners, enable `linqr-wire/router`. Then `let id = selection.subscribe(&mut router)?;` registers interest. Use `selection.present(&row)?` on an insert even after a routing hit. It checks the actual row and returns `None` for a miss.
 
 ## Validation, limits, and encoding
 

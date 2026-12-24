@@ -15,8 +15,11 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+router = ["linqr/router"]
+
 [dependencies]
-linqr = { workspace = true, features = ["guard", "router"] }
+linqr = { workspace = true, features = ["guard"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
 

@@ -170,10 +170,9 @@ fn replay(case: Case, policy: Policy, pass: Pass) -> Cost {
         let selection = permit.keyed(case.rows).compile(&make_wire_query_for(p.min_points, p.select_assignee))
             .unwrap();
         if log {
-            let presenter = selection.subscribe(&mut router).unwrap();
-            let id = presenter.id();
-            assert!(presenter.columns().iter().all(|c| !c.validates));
-            routes.insert(id, (i, presenter));
+            let id = selection.subscribe(&mut router).unwrap();
+            assert!(selection.columns().iter().all(|c| !c.validates));
+            routes.insert(id, i);
         }
         // Common vectorized startup, including setup of the actual reconciler.
         let initial = snapshot(&selection, initial.as_deref().unwrap_or(source.rows()), 0);
@@ -298,10 +297,8 @@ fn replay(case: Case, policy: Policy, pass: Pass) -> Cost {
         }
         if !gap && next_log {
             route_membership_pairs(&router, &edits, &mut before, &mut after, |sid, b, a| {
-                let (i, presenter) = &routes[&sid];
-                group[*i]
-                    .ops
-                    .push(wire_op(presenter, b, a, BeforeImage::KeyOnly));
+                let sub = &mut group[routes[&sid]];
+                sub.ops.push(wire_op(&sub.selection, b, a, BeforeImage::KeyOnly));
             });
         }
         for (i, sub) in group.iter_mut().enumerate() {

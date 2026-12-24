@@ -52,7 +52,7 @@ Start with the smallest interface the caller needs.
 | Current answer after invalidation | [`follow`](SCENARIOS.md#19-render-a-total-and-follow-updates) | Initial run plus one serialized refresh per signal, suppressing consecutive equal answers |
 | Keyed snapshots and ordered changes | [`Changes`, `changes(capacity)?`, `KeyedView::follow`, `KeyedView`](../adapters/linqr-stream/src/keyed.rs) | One visible map per subscription, bounded by `max_rows`. An initial `Baseline` precedes atomic batches (exits first, then entries and modifications in key order). Watches coalesce pending invalidations. Hosts can [alternate complete answers and CDC](../adapters/linqr-stream/README.md#continuing-a-change-log-with-a-complete-answer). A CDC gap reports `HistoryLost`. |
 | Explicit-time sliding window counts | [`Feed::window`](../adapters/linqr-stream/src/window.rs) | Caller-supplied UTC `Timestamp` arrivals and monotonic ticks over `(t - window, t]`, identical across `Feed::new` and `Feed::replay`, refusing late arrivals, clock regression, budget overflow, and missing final ticks |
-| Membership of an edited entity | `Rule::change` | The caller supplies the previous and current versions |
+| Membership of an edited entity | `rule.change(before, after)?` or `selection.change(before, after)?` | A rule compares whole rows. A keyed wire selection compares visible keys and presented values. |
 | Many filters over the same change | [`Router::route_cdc`](../core/linqr/src/router.rs) | The router indexes standing filters and checks candidate matches |
 | Membership of a directory | [`Entries` and filesystem changes](SCENARIOS.md#16-which-rust-files-change) | The adapter maintains an inventory keyed by relative path |
 
@@ -72,8 +72,10 @@ The watch still records the new revision.
 The router keeps the selected index triggers for each filter and uses them
 both to register and to remove it. Single rows and change pairs share candidate
 selection. Exact matching still checks the filter. `route_cdc` compares whole
-entities. For a projected subscription, route membership for each side and
-compare only the permitted values after projection.
+entities. A single keyed selection handles snapshots and edits directly.
+For many listeners, route membership for each side and let each interested
+selection compare the permitted values after projection. The router owns
+the index. The selection owns the grant and projection.
 
 For a keyed subscription the host chooses the read **before acquisition**. Only the
 host knows whether a complete answer is already available, whether the log covers

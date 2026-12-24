@@ -17,11 +17,18 @@ Minimum supported Rust version: `1.89` (no async runtime dependency; works with 
 | Append-only stream of arrivals | Filter/project items as they arrive | `Feed::new(stream).query(...).rows()` |
 | Append-only stream of arrivals | Running count/sum/min/max/avg | `Feed::new(stream).running().ask(&question)` |
 | Append-only stream with explicit UTC timestamps | Rolling count over `(t - window, t]` | `feed.window(duration, capacity).ask(&count)` |
-| Mutable table/source + invalidation signals | Current scalar answer, deduped | `source.follow(signals).ask(&question)` |
+| Mutable table/source + invalidation signals | Current answer, suppressing equal results | `source.follow(signals).ask(&question)` |
 | Mutable source or snapshots + signals | Entered / modified / exited row deltas | `changes(capacity)?` / `KeyedView::follow` / `KeyedView::snapshots` |
 | Single before/after row pair (or many rules) | Per-edit membership transition | `filter.change(before, after)?` / `Router::route_cdc` (in `linqr` with `router` for routing) |
 | Complete reads interleaved with ordered changes | Continue one view across input changes | [`KeyedView::refresh`](#continuing-a-change-log-with-a-complete-answer) |
 | Ordered change log with consecutive revisions | Maintain a keyed view from a baseline and atomic updates | [`KeyedView`](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Watch-a-queue.md#following-a-versioned-change-log) |
+
+`follow(signals).ask(&question)` borrows the saved question until the stream
+is dropped. It can repeat a reviewed question or a compiled wire request
+when the source supports the async read and the results can be cloned and
+compared. Each refresh enforces the same grant and any source restrictions.
+A changed page yields the complete page. For a list, order affects equality.
+Use `KeyedView` when listeners need entries, edits and exits by key.
 
 ## Replaying an arrival stream
 
