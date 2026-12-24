@@ -66,7 +66,7 @@ async fn inspect(
     let db = sqlite.create_table::<Ticket>()?;
     sqlite.insert(tickets)?;
     let ranked = search.on(&db);
-    println!("{}", ranked.explain()?);
+    println!("{}", ranked.explain().await?);
     assert_eq!(db.ask(workload).await?, expected);
     let mut delivered = Vec::new();
     let ids = search.on(&db)

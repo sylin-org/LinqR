@@ -357,7 +357,7 @@ let ranked = db
     .order_by(|t| (t.points.desc(), t.id))
     .take(20);
 
-let evidence = ranked.explain()?;
+let evidence = ranked.explain().await?;
 println!("{evidence}");
 let (rows, _) = ranked
     .observe(Monitor::new().on_finish(|run| {

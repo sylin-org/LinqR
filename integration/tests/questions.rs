@@ -75,21 +75,21 @@ async fn detached_questions_reuse_native_terminals() -> anyhow::Result<()> {
     assert_eq!(rows.ask(&open.max(|t| t.points))?, Some(8));
 
     let unique = open.take(4).exactly(1);
-    assert_eq!(table.explain(&unique)?.logical, unique.describe());
+    assert_eq!(table.explain(&unique).await?.logical, unique.describe());
     let enough = open.at_least(2);
-    assert_eq!(table.explain(&enough)?.logical, enough.describe());
-    let explanation = table.explain(&cost)?;
+    assert_eq!(table.explain(&enough).await?.logical, enough.describe());
+    let explanation = table.explain(&cost).await?;
     assert!(
         explanation.logical.contains("sum(points)"),
         "{}",
         explanation.logical
     );
     assert_eq!(
-        table.explain(&open.count())?.logical,
+        table.explain(&open.count()).await?.logical,
         open.count().describe()
     );
     assert_eq!(
-        table.explain(&open.exists())?.logical,
+        table.explain(&open.exists()).await?.logical,
         open.exists().describe()
     );
     let checked = Ticket::plan().select(|t| t.points / t.id).count();

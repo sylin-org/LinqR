@@ -2291,7 +2291,7 @@ impl<'a, Shape: Queryable> AsyncExecutor for JoinedSource<SeamAsyncBackend<'a>, 
     type CountFuture = BoxFuture<'a, Result<usize, SeamError>>;
     type AggregateFuture<Out: FromRow> = BoxFuture<'a, Result<Out, SeamError>>;
 
-    fn fetch_async<Out: FromRow>(
+    fn fetch_async<Out: FromRow + Send>(
         self,
         plan: LogicalPlan<Shape>,
         fetch: Fetch,
@@ -2312,7 +2312,7 @@ impl<'a, Shape: Queryable> AsyncExecutor for JoinedSource<SeamAsyncBackend<'a>, 
         })
     }
 
-    fn aggregate_async<Out: FromRow>(
+    fn aggregate_async<Out: FromRow + Send>(
         self,
         question: Question<Shape, Measures<Out>>,
     ) -> Self::AggregateFuture<Out> {
@@ -2332,7 +2332,7 @@ impl<'a, T: Queryable + 'a> AsyncExecutor for AsyncSeam<'a, T> {
     type CountFuture = BoxFuture<'a, Result<usize, SeamError>>;
     type AggregateFuture<Out: FromRow> = BoxFuture<'a, Result<Out, SeamError>>;
 
-    fn fetch_async<Out: FromRow>(
+    fn fetch_async<Out: FromRow + Send>(
         self,
         plan: LogicalPlan<T>,
         fetch: Fetch,
@@ -2350,7 +2350,7 @@ impl<'a, T: Queryable + 'a> AsyncExecutor for AsyncSeam<'a, T> {
         .count_async(plan)
     }
 
-    fn aggregate_async<Out: FromRow>(
+    fn aggregate_async<Out: FromRow + Send>(
         self,
         question: Question<T, Measures<Out>>,
     ) -> Self::AggregateFuture<Out> {
@@ -2367,7 +2367,7 @@ impl<'a, T: Queryable + 'a> AsyncExecutor for &AsyncSeam<'a, T> {
     type CountFuture = BoxFuture<'a, Result<usize, SeamError>>;
     type AggregateFuture<Out: FromRow> = BoxFuture<'a, Result<Out, SeamError>>;
 
-    fn fetch_async<Out: FromRow>(
+    fn fetch_async<Out: FromRow + Send>(
         self,
         plan: LogicalPlan<T>,
         fetch: Fetch,
@@ -2379,7 +2379,7 @@ impl<'a, T: Queryable + 'a> AsyncExecutor for &AsyncSeam<'a, T> {
         self.clone().count_async(plan)
     }
 
-    fn aggregate_async<Out: FromRow>(
+    fn aggregate_async<Out: FromRow + Send>(
         self,
         question: Question<T, Measures<Out>>,
     ) -> Self::AggregateFuture<Out> {

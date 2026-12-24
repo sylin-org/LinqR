@@ -282,7 +282,7 @@ async fn nested_queries_and_two_readers_progress_across_refill_boundaries() -> a
             if id % 32 == 1 {
                 assert_eq!(db.blocking().table::<Reading>().count()?, n as usize);
                 assert_eq!((&table).count().await?, n as usize);
-                (&table).query(|r| r.id == id).explain()?;
+                (&table).query(|r| r.id == id).explain().await?;
             }
         }
         assert_eq!(b.total(), Some(n as u64));
@@ -394,7 +394,7 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
     assert_eq!(local.items, ["r2", "r3"]);
     assert_eq!(table.under(&visible).ask(&first).await?, local);
     let unscoped = (&table).ask(&first);
-    assert!(table.explain(&first)?.logical.contains("seek_after(limit=2)"));
+    assert!(table.explain(&first).await?.logical.contains("seek_after(limit=2)"));
     assert_eq!(unscoped.await?.items, ["r1", "r2"]);
 
     let next = ordered.seek_after(local.next_cursor.as_ref(), 2);
@@ -445,10 +445,10 @@ async fn inspection_uses_the_prepared_question_or_its_refusal() -> anyhow::Resul
     let policy = Policy::<Issue>::new().must("valid", "id != 2", |r| r.id != 2)?;
     let saved = Issue::plan().audit(&policy);
     let direct = db.blocking().table::<Issue>();
-    let expected = policy.failing().on(&table).explain()?;
-    let actual = table.explain(&saved)?;
+    let expected = policy.failing().on(&table).explain().await?;
+    let actual = table.explain(&saved).await?;
     assert_eq!(actual.steps, expected.steps);
-    assert_ne!(actual.steps, table.explain(&Issue::plan().all())?.steps);
+    assert_ne!(actual.steps, table.explain(&Issue::plan().all()).await?.steps);
     assert_eq!(saved.plan().stages().len(), 1);
     assert_eq!(direct.ask(&saved)?[0].0.id, 2);
     assert_eq!((&table).audit(&policy).await?[0].0.id, 2);
@@ -460,7 +460,7 @@ async fn inspection_uses_the_prepared_question_or_its_refusal() -> anyhow::Resul
         ordered.take(1).seek_after(None, 2),
         ordered.seek_after(Some(&bad), 2),
     ] {
-        let inspection = table.explain(&question).unwrap_err();
+        let inspection = table.explain(&question).await.unwrap_err();
         let refusal = inspection.reason::<SeekError>().unwrap().to_string();
         assert_eq!(
             refusal,

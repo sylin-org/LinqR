@@ -283,7 +283,7 @@ impl<S, Out, Mode, Mon, Q> QuestionAsync<S, Mon, AsyncAdapter, Q> for AllOp<Out,
 where
     S: AsyncExecutor<Family = AsyncAdapter>,
     Q: Binding<Entity = S::Entity, Op = Self>,
-    Out: FromRow,
+    Out: FromRow + Send,
     Mon: Observe<Out>,
 {
     type Item = Out;
@@ -314,7 +314,7 @@ impl<S, Out, Mode, Mon, Q> QuestionAsync<S, Mon, AsyncAdapter, Q> for FirstOp<Ou
 where
     S: AsyncExecutor<Family = AsyncAdapter>,
     Q: Binding<Entity = S::Entity, Op = Self>,
-    Out: FromRow,
+    Out: FromRow + Send,
     Mon: Observe<Out>,
 {
     type Item = Out;
@@ -346,7 +346,7 @@ impl<S, Out, Dest, Mode, Mon, Q> QuestionAsync<S, Mon, AsyncAdapter, Q>
 where
     S: AsyncExecutor<Family = AsyncAdapter>,
     Q: Binding<Entity = S::Entity, Op = Self>,
-    Out: FromRow,
+    Out: FromRow + Send,
     Dest: Collect<Out>,
     Mon: Observe<Out>,
 {
@@ -401,7 +401,7 @@ impl<S, Out, Mon, Q> QuestionAsync<S, Mon, AsyncAdapter, Q> for Measures<Out>
 where
     S: AsyncExecutor<Family = AsyncAdapter>,
     Q: Binding<Entity = S::Entity, Op = Self>,
-    Out: FromRow,
+    Out: FromRow + Send,
     Mon: Observe<Out>,
 {
     type Item = Out;
@@ -471,7 +471,7 @@ where
     S::Error: From<crate::EvalError>,
     S: AsyncExecutor<Family = AsyncAdapter>,
     Q: Binding<Entity = S::Entity, Op = Self>,
-    S::Entity: FromRow,
+    S::Entity: FromRow + Send,
     Mon: Observe<(S::Entity, Vec<crate::policy::Violation>)>,
 {
     type Item = (S::Entity, Vec<crate::policy::Violation>);

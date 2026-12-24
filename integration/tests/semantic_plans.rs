@@ -158,7 +158,7 @@ async fn a_join_is_reusable_before_and_after_projection_grouping_and_windowing(
     assert_eq!(raw.on((&t, &w)).sum(|_, w| w.points).await?, 20);
     assert_eq!((&t, &w).ask(&totals).await?, expected);
     let joined = saved.on((&t, &w));
-    let evidence = joined.explain()?;
+    let evidence = joined.explain().await?;
     assert_eq!(evidence.logical, description);
     assert!(!evidence.steps.is_empty());
     let found = joined.all().await?;

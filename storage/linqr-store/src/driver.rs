@@ -127,7 +127,7 @@ pub trait AsyncDriver<'a>: DriverBase<Family = AsyncAdapter> + Send + Sync {
 
     /// Decodes rows directly into `Out` without materializing per-row `Vec<Scalar>` buffers.
     /// Drivers can override this to stream typed cells directly from their native row handle.
-    fn query_decoded_async<Out: FromRow>(
+    fn query_decoded_async<Out: FromRow + Send>(
         self,
         template: PhysicalTemplate,
         params: Vec<Scalar>,
@@ -733,7 +733,7 @@ impl<D> PreparedRequest<D> {
         aggregate_row(self.fetch_sync()?)
     }
 
-    fn fetch_async<'d, Out: FromRow>(
+    fn fetch_async<'d, Out: FromRow + Send>(
         res: Result<Self, StorageError>,
     ) -> BoxFuture<'d, Result<Vec<Out>, StorageError>>
     where
@@ -770,7 +770,7 @@ impl<D> PreparedRequest<D> {
         }
     }
 
-    fn aggregate_async<'d, Out: FromRow>(
+    fn aggregate_async<'d, Out: FromRow + Send>(
         res: Result<Self, StorageError>,
     ) -> BoxFuture<'d, Result<Out, StorageError>>
     where
@@ -975,7 +975,7 @@ impl<'d, D: AsyncDriver<'d> + 'd, T: Queryable, A: DerivedAccess, I: Input<D, T>
     type CountFuture = BoxFuture<'d, Result<usize, StorageError>>;
     type AggregateFuture<Out: FromRow> = BoxFuture<'d, Result<Out, StorageError>>;
 
-    fn fetch_async<Out: FromRow>(
+    fn fetch_async<Out: FromRow + Send>(
         self,
         plan: LogicalPlan<T>,
         fetch: Fetch,
@@ -987,7 +987,7 @@ impl<'d, D: AsyncDriver<'d> + 'd, T: Queryable, A: DerivedAccess, I: Input<D, T>
         (&self).count_async(plan)
     }
 
-    fn aggregate_async<Out: FromRow>(
+    fn aggregate_async<Out: FromRow + Send>(
         self,
         question: Question<T, Measures<Out>>,
     ) -> Self::AggregateFuture<Out> {
@@ -1003,7 +1003,7 @@ impl<'d, D: AsyncDriver<'d> + 'd, T: Queryable, A, I: Input<D, T>> AsyncExecutor
     type CountFuture = BoxFuture<'d, Result<usize, StorageError>>;
     type AggregateFuture<Out: FromRow> = BoxFuture<'d, Result<Out, StorageError>>;
 
-    fn fetch_async<Out: FromRow>(
+    fn fetch_async<Out: FromRow + Send>(
         self,
         plan: LogicalPlan<Self::Entity>,
         fetch: Fetch,
@@ -1019,7 +1019,7 @@ impl<'d, D: AsyncDriver<'d> + 'd, T: Queryable, A, I: Input<D, T>> AsyncExecutor
         ))
     }
 
-    fn aggregate_async<Out: FromRow>(
+    fn aggregate_async<Out: FromRow + Send>(
         self,
         question: Question<Self::Entity, Measures<Out>>,
     ) -> Self::AggregateFuture<Out> {

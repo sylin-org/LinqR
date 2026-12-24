@@ -471,9 +471,14 @@ mod wiki {
     }
 
     #[test]
-    fn follow_and_inspect() -> anyhow::Result<()> {
+    fn follow_sources() {
         example!(wiki_sources);
         main().unwrap();
+    }
+
+    #[tokio::test]
+    async fn inspect_count() -> anyhow::Result<()> {
+        use linqr_sqlite::Sqlite;
         let tickets = backlog();
         let reviews = Ticket::rule(|t| t.open && t.assignee.is_none()).count();
         let db = Sqlite::in_memory()?;

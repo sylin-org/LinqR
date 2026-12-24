@@ -469,7 +469,7 @@ before relying on a particular first row.
 | 13 | Review before sending | `let checked = question.under(&permit)?; let preview = checked.describe(); let ids = checked.on(&table).await?;` | Deny forbidden fields locally. Describe the allowed shape without literals. Execute the checked question. |
 | 14 | Audit inside my SQLx statement | `sql.push_filter(&rules.failing())?;` | Append a bound predicate to the caller’s builder. The caller supplies the transaction and owns commit. |
 | 15 | Bridge to Cedar | `let condition = linqr_cedar::when(&rules.passing())?; let allowed = linqr_cedar::authorized::<Ticket>(&partial)?;` | Emit a condition. Independently lift a partial authorization response. Refuse unsupported residuals. |
-| 17 | Will this search use an index? | `let plan = ranked.explain()?; let (rows, run) = ranked.measure().all().await?;` | Predict access before the read. Only a measurement can report deliveries and elapsed time. |
+| 17 | Will this search use an index? | `let plan = ranked.explain().await?; let (rows, run) = ranked.measure().all().await?;` | Predict access before the read. Only a measurement can report deliveries and elapsed time. |
 | 18 | Which invoices fail? | `rate.failing().on(&invoices).select(\|i\| i.id).all()?` | Guarded zero quantity fails the rule. Unguarded division by zero stops with an evaluation error. |
 
 #### Rules and reusable questions

@@ -10,7 +10,7 @@ In [the three-source program](Follow-a-count.md), add this line after `db.insert
 
 <!-- example: wiki_explain -->
 ```rust
-println!("{}", table.explain(&reviews)?);
+println!("{}", table.explain(&reviews).await?);
 ```
 
 The output shows the compiled request alongside SQLite's query plan, confirming that SQLite computes the count and returns a single value to Rust (a table scan inside SQLite still transfers only the aggregate).

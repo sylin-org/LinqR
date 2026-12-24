@@ -150,6 +150,12 @@ placeholder implementation.
 
 ### Implementing a terminal directly
 
+An async executor can decode a result on a worker. Materialized rows and
+aggregate outputs crossing that boundary must implement `FromRow + Send`.
+For example, `AsyncDriver::query_decoded_async` can read native cells directly
+into the final type. Synchronous execution and `Queryable` itself have no
+`Send` requirement.
+
 Read `LogicalPlan::reduction()` for the terminal operation. One count implementation
 serves `count`, `exists`, `every`, `none`, `at_least` and `exactly(n)`.
 The plan supplies `count_limit()`. Return the bounded count and let the terminal

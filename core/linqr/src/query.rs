@@ -1349,6 +1349,8 @@ pub trait Executor: LinqSource {
 
 /// Asynchronous execution contract for sources that resolve plans without blocking the caller's executor.
 ///
+/// Fetched rows and aggregate results can cross threads after decoding.
+/// This bound belongs to async delivery, leaving local entity types unconstrained.
 /// Return movable future handles. If a computation needs a stable address,
 /// pin it at the source (for example with `Pin<Box<F>>`). A ready answer
 /// can use [`std::future::Ready`] inline, even for a `!Unpin` output.
@@ -1358,7 +1360,7 @@ pub trait AsyncExecutor: LinqSource {
     type CountFuture: Future<Output = Result<usize, Self::Error>> + Unpin;
     type AggregateFuture<Out: FromRow>: Future<Output = Result<Out, Self::Error>> + Unpin;
 
-    fn fetch_async<Out: FromRow>(
+    fn fetch_async<Out: FromRow + Send>(
         self,
         plan: LogicalPlan<Self::Entity>,
         fetch: Fetch,
@@ -1368,7 +1370,7 @@ pub trait AsyncExecutor: LinqSource {
     /// consume [`LogicalPlan::into_count_input`] through its usual stage evaluator.
     fn count_async(self, plan: LogicalPlan<Self::Entity>) -> Self::CountFuture;
 
-    fn aggregate_async<Out: FromRow>(
+    fn aggregate_async<Out: FromRow + Send>(
         self,
         question: Question<Self::Entity, Measures<Out>>,
     ) -> Self::AggregateFuture<Out>;

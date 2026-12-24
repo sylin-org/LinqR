@@ -42,7 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Use `db.blocking().table::<Ticket>()` for direct calls on this connection. The default handle dispatches queries to a worker on first poll ([async example](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Follow-a-count.md)).
+Use `db.blocking().table::<Ticket>()` for direct calls on this connection. Use `question.explain()?` on a blocking query and `question.explain().await?` on a worker query. The default handle dispatches verification, inspection and reads to a worker on first poll ([async example](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Follow-a-count.md)).
 
 ## Managed and headless SQLite
 

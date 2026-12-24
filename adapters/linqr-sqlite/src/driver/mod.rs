@@ -133,12 +133,18 @@ impl<F: 'static> SqliteDriver<F> {
         &self,
         job: impl FnOnce(&Connection) -> Result<R, StorageError> + Send + 'static,
     ) -> BoxFuture<'static, Result<R, StorageError>> {
-        match self.submit(move |conn, slot| slot.complete(job(conn))) {
-            Ok(reply) => Box::pin(reply),
-            Err(err) => Box::pin(std::future::ready(Err(err))),
-        }
+        let driver = self.clone();
+        Box::pin(async move {
+            driver.submit(move |conn, slot| slot.complete(job(conn)))?.await
+        })
     }
 
+}
+
+impl<F: 'static> SqliteDriver<F>
+where
+    Self: DriverBase,
+{
     // ------------------------------------------------------------------------
     // DDL, seeding, fixture reuse, and raw connection access
     // ------------------------------------------------------------------------
@@ -371,53 +377,85 @@ fn prepare_reader(
     })
 }
 
-impl<F: 'static> DriverBase for SqliteDriver<F> {
-    type Family = F;
+fn explain_on_conn(
+    conn: &Connection,
+    template: &PhysicalTemplate,
+    params: &[Scalar],
+    relations: &[String],
+    description: String,
+) -> Result<ExecutionPlan, StorageError> {
+    let (artifact, cache_hit) =
+        compile_cached_sqlite(template).map_err(StorageError::unsupported)?;
+    let sql = artifact
+        .chunks
+        .render_with_tables(PlaceholderStyle::QuestionNumbered, relations)?;
+    let values = validate_and_bind_params(&artifact.binds, params)?;
+    let mut query = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .map_err(engine)?;
+    let rows = query
+        .query_map(rusqlite::params_from_iter(&values), |row| {
+            row.get::<_, String>(3)
+        })
+        .map_err(engine)?;
+    let mut steps = Vec::new();
+    for row in rows {
+        let detail = row.map_err(engine)?;
+        steps.push(linqr_store::sql::sqlite_plan_step(&detail));
+    }
+    Ok(ExecutionPlan {
+        engine: "SQLite",
+        logical: description,
+        cache_hit,
+        steps,
+    })
+}
+
+macro_rules! sqlite_identity {
+    () => {
+        fn default_relation_name(&self, schema: &'static Schema) -> String {
+            table_name(schema)
+        }
+
+        fn same_database(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.inner, &other.inner)
+        }
+
+        fn cross_database_error() -> StorageError {
+            StorageError::unsupported(SqliteRefusal::CrossDatabaseJoin)
+        }
+    };
+}
+
+impl DriverBase for SqliteDriver<linqr::SyncAdapter> {
+    type Family = linqr::SyncAdapter;
     type Explanation = Result<ExecutionPlan, StorageError>;
-
-    fn default_relation_name(&self, schema: &'static Schema) -> String {
-        table_name(schema)
-    }
-
-    fn same_database(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
-    }
-
-    fn cross_database_error() -> StorageError {
-        StorageError::unsupported(SqliteRefusal::CrossDatabaseJoin)
-    }
+    sqlite_identity!();
 
     fn explain_request(&self, req: PhysicalRequest<'_>, description: String) -> Self::Explanation {
-        let (artifact, cache_hit) =
-            compile_cached_sqlite(&req.template).map_err(StorageError::unsupported)?;
-        let sql = artifact
-            .chunks
-            .render_with_tables(PlaceholderStyle::QuestionNumbered, req.relations)?;
-        let values = validate_and_bind_params(&artifact.binds, &req.params)?;
-        let guard = self.lock_conn()?;
-        let mut query = guard
-            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-            .map_err(engine)?;
-        let rows = query
-            .query_map(rusqlite::params_from_iter(&values), |row| {
-                row.get::<_, String>(3)
-            })
-            .map_err(engine)?;
-        let mut steps = Vec::new();
-        for row in rows {
-            let detail = row.map_err(engine)?;
-            steps.push(linqr_store::sql::sqlite_plan_step(&detail));
-        }
-        Ok(ExecutionPlan {
-            engine: "SQLite",
-            logical: description,
-            cache_hit,
-            steps,
-        })
+        let conn = self.lock_conn()?;
+        explain_on_conn(&conn, &req.template, &req.params, req.relations, description)
     }
 
     fn explain_error(error: StorageError) -> Self::Explanation {
         Err(error)
+    }
+}
+
+impl DriverBase for SqliteDriver {
+    type Family = AsyncAdapter;
+    type Explanation = linqr_store::ExplainFuture<'static>;
+    sqlite_identity!();
+
+    fn explain_request(&self, req: PhysicalRequest<'_>, description: String) -> Self::Explanation {
+        let relations = req.relations.to_vec();
+        self.dispatch_async(move |conn| {
+            explain_on_conn(conn, &req.template, &req.params, &relations, description)
+        })
+    }
+
+    fn explain_error(error: StorageError) -> Self::Explanation {
+        Box::pin(std::future::ready(Err(error)))
     }
 }
 
@@ -490,6 +528,20 @@ impl AsyncDriver<'static> for SqliteDriver {
             let (artifact, _) =
                 compile_cached_sqlite(&template).map_err(StorageError::unsupported)?;
             exec_scalar_rows_on_conn(conn, &artifact, &relations, &params)
+        })
+    }
+
+    fn query_decoded_async<Out: linqr_store::FromRow + Send>(
+        self,
+        template: PhysicalTemplate,
+        params: Vec<Scalar>,
+        relations: Vec<String>,
+        _exact_output_total: bool,
+    ) -> BoxFuture<'static, Result<Vec<Out>, StorageError>> {
+        self.dispatch_async(move |conn| {
+            let (artifact, _) =
+                compile_cached_sqlite(&template).map_err(StorageError::unsupported)?;
+            exec_decoded_rows_on_conn(conn, &artifact, &relations, &params)
         })
     }
 
@@ -646,6 +698,58 @@ mod tests {
     #[derive(linqr::Queryable)]
     struct Sample {
         id: i64,
+    }
+
+    #[tokio::test]
+    async fn explanation_uses_the_worker_only_when_polled() {
+        use linqr::prelude::*;
+        let db = crate::Sqlite::in_memory().unwrap();
+        let table = db.create_table::<Sample>().unwrap();
+        let question = Sample::plan().count();
+        let future = table.explain(&question);
+        assert!(db.inner.worker.lock().unwrap().is_none());
+        let evidence = future.await.unwrap();
+        assert!(db.inner.worker.lock().unwrap().is_some());
+        let direct = db.blocking().table::<Sample>().explain(&question).unwrap();
+        assert_eq!(evidence.steps, direct.steps);
+    }
+
+    #[tokio::test]
+    async fn worker_decodes_from_native_cells() {
+        use linqr::{FromRow, DecodeError, entity::RowAccess};
+        struct Thread(thread::ThreadId);
+        impl FromRow for Thread {
+            const WIDTH: usize = 1;
+            fn try_from_row(_: &mut dyn Iterator<Item = Scalar>) -> Result<Self, DecodeError> {
+                Err(DecodeError("intermediate scalar row".into()))
+            }
+            fn try_from_access(access: &mut dyn RowAccess) -> Result<Self, DecodeError> {
+                assert_eq!(i64::try_from_access(access)?, 17);
+                Ok(Thread(thread::current().id()))
+            }
+        }
+        let db = crate::Sqlite::in_memory().unwrap();
+        db.create_table::<Sample>().unwrap();
+        db.insert_one(&Sample { id: 17 }).unwrap();
+        let (tpl, params) = linqr_store::lower_to_physical(
+            None, &Sample::plan(), linqr::Fetch::All,
+        ).unwrap();
+        let rows = db.driver().clone()
+            .query_decoded_async::<Thread>(tpl, params, vec![table_name(Sample::schema())], false)
+            .await.unwrap();
+        assert_ne!(rows[0].0, thread::current().id());
+    }
+
+    #[test]
+    fn unpolled_terminals_never_start_the_worker() {
+        use linqr::prelude::*;
+        let db = crate::Sqlite::in_memory().unwrap();
+        let table = db.table::<Sample>();
+        let verification = table.verify();
+        let count = (&table).count();
+        assert!(db.inner.worker.lock().unwrap().is_none());
+        drop((verification, count));
+        assert!(db.inner.worker.lock().unwrap().is_none());
     }
 
     #[tokio::test]
