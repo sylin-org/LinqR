@@ -765,18 +765,42 @@ mod scenarios {
         assert_eq!(rendered, [1, 2, 3, 4]);
 
         {
+            let table = db.clone();
             let signals = stream::iter([(), ()]);
             example!(rule_question_answers);
             assert_eq!((now, first), (2, Some(2)));
 
-            let mut rows = backlog_rows();
-            rows[1].points = 8;
-            store.replace_rows(&rows)?;
+            example!(cutoff_impact);
+            let witness = possible.materialize()?.expect("a lower cutoff admits a ticket");
+            assert!(proposed.matches(&witness)? && !priority_backlog.matches(&witness)?);
+            assert_eq!((here, visible), (1, 0));
+            assert_eq!(added.on(&tickets).select(|t| t.id).all()?, [2]);
+
+            let mut revised = backlog_rows();
+            revised[1].points = 8;
+            example!(cutoff_edit);
+            assert!(matches!(queue_change, Some(Delta::Entered(t)) if t.id == 2));
+            assert!(matches!(impact_change, Some(Delta::Exited(t)) if t.id == 2));
+            assert_eq!(revised.ask(&count)?, 0);
+
+            {
+                let deliveries = [5, 5, 8].map(|points| Ticket {
+                    points,
+                    ..backlog_rows().remove(1)
+                });
+                let signals = stream::iter([()]);
+                example!(cutoff_time);
+                assert_eq!(arrivals, [1, 2]);
+                assert_eq!(outstanding.try_next().await?, Some(1));
+                store.replace_rows(&revised)?;
+                assert_eq!(outstanding.try_next().await?, Some(0));
+                assert_eq!(outstanding.try_next().await?, None);
+            }
             assert_eq!(updates.try_next().await?, Some(3));
 
-            rows[2].open = false;
-            rows[0].open = true;
-            store.replace_rows(&rows)?;
+            revised[2].open = false;
+            revised[0].open = true;
+            store.replace_rows(&revised)?;
             assert_eq!(updates.try_next().await?, None);
         }
         Ok(())

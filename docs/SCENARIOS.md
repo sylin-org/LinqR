@@ -98,6 +98,60 @@ let top_open = priority_backlog.order_by(|t| (t.points.desc(), t.id)).take(1);
 let next_id = top_open.on(&tickets).select(|t| t.id).first()?;
 ```
 
+### Which tickets would a lower cutoff add?
+
+Suppose we lower the cutoff from eight points to five. Could that admit
+a new ticket? How many would it add here? How many could a reviewer for
+owner 9 see? Enable `verify` for the first question.
+
+<!-- example: cutoff_impact -->
+```rust
+let proposed = open.and(|t| t.points >= 5);
+let added = proposed.except(&priority_backlog);
+
+let possible = added.is_satisfiable();
+let count = added.count();
+let here = tickets.ask(&count)?;
+let owner_nine = Ticket::rule(|t| t.owner == 9);
+let visible = tickets.under(&owner_nine).ask(&count)?;
+```
+
+The difference between two rules is itself a rule. Here `possible` holds
+a [witness](wiki/Test-a-rule.md#interpreting-none-from-materialize) even
+without stored tickets. In the backlog only ticket 2 qualifies, so `here`
+is 1. It belongs to owner 7, so `visible` is 0. A zero in either count
+cannot prove the rules equivalent.
+
+In a `revised` copy of the backlog, raise ticket 2 from five points to
+eight. Does it enter or leave?
+
+<!-- example: cutoff_edit -->
+```rust
+let before = Some(&tickets[1]);
+let after = Some(&revised[1]);
+let queue_change = priority_backlog.change(before, after)?;
+let impact_change = added.change(before, after)?;
+```
+
+It **enters** the current queue and **leaves** the set that needs a lower
+cutoff. It qualifies under both rules now.
+
+Use the same count over time. Suppose a feed delivers the five-point
+version twice, then the eight-point version. The table holds one row per
+ticket and signals a refresh after the edit.
+
+<!-- example: cutoff_time -->
+```rust
+use linqr_stream::{Feed, Follow};
+
+let arrivals = Feed::replay(deliveries).running().ask(&count).await?;
+let mut outstanding = table.follow(signals).ask(&count);
+```
+
+`arrivals` is `[1, 2]`. The first two deliveries qualify.
+Polling `outstanding` before and after the edit yields `1` then `0`.
+The revised ticket no longer needs the change.
+
 ## 5. How is open work split between owners?
 
 <!-- example: workload -->

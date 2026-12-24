@@ -2,7 +2,7 @@
 
 This document tracks what has landed in [LinqR:Prelude](../VISION.md#prelude), what remains open before `1.0.0`, and the verification gaps we want to close. For the current implementation, see [Architecture](ARCHITECTURE.md), [Query reference](QUERY.md), and the [provider matrix](PROVIDERS.md#conformance-matrix).
 
-[Shipped milestones](#shipped-milestones) · [Execution and integration](#execution-and-integration) · [M10 consumer design](#m10--rules-questions-and-answers) · [Path to 1.0.0](#path-to-100) · [Open core questions](#core) · [Live subscriptions](#live-subscriptions) · [Adapters](#adapters) · [Known verification gaps](#known-verification-gaps)
+[Shipped milestones](#shipped-milestones) · [Execution and integration](#execution-and-integration) · [M10 consumer design](#m10--rules-questions-and-answers) · [M11 discovery](#m110--name-what-travels) · [Path to 1.0.0](#path-to-100) · [Open core questions](#core) · [Live subscriptions](#live-subscriptions) · [Adapters](#adapters) · [Known verification gaps](#known-verification-gaps)
 
 ## Shipped milestones
 
@@ -648,6 +648,151 @@ allocations, reads and first errors where affected. Moving the same work into
 macros, traits or an adapter counts against the change. Convert the winning
 calls into [executable examples](tests/cases.rs) and replace these sketches
 as each slice lands.
+
+## M11 — How few concepts do we need?
+
+### M11.0 — Name what travels
+
+**Ask a source a question. Use the answer.** If the whole job is
+“how many tickets are open?”, start and finish with
+`tickets.query(|t| t.open).count()?`.
+
+Name a **rule** when the condition stays the same and the questions
+change. Name a **question** when the answer you want stays the same and
+the inputs change.
+
+Now the team wants to lower the review cutoff from eight points to five.
+**Who would that help?** A reviewer wants a count, a developer wants an
+example and the UI needs to know when the count changes.
+
+```text
+let open     = Ticket::rule(|t| t.open);
+let current  = open.and(|t| t.points >= 8);
+let proposed = open.and(|t| t.points >= 5);
+let added    = proposed.except(&current);
+
+let possible = added.is_satisfiable();
+let count    = added.count();
+let here     = tickets.ask(&count)?;
+let visible  = tickets.under(&owner_nine).ask(&count)?;
+let incoming = feed.running().ask(&count);
+let pending  = table.follow(signals).ask(&count);
+```
+
+[Run the example](SCENARIOS.md#which-tickets-would-a-lower-cutoff-add)
+with the [guide tests](tests/cases.rs). A witness exists. One ticket
+qualifies. Owner 9 sees zero. Deliver ticket 2 twice at five points, then
+raise it to eight. The arrival count goes from 1 to 2. The current count
+goes from 1 to 0. The very same edit **enters** `current` and **exits**
+`added`. The row alone cannot tell us which event happened.
+
+| What needs to travel? | Name it | What the next caller can still decide |
+| --- | --- | --- |
+| Which tickets qualify | **Rule** · `added` | Test one, combine it with another rule, seek a witness, count, list or track matches. |
+| How many qualify | **Question** · `count` | Supply the data, narrow access, ask once or follow the result where supported. |
+
+An **answer** is what the caller gets. A number can go straight to a badge.
+A list can be input to another question. A witness can go straight back to
+`matches`. No conversion to a universal answer type. The application already
+has a source, whether that is a slice, a table, a feed or two inputs to a join.
+A proof needs no invented table of all possible tickets.
+
+### What survives attempts to simplify it?
+
+- **Keep rules.** Knowing that two tickets qualify tells us nothing
+  about which ones a new cutoff would add. A Boolean about ticket 2
+  cannot be applied to ticket 3. A rule can.
+- **Keep questions.** `added` alone leaves the answer open. Even `bool`
+  leaves a choice between “any?” and “exactly one?” Two matching copies
+  give different answers. An ordered, unfinished selection can still be reused
+  before choosing a terminal. Nobody needs to learn a plan type to do that.
+- **Keep the source visible.** A repeated arrival, an updated row and a
+  progress callback have different meanings. Only the first adds another
+  occurrence. The endpoint also determines whether the caller waits.
+- **Keep authority independent.** A caller can replace `current` with
+  `proposed`. They cannot replace `owner_nine` on a restricted source.
+  Filtering by owner after taking the first row can lose the first allowed
+  row. Presenting a masked field grants no right to filter by its raw value.
+
+**The composition test.** If someone wants to keep asking, return something
+the next call already understands. Both `proposed.except(&current)` and
+`policy.failing()` give back a rule. Both inherit counting, proofs and
+edit classification without a single operation specific to either case.
+
+**The deletion test.** Remove a choice and try the smallest input that
+could make two readings disagree. Keep a distinction when it changes the
+answer, first error, authority or work the caller agreed to.
+
+### Check the whole surface
+
+Each row groups jobs from the [scenario index](#scenario-index) by the
+decision a caller makes. The examples above exercise one path through these
+jobs. The table is a design review of all 79 cases, independent of method
+names and crate boundaries.
+
+| Caller’s decision | Reuse | Case that forces a distinction | Cases |
+| --- | --- | --- | --- |
+| Which inputs qualify? | Combine conditions, parameterize them or take their difference. | Zero is a threshold. A missing threshold adds no test. A window fixes where the next test applies. | 04, R1–R5 |
+| What should come back? | Finish a selection with a value, row, list or summary. | One summary sees one population. Separate reads can disagree. Order, ties, missing values, borrowing, moving and editing matter to the caller. | 01–03, 09, 11, R6, A1–A5, A7–A10, D4–D5 |
+| What counts as one? | Name the relationship once for pairs, existence or a measure per parent. | Two children give two pairs and one matching parent. A parent with no children passes “every” and fails “at least one”. Both inputs keep their scopes. | 05–06, 10, 20, A6, A11–A12, P3, D6–D7 |
+| Why did it qualify? Could it ever qualify? | Reuse conditions in validation, audits, proofs and host integrations. | A warning can accompany success. An evaluation error, a failed rule and an undecided proof require different responses. | 12, 14–15, 18, R7–R8, P1–P2, P5–P6 |
+| What may this caller ask or receive? | Carry the grant through discovery, checking, execution and presentation. | A predicate must refuse a requested page. A bounded read can return it. A complete keyed answer must refuse it. Encoding an answer needs no second read. | 13, P4, W1–W8 |
+| How do I consume this run? | Pull rows, request batches, call a consumer or observe progress. | A stopped cursor, a failed write and exhausted input differ. A continuation across requests needs stable order. | 07–08, A13, E1–E4 |
+| What changed? | Apply the same question to arrivals or refreshed state. Compare visible answers by identity when needed. | A swap preserves a count. A hidden edit can advance a revision silently. A gap requires recovery. Routing finds interested listeners. | 16, 19, L1–L9, W9, D8 |
+| Can this source do the work? | Bind, inspect, run and compare against the same reference answer. | Index advice cannot tell you how many rows a run delivered. An unsupported operation must fail before an implicit unbounded transfer. | 17, D1–D3, D9–D10 |
+
+### Where the sentence breaks
+
+These are **replacement experiments**. Compare the sketches with the
+[current calls](QUICKSHEET.md). Start fresh with `count = open.count()`
+and `checked = count.under(&permit)?`. Change one fact at a time.
+
+```text
+tickets.query(|t| t.open).count()?       // inline
+tickets.query(&open).count()?            // name the condition
+tickets.ask(&count)?                     // name the question
+tickets.under(&permit).ask(&count)?      // narrow the source
+tickets.ask(&checked)?                   // review first
+```
+
+1. **Naming a condition should change only the condition.** Today a caller
+   chooses between `open.on(&tickets)` and `tickets.query(open.test())`.
+   A [named calculation](SCENARIOS.md#11-give-a-calculation-a-name) already
+   fits `select(&value)` and `sum(&value)`. Try the same substitution for
+   `every`, a policy clause, a self-join and a filter after `take`. Keep
+   untyped closure inference, field offsets and current bindings. Reject
+   a second set of operators. A window still cannot test a row.
+2. **Review should leave a question askable.** Today
+   [a checked question](../core/linqr/src/guard/restricted.rs) changes the
+   verb to `checked.on(&tickets)`. Ask it like a saved or compiled question.
+   Keep review before I/O, intersect both grants at execution and refuse
+   denied fields before reading. Remove the alternate execution path if this wins.
+3. **One listener should need no dispatcher.** In the
+   [review queue](../examples/review_queue/examples/follow.rs) the host
+   registers a subscription solely to present a pair of rows. Try
+   `queue.change(before, after)?` on the same authorized selection that
+   answers `rows.ask(&queue)?`. Compare presented values under the effective
+   grant. Keep routing for finding *which* listeners care. Test a masked
+   edit, a moved key, a narrower source and a missing revision.
+
+The same test applies at the wire. Compiling a rule, a bounded
+answer or complete membership makes a different promise. Let the host
+choose that promise once for discovery and checking. Collapsing all three
+into `permit.compile(&request)` would leave a filter-only request ambiguous.
+
+### Next experiments
+
+| Milestone | Question to settle |
+| --- | --- |
+| M11.1 · Transitions | Can a reader name, move, restrict and follow one question by changing only the relevant part of each call? Start with the three breaks above. |
+| M11.2 · Rules and authority | Which combinations can share an operation while keeping mandatory scope, field use and diagnostics intact? |
+| M11.3 · Time | Can one visible selection handle single edits, routed edits, refreshes and recovery with one decision about equality? |
+| M11.4 · External questions | Can the same allowed question describe itself, accept text or JSON and present an answer without a second declaration? |
+| M11.5 · Independent use | Give a human and an agent the [reading exercise](#delivery-order) and an unfamiliar domain. Record wrong predictions and what they had to look up. |
+| M11.6 · Ablation | Remove every competing path that failed to earn its place, including helpers hidden in adapters, macros and examples. Recheck the smallest complete programs. |
+
+These are experiments, open to reordering or deletion. The reading exercise
+remains open. Stabilization follows demonstrated clarity across consumers.
 
 ## Path to 1.0.0
 
