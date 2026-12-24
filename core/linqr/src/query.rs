@@ -113,7 +113,7 @@ tuple_sort_keys!(6; K1.0, K2.1, K3.2, K4.3, K5.4, K6.5);
 tuple_sort_keys!(7; K1.0, K2.1, K3.2, K4.3, K5.4, K6.5, K7.6);
 tuple_sort_keys!(8; K1.0, K2.1, K3.2, K4.3, K5.4, K6.5, K7.6, K8.7);
 
-/// What an unadorned projection closure returns: one leaf, a tuple of up to six, or a
+/// What an unadorned projection closure returns: one leaf, a tuple of up to eight, or a
 /// `#[derive(Projection)]` struct's `..Proj { .. }` literal.
 pub trait SelectShape {
     type Out: FromRow;
@@ -229,7 +229,7 @@ impl<T: Queryable> IntoFilter<T> for Q<Ex<bool>> {
 /// What an ordering closure may return: proxy-field keys (unadorned closure) or `Q<keys>` (`q!`).
 /// Keys inside one tuple are primary-to-secondary, left to right.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` is not a sort key: return a column, `(column, SortDir)`, or a tuple of up to three of those"
+    message = "`{Self}` is not a sort key: return a column, `(column, SortDir)`, or a tuple of up to eight of those"
 )]
 pub trait IntoOrder<T: Queryable>: Sized {
     fn lower<F: Fn(&T::Proxy) -> Self>(arena: &mut PlanArena, f: F) -> Vec<SortSpec>;
@@ -265,7 +265,7 @@ impl<T: Queryable, K: ExSortKeys> IntoOrder<T> for Q<K> {
 
 /// What a projection closure may return: a `SelectShape` (unadorned closure) or `Q<shape>` (`q!`).
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` is not a projection: return one column expression, a tuple of up to six, or a `#[derive(Projection)]` struct literal (`NameProj {{ .. }}`)"
+    message = "`{Self}` is not a projection: return one column expression, a tuple of up to eight, or a `#[derive(Projection)]` struct literal (`NameProj {{ .. }}`)"
 )]
 pub trait IntoSelect<T: Queryable>: Sized {
     #[doc(hidden)]
@@ -1338,7 +1338,7 @@ pub enum Fetch {
 /// A boxed `'a` future that is `Send` across threads.
 pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Synchronous execution contract for sources that run a finished plan themselves (`Sqlite`, `JsonDoc`, `MongoSync`).
+/// Synchronous execution contract for sources that run a finished plan themselves.
 pub trait Executor: LinqSource {
     type Error: Display;
 

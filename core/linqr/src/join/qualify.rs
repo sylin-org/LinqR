@@ -90,7 +90,7 @@ impl<L: Queryable, R: Queryable, A, B> RelatedPlan<Branch<L, A>, Branch<R, B>> {
                 let op = src.measures()[0];
                 // A missing key has no group. If the empty aggregate passes,
                 // exclude the groups that fail instead.
-                if cmp.test(&op.empty_scalar(), &threshold) {
+                if cmp.test(&op.empty_scalar()?, &threshold) {
                     presence = !presence;
                     cmp = cmp.complement_non_null();
                 }

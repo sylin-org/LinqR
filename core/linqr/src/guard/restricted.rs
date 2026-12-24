@@ -7,10 +7,10 @@ pub struct GuardedFamily<F>(PhantomData<fn() -> F>);
 
 /// A single-entity base source bound to flat row and column restrictions at the boundary.
 ///
-/// Over reusable handles (`Scoped<&[T]>`, `ScopedTable`, `ScopedCollection`, `ScopedEntries`),
+/// Over reusable handles such as `Scoped<&[T]>`,
 /// `&Restricted<'g, S>` implements [`LinqSource`], so querying, counting, or streaming a
 /// `Restricted` handle borrows it automatically without consuming it.
-/// Over one-shot handles (`Scoped<Owned<C>>`, `ScopedFeed<S>`), `Restricted<'g, S>` executes
+/// Over one-shot handles such as `Scoped<Owned<C>>`, `Restricted<'g, S>` executes
 /// once by value.
 /// Join roles accept row rules only. A full permit cannot lose its column checks.
 ///

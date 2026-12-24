@@ -240,8 +240,7 @@ impl ColumnType for Uuid {
 /// zeros and `-0` collapse (`12.50 == 12.5`, `-0.00 == 0`).
 ///
 /// The domain matches 96-bit signed magnitude (`|mantissa| <= 2^96 - 1`) and `scale` in `0..=28`,
-/// which round-trips losslessly with `rust_decimal::Decimal`, PostgreSQL `NUMERIC`, and BSON
-/// `Decimal128`.
+/// so conversion to and from `rust_decimal::Decimal` is lossless.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Decimal {
     mantissa: i128,
@@ -728,7 +727,7 @@ impl FromStr for Decimal {
         if rest.is_empty() {
             return Err(DecodeError(format!("invalid decimal `{s}`")));
         }
-        // Handle optional scientific notation (`1E-5`, `1.25e2`) emitted by BSON Decimal128 / JSON.
+        // Handle optional scientific notation (`1E-5`, `1.25e2`).
         let (coeff, exp10): (&str, i32) = if let Some(idx) = rest.find(['e', 'E']) {
             let exp: i32 = rest[idx + 1..]
                 .parse()

@@ -376,6 +376,7 @@ fn add_copies(total: i128, value: i128, copies: u64) -> Result<i128, EvalError> 
 /// Shared reference accumulator for [`AggregateOp`] across collections, streams, and reference evaluators.
 #[derive(Clone, Debug)]
 pub enum AggregateAcc {
+    Invalid(EvalError),
     Count(u64),
     SumI64(i128),
     SumU64(u128),
@@ -444,7 +445,9 @@ impl AggregateAcc {
             AggregateOp::Sum { total: ValueKind::Decimal, .. } => {
                 Self::SumDecimal(crate::value::Decimal::ZERO)
             }
-            AggregateOp::Sum { total, .. } => panic!("unsupported sum total kind: {total:?}"),
+            AggregateOp::Sum { total, .. } => Self::Invalid(EvalError::InvalidValue(
+                crate::entity::EncodeError::new(format!("unsupported sum total kind: {total:?}")),
+            )),
             AggregateOp::Min { .. } => Self::Min(None),
             AggregateOp::Max { .. } => Self::Max(None),
             AggregateOp::Avg { .. } => Self::Avg(Mean::default()),
@@ -467,6 +470,7 @@ impl AggregateAcc {
             return Ok(());
         }
         match self {
+            Self::Invalid(err) => return Err(err.clone()),
             Self::Count(_) => unreachable!(),
             Self::SumI64(acc) => {
                 let addend = match value {
@@ -525,6 +529,7 @@ impl AggregateAcc {
 
     pub fn finish(self) -> Result<Scalar, EvalError> {
         Ok(match self {
+            Self::Invalid(err) => return Err(err),
             Self::Count(n) => Scalar::U64(n),
             Self::SumI64(n) => {
                 Scalar::I64(i64::try_from(n).map_err(|_| EvalError::ArithmeticOverflow)?)

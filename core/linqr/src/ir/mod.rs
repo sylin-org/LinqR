@@ -676,16 +676,9 @@ impl AggregateOp {
         self.output_type_nodes(&arena.nodes)
     }
 
-    pub fn empty_scalar(self) -> Scalar {
-        match self {
-            Self::Count => Scalar::U64(0),
-            Self::Sum { total: ValueKind::I64, .. } => Scalar::I64(0),
-            Self::Sum { total: ValueKind::U64, .. } => Scalar::U64(0),
-            Self::Sum { total: ValueKind::F64, .. } => Scalar::F64(Real(0.0)),
-            Self::Sum { total: ValueKind::Decimal, .. } => Scalar::Decimal(crate::value::Decimal::ZERO),
-            Self::Sum { total, .. } => panic!("unsupported sum total kind: {total:?}"),
-            Self::Min { .. } | Self::Max { .. } | Self::Avg { .. } => Scalar::Null,
-        }
+    /// The same result as finishing an accumulator without stepping it.
+    pub fn empty_scalar(self) -> Result<Scalar, EvalError> {
+        AggregateAcc::from_op(self).finish()
     }
 
     pub(crate) fn remap(self, map: &mut impl FnMut(ExprId) -> ExprId) -> Self {
@@ -1697,4 +1690,11 @@ mod compact_capture {
         assert!(composed.known_filter().is_none());
         assert_eq!(composed.stages().len(), 2);
     }
+}
+
+#[test]
+fn empty_aggregate_refuses_a_non_numeric_total() {
+    let op = AggregateOp::Sum { expr: ExprId(0), total: ValueKind::Str };
+    assert!(matches!(op.empty_scalar(), Err(EvalError::InvalidValue(_))));
+    assert_eq!(AggregateOp::Count.empty_scalar(), Ok(Scalar::U64(0)));
 }

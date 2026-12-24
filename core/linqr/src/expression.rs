@@ -309,8 +309,7 @@ pub mod ops {
     pub fn value<V>(a: &mut PlanArena, x: impl Operand<V>) -> Ex<V> { x.into_ex(a) }
 
     /// `if c { t } else { e }` and one `match` arm. Lowered to `ExprNode::CaseWhen`; when `e` is
-    /// already a CASE (an `else if`, or the remaining arms of a `match`) its arms are appended, so
-    /// a chain becomes one `CASE WHEN .. WHEN .. ELSE .. END` evaluated top to bottom.
+    /// another conditional, append its arms and evaluate the chain from top to bottom.
     pub fn case<V: ColumnType>(a: &mut PlanArena, c: impl Operand<bool>, t: impl Operand<V>, e: impl Operand<V>) -> Ex<V> {
         let (c, t, e) = (c.into_ex(a), t.into_ex(a), e.into_ex(a));
         let (c, t, e) = (c.resolve(a), t.resolve(a), e.resolve(a));

@@ -35,7 +35,7 @@ use std::ops::Deref;
 // Keys
 // ============================================================================
 
-/// A group key: one column value, or a tuple of up to three.
+/// A group key: one column value, or a tuple of up to eight.
 pub trait GroupKey: FromRow {
     /// The key as the engine compares it.
     fn key_scalars(&self, out: &mut Vec<Scalar>);

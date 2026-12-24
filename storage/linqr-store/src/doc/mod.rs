@@ -1124,7 +1124,10 @@ impl DocumentCompiler {
             }
             TerminalDemand::Aggregate(ops) => {
                 cx.compile_aggregate_demand(ops, &tpl.projection_checks, &tpl.blocks, &mut out)?;
-                DocumentResult::Aggregate(ops.iter().map(|op| op.empty_scalar()).collect())
+                let defaults = ops.iter().map(|op| op.empty_scalar())
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| DocShapeRefusal::Operator("non-numeric sum total"))?;
+                DocumentResult::Aggregate(defaults)
             }
             TerminalDemand::Count => {
                 if tpl.projection_checks.is_empty() {

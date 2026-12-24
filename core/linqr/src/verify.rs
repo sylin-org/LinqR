@@ -21,7 +21,6 @@
 use crate::collections::prepared::ColumnVisitor;
 use crate::entity::{ColType, DecodeError, ScalarDomain, SymVal};
 use crate::ir::{eval_fields, ExprId, ExprNode as N, FieldId, LogicalStage, PlanArena, Real};
-#[cfg(feature = "policy")]
 use crate::policy::{Policy, RuleSeverity};
 use crate::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -297,7 +296,6 @@ impl<T: Queryable> Rule<T> {
 // Policy Static Rule Auditor (`Policy<T>::audit_rules`)
 // ============================================================================
 
-#[cfg(feature = "policy")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuleAuditIssueKind {
     /// This rule alone is unsatisfiable for every possible entity `T`.
@@ -310,7 +308,6 @@ pub enum RuleAuditIssueKind {
     RedundantWithPrior { implied_by_codes: Vec<String> },
 }
 
-#[cfg(feature = "policy")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuleAuditIssue {
     pub code: String,
@@ -318,7 +315,6 @@ pub struct RuleAuditIssue {
     pub kind: RuleAuditIssueKind,
 }
 
-#[cfg(feature = "policy")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicyAuditReport {
     pub issues: Vec<RuleAuditIssue>,
@@ -326,7 +322,6 @@ pub struct PolicyAuditReport {
     pub unchecked_codes: Vec<String>,
 }
 
-#[cfg(feature = "policy")]
 impl PolicyAuditReport {
     /// Whether every rule was checked and no issue was found. A rule the audit could not
     /// decide is in [`unchecked_codes`](Self::unchecked_codes) and keeps the report from
@@ -336,7 +331,6 @@ impl PolicyAuditReport {
     }
 }
 
-#[cfg(feature = "policy")]
 impl<T: Queryable> Policy<T> {
     /// Statically audits all `Must` and `Warn` rules in declaration order for unsatisfiable rules,
     /// tautologies, contradictions among required rules, and redundant / shadowed rules.
@@ -1828,7 +1822,6 @@ mod tests {
         assert_ne!(cw.letter, 'a');
     }
 
-    #[cfg(feature = "policy")]
     #[test]
     fn policy_audit_rules_detects_redundant_and_contradictory_rules() {
         let policy = Deal::policy()
@@ -1863,7 +1856,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "policy")]
     #[test]
     fn an_audit_with_an_undecided_rule_is_not_clean() {
         // `contains` is outside what the audit decides.

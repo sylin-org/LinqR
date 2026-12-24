@@ -30,7 +30,7 @@ use std::time::Instant;
 #[doc(hidden)]
 pub struct InMemory;
 
-/// Execution family for synchronous [`Executor`] drivers (`JsonDoc`, `MongoSync`, `Entries`).
+/// Execution family for synchronous [`Executor`] drivers.
 #[doc(hidden)]
 pub struct SyncAdapter;
 

@@ -74,7 +74,7 @@ tuple_qroot!(A.0, B.1, C.2, D.3, E.4, F.5);
 tuple_qroot!(A.0, B.1, C.2, D.3, E.4, F.5, G.6);
 tuple_qroot!(A.0, B.1, C.2, D.3, E.4, F.5, G.6, H.7);
 
-/// A projection built by `q!`: one expression, a tuple of up to six, or a
+/// A projection built by `q!`: one expression, a tuple of up to eight, or a
 /// `#[derive(Projection)]` struct whose fields are expressions.
 pub trait ProjectionLiteral { type Shape; }
 
@@ -108,7 +108,7 @@ tuple_ex_shape!(A.0, B.1, C.2, D.3, E.4, F.5);
 tuple_ex_shape!(A.0, B.1, C.2, D.3, E.4, F.5, G.6);
 tuple_ex_shape!(A.0, B.1, C.2, D.3, E.4, F.5, G.6, H.7);
 
-/// Sort keys built by `q!`: `p.id`, `(p.price, SortDir::Desc)`, or a tuple of two or three of those.
+/// Sort keys built by `q!`: `p.id`, `(p.price, SortDir::Desc)`, or a tuple of up to eight of those.
 pub trait ExSortKey {
     fn spec(self, a: &mut PlanArena) -> SortSpec;
 }

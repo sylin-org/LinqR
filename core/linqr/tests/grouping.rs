@@ -475,7 +475,7 @@ fn detached_grouped_plan_supports_post_group_having_window_watch_paging_and_comp
     let page2 = pager.pull(2).unwrap().unwrap();
     assert_eq!(page1.len(), 2);
     assert_eq!(page2.len(), 2);
-    assert_eq!(pager.total(), None);
+    assert_eq!(pager.total(), Some(4));
     assert_eq!(pager.position(), 4);
     assert!(pager.pull(2).unwrap().is_none());
 

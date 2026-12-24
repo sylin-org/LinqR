@@ -89,19 +89,6 @@ impl Cursor {
         Ok(out)
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn decode_scalars(&self) -> Result<Vec<Scalar>, String> {
-        self.decode_tokens()?
-            .into_iter()
-            .map(|tok| match tok {
-                DecodedToken::Scalar(s) => Ok(s),
-                DecodedToken::Enum { .. } => {
-                    Err("enum cursor key requires schema EnumMeta".into())
-                }
-            })
-            .collect()
-    }
 }
 
 impl fmt::Display for Cursor {

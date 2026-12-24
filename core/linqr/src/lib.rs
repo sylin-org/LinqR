@@ -136,7 +136,11 @@ pub mod prelude {
     pub use crate::value::{Date, Decimal, Timestamp, Uuid, Vector};
     #[cfg(feature = "verify")]
     pub use crate::verify::{Proof, Satisfiability};
-    pub use linqr_macros::{guard, q, rules, Projection, Queryable};
+    pub use linqr_macros::{q, Projection, Queryable};
+    #[cfg(feature = "guard")]
+    pub use linqr_macros::guard;
+    #[cfg(feature = "policy")]
+    pub use linqr_macros::rules;
 }
 
 pub use describe::ScalarPresenter;
@@ -151,7 +155,11 @@ pub use ir::{
     Projected, ScalarRow, SortDir, VectorData, VectorMetric, WholeRow,
 };
 pub use join::{Join, LeftJoin, On, Rel, With};
-pub use linqr_macros::{guard, q, rules, Projection, Queryable};
+pub use linqr_macros::{q, Projection, Queryable};
+#[cfg(feature = "guard")]
+pub use linqr_macros::guard;
+#[cfg(feature = "policy")]
+pub use linqr_macros::rules;
 pub use monitor::{Monitor, Observe, Progress, RunFacts, RunReport};
 pub use query::{AsyncExecutor, BoxFuture, Collect, Executor, Fetch, LinqSource, PlanAlgebraError, Query};
 pub use question::{Cardinality, Question};

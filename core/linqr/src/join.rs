@@ -822,7 +822,7 @@ macro_rules! joined_scope {
 
         impl<Backend: JoinBackend, Ps: JoinLeaves<H,Backend=Backend>, H, $($ty: Queryable),+> Joined<Backend, $shape, $arity, Ps,H> {
             /// Projects each matching joined tuple into a [`Queryable`] output `P::Out` (a value,
-            /// tuple of up to six columns, or `#[derive(Projection)]` struct), returning an
+            /// tuple of up to eight columns, or `#[derive(Projection)]` struct), returning an
             /// ordinary [`Query`] stream supporting `.query(..)`, `.group_by(..)`, `.summarize(..)`,
             /// `.order_by(..)`, `.skip(..)`, `.take(..)`, `.distinct()`, `.rows()`, and `.pages(..)`.
             pub fn select<P, F>(
@@ -1351,7 +1351,7 @@ where
                 .ok_or(EvalError::UnsupportedJoin("right join source does not lend borrowed references"))?;
             let b = if let Some(b) = slot1.downcast_ref::<B>() {
                 Some(b)
-            } else if slot1.downcast_ref::<Option<()>>().is_some() {
+            } else if slot1.is::<Absent>() {
                 None
             } else {
                 return Err(EvalError::UnsupportedJoin("right join source does not lend borrowed references"));
@@ -1458,7 +1458,7 @@ type Visit<'a> = dyn FnMut(&dyn Fn(FieldId) -> Scalar) -> Result<(), EvalError> 
 type VisitRefs<'r, 'a> =
     dyn FnMut(&dyn Fn(FieldId) -> Scalar, &[&'r dyn Any]) -> Result<(), EvalError> + 'a;
 
-const NONE_SENTINEL: &Option<()> = &None;
+struct Absent;
 
 fn visit_join_step<'r>(
     left: JoinTree<MemoryJoin<'r>>,
@@ -1479,7 +1479,7 @@ fn visit_join_step<'r>(
         if let Some(right_width) = pad_right_width {
             combined.clear();
             combined.extend_from_slice(left_refs);
-            combined.push(NONE_SENTINEL as &'r dyn Any);
+            combined.push(&Absent as &'r dyn Any);
             pass(
                 &|field| {
                     let idx = usize::from(field.0);

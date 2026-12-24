@@ -4,22 +4,22 @@
 //! own scope, filters and windows. One asynchronous input makes the join
 //! asynchronous. No work happens until a terminal or cursor pull.
 //!
-//! Each branch executes inside its own native engine with:
-//! - **Sealed mandatory scopes:** `Scoped` / `Permit` filters run on that branch's engine ahead of
+//! Each source evaluates its own branch.
+//! - **Sealed mandatory scopes:** `Scoped` / `Permit` filters run ahead of
 //!   stage 0 and ahead of any post-join expressions.
 //! - **Backward column pruning:** Only columns referenced by join predicates and downstream filters,
 //!   sorts, projections, or aggregates are fetched via `select_fields`.
-//! - **Batched single- and composite-key `IN (...)` pushdown:** For equijoins whose right branch has
+//! - **Batched single- and composite-key filters:** For equijoins whose right branch has
 //!   no pre-join `skip`/`take` window, distinct non-null left join keys are partitioned into
 //!   disjoint batches of [`SEAM_IN_BATCH`] on the most selective equijoin column (accompanied by
-//!   co-occurring `IN (...)` filters on secondary composite key columns) and pushed into the right
-//!   engine, including before `GROUP BY` for per-parent counts and sums.
+//!   co-occurring filters on secondary composite key columns) and pushed into the right
+//!   branch, including before grouping for per-parent counts and sums.
 //! - **Cross-source membership:** `.with` and `.without` accept related rows from other
 //!   local handles and compose with `.join` and `.left_join`.
 //! - **Bounded-memory `Rows` / `Pages` streaming:** When the post-join plan contains no `Sort` or
 //!   `Group` barrier, `.rows()` and `.pages(n)` stream the left branch in chunks of
-//!   [`SEAM_IN_BATCH`] rows from a live database cursor and batch-probe right branches per chunk so
-//!   early-stopping reads (`take(k)`, `rows().pull(n)`) never materialize an entire left table.
+//!   [`SEAM_IN_BATCH`] rows at most and probe right branches per chunk so
+//!   early-stopping reads (`take(k)`, `rows().pull(n)`) can stop before reading the rest of the input.
 
 use crate::collections::prepared::{RowSelection, try_retain};
 use crate::entity::{FromRow, Queryable};
@@ -45,11 +45,11 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-/// Maximum number of distinct primary equijoin keys pushed per `IN (...)` batch, and chunk size
+/// Maximum number of distinct primary equijoin keys sent per batch, and chunk size
 /// used when streaming left rows through a federated [`RowSource`] cursor.
 pub const SEAM_IN_BATCH: usize = 512;
 
-/// Error returned when a local join fails in planning, decoding, or a branch engine.
+/// Error returned when a local join fails in planning, decoding, or a source.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum SeamError {
@@ -94,7 +94,7 @@ impl From<DecodeError> for SeamError {
     }
 }
 
-/// One disjoint key-pushdown batch of conjunctive `col IN (...)` filters for a right branch.
+/// One disjoint key-pushdown batch of conjunctive membership filters for a right branch.
 type PushdownBatch = Vec<(FieldId, Vec<Scalar>)>;
 
 // ============================================================================
@@ -368,8 +368,7 @@ fn append_branch_rows(
 }
 
 /// Appends conjunctive `InSet` filters to `base`. When `base` contains a `Group` stage,
-/// inserts the filter immediately before the first `Group` stage so `WHERE key IN`
-/// filters groups server-side before aggregation.
+/// inserts the filter immediately before the first `Group` stage to restrict group keys before aggregation.
 fn apply_pushdown_filters<T: Queryable>(
     base: &LogicalPlan<T>,
     filters: PushdownBatch,
