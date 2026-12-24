@@ -1151,10 +1151,6 @@ pub fn queryable_enum(input: &DeriveInput) -> Result<Ts> {
                     )),
                 }
             }
-            fn from_scalar(s: #root::ir::Scalar) -> Self {
-                <Self as #root::entity::ColumnType>::try_from_scalar(s)
-                    .unwrap_or_else(|e| panic!("{e}"))
-            }
             fn dup(&self) -> Self {
                 <Self as #root::entity::QueryableEnum>::from_index(#root::entity::QueryableEnum::index(self))
             }

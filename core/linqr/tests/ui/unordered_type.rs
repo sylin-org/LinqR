@@ -16,7 +16,6 @@ impl ColumnType for OpaqueId {
     fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
         i64::try_from_scalar(s).map(OpaqueId)
     }
-    fn from_scalar(s: Scalar) -> Self { OpaqueId(i64::from_scalar(s)) }
 }
 
 #[derive(Projection)]

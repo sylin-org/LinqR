@@ -1182,7 +1182,6 @@ mod diagnostics {
             fn try_from_scalar(s: linqr::ir::Scalar) -> Result<Self, linqr::DecodeError> {
                 i64::try_from_scalar(s).map(OpaqueId)
             }
-            fn from_scalar(s: linqr::ir::Scalar) -> Self { OpaqueId(i64::from_scalar(s)) }
         }
         #[derive(Projection)]
         struct Record { tag: OpaqueId }

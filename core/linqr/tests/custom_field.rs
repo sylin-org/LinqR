@@ -15,9 +15,6 @@ impl ColumnType for Money {
             Scalar::I64(*self.0)
         }
     }
-    fn from_scalar(s: Scalar) -> Self {
-        Self::try_from_scalar(s).unwrap()
-    }
     fn try_from_scalar(s: Scalar) -> Result<Self, entity::DecodeError> {
         match s {
             Scalar::I64(n) if n >= 0 => Ok(Self(Rc::new(n))),

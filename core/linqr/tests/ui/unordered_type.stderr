@@ -1,7 +1,7 @@
 error[E0277]: the trait bound `OpaqueId: linqr::expression::Ordered` is not satisfied
-  --> tests/ui/unordered_type.rs:28:34
+  --> tests/ui/unordered_type.rs:27:34
    |
-28 |     let _ = Record::plan().query(q!(|r| r.tag >= OpaqueId(1)));
+27 |     let _ = Record::plan().query(q!(|r| r.tag >= OpaqueId(1)));
    |                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
    |
 help: the trait `linqr::expression::OrdSem` is not implemented for `OpaqueId`

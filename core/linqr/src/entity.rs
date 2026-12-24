@@ -276,9 +276,6 @@ pub trait ColumnType: Sized + 'static {
     const NULLABLE: bool = false;
     const VARIANTS: Option<&'static [&'static str]> = None;
     fn to_scalar(&self) -> Scalar;
-    /// The value this scalar holds. Exactly the scalar `to_scalar` produces is accepted: turning
-    /// what an engine stored back into that scalar is the adapter's job.
-    fn from_scalar(s: Scalar) -> Self;
     /// Fallible conversion into a [`Scalar`], returning [`EncodeError`] when `self` cannot be
     /// represented in the column's domain (such as a sub-microsecond timestamp).
     fn try_to_scalar(&self) -> Result<Scalar, EncodeError> {
@@ -289,9 +286,7 @@ pub trait ColumnType: Sized + 'static {
     }
     /// Fallible conversion from a [`Scalar`], returning [`DecodeError`] when the scalar's kind or
     /// value lies outside `Self`'s domain.
-    fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
-        Ok(Self::from_scalar(s))
-    }
+    fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError>;
     /// An equal value. Entities are not required to be `Clone`; this is what copies a column.
     fn dup(&self) -> Self;
 
@@ -355,9 +350,6 @@ impl ColumnType for u64 {
             other => Err(DecodeError(format!("expected u64 scalar, got {:?}", other.kind()))),
         }
     }
-    fn from_scalar(s: Scalar) -> Self {
-        Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
-    }
     #[inline]
     fn scan_match<T, R: crate::collections::prepared::MatchRows<T>>(
         rows: R,
@@ -393,9 +385,6 @@ impl ColumnType for usize {
         let wide = u64::try_from_scalar(s)?;
         Self::try_from(wide).map_err(|_| DecodeError(format!("{wide} is out of range for usize")))
     }
-    fn from_scalar(s: Scalar) -> Self {
-        Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
-    }
     #[inline]
     fn scan_match<T, R: crate::collections::prepared::MatchRows<T>>(
         rows: R,
@@ -424,9 +413,6 @@ impl ColumnType for i64 {
             Scalar::I64(v) => Ok(v),
             other => Err(DecodeError(format!("expected i64 scalar, got {:?}", other.kind()))),
         }
-    }
-    fn from_scalar(s: Scalar) -> Self {
-        Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
     }
     #[inline]
     fn scan_match<T, R: crate::collections::prepared::MatchRows<T>>(
@@ -475,9 +461,6 @@ macro_rules! narrow_int_column {
                 };
                 <$t>::try_from(wide).map_err(|_| DecodeError(format!(concat!("{} is out of range for ", stringify!($t)), wide)))
             }
-            fn from_scalar(s: Scalar) -> Self {
-                Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
-            }
             #[inline]
             fn scan_match<T, R: crate::collections::prepared::MatchRows<T>>(
                 rows: R,
@@ -519,9 +502,6 @@ impl ColumnType for f64 {
             other => Err(DecodeError(format!("expected f64 scalar, got {:?}", other.kind()))),
         }
     }
-    fn from_scalar(s: Scalar) -> Self {
-        Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
-    }
 }
 /// Stored as `f64`: every `f32` widens to one exactly and narrows back to itself.
 impl ColumnType for f32 {
@@ -535,9 +515,6 @@ impl ColumnType for f32 {
             return Err(DecodeError(format!("{s:?} is not exactly representable as f32")));
         }
         f64::try_from_scalar(s).map(|v| v as f32)
-    }
-    fn from_scalar(s: Scalar) -> Self {
-        Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
     }
 }
 
@@ -561,9 +538,6 @@ impl ColumnType for char {
             other => Err(DecodeError(format!("expected char scalar, got {:?}", other.kind()))),
         }
     }
-    fn from_scalar(s: Scalar) -> Self {
-        Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
-    }
 }
 impl ColumnType for Vec<u8> {
     const SCAN_READ: Option<NativeRead<Self>> = Some(NativeRead::Bytes(Vec::as_slice));
@@ -578,9 +552,6 @@ impl ColumnType for Vec<u8> {
             Scalar::Bytes(v) => Ok(v),
             other => Err(DecodeError(format!("expected bytes scalar, got {:?}", other.kind()))),
         }
-    }
-    fn from_scalar(s: Scalar) -> Self {
-        Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
     }
 }
 impl ColumnType for bool {
@@ -597,9 +568,6 @@ impl ColumnType for bool {
             Scalar::Bool(v) => Ok(v),
             other => Err(DecodeError(format!("expected bool scalar, got {:?}", other.kind()))),
         }
-    }
-    fn from_scalar(s: Scalar) -> Self {
-        Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
     }
     #[inline]
     fn scan_match<T, R: crate::collections::prepared::MatchRows<T>>(
@@ -627,9 +595,6 @@ impl ColumnType for String {
             other => Err(DecodeError(format!("expected String scalar, got {:?}", other.kind()))),
         }
     }
-    fn from_scalar(s: Scalar) -> Self {
-        Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
-    }
 }
 impl<T: ColumnType> ColumnType for Option<T> {
     const SCAN_READ: Option<NativeRead<Self>> = match T::SCAN_READ {
@@ -653,9 +618,6 @@ impl<T: ColumnType> ColumnType for Option<T> {
             Scalar::Null => Ok(None),
             other => T::try_from_scalar(other).map(Some),
         }
-    }
-    fn from_scalar(s: Scalar) -> Self {
-        Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
     }
 }
 
@@ -691,9 +653,6 @@ pub trait QueryableEnum: Sized + 'static {
             Some(i) => Self::try_from_index(i),
             None => Err(DecodeError(format!("unknown enum variant: {name}"))),
         }
-    }
-    fn from_name(name: &str) -> Self {
-        Self::try_from_name(name).unwrap_or_else(|e| panic!("{e}"))
     }
 }
 

@@ -145,7 +145,7 @@ help: there is a method `price` with a similar name
 <!-- recorded: core/linqr/tests/ui/unordered_type -->
 ```text
 error[E0277]: the trait bound `OpaqueId: linqr::expression::Ordered` is not satisfied
-28 |     let _ = Record::plan().query(q!(|r| r.tag >= OpaqueId(1)));
+27 |     let _ = Record::plan().query(q!(|r| r.tag >= OpaqueId(1)));
 ```
 
 `<`, `<=`, `>` and `>=` need a type that implements `OrdSem` (`Ordered`). A

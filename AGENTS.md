@@ -34,7 +34,7 @@ bridge can use `linqr` directly. The core is what the project is measured by.
   compilation (`feature = "doc"`), with no runtime dependency outside this workspace.
 - **An adapter owns its engine.** Its stored forms, its decoding, its names, and its reasons for
   refusing are defined in the adapter, and reach the caller inside a `StorageError` as its source.
-  Do not add an engine's limit to a shared enum, and do not teach `ColumnType::from_scalar` a
+  Do not add an engine's limit to a shared enum, and do not teach `ColumnType::try_from_scalar` a
   stored form.
 - **A concern is declared by whoever handles it.** Something written beside an entity for an
   adapter uses that adapter family's own attribute (`#[relational(..)]` in `linqr-store`), which

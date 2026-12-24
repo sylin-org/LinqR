@@ -55,7 +55,7 @@ adapter could reach anything.
 5. **Errors of meaning stay in the core.** Integer overflow, division by zero and reading a
    non-finite float are `EvalError`: they happen over a `Vec` with no storage involved.
 
-6. **Stored forms belong to the adapter.** `ColumnType::from_scalar` accepts exactly the scalar
+6. **Stored forms belong to the adapter.** `ColumnType::try_from_scalar` accepts exactly the scalar
    `to_scalar` produces. Each adapter turns what its engine returns back into that scalar,
    against the template's output types.
 
@@ -75,7 +75,7 @@ adapter could reach anything.
   adapter that refuses for the wrong reason passes; one that returns a wrong answer still fails.
 - Typed decoding found nothing wrong, but it now fails loudly where the lenient decoders
   guessed: a stored value that does not fit its expected type is an `Engine` error.
-- A stored value out of range for a narrow integer still panics in `from_scalar` (roadmap).
+- A stored value out of range for a narrow integer returns a decode error.
 - Not addressed, and recorded in [ADR 0012](0012-storage-names-belong-to-adapters.md):
   `#[linqr(val)]`, the capture machinery on `Queryable`, and the "column" and "row" vocabulary.
   In-memory queries are still made awaitable inside the core; that is settled with the

@@ -204,9 +204,6 @@ impl ColumnType for Timestamp {
             other => Err(DecodeError(format!("expected a timestamp scalar, got {:?}", other.kind()))),
         }
     }
-    fn from_scalar(s: Scalar) -> Self {
-        Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
-    }
 }
 impl ColumnType for Date {
     const SCAN_READ: Option<crate::collections::prepared::NativeRead<Self>> =
@@ -222,9 +219,6 @@ impl ColumnType for Date {
             other => Err(DecodeError(format!("expected a date scalar, got {:?}", other.kind()))),
         }
     }
-    fn from_scalar(s: Scalar) -> Self {
-        Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
-    }
 }
 impl ColumnType for Uuid {
     const SCAN_READ: Option<crate::collections::prepared::NativeRead<Self>> =
@@ -239,9 +233,6 @@ impl ColumnType for Uuid {
             Scalar::Uuid(v) => Ok(Uuid(v)),
             other => Err(DecodeError(format!("expected a UUID scalar, got {:?}", other.kind()))),
         }
-    }
-    fn from_scalar(s: Scalar) -> Self {
-        Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
     }
 }
 
@@ -818,9 +809,6 @@ impl ColumnType for Decimal {
             ))),
         }
     }
-    fn from_scalar(s: Scalar) -> Self {
-        Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
-    }
 }
 
 // A value type is a field like an enum is, through `Field`, so `#[derive(Queryable)]` needs no
@@ -1179,9 +1167,6 @@ impl<const N: usize> ColumnType for Vector<N> {
         }
     }
 
-    fn from_scalar(s: Scalar) -> Self {
-        Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
-    }
 }
 
 impl<const N: usize> crate::entity::Field for Vector<N> {

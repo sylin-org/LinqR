@@ -27,9 +27,6 @@ mod uuid_support {
                 ))),
             }
         }
-        fn from_scalar(s: Scalar) -> Self {
-            Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
-        }
     }
 
     crate::value::impl_value_type!(uuid::Uuid => Scalar::Uuid(0));
@@ -81,9 +78,6 @@ mod chrono_support {
                 ))),
             }
         }
-        fn from_scalar(s: Scalar) -> Self {
-            Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
-        }
     }
 
     #[diagnostic::do_not_recommend]
@@ -132,9 +126,6 @@ mod chrono_support {
                     other.kind()
                 ))),
             }
-        }
-        fn from_scalar(s: Scalar) -> Self {
-            Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
         }
     }
 
@@ -196,9 +187,6 @@ mod time_support {
                 ))),
             }
         }
-        fn from_scalar(s: Scalar) -> Self {
-            Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
-        }
     }
 
     #[diagnostic::do_not_recommend]
@@ -247,9 +235,6 @@ mod time_support {
                 ))),
             }
         }
-        fn from_scalar(s: Scalar) -> Self {
-            Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
-        }
     }
 
     crate::value::impl_value_type!(
@@ -293,9 +278,6 @@ mod rust_decimal_support {
         }
         fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
             LinqrDecimal::try_from_scalar(s).map(ExtDecimal::from)
-        }
-        fn from_scalar(s: Scalar) -> Self {
-            Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
         }
     }
 
