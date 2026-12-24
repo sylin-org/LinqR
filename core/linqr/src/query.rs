@@ -1052,17 +1052,6 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).all()
     }
 
-    /// Ask for the first row. A slice retains its inherent `slice.first()`.
-    /// With this trait in scope `vec.first()` asks LinqR before deref to a slice.
-    /// Use `vec.as_slice().first()` for the plain option, or `LinqSource::first(slice)`
-    /// for a fallible question on a slice.
-    fn first(self) -> AnswerOf<Self, Question<Self::Entity, FirstOp<Self::Entity, WholeRow>>>
-    where
-        (): Answer<Self, Question<Self::Entity, FirstOp<Self::Entity, WholeRow>>>,
-    {
-        Query::start(self, Plan::new()).first()
-    }
-
     fn collect<Dest>(
         self,
     ) -> AnswerOf<Self, Question<Self::Entity, CollectOp<Self::Entity, Dest, WholeRow>>>
@@ -1237,6 +1226,22 @@ pub trait LinqSource: Sized {
         (): Answer<Self, Question<Self::Entity, crate::exec::AuditOp<Self::Entity>>>,
     {
         Query::start(self, Plan::new()).audit(policy)
+    }
+}
+
+/// Source handles that can answer `.first()` directly.
+///
+/// Borrowed standard collections keep their own methods. For a vector,
+/// `tickets.first()` gives an `Option<&Ticket>`. To ask for the first match,
+/// use `tickets.query(|t| t.open).first()?` or `open.on(&tickets).first()?`.
+/// Generic sources can use `source.ask(&T::plan().first())`.
+pub trait FirstRow: LinqSource {
+    /// Return the first matching row, or `None` if there is no match.
+    fn first(self) -> AnswerOf<Self, Question<Self::Entity, FirstOp<Self::Entity, WholeRow>>>
+    where
+        (): Answer<Self, Question<Self::Entity, FirstOp<Self::Entity, WholeRow>>>,
+    {
+        Query::start(self, Plan::new()).first()
     }
 }
 

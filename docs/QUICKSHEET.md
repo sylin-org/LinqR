@@ -60,7 +60,7 @@ Tables and collections are queried by borrow, so `table.query(..)` does not cons
 | Terminal | What it returns | Example |
 | --- | --- | --- |
 | `all` | All surviving rows (`Vec<&T>` on borrowed slices, `Vec<T>` on database `Dataset`s and `Feed`). | `open.all()?` or `table.query(\|t\| t.open).all().await?` |
-| `first` | First surviving row as `Option`, or `None`. | `open.order_by(\|t\| t.id).first()?` |
+| `first` | First matching row as `Option`. Vectors, arrays and slices keep Rust’s `first`. | `open.order_by(\|t\| t.id).first()?` |
 | `collect::<Dest>()` | Materialize into `Vec<T>`, `VecDeque<T>`, `HashSet`, `BTreeSet`, `HashMap<K, V>`, `BTreeMap<K, V>`, or `Groups`. | `open.collect::<Vec<Ticket>>()?` |
 | `find(key)` | First output row whose key (`#[linqr(key)]`, single or composite tuple, or `id`) matches, or `None`. | `table.find(42).await?` or `table.find((tenant, id)).await?` |
 | `exists` / `every` / `none` | Existential and universal Boolean quantifiers. | `open.every(\|t\| t.points > 0)?` |

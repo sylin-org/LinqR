@@ -314,6 +314,8 @@ impl<B: JoinBackend, Shape: Queryable> LinqSource for JoinedSource<B, Shape> {
     type Family = B::Family;
 }
 
+impl<B: JoinBackend, Shape: Queryable> crate::FirstRow for JoinedSource<B, Shape> {}
+
 impl<B: JoinBackend, Shape: Queryable> JoinedTreeSource for JoinedSource<B, Shape> {
     type Backend = B;
     fn join_tree(&self) -> Option<&JoinTree<Self::Backend>> {
@@ -970,6 +972,8 @@ impl<S: MemSource> LinqSource for &Indexed<S> {
     type Family = InMemory;
 }
 
+impl<S: MemSource> crate::FirstRow for &Indexed<S> {}
+
 impl<'a, S: MemSource + Copy + 'a> JoinSource for &'a Indexed<S> {
     type Backend = MemoryJoin<'a>;
 
@@ -1161,6 +1165,8 @@ impl<S: MemSource> LinqSource for MemoryRelated<'_, S> {
     type Entity = S::Entity;
     type Family = InMemory;
 }
+
+impl<S: MemSource> crate::FirstRow for MemoryRelated<'_, S> {}
 
 impl<'a, S: MemSource + 'a> JoinSource for MemoryRelated<'a, S>
 where

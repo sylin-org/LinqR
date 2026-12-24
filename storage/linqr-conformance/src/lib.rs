@@ -36,7 +36,7 @@ macro_rules! store_contract {
         }
         {
             let mut abandoned = plan.on(&source).rows();
-            if abandoned.next()$(.$wait)?.map_err(StorageError::engine)?.as_ref() != expected.as_slice().first() {
+            if abandoned.next()$(.$wait)?.map_err(StorageError::engine)?.as_ref() != expected.first() {
                 return Err(StorageError::engine("cursor first item disagrees with all()"));
             }
         }

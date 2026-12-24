@@ -157,7 +157,7 @@ fn filtered_runs_measure_input_even_when_every_row_is_rejected() {
     assert_eq!(facts, Some(RunFacts::collection(200, None)));
     assert_eq!(progress.seen, Some(200));
     assert_eq!(progress.yielded, 0);
-    assert_eq!(percents.as_slice().first(), Some(&0));
+    assert_eq!(percents.first(), Some(&0));
     assert_eq!(percents.last(), Some(&100));
     assert!(percents.iter().any(|p| (1..100).contains(p)));
     assert!(percents.windows(2).all(|pair| pair[0] < pair[1]));

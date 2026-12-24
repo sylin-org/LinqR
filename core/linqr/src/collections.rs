@@ -247,6 +247,8 @@ impl<'a, E: VecElement> MemSource for &'a Vec<E> {
 /// An owned collection used as a source: surviving rows are moved into the result.
 pub struct Owned<C>(C);
 
+impl<C> crate::FirstRow for Owned<C> where Self: LinqSource {}
+
 /// `vec.into_source()`. A named method, because `vec.query(..)` already means "query by
 /// reference" and must keep leaving the collection usable.
 pub trait IntoSource: Sized {
@@ -668,6 +670,8 @@ impl<S: MemSource, O: Queryable> LinqSource for ProjectedMembers<S, O> {
     type Entity = O;
     type Family = crate::exec::InMemory;
 }
+
+impl<S: MemSource, O: Queryable> crate::FirstRow for ProjectedMembers<S, O> {}
 impl<S: MemSource, O: Queryable> MemSource for ProjectedMembers<S, O> {
     type Item = O;
     const ORDER: OrderState = S::ORDER;

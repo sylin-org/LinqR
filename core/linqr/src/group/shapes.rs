@@ -627,6 +627,8 @@ where
     type Entity = Sh::Out;
     type Family = crate::exec::InMemory;
 }
+
+impl<S: MemSource, Sh> crate::FirstRow for Aggregated<S, Sh> where Self: LinqSource {}
 impl<S, Sh> MemSource for Aggregated<S, Sh>
 where
     S: MemSource,

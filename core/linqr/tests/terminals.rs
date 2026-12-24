@@ -484,14 +484,35 @@ fn questions_and_groupings_can_share_a_plan() {
 }
 
 #[test]
-fn source_first_and_slice_first_have_explicit_result_types() {
+fn prelude_preserves_standard_collection_first() {
+    let bytes = Vec::from([1_u8, 2]);
+    let numbers = Vec::from([10_i64, 20]);
+    let names = Vec::from([String::from("one")]);
     let rows = sample_items();
-    let slice = rows.as_slice();
-    let borrowed: Option<&Item> = slice.first();
-    let asked: Option<&Item> = LinqSource::first(slice).unwrap();
-    assert_eq!(asked, borrowed);
-    let direct: Option<&Item> = rows.first().unwrap();
-    assert_eq!(direct, asked);
+    assert_eq!(bytes.first(), Some(&1));
+    assert_eq!(numbers.first(), Some(&10));
+    assert_eq!([1_i64, 2].first(), Some(&1));
+    assert_eq!(names.first().map(String::as_str), Some("one"));
+    assert_eq!(rows.first().map(|row| row.id), Some(10));
+    assert_eq!(rows.as_slice().first(), rows.first());
+    assert_eq!(BTreeSet::from([2_i64, 1]).first(), Some(&1));
+}
+
+#[test]
+fn first_respects_the_source_and_its_rules() -> Result<(), EvalError> {
+    let rows = sample_items();
+    let inactive = Item::rule(|i| !i.active);
+    assert_eq!(rows.ask(&Item::plan().first())?, rows.first());
+    assert_eq!(rows.query(|i| !i.active).first()?, Some(&rows[2]));
+    assert_eq!(inactive.on(&rows).first()?, Some(&rows[2]));
+    assert_eq!(rows.scoped(|i| !i.active).first()?, Some(&rows[2]));
+    #[cfg(feature = "guard")]
+    {
+        let permit = Permit::from(inactive);
+        assert_eq!(rows.under(&permit).first().unwrap(), Some(&rows[2]));
+    }
+    assert_eq!(rows.into_source().first()?.map(|i| i.id), Some(10));
+    Ok(())
 }
 
 #[test]

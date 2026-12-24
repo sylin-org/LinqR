@@ -44,6 +44,8 @@ impl<S: LinqSource> LinqSource for OwnedScoped<S> {
     type Family = S::Family;
 }
 
+impl<S: LinqSource> crate::FirstRow for OwnedScoped<S> {}
+
 impl<C> LinqSource for Scoped<Owned<C>>
 where
     Owned<C>: MemSource,
@@ -52,10 +54,14 @@ where
     type Family = <Owned<C> as LinqSource>::Family;
 }
 
+impl<S: LinqSource> crate::FirstRow for Scoped<S> where Self: LinqSource {}
+
 impl<S: LinqSource + Clone> LinqSource for &Scoped<S> {
     type Entity = S::Entity;
     type Family = S::Family;
 }
+
+impl<S: LinqSource + Clone> crate::FirstRow for &Scoped<S> {}
 
 impl<S: LinqSource> Scoped<S> {
     pub(crate) fn new(source: S, mandatory_scope: Rule<S::Entity>) -> Self {

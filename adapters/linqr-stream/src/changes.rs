@@ -180,6 +180,8 @@ impl<S: LinqSource, Sig> LinqSource for Following<S, Sig> {
     type Family = Self;
 }
 
+impl<S: LinqSource, Sig> linqr::FirstRow for Following<S, Sig> {}
+
 impl<S, Sig, Q, K> Answer<Following<S, Sig>, Q, Following<S, Sig>> for ()
 where
     S: LinqSource + Clone,

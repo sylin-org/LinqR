@@ -152,6 +152,8 @@ impl<T: Queryable> LinqSource for Members<'_, &T> {
     type Entity = T;
     type Family = crate::exec::InMemory;
 }
+
+impl<T: Queryable> crate::FirstRow for Members<'_, &T> {}
 impl<'a, T: Queryable> MemSource for Members<'_, &'a T> {
     type Item = &'a T;
     const ORDER: OrderState = OrderState::TotalOrder;

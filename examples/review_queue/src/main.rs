@@ -104,6 +104,8 @@ impl LinqSource for LiveTicketProvider {
     type Family = SyncAdapter;
 }
 
+impl linqr::FirstRow for LiveTicketProvider {}
+
 impl Executor for LiveTicketProvider {
     type Error = linqr::EvalError;
 
@@ -143,6 +145,8 @@ impl LinqSource for ScopedLiveProvider {
     type Entity = Ticket;
     type Family = SyncAdapter;
 }
+
+impl linqr::FirstRow for ScopedLiveProvider {}
 
 impl linqr::ScopeExt for LiveTicketProvider {
     type Scoped = ScopedLiveProvider;
@@ -269,6 +273,8 @@ impl LinqSource for AsyncTicketProvider {
     type Entity = Ticket;
     type Family = AsyncAdapter;
 }
+
+impl linqr::FirstRow for AsyncTicketProvider {}
 
 impl linqr::ScopeExt for AsyncTicketProvider {
     type Scoped = Self;

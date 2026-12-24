@@ -13,6 +13,11 @@ store and `.count().await?` on an asynchronous source. Choose `.all()` to
 materialize rows, `.first()` for an optional first match or `.rows()` for a
 cursor. A query without a terminal does no work.
 
+With the prelude imported, vectors, arrays and slices keep Rust’s `.first()`
+returning `Option<&T>`. For a fallible query use `tickets.query(|t| t.open).first()?`
+or `tickets.ask(&Ticket::plan().first())?`. LinqR handles implementing `FirstRow`
+can answer directly, for example `table.first().await?` on an async table.
+
 ## Declaring entities
 
 Derive `Queryable` on each struct and unit enum, including nested value types.

@@ -125,7 +125,7 @@ pub mod prelude {
     pub use crate::monitor::{Monitor, Observe, Progress, RunFacts, RunReport};
     #[cfg(feature = "policy")]
     pub use crate::policy::{Policy, PolicyExt, Rejected, RuleSeverity, Violation};
-    pub use crate::query::{LinqSource, Query, SortDirection};
+    pub use crate::query::{FirstRow, LinqSource, Query, SortDirection};
     pub use crate::question::Question;
     #[cfg(feature = "router")]
     pub use crate::router::{Router, SubId};
@@ -161,7 +161,7 @@ pub use linqr_macros::guard;
 #[cfg(feature = "policy")]
 pub use linqr_macros::rules;
 pub use monitor::{Monitor, Observe, Progress, RunFacts, RunReport};
-pub use query::{AsyncExecutor, BoxFuture, Collect, Executor, Fetch, LinqSource, PlanAlgebraError, Query};
+pub use query::{AsyncExecutor, BoxFuture, Collect, Executor, Fetch, FirstRow, LinqSource, PlanAlgebraError, Query};
 pub use question::{Cardinality, Question};
 pub use rows::{
     AsyncCursor, AsyncForEach, ForEach, PageError, Pages, ReadyCursor, RowSource, Rows, RowsExt,

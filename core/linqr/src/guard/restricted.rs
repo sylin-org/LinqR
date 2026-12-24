@@ -71,15 +71,21 @@ impl<S: OneShotSource> LinqSource for Restricted<'_, S> {
     type Family = GuardedFamily<S::Family>;
 }
 
+impl<S: OneShotSource> crate::FirstRow for Restricted<'_, S> {}
+
 impl<S: ReusableScope> LinqSource for &Restricted<'_, S> {
     type Entity = S::Entity;
     type Family = GuardedFamily<S::Family>;
 }
 
+impl<S: ReusableScope> crate::FirstRow for &Restricted<'_, S> {}
+
 impl<S: NarrowScope> LinqSource for OwnedRestricted<'_, S> {
     type Entity = S::Entity;
     type Family = GuardedFamily<<S::OwnedSource as LinqSource>::Family>;
 }
+
+impl<S: NarrowScope> crate::FirstRow for OwnedRestricted<'_, S> {}
 
 /// Convert a base or already-restricted single-entity source into an owned boundary binding.
 #[doc(hidden)]

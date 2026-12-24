@@ -109,6 +109,18 @@ impl GuardContributor<()> for DenyDiscount {
 }
 
 #[tokio::test]
+async fn first_on_a_worker_table_respects_the_permit() -> anyhow::Result<()> {
+    let db = Sqlite::in_memory()?;
+    let table = db.create_table::<Product>()?;
+    assert_eq!(table.first().await?, None);
+    db.insert(&multi_tenant_seed())?;
+    let permit = Permit::from(Product::rule(|p| p.tenant_id == 42));
+    assert_eq!(table.first().await?.unwrap().id, 1);
+    assert_eq!(table.under(&permit).first().await?.unwrap().id, 3);
+    Ok(())
+}
+
+#[tokio::test]
 async fn sync_and_async_scope_permit_seek_and_cache() -> anyhow::Result<()> {
     let seed = multi_tenant_seed();
     let db = Sqlite::in_memory()?;

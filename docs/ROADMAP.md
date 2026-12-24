@@ -97,7 +97,7 @@ SQLite handles and a finite feed.
 | `tickets.query(…).count().run()?` | `tickets.query(…).count()?` | The synchronous terminal returns the result directly. |
 | `table.query(…).await?` | `table.query(…).all().await?` | Request a list explicitly. Without a terminal the query stays inert. |
 | `tickets.ask(&count).run()?` | `tickets.ask(&count)?` | Borrow a saved question. An async source uses `table.ask(&count).await?`. |
-| `queue.one()` or `queue.collect::<Option<_>>()` | `queue.first()` | Return an optional row in the given order. A slice keeps its own `first` method. |
+| `queue.one()` or `queue.collect::<Option<_>>()` | `queue.first()` | Return an optional row in the given order. Vectors, arrays and slices keep their standard `first` method. |
 | `queue.is_unique()` | `queue.exactly(1)` | Count qualifying rows, including duplicates. Stop at the second match when the plan allows it. |
 | `tickets.retain_query(…)` | `tickets.retain_matching(…)` | Mutate only after successful evaluation. Return the number removed. |
 | `table.count().run()?` on managed SQLite | `db.blocking().table::<Ticket>().count()?` | Choose direct access at the connection. The default handle uses a worker on first poll. |

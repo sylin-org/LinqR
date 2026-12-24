@@ -213,7 +213,9 @@ fn a_group_is_navigated_as_a_slice_and_a_missing_key_is_empty() {
     assert_eq!(mine.len(), 3);
     assert_eq!(mine[0].id, 1);
     assert_eq!(mine.iter().map(|p| p.words).sum::<i64>(), 1110);
-    assert!(mine.as_slice().first().is_some_and(|p| std::ptr::eq(*p, &posts[0])), "members point into the source");
+    let first = mine.first().unwrap();
+    assert_eq!(first.map(|p| p.id), mine.as_slice().first().map(|p| p.id));
+    assert!(first.is_some_and(|p| std::ptr::eq(p, &posts[0])), "members point into the source");
 
     let nobody = groups.get(&1000);
     assert!(nobody.is_empty() && !groups.contains_key(&1000) && groups.contains_key(&9));

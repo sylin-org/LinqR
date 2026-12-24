@@ -856,10 +856,14 @@ impl<D: DriverBase, T: Queryable, A: DerivedAccess, I: Input<D, T>> LinqSource f
     type Family = D::Family;
 }
 
+impl<D, T, A, I> linqr::FirstRow for Dataset<'_, D, T, A, I> where Self: LinqSource {}
+
 impl<D: DriverBase, T: Queryable, A, I: Input<D, T>> LinqSource for &Dataset<'_, D, T, A, I> {
     type Entity = T;
     type Family = D::Family;
 }
+
+impl<D, T, A, I> linqr::FirstRow for &Dataset<'_, D, T, A, I> where Self: LinqSource {}
 
 impl<'a, D: DriverBase, T: Queryable, A: DerivedAccess> JoinSource for Dataset<'a, D, T, A> {
     type Backend = StoreJoin<'a, D>;

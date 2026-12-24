@@ -13,6 +13,16 @@ struct Event {
     visible: bool,
 }
 
+#[tokio::test]
+async fn first_on_a_feed_stops_at_the_first_permitted_arrival() {
+    let feed = || Feed::new(stream::iter([
+        Event { id: 1, visible: false },
+        Event { id: 2, visible: true },
+    ]).chain(stream::poll_fn(|_| panic!("read past the first match"))));
+    assert_eq!(feed().first().await.unwrap().unwrap().id, 1);
+    assert_eq!(feed().scoped(|e| e.visible).first().await.unwrap().unwrap().id, 2);
+}
+
 #[test]
 fn callback_failure_stops_at_the_delivered_row_and_cancels_once() {
     #[derive(Debug)]

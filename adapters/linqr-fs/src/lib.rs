@@ -229,20 +229,28 @@ impl LinqSource for Entries {
     type Family = SyncAdapter;
 }
 
+impl linqr::FirstRow for Entries {}
+
 impl LinqSource for &Entries {
     type Entity = FileEntry;
     type Family = SyncAdapter;
 }
+
+impl linqr::FirstRow for &Entries {}
 
 impl LinqSource for OwnedScopedEntries {
     type Entity = FileEntry;
     type Family = SyncAdapter;
 }
 
+impl linqr::FirstRow for OwnedScopedEntries {}
+
 impl LinqSource for &ScopedEntries {
     type Entity = FileEntry;
     type Family = SyncAdapter;
 }
+
+impl linqr::FirstRow for &ScopedEntries {}
 
 /// A wildcard predicate with component-aware relative path semantics.
 pub trait PathMatches {

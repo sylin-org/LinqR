@@ -191,10 +191,14 @@ impl<T: Queryable> LinqSource for Seam<'_, T> {
     type Family = SyncAdapter;
 }
 
+impl<T: Queryable> crate::FirstRow for Seam<'_, T> {}
+
 impl<T: Queryable> LinqSource for &Seam<'_, T> {
     type Entity = T;
     type Family = SyncAdapter;
 }
+
+impl<T: Queryable> crate::FirstRow for &Seam<'_, T> {}
 
 impl<'a, T: Queryable> JoinSource for Seam<'a, T> {
     type Backend = SeamSyncBackend<'a>;
@@ -266,10 +270,14 @@ impl<T: Queryable> LinqSource for AsyncSeam<'_, T> {
     type Family = AsyncAdapter;
 }
 
+impl<T: Queryable> crate::FirstRow for AsyncSeam<'_, T> {}
+
 impl<T: Queryable> LinqSource for &AsyncSeam<'_, T> {
     type Entity = T;
     type Family = AsyncAdapter;
 }
+
+impl<T: Queryable> crate::FirstRow for &AsyncSeam<'_, T> {}
 
 impl<'a, T: Queryable> JoinSource for AsyncSeam<'a, T> {
     type Backend = SeamAsyncBackend<'a>;

@@ -266,6 +266,11 @@ where
     type Family = AsyncAdapter;
 }
 
+impl<S: RowStream> linqr::FirstRow for Feed<S>
+where
+    S::Item: Queryable,
+{}
+
 impl<S: RowStream> LinqSource for ScopedFeed<S>
 where
     S::Item: Queryable,
@@ -273,6 +278,11 @@ where
     type Entity = S::Item;
     type Family = AsyncAdapter;
 }
+
+impl<S: RowStream> linqr::FirstRow for ScopedFeed<S>
+where
+    S::Item: Queryable,
+{}
 
 /// A feed could not execute its plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -674,6 +684,8 @@ impl<T: Queryable> LinqSource for FeedRelated<T> {
     type Family = AsyncAdapter;
 }
 
+impl<T: Queryable> linqr::FirstRow for FeedRelated<T> {}
+
 /// Joined source returned by `.join(..)` / `.left_join(..)` on a [`Feed`] or
 /// [`ScopedFeed`]. Drops upstream streams immediately and refuses execution with
 /// [`FeedError::UnsupportedJoin`] on zero polls.
@@ -683,6 +695,8 @@ impl<Shape: Queryable> LinqSource for FeedJoined<Shape> {
     type Entity = Shape;
     type Family = AsyncAdapter;
 }
+
+impl<Shape: Queryable> linqr::FirstRow for FeedJoined<Shape> {}
 
 impl<Shape: Queryable> JoinedTreeSource for FeedJoined<Shape> {
     type Backend = FeedJoin;
