@@ -779,3 +779,33 @@ async fn bounded_local_terminals_and_send_cursors_share_a_tight_budget() -> anyh
         anyhow::Ok(())
     }).await?
 }
+
+#[tokio::test]
+async fn every_borrowed_collection_can_supply_a_local_branch() -> anyhow::Result<()> {
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+    let db = Sqlite::in_memory()?;
+    let table = db.create_table::<Tier>()?;
+    db.insert(&[Tier { id: 1, label: "one".into(), discount_pct: 1 }])?;
+    let keys = [1_u64, 3];
+    macro_rules! check {
+        ($collection:expr) => {{
+            let input = $collection;
+            let (left, right) = locally((&input, &keys), 4);
+            assert_eq!(left.join(right.on(|a, b| *a == *b)).count()?, 1);
+            let (left, right) = locally((&input, &table), 4);
+            let mut rows = left.join(right.on(|a, b| *a == b.id)).select(|a, _| *a).rows();
+            assert_eq!(rows.next().await?, Some(1));
+            assert!(rows.next().await?.is_none());
+        }};
+    }
+    check!([1_u64, 2]);
+    check!(VecDeque::from([1_u64, 2]));
+    check!(BTreeSet::from([1_u64, 2]));
+    check!(HashSet::from([1_u64, 2]));
+    check!(BTreeMap::from([("one", 1_u64), ("two", 2)]));
+    check!(HashMap::from([("one", 1_u64), ("two", 2)]));
+    let scoped = keys.under(&u64::rule(|id| *id == 3));
+    let (left, right) = locally((&scoped, &table), 4);
+    assert!(!left.join(right.on(|a, b| *a == b.id)).exists().await?);
+    Ok(())
+}

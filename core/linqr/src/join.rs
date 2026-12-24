@@ -157,9 +157,9 @@ impl<'a, E: crate::collections::VecElement + 'a> JoinStart for &'a Vec<E> where
 impl<'a, T: Queryable + Field<Leaf = NotAColumn>> JoinStart for &'a VecDeque<T> {}
 impl<'a, T: Queryable + Field<Leaf = NotAColumn>, const N: usize> JoinStart for &'a [T; N] {}
 impl<'a, T: Queryable + Field<Leaf = NotAColumn>> JoinStart for &'a BTreeSet<T> {}
-impl<'a, T: Queryable + Field<Leaf = NotAColumn>> JoinStart for &'a HashSet<T> {}
+impl<'a, T: Queryable + Field<Leaf = NotAColumn>, H> JoinStart for &'a HashSet<T, H> {}
 impl<'a, K, T: Queryable + Field<Leaf = NotAColumn>> JoinStart for &'a BTreeMap<K, T> {}
-impl<'a, K, T: Queryable + Field<Leaf = NotAColumn>> JoinStart for &'a HashMap<K, T> {}
+impl<'a, K, T: Queryable + Field<Leaf = NotAColumn>, H> JoinStart for &'a HashMap<K, T, H> {}
 impl<S: MemSource + Clone> JoinStart for &crate::scoped::Scoped<S>
 where
     Self: JoinSource,
@@ -1040,7 +1040,7 @@ impl<'a, T: Queryable> JoinSource for &'a BTreeSet<T> {
         memory_leaf(self, plan)
     }
 }
-impl<'a, T: Queryable> JoinSource for &'a HashSet<T> {
+impl<'a, T: Queryable, H> JoinSource for &'a HashSet<T, H> {
     type Backend = MemoryJoin<'a>;
     fn join_leaf(self, plan: LogicalPlan<T>) -> Self::Backend {
         memory_leaf(self, plan)
@@ -1052,7 +1052,7 @@ impl<'a, K, T: Queryable> JoinSource for &'a BTreeMap<K, T> {
         memory_leaf(self, plan)
     }
 }
-impl<'a, K, T: Queryable> JoinSource for &'a HashMap<K, T> {
+impl<'a, K, T: Queryable, H> JoinSource for &'a HashMap<K, T, H> {
     type Backend = MemoryJoin<'a>;
     fn join_leaf(self, plan: LogicalPlan<T>) -> Self::Backend {
         memory_leaf(self, plan)

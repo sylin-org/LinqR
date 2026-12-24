@@ -437,40 +437,21 @@ fn collect_projected<S: MemSource, Out: FromRow>(
 
 /// Adapters that already hold a complete population can run the same terminal
 /// against the slice. The normal collection API keeps its borrowed row types.
-impl<T: Queryable> Executor for &[T] {
+impl<S: crate::scoped::BaseMemSource + Copy> Executor for S {
     type Error = EvalError;
 
-    fn exec_fetch<Out: FromRow>(&self, plan: &LogicalPlan<T>, fetch: Fetch) -> Result<Vec<Out>, EvalError> {
+    fn exec_fetch<Out: FromRow>(&self, plan: &LogicalPlan<Self::Entity>, fetch: Fetch) -> Result<Vec<Out>, EvalError> {
         if fetch == Fetch::First {
             return Ok(collect_projected_one(*self, plan)?.into_iter().collect());
         }
         collect_projected(*self, plan)
     }
 
-    fn exec_count(&self, plan: &LogicalPlan<T>) -> Result<usize, EvalError> {
+    fn exec_count(&self, plan: &LogicalPlan<Self::Entity>) -> Result<usize, EvalError> {
         mem_count(*self, plan)
     }
 
-    fn exec_aggregate<Out: FromRow>(&self, question: &Question<T, Measures<Out>>) -> Result<Out, EvalError> {
-        crate::group::eval_mem_aggregate(*self, question)
-    }
-}
-
-impl<E: VecElement> Executor for &Vec<E> {
-    type Error = EvalError;
-
-    fn exec_fetch<Out: FromRow>(&self, plan: &LogicalPlan<E::Row>, fetch: Fetch) -> Result<Vec<Out>, EvalError> {
-        if fetch == Fetch::First {
-            return Ok(collect_projected_one(*self, plan)?.into_iter().collect());
-        }
-        collect_projected(*self, plan)
-    }
-
-    fn exec_count(&self, plan: &LogicalPlan<E::Row>) -> Result<usize, EvalError> {
-        mem_count(*self, plan)
-    }
-
-    fn exec_aggregate<Out: FromRow>(&self, question: &Question<E::Row, Measures<Out>>) -> Result<Out, EvalError> {
+    fn exec_aggregate<Out: FromRow>(&self, question: &Question<Self::Entity, Measures<Out>>) -> Result<Out, EvalError> {
         crate::group::eval_mem_aggregate(*self, question)
     }
 }
@@ -914,6 +895,35 @@ fn open_mem_streaming_cursor<'a, S: MemSource + 'a, Out: 'a>(
     ))
 }
 
+// Count a one-shot selection by retaining just the surviving inputs. Leave
+// final decoding lazy, and reuse an exact total when the source already has one.
+fn selected_cursor<'a, S: MemSource + 'a, Out: 'a>(
+    source: S,
+    plan: LogicalPlan<S::Entity>,
+    facts: RunFacts,
+    with_total: bool,
+    mut map: impl FnMut(S::Item, &LogicalPlan<S::Entity>) -> Result<Out, EvalError> + 'a,
+) -> Result<(RunFacts, ReadyCursor<MemRowCursor<'a, Out>>), EvalError> {
+    if !with_total || facts.output_total.is_some() {
+        let (facts, cursor) = source.open_mem_cursor(plan, facts, map)?;
+        return Ok((facts, ReadyCursor(cursor)));
+    }
+    let (facts, mut cursor) = source.open_mem_cursor(plan.clone(), facts, |item, _| Ok(item))?;
+    let mut items = VecDeque::new();
+    while let Some(item) = cursor.next_item()? {
+        items.push_back(item);
+    }
+    let facts = facts.with_output_total(items.len() as u64);
+    let pull = MemPull::Stream(Box::new(move |_| {
+        items.pop_front().map(|item| map(item, &plan)).transpose()
+    }));
+    Ok((facts, ReadyCursor(MemRowCursor {
+        output_total: facts.output_total,
+        seen_delta: cursor.take_seen_input(),
+        pull,
+    })))
+}
+
 impl<S, M> RowSource<S::Entity, M> for S
 where
     S: MemSource,
@@ -938,13 +948,13 @@ where
         mem_cursor_facts(self, plan)
     }
 
-    fn open_rows<'a>(self, plan: Plan<Self::Entity, S::Entity, M>, _: bool) -> Self::OpenFuture<'a>
+    fn open_rows<'a>(self, plan: Plan<Self::Entity, S::Entity, M>, with_total: bool) -> Self::OpenFuture<'a>
     where
         Self: 'a,
         S::Entity: 'a,
         M: 'a,
     {
-        std::future::ready(Self::open_rows_sync(self, plan, false))
+        std::future::ready(Self::open_rows_sync(self, plan, with_total))
     }
 }
 
@@ -956,7 +966,7 @@ where
     fn open_rows_sync<'a>(
         self,
         plan: Plan<Self::Entity, S::Entity, M>,
-        _: bool,
+        with_total: bool,
     ) -> Result<(RunFacts, Self::Cursor<'a>), EvalError>
     where
         Self: 'a,
@@ -966,9 +976,7 @@ where
         self.validate_input()?;
         plan.logical.validate()?;
         let facts = mem_cursor_facts(&self, &plan.logical);
-        let (facts, cursor) =
-            self.open_mem_cursor(plan.logical, facts, |item, _| Ok(item))?;
-        Ok((facts, ReadyCursor(cursor)))
+        selected_cursor(self, plan.logical, facts, with_total, |item, _| Ok(item))
     }
 
     fn next_row_sync<'a>(cursor: &mut Self::Cursor<'a>) -> Result<Option<Self::Item>, EvalError>
@@ -1003,12 +1011,12 @@ where
         mem_cursor_facts(self, plan)
     }
 
-    fn open_rows<'a>(self, plan: Plan<Self::Entity, Out, Projected>, _: bool) -> Self::OpenFuture<'a>
+    fn open_rows<'a>(self, plan: Plan<Self::Entity, Out, Projected>, with_total: bool) -> Self::OpenFuture<'a>
     where
         Self: 'a,
         Out: 'a,
     {
-        std::future::ready(Self::open_rows_sync(self, plan, false))
+        std::future::ready(Self::open_rows_sync(self, plan, with_total))
     }
 }
 
@@ -1020,7 +1028,7 @@ where
     fn open_rows_sync<'a>(
         self,
         plan: Plan<Self::Entity, Out, Projected>,
-        _: bool,
+        with_total: bool,
     ) -> Result<(RunFacts, Self::Cursor<'a>), EvalError>
     where
         Self: 'a,
@@ -1045,6 +1053,7 @@ where
                 rows,
                 plan.logical.projections(),
             )?;
+            let facts = facts.with_output_total(projected.len() as u64);
             let mut iter = projected.into_iter();
             let pull = MemPull::Stream(Box::new(move |_| match iter.next() {
                 Some(mut row) => Out::take_row(&mut row)
@@ -1062,11 +1071,9 @@ where
             ));
         }
         let mut values = Vec::new();
-        let (facts, cursor) =
-            self.open_mem_cursor(plan.logical, facts, move |item, plan| {
-                project_item(item, plan, &mut values)
-            })?;
-        Ok((facts, ReadyCursor(cursor)))
+        selected_cursor(self, plan.logical, facts, with_total, move |item, plan| {
+            project_item(item, plan, &mut values)
+        })
     }
 
     fn next_row_sync<'a>(cursor: &mut Self::Cursor<'a>) -> Result<Option<Self::Item>, EvalError>
