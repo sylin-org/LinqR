@@ -101,43 +101,43 @@ macro_rules! probes {
                 .query(|r| 10 / r.0 > 0).count());
             record!("distinct then filter", (&o).select(|o| o.d).distinct()
                 .query(|d| 10 / *d > 0).order_by(|d| *d).all());
-            record!("join, filter right", (&o).inner_join(&l, |o, l| o.number == l.order_number)
+            record!("join, filter right", (&o).join(l.on(|o, l| o.number == l.order_number))
                 .query(|_, l| l.n / l.d > 0).select(|o, l| (o.id, l.id)).order_by(|r| r.1).all());
-            record!("join, filter left", (&o).inner_join(&l, |o, l| o.number == l.order_number)
+            record!("join, filter left", (&o).join(l.on(|o, l| o.number == l.order_number))
                 .query(|o, _| o.n / o.d > 0).select(|o, l| (o.id, l.id)).order_by(|r| r.1).all());
-            record!("join, filter both", (&o).inner_join(&l, |o, l| o.number == l.order_number)
+            record!("join, filter both", (&o).join(l.on(|o, l| o.number == l.order_number))
                 .query(|o, l| o.n / l.d > 0).select(|o, l| (o.id, l.id)).order_by(|r| r.1).all());
-            record!("join turned, filter left", (&l).inner_join(&o, |l, o| o.number == l.order_number)
+            record!("join turned, filter left", (&l).join(o.on(|l, o| o.number == l.order_number))
                 .query(|l, _| l.n / l.d > 0).select(|l, o| (o.id, l.id)).order_by(|r| r.1).all());
-            record!("join turned, filter right", (&l).inner_join(&o, |l, o| o.number == l.order_number)
+            record!("join turned, filter right", (&l).join(o.on(|l, o| o.number == l.order_number))
                 .query(|_, o| o.n / o.d > 0).select(|l, o| (o.id, l.id)).order_by(|r| r.1).all());
-            record!("join, project", (&o).inner_join(&l, |o, l| o.number == l.order_number)
+            record!("join, project", (&o).join(l.on(|o, l| o.number == l.order_number))
                 .select(|o, l| (o.id, l.n / l.d)).order_by(|r| r.0).all());
-            record!("join, project then filter", (&o).inner_join(&l, |o, l| o.number == l.order_number)
+            record!("join, project then filter", (&o).join(l.on(|o, l| o.number == l.order_number))
                 .select(|o, l| (o.id, l.d)).query(|r| 10 / r.1 > 0).order_by(|r| r.0).all());
-            record!("join, count", (&o).inner_join(&l, |o, l| o.number == l.order_number)
+            record!("join, count", (&o).join(l.on(|o, l| o.number == l.order_number))
                 .query(|_, l| l.n / l.d > 0).count());
-            record!("join, sum", (&o).inner_join(&l, |o, l| o.number == l.order_number)
+            record!("join, sum", (&o).join(l.on(|o, l| o.number == l.order_number))
                 .sum(|_, l| l.n / l.d));
-            record!("join, group then filter", (&o).inner_join(&l, |o, l| o.number == l.order_number)
+            record!("join, group then filter", (&o).join(l.on(|o, l| o.number == l.order_number))
                 .select(|o, l| (o.id, l.d)).group_by(|r| r.1).select(|g| (g.key, g.count()))
                 .query(|r| 10 / r.0 > 0).order_by(|r| r.0).all());
             record!("three-way join, filter between", (&o)
-                .inner_join(&l, |o, l| o.number == l.order_number)
+                .join(l.on(|o, l| o.number == l.order_number))
                 .query(|_, l| l.n / l.d > 0)
-                .inner_join(&l, |o, _, other| o.number == other.order_number)
+                .join(l.on(|o, _, other| o.number == other.order_number))
                 .select(|o, l, other| (o.id, l.id, other.id)).order_by(|r| (r.1, r.2)).all());
-            record!("left join, filter left", (&o).left_join(&l, |o, l| o.number == l.order_number)
+            record!("left join, filter left", (&o).left_join(l.on(|o, l| o.number == l.order_number))
                 .query(|o, _| o.n / o.d > 0).select(|o, _| o.id).order_by(|v| *v).all());
             record!("has, filter inside", (&o)
-                .has((&l).query(|l| l.n / l.d > 0), |o, l| o.number == l.order_number)
+                .with((&l).query(|l| l.n / l.d > 0).on(|o, l| o.number == l.order_number))
                 .select(|o| o.id).order_by(|v| *v).all());
             record!("lacks, filter inside", (&o)
-                .lacks((&l).query(|l| l.n / l.d > 100), |o, l| o.number == l.order_number)
+                .without((&l).query(|l| l.n / l.d > 100).on(|o, l| o.number == l.order_number))
                 .select(|o| o.id).order_by(|v| *v).all());
-            record!("has, filter after", (&o).has(&l, |o, l| o.number == l.order_number)
+            record!("has, filter after", (&o).with(l.on(|o, l| o.number == l.order_number))
                 .query(|o| o.n / o.d > 0).select(|o| o.id).order_by(|v| *v).all());
-            record!("has turned, filter after", (&l).has(&o, |l, o| o.number == l.order_number)
+            record!("has turned, filter after", (&l).with(o.on(|l, o| o.number == l.order_number))
                 .query(|l| l.n / l.d > 0).select(|l| l.id).order_by(|v| *v).all());
             // The second page compares the computed key with the cursor's value.
             let first = $run!((&o).order_by(|o| o.n / o.d).select(|o| o.id).seek_after(None, 1));

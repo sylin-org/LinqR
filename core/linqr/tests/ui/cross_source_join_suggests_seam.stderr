@@ -1,35 +1,39 @@
-error[E0277]: cannot implicitly join sources from different backends (`linqr::join::MemoryJoin<'_>` vs `ForeignBackend`)
-  --> tests/ui/cross_source_join_suggests_seam.rs:42:31
+error[E0271]: type mismatch resolving `<&Vec<Tier> as JoinInput>::Backend == ForeignBackend`
+  --> tests/ui/cross_source_join_suggests_seam.rs:42:20
    |
-42 |     let _ = remote.inner_join(&local, |o, t| o.tier_id == t.id);
-   |                    ---------- ^^^^^^ this source uses a different execution backend than the left side
+42 |     let _ = remote.join(local.on(|o, t| o.tier_id == t.id));
+   |                    ^^^^ expected `ForeignBackend`, found `MemoryJoin<'_>`
+   |
+   = note: required for `ForeignTable<Order>` to implement `linqr::Join<Relationship<&Vec<Tier>, TierProxy, for<'a, 'b> fn(&'a OrderProxy, &'b TierProxy) -> bool>>`
+
+error[E0277]: cannot implicitly join sources from different backends (`linqr::join::MemoryJoin<'_>` vs `ForeignBackend`)
+  --> tests/ui/cross_source_join_suggests_seam.rs:42:25
+   |
+42 |     let _ = remote.join(local.on(|o, t| o.tier_id == t.id));
+   |                    ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this source uses a different execution backend than the left side
    |                    |
    |                    required by a bound introduced by this call
    |
    = help: the trait `linqr::join::SameBackend<ForeignBackend>` is not implemented for `linqr::join::MemoryJoin<'_>`
    = note: call .seam() on the left source to execute an explicit cross-source join with column pruning and key pushdown
-note: required by a bound in `inner_join`
+help: the following other types implement trait `linqr::Join<D>`
   --> src/join.rs
    |
-   | pub trait FlatJoinExt: JoinStart + Sized {
-   |     fn inner_join<J, Out, F>(
+   | /         impl<Backend, I, R, P, O, $($ps, $h,)+ $($ty),+> Join<Relationship<I, P, fn($(&$ty::Proxy,)+ &P) -> O>>
+   | |             for Joined<Backend, $shape, $arity, ($($ps,)+),($($h,)+)>
+   | |         where
+   | |             Backend: JoinBackend,
+...  |
+   | |             O: IntoJoinFilter<Pair<$shape, R>>,
+   | |             $($ty: Queryable),+
+   | |                            ^
+   | |                            |
+   | |____________________________`Joined<Backend, linqr::join::Pair<A, B>, 2, (P0, P1), (H0, H1)>` implements `linqr::Join<Relationship<I, P, for<'a, 'b, 'c> fn(&'a <A as linqr::Queryable>::Proxy, &'b <B as linqr::Queryable>::Proxy, &'c P) -> O>>`
+   |                              `Joined<Backend, linqr::join::Pair<linqr::join::Pair<A, B>, C>, 3, (P0, P1, P2), (H0, H1, H2)>` implements `linqr::Join<Relationship<I, P, for<'a, 'b, 'c, 'd> fn(&'a <A as linqr::Queryable>::Proxy, &'b <B as linqr::Queryable>::Proxy, &'c <C as linqr::Queryable>::Proxy, &'d P) -> O>>`
 ...
-   |         J::Backend: SameBackend<Self::Backend>,
-   |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `FlatJoinExt::inner_join`
-
-error[E0271]: type mismatch resolving `<&Vec<Tier> as JoinInput>::Backend == ForeignBackend`
-  --> tests/ui/cross_source_join_suggests_seam.rs:42:31
-   |
-42 |     let _ = remote.inner_join(&local, |o, t| o.tier_id == t.id);
-   |                    ---------- ^^^^^^ expected `ForeignBackend`, found `MemoryJoin<'_>`
-   |                    |
-   |                    required by a bound introduced by this call
-   |
-note: required by a bound in `inner_join`
-  --> src/join.rs
-   |
-   | pub trait FlatJoinExt: JoinStart + Sized {
-   |     fn inner_join<J, Out, F>(
-...
-   |         J: JoinInput<Backend = Self::Backend>,
-   |                      ^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `FlatJoinExt::inner_join`
+   |   next_join!(2, Pair<A, B>, 0:P0 H0, 1:P1 H1; A => 0; B => 1);
+   |   ----------------------------------------------------------- in this macro invocation
+   |   next_join!(3, Pair<Pair<A, B>, C>, 0:P0 H0, 1:P1 H1, 2:P2 H2; A => 0,0; B => 0,1; C => 1);
+   |   ----------------------------------------------------------------------------------------- in this macro invocation
+   = note: required for `ForeignTable<Order>` to implement `linqr::Join<Relationship<&Vec<Tier>, TierProxy, for<'a, 'b> fn(&'a OrderProxy, &'b TierProxy) -> bool>>`
+   = note: this error originates in the macro `next_join` (in Nightly builds, run with -Z macro-backtrace for more info)

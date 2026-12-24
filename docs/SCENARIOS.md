@@ -210,27 +210,27 @@ let totals = db.ask(&workload).await?;
 
 ## 10. Find paid orders waiting for their first item
 
-`lacks(&items, |o, i| ...)` is the inline anti-join shorthand on two bound sources:
+Use `without` to keep paid orders that have no matching item.
 
 <!-- example: waiting -->
 ```rust
 let waiting = orders.query(|o| o.status == Status::Paid)
-    .lacks(&items, |o, i| o.id == i.order_id)
+    .without(items.on(|o, i| o.id == i.order_id))
     .select(|o| o.id).all()?;
 ```
 
-Use `without(items.on(...))` (and `with(...)` for semi-joins) when building a detached `MultiPlan` you want to rebind across collections and databases:
+To ask the same question of two stores, save the rule and the relationship
+without either source. Supply the parent and child inputs in that order.
 
 <!-- example: bind -->
 ```rust
-let waiting = orders.query(|o| o.status == Status::Paid)
-    .without(items.on(|o, i| o.id == i.order_id))
-    .select(|o| o.id)
-    .plan();
-
-let any = waiting.bind((&orders, &items)).exists()?;
-let local = waiting.bind((&orders, &items)).all()?;
-let remote: Vec<_> = waiting.bind((&db_orders, &db_items)).all().await?;
+let paid = Order::rule(|o| o.status == Status::Paid);
+let lines = Rel::<Order, OrderItem>::new(|o, i| o.id == i.order_id);
+let missing = paid.without(&lines).select(|o| o.id);
+let any = (&orders, &items).ask(&missing.exists())?;
+let ids = missing.all();
+let local = (&orders, &items).ask(&ids)?;
+let remote = (&db_orders, &db_items).ask(&ids).await?;
 ```
 
 Reuse a shared in-memory key index across repeated checks:
@@ -398,9 +398,14 @@ while let Some(n) = answers.try_next().await? {
 
 <!-- example: having -->
 ```rust
-let shipped = items.query(|i| i.shipped);
-let large = orders.with(shipped.having(|g| g.sum(|i| i.item_value * i.item_count).above(30))
-    .on(|o, i| o.id == i.order_id));
-let ready = orders.with(items.having(|g| g.every(|i| i.ready))
-    .on(|o, i| o.id == i.order_id));
+let lines = Rel::<Order, OrderItem>::new(|o, i| o.id == i.order_id);
+let value = OrderItem::value(|i| i.item_value * i.item_count);
+let shipped = OrderItem::rule(|i| i.shipped);
+let large = orders.with(lines.on(&items).query(shipped.test()).sum(value).above(30));
+let ready = orders.with(lines.on(&items).every(|i| i.ready));
+let packed = orders.with(lines.on(&items)).with(lines.on(&items).every(|i| i.ready));
 ```
+
+Only shipped items contribute to `large`. Exactly 30 fails the strict threshold.
+An order with no items has a sum of zero and satisfies `every` because no item
+fails the rule. `packed` also requires at least one item.

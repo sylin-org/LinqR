@@ -22,6 +22,7 @@ The records below link each milestone to its implementation or measurements.
 | M9 | One permitted selection across snapshots, routed inserts and recovery | Reference example | [Integration walkthrough](#m9--integration-simplicity) |
 | M10.1 | Typed answers on collections, synchronous stores, asynchronous stores and feeds | Implemented | [Asking](#m101--asking), [examples](SCENARIOS.md) |
 | M10.2 | Named rules and calculations, reusable selections and questions | Implemented | [Naming](#m102--naming), [query guide](QUERY.md#rules-plans-and-questions) |
+| M10.3 | Pairs, membership and per-parent tests from one relationship | Implemented | [Relationships](#m103--relationships), [query guide](QUERY.md#joins-and-relationships) |
 
 <a id="m5-give-time-an-explicit-meaning"></a>
 
@@ -144,6 +145,37 @@ compare stages, parameters and answers at changing thresholds on local rows
 and SQLite. A [compile check](../core/linqr/tests/ui/window_is_not_a_rule.rs)
 keeps row tests and alternatives off windows.
 
+### M10.3 — Relationships
+
+Use `orders.join(items.on(|o, i| o.id == i.order_id))` for a one-off pair.
+Name the key once with `let lines = Rel::<Order, OrderItem>::new(|o, i| o.id == i.order_id);`
+to capture local choices, change sources or test a whole group of children.
+
+| Ask for | Expression | No matching items |
+| --- | --- | --- |
+| Each matching pair | `orders.join(lines.on(&items))` | No pair |
+| Every parent and any matching items | `orders.left_join(lines.on(&items))` | One row with an absent child |
+| Parents with an item | `orders.with(lines.on(&items))` | Excluded |
+| Parents missing items | `orders.without(lines.on(&items))` | Included |
+| At least two items | `orders.with(lines.on(&items).at_least(2))` | Count is zero |
+| Every item ready | `orders.with(lines.on(&items).every(ready.test()))` | Included |
+| Shipped value above 30 | `orders.with(lines.on(&items).query(shipped.test()).sum(value).above(30))` | Sum is zero |
+
+Membership preserves each qualifying parent occurrence. `every` checks for the
+absence of a failing child. Count and sum use the existing grouped right input.
+When zero meets a threshold, the plan excludes failing groups so missing keys
+still qualify. Grouping and `summarize` keep their existing answer shapes.
+
+`let ids = paid.without(&lines).select(|o| o.id).all();` saves both roles.
+`(&orders, &items).ask(&ids)?` supplies their handles and scopes in order.
+To continue a saved plan before asking, use `plan.on((&orders, &items))`.
+
+[Self-joins](../core/linqr/tests/join_inference.rs) check independent scopes
+and missing values. [Saved plans](../integration/tests/semantic_plans.rs) bind
+the same question across engines. [Relationship tests](../integration/tests/questions.rs)
+and the [generated oracle](../integration/tests/algebra/observable.rs) check
+empty groups, duplicate children and strict thresholds.
+
 ### M10.0 — Consumer design
 
 The following sketches show proposed calls and return types.
@@ -233,8 +265,8 @@ Each row is a separate example. For the numbered ticket cases, use the
 [four tickets](SCENARIOS.md) in fixture order.
 Here `tickets` is local, `table` is async, `queue = open.on(&tickets)`
 and `ordered_ids` is the ordering and projection in **03** without the limit.
-`paid` is the local paid order selection. `lines` names
-`items.on(|o, i| o.id == i.order_id)`. `ranked` is the async text search in
+`paid` is the local paid order selection. `paid_rule` is its saved rule.
+`lines` is the [order relationship](#m103--relationships). `ranked` is the async text search in
 **17** of the cookbook. Where a source has no defined order, supply one
 before relying on a particular first row.
 
@@ -251,7 +283,7 @@ before relying on a particular first row.
 | 09 | One consistent total | `queue.summarize(\|g\| (g.count(), g.sum(\|t\| t.points)))?` | (3, 21) in one answer. No second read. |
 | 10 | Paid orders awaiting items | `paid.without(items.on(\|o, i\| o.id == i.order_id)).select(\|o\| o.id).all()?` | Each qualifying parent ID once per parent, regardless of other parents’ item counts. |
 | 11 | Name a calculation | `let value = OrderItem::value(\|i\| i.item_value * i.item_count);` | Use `items.select(&value).all()?` or `items.sum(&value)?`. No proxy type. |
-| 20 | Shipped value above 30 | `orders.with(lines.query(shipped.test()).sum(&value).above(30)).all()?` | Only shipped value counts. Exactly 30 and no items both fail. Group by the declared relationship. |
+| 20 | Shipped value above 30 | `orders.with(lines.on(&items).query(shipped.test()).sum(&value).above(30)).all()?` | Only shipped value counts. Exactly 30 and no items both fail. Group by the declared relationship. |
 
 #### Reading over time
 
@@ -295,13 +327,13 @@ before relying on a particular first row.
 | A3 | Enough matches? | `queue.at_least(2)?` | True after two matches. Preserve errors required by prior stages. |
 | A4 | Different owners | `queue.select(\|t\| t.owner).distinct().all()?` | 7 and 9. Duplicate values disappear after projection. |
 | A5 | Look up an entity | `tenant_tickets.find((tenant, id)).await?` | Optional row by the declared composite key. A hidden row is absent. |
-| A6 | Are all items ready? | `orders.with(lines.every(\|i\| i.ready)).all()?` | An empty set satisfies every. Require `lines.exists()` too for nonempty orders. |
+| A6 | Are all items ready? | `orders.with(lines.on(&items).every(\|i\| i.ready)).all()?` | An empty set satisfies every. Also require `with(lines.on(&items))` for nonempty orders. |
 | A7 | No measurements | `samples.summarize(\|g\| (g.min(read), g.max(read), g.avg(read)))?` | Three absent values on empty input. No fabricated zero. |
 | A8 | Keep rows or move them | `let rows = open.on(&tickets).all()?;` | Borrowed tickets stay borrowed. `open.on(tickets.into_source()).all()?` moves owned matches. |
 | A9 | Edit this collection | `tickets.retain_matching(&open)?;` | An explicit mutation. The caller keeps the same collection. On error leave it unchanged. |
 | A10 | Collect a set | `queue.select(\|t\| t.owner).collect::<BTreeSet<_>>()?` | The caller chooses the destination and its ordering. Choose a map for the last value per key in the requested order, or groups to retain all members. |
-| A11 | Keep the unmatched left row | `orders.left_join(&lines).select(\|o, i\| (o.id, i.item_value)).all()?` | One absent right side for a parent with no items. A present zero is distinct. |
-| A12 | Reuse a two-source question | `let missing = paid_rule.without(&order_items).select(\|o\| o.id).all();` | `(&orders, &items).ask(&missing)?` binds both roles. Keep per-role scopes separate even in a self-join. |
+| A11 | Keep the unmatched left row | `orders.left_join(lines.on(&items)).select(\|o, i\| (o.id, i.item_value)).all()?` | One absent right side for a parent with no items. A present zero is distinct. |
+| A12 | Reuse a two-source question | `let missing = paid_rule.without(&lines).select(\|o\| o.id).all();` | `(&orders, &items).ask(&missing)?` binds both roles. Keep per-role scopes separate even in a self-join. |
 | A13 | Page across requests | `ranked.seek_after(cursor, 20).await?` | Items and an optional next cursor. Reject unusable or masked tie-breakers before any read. |
 
 #### Permissions and diagnostics
@@ -418,7 +450,7 @@ boundary so both ends can move together.
 | --- | --- | --- |
 | [M10.1 · Asking](#m101--asking) · implemented | 01–04, A1–A5, A7–A10 | Compile local, synchronous store and async store calls. Test empty, singleton, duplicate and tied rows, first error, ownership and accidental materialization. |
 | [M10.2 · Naming](#m102--naming) · implemented | 04, 11, R1–R6 | Reuse a rule, value, window and question. Compare the logical stages and current bound values. No proxy annotation, clone requirement or new capture engine. |
-| M10.3 · Relationships | 05, 06, 09, 10, 20, A6, A11–A12 | One relationship declaration across pairs, existence, absence and per-parent measures. Check duplicates, unmatched rows, self-joins and empty groups. |
+| [M10.3 · Relationships](#m103--relationships) · implemented | 05, 06, 09, 10, 20, A6, A11–A12 | One relationship declaration across pairs, existence, absence and per-parent measures. Check duplicates, unmatched rows, self-joins and empty groups. |
 | M10.4 · Trust | 12–15, 18, R7–R8, P1–P6 | Check required failures, warnings, witnesses, unknown proofs, hidden fields and denial before reads. Test both bridge directions independently. |
 | M10.5 · Execution | 07, 08, 17, A13, E1–E4 | Count opens, reads, callback invocations and cancellations. Demonstrate a single consumer and no implicit drain. Distinguish an opaque page token from cursor state. |
 | M10.6 · Time | 16, 19, L1–L9 | Replay repeated arrivals, replacements with equal totals, hidden edits, deletes, gaps and recovery. Compare emitted batches and read counts with complete recomputation. |

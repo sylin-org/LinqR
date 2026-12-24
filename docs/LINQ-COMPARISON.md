@@ -246,7 +246,7 @@ Evaluated against the four tickets, this returns `Count(2)`.
 | Quantifiers & key lookup | `Any`, `All`, `Count`, `FirstOrDefault`, `Find` | Translate subject to provider | `exists`, `every(pred)`, `none`, `at_least(n)`, `exactly(n)`, `count`, `first`, and `HasKey` `.find(key)`. (Unlike C#, `exists`/`none`/`count` take no predicate; chain `.query(pred)` first.) |
 | Numeric and multi-measure reduction | `Sum`, `Average`, `Min`, `Max` | Fixed aggregates | `sum` (associative `i128`/`u128` for ints; checked `Decimal` & `f64`), `avg`, `min`, `max`, and single-pass `summarize` across collections, `Feed`, and all database providers. |
 | Group | `GroupBy`, `ToLookup` | Grouped scalar aggregates | Portable `group_by(..).select(..)` pushes down server-side across SQLite, PostgreSQL, JsonDoc, and MongoDB; member-retaining `Groups` / `g.rows()` run in memory. |
-| Inner, left & semi-joins | `Join`, `LeftJoin`, `Any` subqueries | Equijoins and `LEFT JOIN` | Composite-key `inner_join` / `.join`, `left_join` (`NullableRow<R>`), `.with` / `.without` / `.has` / `.lacks` (plus `Rel<A, B>` `has_rel` / `lacks_rel` and qualified `having`). No `SelectMany` or EF `Include` graph loading; use explicit joins or separate queries. |
+| Inner, left & semi-joins | `Join`, `LeftJoin`, `Any` subqueries | Equijoins and `LEFT JOIN` | Composite-key `join`, `left_join` (`NullableRow<R>`), `.with` / `.without` and per-parent `at_least`, `every` and `sum(value).above(n)` on a named `Rel<A, B>`. No `SelectMany` or EF `Include` graph loading; use explicit joins or separate queries. |
 
 ## Semantic differences that matter in a port
 

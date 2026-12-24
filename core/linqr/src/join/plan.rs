@@ -2,6 +2,9 @@
 //! Only the latter needs storage for an input description. No database handles,
 //! collection borrows or execution state enter a saved plan.
 use super::*;
+use crate::exec::AllOp;
+use crate::query::IntoSelect;
+use crate::question::{Exists, Question, RowCount};
 
 #[doc(hidden)]
 pub trait InputPlan: Clone {
@@ -78,19 +81,49 @@ where
 /// let missing = tickets.without(work.on(|t, w| t.id == w.ticket)).plan();
 /// let _ = missing.on(&tickets).exists();
 /// ```
-pub struct MultiPlan<P, T: Queryable, O, M> {
+#[derive(Clone)]
+pub struct MultiPlan<P, Q> {
     inputs: P,
-    tail: Plan<T, O, M>,
+    tail: Q,
 }
-impl<P: Clone, T: Queryable, O, M> Clone for MultiPlan<P, T, O, M> {
-    fn clone(&self) -> Self {
-        Self {
-            inputs: self.inputs.clone(),
-            tail: self.tail.clone(),
-        }
+
+/// Ask a question that needs each of the named input roles.
+pub trait AskInputs: Sized {
+    fn ask<'q, P, T: Queryable, K>(
+        self, question: &'q MultiPlan<P, Question<T, K>>,
+    ) -> AnswerOf<P::Source, &'q Question<T, K>>
+    where
+        P: BindInput<Self>,
+        P::Source: LinqSource<Entity = T>,
+        (): Answer<P::Source, &'q Question<T, K>>,
+    {
+        question.inputs.clone().attach(self).ask(&question.tail)
     }
 }
-impl<P: InputPlan, T: Queryable, O, M> MultiPlan<P, T, O, M> {
+
+impl<P: InputPlan, T: Queryable, O, M> MultiPlan<P, Plan<T, O, M>> {
+    fn map<Q>(&self, f: impl FnOnce(&Plan<T, O, M>) -> Q) -> MultiPlan<P, Q> {
+        MultiPlan { inputs: self.inputs.clone(), tail: f(&self.tail) }
+    }
+
+    pub fn select<V: IntoSelect<O>>(&self, f: impl Fn(&O::Proxy) -> V)
+        -> MultiPlan<P, Plan<T, V::Out, Projected>>
+    where O: Queryable {
+        self.map(|p| p.select(f))
+    }
+
+    pub fn all(&self) -> MultiPlan<P, Question<T, AllOp<O, M>>> {
+        self.map(Plan::all)
+    }
+
+    pub fn count(&self) -> MultiPlan<P, Question<T, RowCount>> {
+        self.map(Plan::count)
+    }
+
+    pub fn exists(&self) -> MultiPlan<P, Question<T, Exists>> {
+        self.map(Plan::exists)
+    }
+
     /// Describes the complete query, redacting captured values.
     pub fn describe(&self) -> String {
         self.tail
@@ -98,7 +131,7 @@ impl<P: InputPlan, T: Queryable, O, M> MultiPlan<P, T, O, M> {
     }
 
     /// Supply the inputs in query order. The types enforce arity, row types and a common backend.
-    pub fn bind<H>(&self, handles: H) -> Query<P::Source, O, M, Bound<P, H>>
+    pub fn on<H>(&self, handles: H) -> Query<P::Source, O, M, Bound<P, H>>
     where
         P: BindInput<H>,
         P::Source: LinqSource<Entity = T>,
@@ -113,8 +146,8 @@ impl<P: InputPlan, T: Queryable, O, M> MultiPlan<P, T, O, M> {
     }
 }
 impl<S: LinqSource, O, M, P: BindInput<H, Source = S>, H> Query<S, O, M, Bound<P, H>> {
-    /// Saves all inputs and stages. Rebind the plan with `.bind((left, right))`.
-    pub fn plan(&self) -> MultiPlan<P, S::Entity, O, M> {
+    /// Saves all inputs and stages. Rebind the plan with `.on((left, right))`.
+    pub fn plan(&self) -> MultiPlan<P, Plan<S::Entity, O, M>> {
         MultiPlan {
             inputs: self.source.spec.clone(),
             tail: self.plan.clone(),
@@ -182,6 +215,31 @@ pub struct RelatedPlan<L, R> {
     pub(super) on: Result<JoinExpression, EvalError>,
     pub(super) presence: bool,
 }
+
+type ParentPlan<L, R> = MultiPlan<RelatedPlan<Branch<L, ()>, Branch<R, ()>>, Plan<L>>;
+
+impl<L: Queryable, R: Queryable, M: WholeRowMode> With<&Rel<L, R>> for &Plan<L, L, M> {
+    type Output = ParentPlan<L, R>;
+
+    fn with(self, relation: &Rel<L, R>) -> Self::Output {
+        relation.select_parents(self, true)
+    }
+
+    fn without(self, relation: &Rel<L, R>) -> Self::Output {
+        relation.select_parents(self, false)
+    }
+}
+
+impl<L: Queryable, R: Queryable> Rel<L, R> {
+    fn select_parents(&self, left: &LogicalPlan<L>, presence: bool) -> ParentPlan<L, R> {
+        let left = Branch { input: (), plan: left.clone() };
+        MultiPlan {
+            inputs: RelatedPlan::new(left, Branch::empty(), self.on.clone(), qualify::Test::Exists, presence),
+            tail: L::plan(),
+        }
+    }
+}
+
 impl<L: Clone, R: Clone> Clone for RelatedPlan<L, R> {
     fn clone(&self) -> Self {
         Self {
@@ -244,6 +302,7 @@ pub trait JoinLeaves<H>: Branches {
 
 macro_rules! branches {
     ($($n:tt : $t:ident $p:ident $h:ident $l:ident),+) => {
+        impl<$($h,)+> AskInputs for ($($h,)+) {}
         impl<$($t: Queryable, $p: InputPlan, const $l: bool),+> Branches for ($(Branch<$t,$p,$l>,)+) {
             fn descriptions(&self) -> impl Iterator<Item=String> {
                 [$(self.$n.describe(),)+].into_iter()
@@ -280,7 +339,7 @@ impl<T, const N: usize, Ps: Clone> Clone for JoinPlan<T, N, Ps> {
 }
 impl<T, const N: usize, Ps: Branches> JoinPlan<T, N, Ps> {
     /// Bind the input handles in encounter order.
-    pub fn bind<H>(&self, handles: H) -> Joined<Ps::Backend, T, N, Ps, H>
+    pub fn on<H>(&self, handles: H) -> Joined<Ps::Backend, T, N, Ps, H>
     where
         Ps: JoinLeaves<H>,
     {

@@ -93,10 +93,10 @@ On vectors whose elements implement `Ord`, call `LinqSource::max(&tickets, |t| t
 | `T::value` | Give a calculation its row type and use it wherever a selector is accepted. | `let points = Ticket::value(\|t\| t.points);` |
 | `except(&other)` | Keep rows accepted by this filter and rejected by the other. | `let newly_eligible = after.except(&before).count();` |
 | `Rule::{matches, classify, transition}` | Evaluate a `Rule<T>` on one row or classify `(before, after)` into a `Delta`. | `active.transition(Some(&old), Some(&new))?` |
-| `join` / `inner_join` / `left_join` | Inner and left outer joins within one database (`NullableRow<R>` on the right of `left_join`, multi-row `q!(\|a, b\| ..)` supported). | `orders.join(items.on(\|o, i\| o.id == i.order_id))` |
-| `seam` / `seam_async` | Explicit cross-source federated join across heterogeneous backends with sealed per-branch scopes, column pruning, and batched `IN` pushdown. | `pg_orders.seam_async().inner_join(mongo_tiers.seam_async(), \|o, t\| o.tier_id == t.id)` |
+| `join` / `left_join` | Inner and left outer joins within one database (`NullableRow<R>` on the right of `left_join`, multi-row `q!(\|a, b\| ..)` supported). | `orders.join(items.on(\|o, i\| o.id == i.order_id))` |
+| `seam` / `seam_async` | Explicit cross-source federated join across heterogeneous backends with sealed per-branch scopes, column pruning, and batched `IN` pushdown. | `pg_orders.seam_async().join(mongo_tiers.seam_async().on(\|o, t\| o.tier_id == t.id))` |
 | `verify` | Verify live SQLite or PostgreSQL table schema, nullability, unique keys, and `COLLATE "C"` (`SchemaDrift`). | `table.verify().await?` or `db.verify::<Ticket>().run()?` |
-| `has` / `lacks` / `with` / `without` | Semi-joins and anti-joins (plus `has_qualified` / `having` and `Rel<A, B>` `has_rel` / `lacks_rel`). | `orders.has(&items, \|o, i\| o.id == i.order_id)` |
+| `with` / `without` | Keep each parent once if the relationship holds / fails. Reuse `lines.on(&items)` with `at_least(n)`, `every(rule.test())` or `sum(value).above(n)`. | `orders.with(items.on(\|o, i\| o.id == i.order_id))` |
 | `#[rules]` with `#[must]` and `#[should]` | Collect required (`Must`) and advisory (`Warn`) checks; slice with `policy.only(severity)`. | `let policy = Ticket::policy();` |
 | `Verify` (`feature = "verify"`) | Prove `is_satisfiable`, `is_subset_of`, `is_disjoint`, `compare`, materialize concrete `T` counterexamples, and `policy.audit_rules()`. | `critical.is_subset_of(&urgent)` |
 | `Router<T>` (`feature = "router"`) | Find matching subscriptions for an event or a change to a row. | `router.route(&event)` or `router.route_cdc(Some(&old), Some(&new))` |

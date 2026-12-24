@@ -123,7 +123,7 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | `ir` | `#[non_exhaustive]` `Scalar`, `ScalarRow`, `PlanArena`, `ExprNode`, `Plan`, `LogicalStage`, backward `needed_fields`, reference evaluator |
 | `query`, `seek` | `Query`, `LinqSource`, `Rule<T>` (`&`, `\|`, `!`, `matches`, `classify`, `transition`), `IntoFilter` / `IntoOrder` / `IntoSelect`, stateless keyset `Cursor` / `SeekPage` (`seek_after`) |
 | `exec`, `rows`, `monitor` | source-directed terminal answers, pull-based `Rows` / `Pages`, `Monitor` / `Observe` / `RunFacts` / `Progress` / `RunReport` |
-| `group`, `join`, `seam` | `GroupBy` (`group_by`), `Summary` measures for `summarize`, server-pushed `GroupSpec`, `Rel<A, B>` / `RelatedTo<B>`, `FlatJoinExt` (`inner_join`, `left_join`, `NullableRow<R>`), `HasExt` (`has`, `lacks`, `with`, `without`, `having`), explicit cross-source `Seam` / `AsyncSeam` (`.seam()` / `.seam_async()`) |
+| `group`, `join`, `seam` | `GroupBy` (`group_by`), `Summary` measures for `summarize`, server-pushed `GroupSpec`, `Rel<A, B>`, `join` and `left_join` for pairs, `with` and `without` for parent rows, explicit cross-source `Seam` / `AsyncSeam` (`.seam()` / `.seam_async()`) |
 | `collections` | 64-row bitmask scans, prefix first-hit seeking, associative `i128`/`u128` `.sum()`, zero-copy borrows and `retain_matching` |
 | `policy`, `guard`, `verify`, `router` | `#[rules]` / `Policy<T>` (`audit`, `Policy::only`, `any_violating_filter`), `Guard` / `Permit<T>`, interval & string/enum/field-chain `verify` (`Witness::materialize`, `audit_rules`), sub-linear `Router<T>` standing-query & CDC router |
 

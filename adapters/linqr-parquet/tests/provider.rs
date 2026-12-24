@@ -468,7 +468,7 @@ fn rejected_skipped_and_unselected_cells_in_one_batch_are_not_converted() {
     let items = &items;
     assert_eq!(
         wanted
-            .left_join(items, |a, b| a.id == b.id)
+            .left_join(items.on(|a, b| a.id == b.id))
             .select(|a, b| (a.id, b.label)).all()
             .unwrap(),
         [(1, Some("ok".into())), (3, None)]
@@ -482,7 +482,7 @@ fn rejected_skipped_and_unselected_cells_in_one_batch_are_not_converted() {
     );
     assert!(matches!(
         items
-            .inner_join(items, |a, b| a.id == b.id)
+            .join(items.on(|a, b| a.id == b.id))
             .select(|_, b| b.label).all(),
         Err(StorageError::Engine(_))
     ));
@@ -539,7 +539,7 @@ fn parquet_joins_across_engines_with_sqlite_via_seam_and_enforces_scopes() {
 
     let joined: Vec<(String, i64)> = tenant_customers
         .seam()
-        .inner_join(tenant_events.seam(), |c, e| c.id == e.customer_id)
+        .join(tenant_events.seam().on(|c, e| c.id == e.customer_id))
         .select(|c, e| (c.name, e.ms))
         .order_by(|row| row.1)
         .all()

@@ -2916,8 +2916,8 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         // A qualified membership test returns a left row once per qualifying key.
         {
             let q = TckTable::<LedgerOrder>::new()
-                .with(TckTable::<LedgerLine>::new().having(|g| g.at_least(2))
-                    .on(|o, l| o.id == l.order_id))
+                .with(linqr::Rel::<LedgerOrder, LedgerLine>::new(|o, l| o.id == l.order_id)
+                    .on(TckTable::<LedgerLine>::new()).at_least(2))
                 .order_by(|o| o.id);
             let (src, plan) = q.into_parts();
             let mut expected: Vec<_> = orders_seed.iter().filter(|o|
@@ -3165,7 +3165,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 &mut outcomes,
                 &orders_seed,
                 &lines_seed,
-                "inner_join_1_to_many_filter_project_and_sort",
+                "join_1_to_many_filter_project_and_sort",
                 CapabilityTag::InnerJoinProjectAndGroup,
                 &tpl1,
                 &params1,
@@ -3224,7 +3224,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 &mut outcomes,
                 &orders_seed,
                 &lines_seed,
-                "inner_join_scoped_rollup_group_by_having_and_order_by",
+                "join_scoped_rollup_group_by_having_and_order_by",
                 CapabilityTag::InnerJoinProjectAndGroup,
                 &tpl2,
                 &params2,
@@ -3271,7 +3271,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 &mut outcomes,
                 &orders_seed,
                 &lines_seed,
-                "inner_join_filter_stays_behind_the_scopes_of_its_inputs",
+                "join_filter_stays_behind_the_scopes_of_its_inputs",
                 CapabilityTag::InnerJoinProjectAndGroup,
                 &tpl3,
                 &params3,
@@ -3675,7 +3675,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     // 33. CompositeAndLeftJoin: multi-column equijoin (`a.k1 == b.k1 && a.k2 == b.k2`) and
     //     `left_join` preserving unmatched left rows with `None` right columns.
     {
-        use linqr::prelude::{FlatJoinExt, ScopeExt};
+        use linqr::prelude::{Join, LeftJoin, On, ScopeExt};
 
         let comp_orders = vec![
             LedgerOrder {
@@ -3709,16 +3709,16 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         // 1. Composite inner join (both unadorned and `q!`).
         {
             let q = TckTable::<LedgerOrder>::new()
-                .inner_join(TckTable::<LedgerLine>::new(), |o, l| {
+                .join(TckTable::<LedgerLine>::new().on(|o, l| {
                     o.id == l.order_id && o.customer == l.sku
-                })
+                }))
                 .select(|o, l| (o.id, l.id, l.sku.clone()))
                 .order_by(|r| r.0);
             let (src, plan) = q.into_parts();
             let (tpl, params, rels) = lower_join_to_physical(src.tree(), &plan, Fetch::All)
                 .expect("valid composite inner join lowering");
             let mem: Vec<(u64, u64, String)> = (&comp_orders)
-                .inner_join(&comp_lines, |o, l| o.id == l.order_id && o.customer == l.sku)
+                .join(comp_lines.on(|o, l| o.id == l.order_id && o.customer == l.sku))
                 .select(|o, l| (o.id, l.id, l.sku.clone()))
                 .order_by(|r| r.0)
                 .all()
@@ -3731,7 +3731,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 &mut outcomes,
                 &comp_orders,
                 &comp_lines,
-                "composite_inner_join_two_keys_unadorned",
+                "composite_join_two_keys_unadorned",
                 CapabilityTag::CompositeAndLeftJoin,
                 &tpl,
                 &params,
@@ -3744,16 +3744,16 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         // 2. Composite `left_join` preserving unmatched left rows with `None` (unadorned and `q!`).
         {
             let q = TckTable::<LedgerOrder>::new()
-                .left_join(TckTable::<LedgerLine>::new(), |o, l| {
+                .left_join(TckTable::<LedgerLine>::new().on(|o, l| {
                     o.id == l.order_id && o.customer == l.sku
-                })
+                }))
                 .select(|o, l| (o.id, l.id, l.sku.clone()))
                 .order_by(|r| r.0);
             let (src, plan) = q.into_parts();
             let (tpl, params, rels) = lower_join_to_physical(src.tree(), &plan, Fetch::All)
                 .expect("valid composite left join lowering");
             let mem: Vec<(u64, Option<u64>, Option<String>)> = (&comp_orders)
-                .left_join(&comp_lines, |o, l| o.id == l.order_id && o.customer == l.sku)
+                .left_join(comp_lines.on(|o, l| o.id == l.order_id && o.customer == l.sku))
                 .select(|o, l| (o.id, l.id, l.sku.clone()))
                 .order_by(|r| r.0)
                 .all()
@@ -3785,8 +3785,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         {
             let q = TckTable::<LedgerOrder>::new()
                 .left_join(
-                    TckTable::<LedgerLine>::new(),
-                    q!(|o, l| o.id == l.order_id && o.customer == l.sku),
+                    TckTable::<LedgerLine>::new().on(q!(|o, l| o.id == l.order_id && o.customer == l.sku)),
                 )
                 .select(q!(|o, l| (o.id, l.id, l.sku)))
                 .order_by(|r| r.0);
@@ -3794,7 +3793,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let (tpl, params, rels) = lower_join_to_physical(src.tree(), &plan, Fetch::All)
                 .expect("valid composite left join explicit lowering");
             let mem: Vec<(u64, Option<u64>, Option<String>)> = (&comp_orders)
-                .left_join(&comp_lines, q!(|o, l| o.id == l.order_id && o.customer == l.sku))
+                .left_join(comp_lines.on(q!(|o, l| o.id == l.order_id && o.customer == l.sku)))
                 .select(q!(|o, l| (o.id, l.id, l.sku)))
                 .order_by(|r| r.0)
                 .all()
@@ -3822,8 +3821,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 TckTable::<LedgerOrder>::scoped(LedgerOrder::plan().query(|o| o.tenant_id == 7));
             let q = scoped_orders
                 .left_join(
-                    TckTable::<LedgerLine>::new().query(|l| l.line_no >= 2),
-                    |o, l| o.id == l.order_id && o.customer == l.sku,
+                    TckTable::<LedgerLine>::new().query(|l| l.line_no >= 2).on(|o, l| o.id == l.order_id && o.customer == l.sku),
                 )
                 .select(|o, l| (o.id, l.id))
                 .order_by(|r| r.0);
@@ -3833,8 +3831,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let mem_orders = (&comp_orders).scoped(|o| o.tenant_id == 7);
             let mem: Vec<(u64, Option<u64>)> = mem_orders
                 .left_join(
-                    (&comp_lines).query(|l| l.line_no >= 2),
-                    |o, l| o.id == l.order_id && o.customer == l.sku,
+                    (&comp_lines).query(|l| l.line_no >= 2).on(|o, l| o.id == l.order_id && o.customer == l.sku),
                 )
                 .select(|o, l| (o.id, l.id))
                 .order_by(|r| r.0)

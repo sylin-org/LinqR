@@ -536,7 +536,7 @@ async fn sqlx_sqlite_pool_and_tx_participate_in_uncommitted_transactions() -> an
         );
 
         let joined: Vec<(i64, String)> = (&scoped)
-            .inner_join(&lines, |o, l| o.id == l.order_id)
+            .join(lines.on(|o, l| o.id == l.order_id))
             .select(|o, l| (o.id, l.sku))
             .order_by(|r| r.0)
             .all()
@@ -545,8 +545,7 @@ async fn sqlx_sqlite_pool_and_tx_participate_in_uncommitted_transactions() -> an
 
         let left_joined: Vec<(i64, Option<String>)> = (&scoped)
             .left_join(
-                (&lines).query(|l| l.sku == "GPU"),
-                |o, l| o.id == l.order_id,
+                (&lines).query(|l| l.sku == "GPU").on(|o, l| o.id == l.order_id),
             )
             .select(|o, l| (o.id, l.sku))
             .order_by(|r| r.0)
@@ -555,7 +554,7 @@ async fn sqlx_sqlite_pool_and_tx_participate_in_uncommitted_transactions() -> an
         assert_eq!(left_joined, vec![(1, Some("GPU".into())), (2, None)]);
 
         let has_gpu = (&scoped)
-            .has((&lines).query(|l| l.sku == "NIC"), |o, l| o.id == l.order_id)
+            .with((&lines).query(|l| l.sku == "NIC").on(|o, l| o.id == l.order_id))
             .select(|o| o.id).all().await?;
         assert_eq!(has_gpu, vec![2]);
 
@@ -674,13 +673,13 @@ async fn postgres_tx_participates_in_uncommitted_transactions() -> anyhow::Resul
         );
 
         let total_amount = (&scoped)
-            .inner_join(&lines, |o, l| o.id == l.order_id)
+            .join(lines.on(|o, l| o.id == l.order_id))
             .sum(|_, l| l.amount)
             .await?;
         assert_eq!(total_amount, 100);
 
         let left_rows: Vec<(i64, Option<i64>)> = (&scoped)
-            .left_join((&lines).query(|l| l.amount > 50), |o, l| o.id == l.order_id)
+            .left_join((&lines).query(|l| l.amount > 50).on(|o, l| o.id == l.order_id))
             .select(|o, l| (o.id, l.amount))
             .order_by(|r| r.0)
             .all()
@@ -688,7 +687,7 @@ async fn postgres_tx_participates_in_uncommitted_transactions() -> anyhow::Resul
         assert_eq!(left_rows, vec![(1, None), (2, Some(75))]);
 
         let with_lines = (&scoped)
-            .has(&lines, |o, l| o.id == l.order_id)
+            .with(lines.on(|o, l| o.id == l.order_id))
             .order_by(|o| o.id)
             .select(|o| o.id).all().await?;
         assert_eq!(with_lines, vec![1, 2]);
@@ -935,7 +934,7 @@ async fn cloned_sqlx_pools_share_database_identity_and_distinct_pools_suggest_se
     let db_b = SqlxSqlite::from_pool(pool.clone());
     let joined: Vec<(i64, String)> = db_a
         .table::<LeftRow>()
-        .inner_join(&db_b.table::<RightRow>(), |l, r| l.right_id == r.id)
+        .join((&db_b.table::<RightRow>()).on(|l, r| l.right_id == r.id))
         .select(|l, r| (l.id, r.label))
         .all()
         .await?;
@@ -949,7 +948,7 @@ async fn cloned_sqlx_pools_share_database_identity_and_distinct_pools_suggest_se
     let db_other = SqlxSqlite::from_pool(other_pool);
     let err = db_a
         .table::<LeftRow>()
-        .inner_join(&db_other.table::<RightRow>(), |l, r| l.right_id == r.id)
+        .join((&db_other.table::<RightRow>()).on(|l, r| l.right_id == r.id))
         .select(|l, r| (l.id, r.label))
         .all()
         .await

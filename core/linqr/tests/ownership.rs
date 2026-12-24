@@ -21,15 +21,15 @@ fn flat_right_columns_follow_the_left_schema() {
     let labels = vec![(2i64, "right 2".to_string())];
     let ids = vec![2i64];
     let expected = vec![(2, "right 2".to_string())];
-    let plain = tickets.inner_join(&labels, |t, p| t.id == p.0)
+    let plain = tickets.join(labels.on(|t, p| t.id == p.0))
         .select(|t, p| (t.id, p.1)).all();
-    let explicit = tickets.inner_join(&labels, q!(|t, p| t.id == p.0))
+    let explicit = tickets.join(labels.on(q!(|t, p| t.id == p.0)))
         .select(q!(|t, p| (t.id, p.1))).all();
     assert_eq!(plain, Ok(expected));
     assert_eq!(explicit, plain);
-    assert_eq!(tickets.has(&labels, q!(|t, p| t.id == p.0)).count(), Ok(1));
-    assert_eq!(tickets.has(&ids, q!(|t, id| t.id == *id)).count(), Ok(1));
-    let unmatched = tickets.lacks(&ids, q!(|t, id| t.id == *id)).select(|t| t.id).all();
+    assert_eq!(tickets.with(labels.on(q!(|t, p| t.id == p.0))).count(), Ok(1));
+    assert_eq!(tickets.with(ids.on(q!(|t, id| t.id == *id))).count(), Ok(1));
+    let unmatched = tickets.without(ids.on(q!(|t, id| t.id == *id))).select(|t| t.id).all();
     assert_eq!(unmatched, Ok(vec![1]));
 }
 
@@ -39,11 +39,11 @@ fn flat_left_and_right_share_the_join_capture() {
     let labels = vec![(2i64, "right 2".to_string())];
     let ids = vec![2i64];
     let left = labels.as_slice().query(|p| p.0 > 0);
-    let result = left.inner_join(&tickets, q!(|p, t| p.0 == t.id))
+    let result = left.join(tickets.on(q!(|p, t| p.0 == t.id)))
         .select(q!(|p, t| (p.1, t.title))).all();
     assert_eq!(result, Ok(vec![("right 2".to_string(), "left 2".to_string())]));
     let both = labels.as_slice().query(|p| p.0 > 0)
-        .inner_join(&ids, q!(|p, id| p.0 == *id))
+        .join(ids.on(q!(|p, id| p.0 == *id)))
         .select(q!(|p, id| (p.1, *id))).all();
     assert_eq!(both, Ok(vec![("right 2".to_string(), 2)]));
 }
@@ -139,8 +139,8 @@ fn a_nested_flat_input_keeps_its_offset_before_an_optional_join() {
     let data = tickets();
     let tags = vec![(1i64, (11i64, 101i64)), (2, (22, 202))];
     let other = vec![Ticket { id: 11, title: "match".into(), points: 901 }];
-    let joined = data.inner_join(&tags, q!(|t, p| t.id == p.0))
-        .left_join(&other, q!(|_, p, u| p.1.0 == u.id))
+    let joined = data.join(tags.on(q!(|t, p| t.id == p.0)))
+        .left_join(other.on(q!(|_, p, u| p.1.0 == u.id)))
         .select(q!(|t, p, u| (t.id, p.1.1, u.points))).all();
     assert_eq!(joined, Ok(vec![(1, 101, Some(901)), (2, 202, None)]));
 }

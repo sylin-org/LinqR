@@ -239,7 +239,7 @@ impl<'g, S: NarrowScope> Restricted<'g, S> {
 /// #[derive(Queryable)]
 /// struct Task { id: i64 }
 /// let tasks = vec![Task { id: 1 }];
-/// let (related, _) = tasks.take(1).has(&tasks, |a, b| a.id == b.id).into_parts();
+/// let (related, _) = tasks.take(1).with(tasks.on(|a, b| a.id == b.id)).into_parts();
 /// let _ = related.permit(&Permit::<Task>::unrestricted());
 /// ```
 pub trait PermitSourceExt: Sized {

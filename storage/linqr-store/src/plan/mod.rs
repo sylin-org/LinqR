@@ -146,8 +146,8 @@ pub struct PhysicalSubquery {
     pub blocks: Vec<QueryBlock>,
 }
 
-/// Correlated `EXISTS` (`presence == true`, `.with(..)` / `.has(..)`) or `NOT EXISTS`
-/// (`presence == false`, `.without(..)` / `.lacks(..)`) semi-join predicate evaluated within a [`QueryBlock`].
+/// Correlated `EXISTS` (`presence == true`, `.with(..)`) or `NOT EXISTS`
+/// (`presence == false`, `.without(..)`) semi-join predicate evaluated within a [`QueryBlock`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PhysicalSemiJoin {
     pub relation_slot: RelationSlot,
@@ -773,7 +773,7 @@ enum RelationOp<Meta> {
 }
 
 /// Engine-agnostic logical relation accumulator used by database adapters to lower `.with(..)`,
-/// `.without(..)`, `.has(..)`, `.lacks(..)`, and joins into one cacheable [`PhysicalTemplate`]
+/// `.without(..)`, and joins into one cacheable [`PhysicalTemplate`]
 /// with sealed mandatory scopes.
 #[derive(Clone)]
 pub struct StorageRelation<Meta> {
@@ -1702,7 +1702,7 @@ mod tests {
     fn join_reads_keys_once_and_projects_only_the_requested_pairs() {
         const N: usize = 2048;
         let q = products("left")
-            .inner_join(products("right"), |a, b| a.tenant_id == b.tenant_id)
+            .join(products("right").on(|a, b| a.tenant_id == b.tenant_id))
             .select(|a, b| (a.name, b.name))
             .skip(N - 1)
             .take(3);
@@ -1724,8 +1724,8 @@ mod tests {
     fn later_join_keys_follow_their_source_branch() {
         const N: usize = 1024;
         let q = products("left")
-            .inner_join(products("middle"), |a, b| a.tenant_id == b.tenant_id)
-            .inner_join(products("tail"), |_, b, c| b.tenant_id == c.tenant_id)
+            .join(products("middle").on(|a, b| a.tenant_id == b.tenant_id))
+            .join(products("tail").on(|_, b, c| b.tenant_id == c.tenant_id))
             .select(|a, b, c| (a.name, b.name, c.name))
             .skip(N - 1)
             .take(3);
@@ -1752,10 +1752,10 @@ mod tests {
     fn sibling_branches_share_their_parent_and_filter_in_place() {
         const N: usize = 1024;
         let q = products("left")
-            .inner_join(products("middle"), |a, b| a.tenant_id == b.tenant_id)
+            .join(products("middle").on(|a, b| a.tenant_id == b.tenant_id))
             .query(|_, b| b.available)
-            .inner_join(products("sibling"), |a, _, c| a.tenant_id == c.tenant_id)
-            .inner_join(products("tail"), |_, b, _, d| b.tenant_id == d.tenant_id)
+            .join(products("sibling").on(|a, _, c| a.tenant_id == c.tenant_id))
+            .join(products("tail").on(|_, b, _, d| b.tenant_id == d.tenant_id))
             .select(|a, b, c, d| (a.name, b.name, c.name, d.name))
             .skip(N - 1)
             .take(2);
@@ -1781,9 +1781,9 @@ mod tests {
         const N: usize = if usize::BITS >= 64 { 1024 } else { 64 };
         let copies = N.pow(3);
         let (src, plan) = products("a")
-            .inner_join(products("b"), |a, b| a.tenant_id == b.tenant_id)
-            .inner_join(products("c"), |a, _, c| a.tenant_id == c.tenant_id)
-            .inner_join(products("d"), |_, b, _, d| b.tenant_id == d.tenant_id)
+            .join(products("b").on(|a, b| a.tenant_id == b.tenant_id))
+            .join(products("c").on(|a, _, c| a.tenant_id == c.tenant_id))
+            .join(products("d").on(|_, b, _, d| b.tenant_id == d.tenant_id))
             .select(|a, _, _, _| a.id)
             .skip(copies - 2)
             .take((N - 2) * copies + 3)
@@ -1838,7 +1838,7 @@ mod tests {
 
     #[test]
     fn joined_folds_keep_row_checks_and_windows_in_order() {
-        let join = || products("a").inner_join(products("b"), |a, b| a.tenant_id == b.tenant_id);
+        let join = || products("a").join(products("b").on(|a, b| a.tenant_id == b.tenant_id));
         let u = Scalar::U64;
         let inputs = [
             vec![vec![u(6), u(1)]],
@@ -1885,9 +1885,9 @@ mod tests {
         let total = N.pow(4);
         let join = || {
             products("a")
-                .inner_join(products("b"), |a, b| a.tenant_id == b.tenant_id)
-                .inner_join(products("c"), |a, _, c| a.tenant_id == c.tenant_id)
-                .inner_join(products("d"), |_, b, _, d| b.tenant_id == d.tenant_id)
+                .join(products("b").on(|a, b| a.tenant_id == b.tenant_id))
+                .join(products("c").on(|a, _, c| a.tenant_id == c.tenant_id))
+                .join(products("d").on(|_, b, _, d| b.tenant_id == d.tenant_id))
                 .select(|a, b, c, d| (a.id, b.id, c.id, d.id))
         };
         let u = |id: usize| Scalar::U64(id as u64);
@@ -1921,9 +1921,9 @@ mod tests {
         // Exactly usize::MAX + 1 paths. The last path still has a valid offset.
         const N: usize = 1 << (usize::BITS / 4);
         let (src, plan) = products("a")
-            .inner_join(products("b"), |a, b| a.tenant_id == b.tenant_id)
-            .inner_join(products("c"), |_, b, c| b.tenant_id == c.tenant_id)
-            .inner_join(products("d"), |_, _, c, d| c.tenant_id == d.tenant_id)
+            .join(products("b").on(|a, b| a.tenant_id == b.tenant_id))
+            .join(products("c").on(|_, b, c| b.tenant_id == c.tenant_id))
+            .join(products("d").on(|_, _, c, d| c.tenant_id == d.tenant_id))
             .select(|a, _, _, _| a.id)
             .into_parts();
         let inputs = (0..4)
@@ -1944,7 +1944,7 @@ mod tests {
 
     #[test]
     fn joined_windows_stop_at_checks_and_resume_in_order() {
-        let join = || products("a").inner_join(products("b"), |a, b| a.tenant_id == b.tenant_id);
+        let join = || products("a").join(products("b").on(|a, b| a.tenant_id == b.tenant_id));
         let u = Scalar::U64;
         let inputs = [
             vec![vec![u(8), u(7)]],
@@ -2012,10 +2012,10 @@ mod tests {
     #[test]
     fn branching_join_matches_nested_loops_on_every_input_subset() {
         let q = products("a")
-            .inner_join(products("b"), |a, b| a.tenant_id == b.tenant_id)
-            .left_join(products("c"), |a, _, c| a.id == c.tenant_id)
+            .join(products("b").on(|a, b| a.tenant_id == b.tenant_id))
+            .left_join(products("c").on(|a, _, c| a.id == c.tenant_id))
             .query(|_, _, c| c.id != Some(6))
-            .inner_join(products("d"), |_, b, _, d| b.id == d.tenant_id)
+            .join(products("d").on(|_, b, _, d| b.id == d.tenant_id))
             .select(|a, b, c, d| (a.id, b.id, c.id, d.id));
         let (src, plan) = q.into_parts();
         let (tpl, params, _) = lower_join_to_physical(src.tree(), &plan, Fetch::All).unwrap();
@@ -2128,9 +2128,9 @@ mod tests {
     #[test]
     fn later_probes_see_only_survivors_in_first_match_order() {
         let q = products("a")
-            .inner_join(products("b"), |a, b| a.tenant_id == b.id)
-            .inner_join(products("c"), |a, _, c| a.id == c.id)
-            .inner_join(products("d"), |_, b, _, d| b.tenant_id == d.id)
+            .join(products("b").on(|a, b| a.tenant_id == b.id))
+            .join(products("c").on(|a, _, c| a.id == c.id))
+            .join(products("d").on(|_, b, _, d| b.tenant_id == d.id))
             .select(|a, _, _, d| (a.id, d.id))
             .take(1);
         let (src, plan) = q.into_parts();
@@ -2164,9 +2164,9 @@ mod tests {
     #[test]
     fn composite_keys_spanning_two_sources_keep_correlated_rows_and_sort_order() {
         let q = products("a")
-            .inner_join(products("b"), |a, b| a.tenant_id == b.tenant_id)
-            .inner_join(products("c"), |a, b, c| a.id == c.id && b.id == c.tenant_id)
-            .inner_join(products("d"), |a, _, _, d| a.id == d.id)
+            .join(products("b").on(|a, b| a.tenant_id == b.tenant_id))
+            .join(products("c").on(|a, b, c| a.id == c.id && b.id == c.tenant_id))
+            .join(products("d").on(|a, _, _, d| a.id == d.id))
             .select(|a, b, _, _| (a.id, b.id))
             .order_by(|p| p.1);
         let (src, plan) = q.into_parts();
@@ -2188,12 +2188,12 @@ mod tests {
     #[test]
     fn repeated_correlations_preserve_missing_rows_and_counts() {
         let (src, plan) = products("a")
-            .left_join(products("b"), |a, b| a.id == b.tenant_id)
+            .left_join(products("b").on(|a, b| a.id == b.tenant_id))
             .query(|a, b| a.id > 0 && b.id != Some(10))
-            .inner_join(products("c"), |a, _, c| a.id == c.tenant_id)
-            .inner_join(products("d"), |a, _, c, d| {
+            .join(products("c").on(|a, _, c| a.id == c.tenant_id))
+            .join(products("d").on(|a, _, c, d| {
                 a.id == d.tenant_id && c.id == d.id
-            })
+            }))
             .select(|a, b, c, d| (a.id, b.id, c.id, d.id))
             .into_parts();
         let u = Scalar::U64;
@@ -2226,9 +2226,9 @@ mod tests {
     #[test]
     fn cross_branch_checks_finish_before_opening_the_next_branch() {
         let q = products("a")
-            .inner_join(products("b"), |a, b| a.tenant_id == b.tenant_id)
+            .join(products("b").on(|a, b| a.tenant_id == b.tenant_id))
             .query(|a, b| a.id / b.id > 0)
-            .inner_join(products("c"), |a, _, c| a.id == c.id)
+            .join(products("c").on(|a, _, c| a.id == c.id))
             .select(|a, _, _| a.id)
             .take(1);
         let (src, plan) = q.into_parts();
@@ -2256,9 +2256,9 @@ mod tests {
         let gate = products("gate").without(products("blocked").on(|a, b| a.id == b.id));
         let q = products("base")
             .with(gate.on(|a, b| a.id == b.id))
-            .left_join(products("middle"), |a, b| a.id == b.tenant_id)
+            .left_join(products("middle").on(|a, b| a.id == b.tenant_id))
             .query(|_, b| b.id != Some(11))
-            .left_join(products("tail"), |a, _, c| a.id == c.tenant_id)
+            .left_join(products("tail").on(|a, _, c| a.id == c.tenant_id))
             .select(|a, b, c| (a.id, b.id, c.id));
         let (src, plan) = q.into_parts();
         let (tpl, params, names) = lower_join_to_physical(src.tree(), &plan, Fetch::All).unwrap();
@@ -2286,7 +2286,7 @@ mod tests {
     #[test]
     fn join_checks_right_then_left_keys_before_windowed_projection() {
         let q = products("left")
-            .inner_join(products("right"), |a, b| a.id == b.id)
+            .join(products("right").on(|a, b| a.id == b.id))
             .select(|a, _| a.name)
             .take(1);
         let (src, plan) = q.into_parts();
@@ -2329,9 +2329,9 @@ mod tests {
         for equality in [true, false] {
             let q = products("left")
                 .query(|p| p.tenant_id == 7)
-                .inner_join(products("right"), move |a, b| {
+                .join(linqr::Rel::<Product, Product>::new(move |a, b| {
                     if equality { a.id == b.id } else { a.id > b.id }
-                })
+                }).on(products("right")))
                 .select(|a, b| (a.id, b.name));
             let (src, plan) = q.into_parts();
             let wrapped = lower_join_to_physical(src.tree(), &plan, Fetch::All);
@@ -2412,7 +2412,7 @@ mod tests {
             .with(gate.on(|a, b| a.id == b.id))
             .join(products("middle").on(|a, b| a.id == b.tenant_id))
             .query(|_, b| b.price > 6)
-            .left_join(tail, |_, b, c| b.id == c.id)
+            .left_join(tail.on(|_, b, c| b.id == c.id))
             .select(|a, b, c| (a.name, b.tier, c.category));
         let (src, plan) = q.into_parts();
         let (mut tpl, params, names) =
@@ -2853,7 +2853,7 @@ mod tests {
             scope: None,
         };
         let q = orders_tbl
-            .left_join(lines_tbl, |o, l| o.id == l.order_id && o.customer == l.sku)
+            .left_join(lines_tbl.on(|o, l| o.id == l.order_id && o.customer == l.sku))
             .select(|o, l| (o.id, l.id))
             .order_by(|r| r.0);
         let (src, plan) = q.into_parts();
@@ -2863,7 +2863,7 @@ mod tests {
         assert_eq!(step.kind, PhysicalJoinKind::Left);
         assert_eq!(step.key_pairs.len(), 2);
         let mem_expected: Vec<(u64, Option<u64>)> = (&orders_seed)
-            .left_join(&lines_seed, |o, l| o.id == l.order_id && o.customer == l.sku)
+            .left_join(lines_seed.on(|o, l| o.id == l.order_id && o.customer == l.sku))
             .select(|o, l| (o.id, l.id))
             .order_by(|r| r.0)
             .all()

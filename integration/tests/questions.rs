@@ -226,50 +226,37 @@ async fn groups_qualify_the_right_input_without_changing_left_multiplicity() -> 
             let query = $q.order_by(|t| t.id).select(|t| t.id);
             let plan = query.plan();
             assert_eq!(query.all()?, $expected);
-            assert_eq!(plan.bind((&left, &right)).all().await?, $expected);
-            assert_eq!(plan.bind((&a, &b)).all()?, $expected);
+            assert_eq!(plan.on((&left, &right)).all().await?, $expected);
+            assert_eq!(plan.on((&a, &b)).all()?, $expected);
         }};
     }
-    check!(
-        rows.with(items.having(|g| g.at_least(2)).on(|t, i| t.id == i.ticket)),
-        [1]
-    );
-    check!(
-        rows.with(items.having(|g| g.at_least(0)).on(|t, i| t.id == i.ticket)),
-        [1, 2]
-    );
-    check!(
-        rows.with(
-            items
-                .having(|g| g.every(|i| i.ready))
-                .on(|t, i| t.id == i.ticket)
-        ),
+    let lines = Rel::<Ticket, Item>::new(|t, i| t.id == i.ticket);
+    let qty = Item::value(|i| i.qty);
+    check!(rows.with(lines.on(&items).at_least(2)), [1]);
+    check!(rows.with(lines.on(&items).at_least(0)), [0, 1, 2, 3, 4]);
+    check!(rows.with(lines.on(&items).every(|i| i.ready)), [0, 2, 3, 4]);
+    check!(rows.without(lines.on(&items).every(q!(|i| i.ready))), [1]);
+    let ready = Item::rule(|i| i.ready);
+    assert_eq!(
+        rows.with(lines.on(&items))
+            .with(lines.on(&items).every(ready.test()))
+            .select(|t| t.id).all()?,
         [2]
     );
+    // Apply the window before looking for a failing child.
     check!(
-        rows.without(
-            items
-                .having(|g| g.every(q!(|i| i.ready)))
-                .on(|t, i| t.id == i.ticket)
-        ),
-        [0, 1, 3, 4]
+        rows.with(lines.on(items.order_by(|i| i.id).take(1)).every(ready.test())),
+        [0, 1, 2, 3, 4]
     );
-    check!(
-        rows.with(
-            items
-                .having(|g| g.sum(|i| i.qty).above(5))
-                .on(|t, i| t.id == i.ticket)
-        ),
-        [2]
-    );
-    check!(
-        rows.with(
-            items
-                .having(|g| g.sum(q!(|i| i.qty)).above(4))
-                .on(|t, i| t.id == i.ticket)
-        ),
-        [1, 2]
-    );
+    check!(rows.with(lines.on(&items).sum(qty).above(5)), [2]);
+    check!(rows.with(lines.on(&items).sum(q!(|i| i.qty)).above(4)), [1, 2]);
+    check!(rows.with(lines.on(&items).sum(qty).above(-1)), [0, 1, 2, 3, 4]);
+    check!(rows.without(lines.on(&items).sum(qty).above(-1)), Vec::<i64>::new());
+    // Ticket 1 totals -5, ticket 2 totals 2, and missing groups total zero.
+    let margin = Item::value(|i| i.qty - 5);
+    check!(rows.with(lines.on(&items).sum(margin).above(-5)), [0, 2, 3, 4]);
+    check!(rows.without(lines.on(&items).sum(margin).above(-5)), [1]);
+    check!(rows.with(lines.on(&items).query(ready.test()).sum(qty).above(2)), [2]);
     Ok(())
 }
 

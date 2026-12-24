@@ -1590,7 +1590,7 @@ fn proptest_cross_topology_oracles() {
 
 // ============================================================================
 // Suffix matching (`EndsWith`), Unicode case folding (`Lower`/`Upper`),
-// `Option` ordering, composite & `left_join`, and `.has` / `.lacks` across
+// `Option` ordering, composite & `left_join`, and `.with` / `.without` across
 // both frontends and all live engines.
 // ============================================================================
 
@@ -1687,13 +1687,13 @@ fn proptest_rebuild_operators_and_left_join_across_oracles() {
 
         // 3. Composite-key `left_join` with multi-row `q!(|o, l| ..)` and unadorned `|o, l|` across all 5 engines:
         let expected_left: Vec<(u64, Option<u64>)> = orders
-            .left_join(&lines, |o, l| o.id == l.order_id && o.tenant_id == l.id)
+            .left_join(lines.on(|o, l| o.id == l.order_id && o.tenant_id == l.id))
             .select(|o, l| (o.id, l.id))
             .order_by(|r| (r.0, r.1))
             .all()
             .unwrap();
         let vec_left_q: Vec<(u64, Option<u64>)> = orders
-            .left_join(&lines, q!(|o, l| o.id == l.order_id && o.tenant_id == l.id))
+            .left_join(lines.on(q!(|o, l| o.id == l.order_id && o.tenant_id == l.id)))
             .select(q!(|o, l| (o.id, l.id)))
             .order_by(q!(|r| (r.0, r.1)))
             .all()
@@ -1701,7 +1701,7 @@ fn proptest_rebuild_operators_and_left_join_across_oracles() {
         prop_assert_eq!(&vec_left_q, &expected_left);
         prop_assert_eq!(
             sq_orders
-                .left_join(sq_lines, |o, l| o.id == l.order_id && o.tenant_id == l.id)
+                .left_join(sq_lines.on(|o, l| o.id == l.order_id && o.tenant_id == l.id))
                 .select(|o, l| (o.id, l.id))
                 .order_by(|r| (r.0, r.1))
                 .all()
@@ -1710,7 +1710,7 @@ fn proptest_rebuild_operators_and_left_join_across_oracles() {
         );
         prop_assert_eq!(
             jd_orders
-                .left_join(jd_lines, q!(|o, l| o.id == l.order_id && o.tenant_id == l.id))
+                .left_join(jd_lines.on(q!(|o, l| o.id == l.order_id && o.tenant_id == l.id)))
                 .select(q!(|o, l| (o.id, l.id)))
                 .order_by(q!(|r| (r.0, r.1)))
                 .all()
@@ -1773,7 +1773,7 @@ fn proptest_rebuild_operators_and_left_join_across_oracles() {
                 let r1 = plan_q.on(pg_orders).all().await.unwrap();
                 let r2 = fold_c.on(pg_orders).all().await.unwrap();
                 let r3 = pg_orders
-                    .left_join(pg_lines, q!(|o, l| o.id == l.order_id && o.tenant_id == l.id))
+                    .left_join(pg_lines.on(q!(|o, l| o.id == l.order_id && o.tenant_id == l.id)))
                     .select(|o, l| (o.id, l.id))
                     .order_by(|r| (r.0, r.1))
                     .all()
@@ -1809,7 +1809,7 @@ fn proptest_rebuild_operators_and_left_join_across_oracles() {
             prop_assert_eq!(plan_q.on(ord_coll).all().unwrap(), expected_ids);
             prop_assert_eq!(
                 ord_coll
-                    .left_join(lin_coll, |o, l| o.id == l.order_id && o.tenant_id == l.id)
+                    .left_join(lin_coll.on(|o, l| o.id == l.order_id && o.tenant_id == l.id))
                     .select(|o, l| (o.id, l.id))
                     .order_by(|r| (r.0, r.1))
                     .all()

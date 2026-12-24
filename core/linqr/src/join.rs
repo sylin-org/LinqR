@@ -15,88 +15,78 @@ use std::sync::{Arc, Mutex};
 
 mod plan;
 mod qualify;
-pub use qualify::{Qualified, RelatedSum};
+pub use qualify::RelatedSum;
 pub use plan::*;
 
-/// A reusable relationship predicate between two entity types.
-pub struct Rel<
-    A: Queryable,
-    B: Queryable,
-    PA = <A as Queryable>::Proxy,
-    PB = <B as Queryable>::Proxy,
->(pub fn(&PA, &PB) -> bool, PhantomData<fn() -> (A, B)>);
-impl<A: Queryable, B: Queryable, PA, PB> Copy for Rel<A, B, PA, PB> {}
-impl<A: Queryable, B: Queryable, PA, PB> Clone for Rel<A, B, PA, PB> {
-    fn clone(&self) -> Self {
-        *self
-    }
+/// A captured join condition with two distinct row roles and no data handles.
+pub struct Rel<L, R> {
+    on: Result<JoinExpression, EvalError>,
+    roles: PhantomData<fn(L, R)>,
 }
-impl<A: Queryable, B: Queryable, PA, PB> Rel<A, B, PA, PB> {
-    pub const fn new(predicate: fn(&PA, &PB) -> bool) -> Self {
-        Self(predicate, PhantomData)
+
+impl<L: Queryable, R: Queryable> Rel<L, R> {
+    pub fn new<O: IntoJoinFilter<Pair<L, R>>>(f: impl Fn(&L::Proxy, &R::Proxy) -> O) -> Self {
+        Self { on: O::lower_pred(|p| f(&p.0, &p.1)), roles: PhantomData }
+    }
+
+    /// Bind the right role. The same declaration can be used on other sources.
+    pub fn on<I: JoinInput<Row = R>>(&self, input: I) -> Edge<I, L, R::Proxy, bool> {
+        Relationship { input, key: Key::Saved(self.on.clone()), criterion: (), proxy: PhantomData }
     }
 }
 
-/// Declares a canonical join predicate between `Self` and `B` for `.has_rel(..)` / `.lacks_rel(..)`.
-pub trait RelatedTo<B: Queryable>: Queryable {
-    const REL: Rel<Self, B> = Rel::new(Self::rel);
-    fn rel(a: &Self::Proxy, b: &B::Proxy) -> bool {
-        (Self::REL.0)(a, b)
-    }
+// Only the enclosing join knows the complete signature of an inline predicate.
+// A saved two-row declaration has already lowered it with both row types known.
+enum Key<F> {
+    Inline(F),
+    Saved(Result<JoinExpression, EvalError>),
 }
 
-/// Right input with a predicate whose signature is supplied by the consuming join.
+/// A right input, its join condition and any per-parent requirement.
 pub struct Relationship<I, P, F, C = ()> {
-    criterion: C,
     input: I,
-    predicate: F,
+    key: Key<F>,
+    criterion: C,
     proxy: PhantomData<fn(&P)>,
 }
 
+type Edge<I, L, P, O, C = ()> = Relationship<I, P, fn(&<L as Queryable>::Proxy, &P) -> O, C>;
+
+impl<I, P, F, C> Relationship<I, P, F, C> {
+    fn split<Shape: Queryable, O: IntoJoinFilter<Shape>>(
+        self, apply: impl Fn(&F, &Shape::Proxy) -> O,
+    ) -> (I, Result<JoinExpression, EvalError>, C) {
+        let on = match self.key {
+            Key::Inline(f) => O::lower_pred(|p| apply(&f, p)),
+            Key::Saved(on) => on,
+        };
+        (self.input, on, self.criterion)
+    }
+}
+
 pub trait On: JoinInput + Sized {
-    /// Qualify each nonempty group before testing membership in the left input.
-    fn having(self, f: impl FnOnce(qualify::Matches<Self::Row>) -> Qualified<Self::Row>) -> qualify::Having<Self> {
-        qualify::Having(self, f(qualify::Matches(PhantomData)))
-    }
-
     fn on<F>(self, predicate: F) -> Relationship<Self, <Self::Row as Queryable>::Proxy, F> {
-        Relationship {
-            criterion: (),
-            input: self,
-            predicate,
-            proxy: PhantomData,
-        }
-    }
-
-    fn via<A: Queryable>(
-        self,
-        rel: Rel<A, Self::Row>,
-    ) -> Relationship<
-        Self,
-        <Self::Row as Queryable>::Proxy,
-        fn(&A::Proxy, &<Self::Row as Queryable>::Proxy) -> bool,
-    > {
-        Relationship {
-            criterion: (),
-            input: self,
-            predicate: rel.0,
-            proxy: PhantomData,
-        }
+        Relationship { input: self, key: Key::Inline(predicate), criterion: (), proxy: PhantomData }
     }
 }
 impl<I: JoinInput> On for I {}
 
+/// Emit one result per matching pair.
 pub trait Join<D>: Sized {
     type Output;
     fn join(self, relationship: D) -> Self::Output;
 }
 
-/// Filters the left input by the existence of a match in the right input.
+/// Keep unmatched left rows with an absent right side.
+pub trait LeftJoin<D>: Sized {
+    type Output;
+    fn left_join(self, relationship: D) -> Self::Output;
+}
+
+/// Filter left rows by a relationship without multiplying them.
 pub trait With<D>: Sized {
     type Output;
-    /// Keeps every left occurrence that has at least one related row.
     fn with(self, relationship: D) -> Self::Output;
-    /// Keeps every left occurrence that has no related rows.
     fn without(self, relationship: D) -> Self::Output;
 }
 
@@ -640,163 +630,44 @@ where
 pub trait SameBackend<B> {}
 impl<B> SameBackend<B> for B {}
 
-/// Flat natural-language inner and left joins accepting capturing closures and `q!(|a, b| ..)`.
-pub trait FlatJoinExt: JoinStart + Sized {
-    fn inner_join<J, Out, F>(
-        self,
-        right: J,
-        on: F,
-    ) -> Joined<
-        Self::Backend,
-        Pair<Self::Row, J::Row>,
-        2,
-        (Branch<Self::Row, Self::Spec, false>, Branch<J::Row, J::Spec, false>),
-        (Self::Handles, J::Handles),
-    >
-    where
-        J: JoinInput,
-        J::Backend: SameBackend<Self::Backend>,
-        J: JoinInput<Backend = Self::Backend>,
-        Out: IntoJoinFilter<Pair<Self::Row, J::Row>>,
-        F: Fn(&<Self::Row as Queryable>::Proxy, &<J::Row as Queryable>::Proxy) -> Out,
-    {
-        let on = Out::lower_pred(|p| on(&p.0, &p.1));
-        let (left, lh) = self.into_branch();
-        let (right, rh) = right.into_branch();
-        Joined::new(
-            JoinTree::Source(()).append(on, Self::Row::LEAVES),
-            (left, right),
-            (lh, rh),
-        )
-    }
-
-    fn left_join<J, Out, F>(
-        self,
-        right: J,
-        on: F,
-    ) -> Joined<
-        Self::Backend,
-        Pair<Self::Row, NullableRow<J::Row>>,
-        2,
-        (Branch<Self::Row, Self::Spec, false>, Branch<J::Row, J::Spec, true>),
-        (Self::Handles, J::Handles),
-    >
-    where
-        J: JoinInput,
-        J::Backend: SameBackend<Self::Backend>,
-        J: JoinInput<Backend = Self::Backend>,
-        J::Row: OptionalField,
-        <J::Row as OptionalField>::OptProxy: QProxy,
-        Out: IntoJoinFilter<Pair<Self::Row, J::Row>>,
-        F: Fn(&<Self::Row as Queryable>::Proxy, &<J::Row as Queryable>::Proxy) -> Out,
-    {
-        let on = Out::lower_pred(|p| on(&p.0, &p.1));
-        let (left, lh) = self.into_branch();
-        let (right, rh) = right.into_branch();
-        let right = right.into_left();
-        Joined::new(
-            JoinTree::Source(()).append_left(on, Self::Row::LEAVES, <J::Row as Queryable>::LEAVES),
-            (left, right),
-            (lh, rh),
-        )
-    }
-}
-impl<I: JoinStart> FlatJoinExt for I {}
-
-/// Flat natural-language semi-joins and anti-joins.
-pub trait HasExt: JoinInput + Sized
-where
-    Self::Backend: RelationshipBackend<Self::Source>,
-{
-    fn has<J, Out, F>(self, right: J, on: F) -> RelatedQuery<Self, J>
-    where
-        J: JoinInput,
-        J::Backend: SameBackend<Self::Backend>,
-        J: JoinInput<Backend = Self::Backend>,
-        Out: IntoJoinFilter<Pair<Self::Row, J::Row>>,
-        F: Fn(&<Self::Row as Queryable>::Proxy, &<J::Row as Queryable>::Proxy) -> Out,
-    {
-        related_expr::<Self, J, _, _>(self, right, on, None, true)
-    }
-
-    fn lacks<J, Out, F>(self, right: J, on: F) -> RelatedQuery<Self, J>
-    where
-        J: JoinInput,
-        J::Backend: SameBackend<Self::Backend>,
-        J: JoinInput<Backend = Self::Backend>,
-        Out: IntoJoinFilter<Pair<Self::Row, J::Row>>,
-        F: Fn(&<Self::Row as Queryable>::Proxy, &<J::Row as Queryable>::Proxy) -> Out,
-    {
-        related_expr::<Self, J, _, _>(self, right, on, None, false)
-    }
-
-    fn has_qualified<J, Out, F>(
-        self,
-        right: qualify::Having<J>,
-        on: F,
-    ) -> RelatedQuery<Self, J>
-    where
-        J: JoinInput<Backend = Self::Backend>,
-        Out: IntoJoinFilter<Pair<Self::Row, J::Row>>,
-        F: Fn(&<Self::Row as Queryable>::Proxy, &<J::Row as Queryable>::Proxy) -> Out,
-    {
-        related_expr::<Self, J, _, _>(self, right.0, on, right.1 .0, true)
-    }
-
-    fn lacks_qualified<J, Out, F>(
-        self,
-        right: qualify::Having<J>,
-        on: F,
-    ) -> RelatedQuery<Self, J>
-    where
-        J: JoinInput<Backend = Self::Backend>,
-        Out: IntoJoinFilter<Pair<Self::Row, J::Row>>,
-        F: Fn(&<Self::Row as Queryable>::Proxy, &<J::Row as Queryable>::Proxy) -> Out,
-    {
-        related_expr::<Self, J, _, _>(self, right.0, on, right.1 .0, false)
-    }
-
-    fn has_rel<J>(self, right: J) -> RelatedQuery<Self, J>
-    where
-        Self::Row: RelatedTo<J::Row>,
-        J: JoinInput<Backend = Self::Backend>,
-    {
-        related_expr::<Self, J, bool, _>(self, right, Self::Row::rel, None, true)
-    }
-
-    fn lacks_rel<J>(self, right: J) -> RelatedQuery<Self, J>
-    where
-        Self::Row: RelatedTo<J::Row>,
-        J: JoinInput<Backend = Self::Backend>,
-    {
-        related_expr::<Self, J, bool, _>(self, right, Self::Row::rel, None, false)
-    }
-}
-impl<I: JoinInput> HasExt for I where I::Backend: RelationshipBackend<I::Source> {}
-
-impl<I, J, L, R, P> Join<Relationship<J, P, fn(&L::Proxy, &P) -> bool>> for I
+impl<I, J, L, R, P, O> Join<Edge<J, L, P, O>> for I
 where
     I: JoinStart<Row = L>,
     J: JoinInput<Row = R, Backend = I::Backend>,
+    J::Backend: SameBackend<I::Backend>,
     L: Queryable,
     R: Queryable<Proxy = P>,
+    O: IntoJoinFilter<Pair<L, R>>,
 {
-    type Output = Joined<
-        I::Backend,
-        Pair<L, R>,
-        2,
-        (Branch<L, I::Spec>, Branch<R, J::Spec>),
-        (I::Handles, J::Handles),
-    >;
-    fn join(self, relationship: Relationship<J, P, fn(&L::Proxy, &P) -> bool>) -> Self::Output {
-        let on = predicate::<Pair<L, R>>(|p| (relationship.predicate)(&p.0, &p.1));
+    type Output = Joined<I::Backend, Pair<L, R>, 2, (InputBranch<I>, InputBranch<J>), (I::Handles, J::Handles)>;
+
+    fn join(self, edge: Edge<J, L, P, O>) -> Self::Output {
+        let (right, on, ()) = edge.split::<Pair<L, R>, _>(|f, p| f(&p.0, &p.1));
         let (left, lh) = self.into_branch();
-        let (right, rh) = relationship.input.into_branch();
-        Joined::new(
-            JoinTree::Source(()).append(on, L::LEAVES),
-            (left, right),
-            (lh, rh),
-        )
+        let (right, rh) = right.into_branch();
+        Joined::new(JoinTree::Source(()).append(on, L::LEAVES), (left, right), (lh, rh))
+    }
+}
+
+impl<I, J, L, R, P, O> LeftJoin<Edge<J, L, P, O>> for I
+where
+    I: JoinStart<Row = L>,
+    J: JoinInput<Row = R, Backend = I::Backend>,
+    J::Backend: SameBackend<I::Backend>,
+    L: Queryable,
+    R: Queryable<Proxy = P> + OptionalField,
+    R::OptProxy: QProxy,
+    O: IntoJoinFilter<Pair<L, R>>,
+{
+    type Output = Joined<I::Backend, Pair<L, NullableRow<R>>, 2,
+        (InputBranch<I>, Branch<R, J::Spec, true>), (I::Handles, J::Handles)>;
+
+    fn left_join(self, edge: Edge<J, L, P, O>) -> Self::Output {
+        let (right, on, ()) = edge.split::<Pair<L, R>, _>(|f, p| f(&p.0, &p.1));
+        let (left, lh) = self.into_branch();
+        let (right, rh) = right.into_branch();
+        Joined::new(JoinTree::Source(()).append_left(on, L::LEAVES, <R as Queryable>::LEAVES),
+            (left, right.into_left()), (lh, rh))
     }
 }
 
@@ -811,82 +682,48 @@ type RelatedQuery<I, J> = Query<
     >,
 >;
 
-impl<I, J, L, R, P, C: Into<Qualified<R>>> With<Relationship<J, P, fn(&L::Proxy, &P) -> bool, C>> for I
+impl<I, J, L, R, P, O, C> With<Edge<J, L, P, O, C>> for I
 where
     I: JoinInput<Row = L>,
     I::Backend: RelationshipBackend<I::Source>,
     J: JoinInput<Row = R, Backend = I::Backend>,
+    J::Backend: SameBackend<I::Backend>,
     L: Queryable,
     R: Queryable<Proxy = P>,
+    O: IntoJoinFilter<Pair<L, R>>,
+    C: Into<qualify::Test<R>>,
 {
     type Output = RelatedQuery<I, J>;
 
-    fn with(self, relationship: Relationship<J, P, fn(&L::Proxy, &P) -> bool, C>) -> Self::Output {
-        related(self, relationship, true)
+    fn with(self, edge: Edge<J, L, P, O, C>) -> Self::Output {
+        related(self, edge, true)
     }
 
-    fn without(self, relationship: Relationship<J, P, fn(&L::Proxy, &P) -> bool, C>) -> Self::Output {
-        related(self, relationship, false)
+    fn without(self, edge: Edge<J, L, P, O, C>) -> Self::Output {
+        related(self, edge, false)
     }
 }
 
-fn related_expr<I, J, Out, F>(
-    left: I,
-    right: J,
-    predicate: F,
-    qualifier: Option<qualify::Criterion>,
-    presence: bool,
+fn related<I, J, P, O, C>(
+    left: I, edge: Edge<J, I::Row, P, O, C>, presence: bool,
 ) -> RelatedQuery<I, J>
 where
     I: JoinInput,
     I::Backend: RelationshipBackend<I::Source>,
     J: JoinInput<Backend = I::Backend>,
-    Out: IntoJoinFilter<Pair<I::Row, J::Row>>,
-    F: Fn(&<I::Row as Queryable>::Proxy, &<J::Row as Queryable>::Proxy) -> Out,
+    J::Row: Queryable<Proxy = P>,
+    O: IntoJoinFilter<Pair<I::Row, J::Row>>,
+    C: Into<qualify::Test<J::Row>>,
 {
-    let on = Out::lower_pred(|p| predicate(&p.0, &p.1));
+    let (right, on, criterion) = edge.split::<Pair<I::Row, J::Row>, _>(|f, p| f(&p.0, &p.1));
     let (left, lh) = left.into_branch();
-    let (mut right, rh) = right.into_branch();
-    let on = on.and_then(|on| {
-        if let Some(test) = qualifier {
-            let pairs = on.equality_key_pairs(I::Row::LEAVES)?;
-            let keys: Vec<FieldId> = pairs.into_iter().map(|(_, r)| r).collect();
-            test.apply(&mut right.plan, &keys)?;
-        }
-        Ok(on)
-    });
+    let (right, rh) = right.into_branch();
     Query::from_input(
         Bound {
-            spec: RelatedPlan {
-                left,
-                right,
-                on,
-                presence,
-            },
+            spec: RelatedPlan::new(left, right, on, criterion.into(), presence),
             handles: (lh, rh),
         },
         I::Row::plan(),
-    )
-}
-
-fn related<I, J, L, R, P, C: Into<Qualified<R>>>(
-    left: I,
-    right: Relationship<J, P, fn(&L::Proxy, &P) -> bool, C>,
-    presence: bool,
-) -> RelatedQuery<I, J>
-where
-    I: JoinInput<Row = L>,
-    I::Backend: RelationshipBackend<I::Source>,
-    J: JoinInput<Row = R, Backend = I::Backend>,
-    L: Queryable,
-    R: Queryable<Proxy = P>,
-{
-    related_expr::<I, J, bool, _>(
-        left,
-        right.input,
-        right.predicate,
-        right.criterion.into().0,
-        presence,
     )
 }
 
@@ -1047,77 +884,40 @@ macro_rules! joined_scope {
 
 macro_rules! next_join {
     ($arity:literal, $shape:ty, $($n:tt : $ps:ident $h:ident),+; $($ty:ident => $($field:tt),+);+) => {
-        impl<Backend, I, R, P, $($ps, $h,)+ $($ty),+> Join<Relationship<I, P, fn($(&$ty::Proxy,)+ &P) -> bool>>
+        impl<Backend, I, R, P, O, $($ps, $h,)+ $($ty),+> Join<Relationship<I, P, fn($(&$ty::Proxy,)+ &P) -> O>>
             for Joined<Backend, $shape, $arity, ($($ps,)+),($($h,)+)>
         where
             Backend: JoinBackend,
             I: JoinInput<Row = R, Backend = Backend>,
             R: Queryable<Proxy = P>,
+            O: IntoJoinFilter<Pair<$shape, R>>,
             $($ty: Queryable),+
         {
             type Output = Joined<Backend, Pair<$shape, R>, { $arity + 1 }, ($($ps,)+ InputBranch<I>), ($($h,)+ I::Handles)>;
-            fn join(self, next: Relationship<I, P, fn($(&$ty::Proxy,)+ &P) -> bool>) -> Self::Output {
-                let on = predicate::<Pair<$shape, R>>(|p| (next.predicate)($(&p.0$(.$field)+,)+ &p.1));
-                let (right,rh) = next.input.into_branch();
-                Joined::new(self.plan.tree.append(on, <$shape>::LEAVES), ($(self.plan.branches.$n,)+right), ($(self.handles.$n,)+rh))
+            fn join(self, next: Relationship<I, P, fn($(&$ty::Proxy,)+ &P) -> O>) -> Self::Output {
+                let (right, on, ()) = next.split::<Pair<$shape, R>, _>(|f, p| f($(&p.0$(.$field)+,)+ &p.1));
+                let (right, rh) = right.into_branch();
+                Joined::new(self.plan.tree.append(on, <$shape>::LEAVES), ($(self.plan.branches.$n,)+ right), ($(self.handles.$n,)+ rh))
             }
         }
 
-        impl<Backend: JoinBackend, $($ps, $h,)+ $($ty: Queryable),+>
-            Joined<Backend, $shape, $arity, ($($ps,)+), ($($h,)+)>
+        impl<Backend, I, R, P, O, $($ps, $h,)+ $($ty),+> LeftJoin<Relationship<I, P, fn($(&$ty::Proxy,)+ &P) -> O>>
+            for Joined<Backend, $shape, $arity, ($($ps,)+),($($h,)+)>
+        where
+            Backend: JoinBackend,
+            I: JoinInput<Row = R, Backend = Backend>,
+            R: Queryable<Proxy = P> + OptionalField,
+            R::OptProxy: QProxy,
+            O: IntoJoinFilter<Pair<$shape, R>>,
+            $($ty: Queryable),+
         {
-            pub fn inner_join<I, R, Out, F>(
-                self,
-                right: I,
-                on: F,
-            ) -> Joined<
-                Backend,
-                Pair<$shape, R>,
-                { $arity + 1 },
-                ($($ps,)+ InputBranch<I>),
-                ($($h,)+ I::Handles),
-            >
-            where
-                I: JoinInput<Row = R, Backend = Backend>,
-                R: Queryable,
-                Out: IntoJoinFilter<Pair<$shape, R>>,
-                F: Fn($(&$ty::Proxy,)+ &R::Proxy) -> Out,
-            {
-                let on = Out::lower_pred(|p| on($(&p.0$(.$field)+,)+ &p.1));
+            type Output = Joined<Backend, Pair<$shape, NullableRow<R>>, { $arity + 1 },
+                ($($ps,)+ Branch<R, I::Spec, true>), ($($h,)+ I::Handles)>;
+            fn left_join(self, next: Relationship<I, P, fn($(&$ty::Proxy,)+ &P) -> O>) -> Self::Output {
+                let (right, on, ()) = next.split::<Pair<$shape, R>, _>(|f, p| f($(&p.0$(.$field)+,)+ &p.1));
                 let (right, rh) = right.into_branch();
-                Joined::new(
-                    self.plan.tree.append(on, <$shape>::LEAVES),
-                    ($(self.plan.branches.$n,)+ right),
-                    ($(self.handles.$n,)+ rh),
-                )
-            }
-
-            pub fn left_join<I, R, Out, F>(
-                self,
-                right: I,
-                on: F,
-            ) -> Joined<
-                Backend,
-                Pair<$shape, NullableRow<R>>,
-                { $arity + 1 },
-                ($($ps,)+ Branch<R, I::Spec, true>),
-                ($($h,)+ I::Handles),
-            >
-            where
-                I: JoinInput<Row = R, Backend = Backend>,
-                R: Queryable + OptionalField,
-                R::OptProxy: QProxy,
-                Out: IntoJoinFilter<Pair<$shape, R>>,
-                F: Fn($(&$ty::Proxy,)+ &R::Proxy) -> Out,
-            {
-                let on = Out::lower_pred(|p| on($(&p.0$(.$field)+,)+ &p.1));
-                let (right, rh) = right.into_branch();
-                let right = right.into_left();
-                Joined::new(
-                    self.plan.tree.append_left(on, <$shape>::LEAVES, <R as Queryable>::LEAVES),
-                    ($(self.plan.branches.$n,)+ right),
-                    ($(self.handles.$n,)+ rh),
-                )
+                Joined::new(self.plan.tree.append_left(on, <$shape>::LEAVES, <R as Queryable>::LEAVES),
+                    ($(self.plan.branches.$n,)+ right.into_left()), ($(self.handles.$n,)+ rh))
             }
         }
     };

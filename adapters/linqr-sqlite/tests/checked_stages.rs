@@ -107,7 +107,7 @@ async fn checked_work_survives_indexed_filters_windows_and_terminals() -> Result
     let checked_filter = Reading::plan().query(|r| r.numerator + 1 > 0);
     assert_eq!(
         table
-            .has(selected, |r, s| r.id == s.id)
+            .with(selected.on(|r, s| r.id == s.id))
             .query(|r| r.numerator + 1 > 0)
             .count().await?,
         1
@@ -598,25 +598,25 @@ fn row_scopes_compose_across_same_schema_joins_and_boundary_permits_notify_atomi
             let ids = (&left).join((&right).on(|a, b| a.parent == b.id))
                 .select(|a, _| a.id).all().unwrap();
             assert_eq!(ids, [1]);
-            let ids = (&left).inner_join(&right, |a, b| a.parent == b.id)
-                .inner_join(&narrower, |a, _, c| a.id == c.id)
+            let ids = (&left).join(right.on(|a, b| a.parent == b.id))
+                .join(narrower.on(|a, _, c| a.id == c.id))
                 .select(|a, b, c| (a.id, b.id, c.id)).all().unwrap();
             assert_eq!(ids, [(1, 2, 1)]);
             assert_eq!((&left).count().unwrap(), 1);
-            let matched = rows.has(&right, |a, b| a.parent == b.id).all().unwrap();
+            let matched = rows.with(right.on(|a, b| a.parent == b.id)).all().unwrap();
             assert_eq!(matched.len(), 1);
             assert_eq!(matched[0].points, 8);
 
             let left = rows
                 .scoped_permit(&permit)
-                .lacks(rows.query(|b| b.points > 0), |a, b| a.parent == b.id)
+                .without(rows.query(|b| b.points > 0).on(|a, b| a.parent == b.id))
                 .select(|t| t.id)
                 .all()
                 .unwrap();
             assert_eq!(left, [2]);
 
             let ids = rows
-                .inner_join(&right, |a, b| a.parent == b.id)
+                .join(right.on(|a, b| a.parent == b.id))
                 .query(|_, b| b.id == 2)
                 .select(|a, _| a.id)
                 .all()
@@ -695,7 +695,7 @@ fn a_fence_guards_join_inputs_only_from_a_filter_that_can_fail() -> Result<(), S
     let closed = |plan: linqr_store::ExecutionPlan| {
         plan.steps.iter().any(|step| step.operation.contains("CO-ROUTINE") || step.operation.contains("MATERIALIZE"))
     };
-    let joined = || (&visible).inner_join(&visible, |a, b| a.id == b.id);
+    let joined = || (&visible).join(visible.on(|a, b| a.id == b.id));
     assert!(!closed(joined().query(|_, b| b.numerator > 0).select(|a, _| a.id).explain()?));
     let checked = || joined().query(|_, b| b.numerator / b.denominator > 0).select(|a, _| a.id);
     assert!(closed(checked().explain()?));

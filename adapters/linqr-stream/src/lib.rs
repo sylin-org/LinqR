@@ -696,8 +696,7 @@ impl_feed_sources!(
 #[derive(Clone, Copy, Debug)]
 pub struct FeedJoin;
 
-/// Relationship-filtered source returned by `.with(..)` / `.without(..)` / `.has(..)` /
-/// `.lacks(..)` on a [`Feed`] or [`ScopedFeed`]. Drops upstream streams immediately and refuses
+/// Relationship-filtered source returned by `.with(..)` / `.without(..)` on a [`Feed`] or [`ScopedFeed`]. Drops upstream streams immediately and refuses
 /// execution with [`FeedError::UnsupportedJoin`] on zero polls.
 pub struct FeedRelated<T: Queryable>(PhantomData<fn() -> T>);
 
@@ -706,7 +705,7 @@ impl<T: Queryable> LinqSource for FeedRelated<T> {
     type Family = AsyncAdapter;
 }
 
-/// Joined source returned by `.join(..)` / `.inner_join(..)` / `.left_join(..)` on a [`Feed`] or
+/// Joined source returned by `.join(..)` / `.left_join(..)` on a [`Feed`] or
 /// [`ScopedFeed`]. Drops upstream streams immediately and refuses execution with
 /// [`FeedError::UnsupportedJoin`] on zero polls.
 pub struct FeedJoined<Shape: Queryable>(PhantomData<fn() -> Shape>);

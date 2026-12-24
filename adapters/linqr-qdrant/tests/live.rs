@@ -394,7 +394,7 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
         .order_by(|d| d.embedding.l2_distance(probe))
         .take(2)
         .seam()
-        .inner_join(titles.seam(), |d, t| d.id == t.id)
+        .join(titles.seam().on(|d, t| d.id == t.id))
         .select(|d, t| (d.id, t.title))
         .all()
         .unwrap();

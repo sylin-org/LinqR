@@ -45,13 +45,6 @@ impl Line {
     }
 }
 
-const ORDER_LINES: Rel<Order, Line> =
-    Rel::new(|o, l| o.tenant == l.tenant && o.id == l.order_id);
-
-impl RelatedTo<Refund> for Order {
-    const REL: Rel<Self, Refund> = Rel::new(|o, r| o.tenant == r.tenant && o.id == r.order_id);
-}
-
 fn sample_orders() -> Vec<Order> {
     vec![
         Order { tenant: 1, id: 10, paid: true, total: 500 },
@@ -188,16 +181,17 @@ fn associative_integer_sum_is_order_independent_and_checks_final_bounds() {
 }
 
 // ============================================================================
-// 2. Composite join keys & Flat inner_join, has, lacks (A5, DX3)
+// 2. Composite keys across pairs and membership
 // ============================================================================
 
 #[test]
-fn composite_join_keys_isolate_tenants_across_inner_join_has_lacks_and_qualified_with() {
+fn composite_keys_isolate_tenants_across_pairs_and_membership() {
     let orders = sample_orders();
     let lines = sample_lines();
 
+    let items = Rel::<Order, Line>::new(|o, l| o.tenant == l.tenant && o.id == l.order_id);
     let joined = orders
-        .inner_join(&lines, |o, l| o.tenant == l.tenant && o.id == l.order_id)
+        .join(items.on(&lines))
         .select(|o, l| (o.tenant, o.id, l.qty))
         .all()
         .unwrap();
@@ -205,14 +199,14 @@ fn composite_join_keys_isolate_tenants_across_inner_join_has_lacks_and_qualified
 
     // Order (1, 30) has no lines; Order (2, 10) must NOT match tenant 1's lines.
     let with_lines = orders
-        .has(&lines, |o, l| o.tenant == l.tenant && o.id == l.order_id)
+        .with(items.on(&lines))
         .select(|o| (o.tenant, o.id))
         .all()
         .unwrap();
     assert_eq!(with_lines, vec![(1, 10), (1, 20), (2, 10)]);
 
     let without_lines = orders
-        .lacks(&lines, |o, l| o.tenant == l.tenant && o.id == l.order_id)
+        .without(items.on(&lines))
         .select(|o| (o.tenant, o.id))
         .all()
         .unwrap();
@@ -220,11 +214,7 @@ fn composite_join_keys_isolate_tenants_across_inner_join_has_lacks_and_qualified
 
     // Only tenant 1 order 10 has at least 2 lines in its own tenant.
     let multi_line = orders
-        .with(
-            lines
-                .having(|m| m.at_least(2))
-                .on(|o, l| o.tenant == l.tenant && o.id == l.order_id),
-        )
+        .with(items.on(&lines).at_least(2))
         .select(|o| (o.tenant, o.id))
         .all()
         .unwrap();
@@ -241,7 +231,7 @@ fn left_join_returns_option_pairs_and_matches_null_safe_predicates_in_both_front
     let refunds = sample_refunds();
 
     let pairs: Vec<(&Order, Option<&Refund>)> = orders
-        .left_join(&refunds, |o, r| o.tenant == r.tenant && o.id == r.order_id)
+        .left_join(refunds.on(|o, r| o.tenant == r.tenant && o.id == r.order_id))
         .pairs()
         .unwrap();
     assert_eq!(
@@ -255,13 +245,13 @@ fn left_join_returns_option_pairs_and_matches_null_safe_predicates_in_both_front
     );
 
     let plain = orders
-        .left_join(&refunds, |o, r| o.tenant == r.tenant && o.id == r.order_id)
+        .left_join(refunds.on(|o, r| o.tenant == r.tenant && o.id == r.order_id))
         .query(|_, r| r.is_none() || r.cents < Some(100))
         .select(|o, r| (o.id, r.cents))
         .all()
         .unwrap();
     let explicit = orders
-        .left_join(&refunds, q!(|o, r| o.tenant == r.tenant && o.id == r.order_id))
+        .left_join(refunds.on(q!(|o, r| o.tenant == r.tenant && o.id == r.order_id)))
         .query(q!(|_, r| r.is_none() || r.cents < Some(100)))
         .select(q!(|o, r| (o.id, r.cents)))
         .all()
@@ -282,14 +272,14 @@ fn multi_binding_q_and_unadorned_closures_share_rules_on_both_join_sides() {
     let min_sub = 70_i64;
 
     let via_q = orders
-        .inner_join(&lines, q!(|o, l| o.tenant == l.tenant && o.id == l.order_id))
+        .join(lines.on(q!(|o, l| o.tenant == l.tenant && o.id == l.order_id)))
         .query(q!(|o, l| o.is_settled() && l.subtotal() >= min_sub))
         .select(q!(|o, l| (o.id, l.subtotal())))
         .all()
         .unwrap();
 
     let via_plain = orders
-        .inner_join(&lines, |o, l| o.tenant == l.tenant && o.id == l.order_id)
+        .join(lines.on(|o, l| o.tenant == l.tenant && o.id == l.order_id))
         .query(|o, l| o.is_settled() && l.subtotal() >= min_sub)
         .select(|o, l| (o.id, l.subtotal()))
         .all()
@@ -300,31 +290,33 @@ fn multi_binding_q_and_unadorned_closures_share_rules_on_both_join_sides() {
 }
 
 // ============================================================================
-// 5. Declared Rel<A, B> & RelatedTo<B> (DX3)
+// 5. Named relationships
 // ============================================================================
 
 #[test]
-fn declared_rel_and_related_to_compose_joins_and_semi_joins() {
+fn one_relationship_selects_pairs_and_parents() {
     let orders = sample_orders();
     let lines = sample_lines();
     let refunds = sample_refunds();
 
+    let order_lines = Rel::<Order, Line>::new(|o, l| o.tenant == l.tenant && o.id == l.order_id);
+    let refunded_by = Rel::<Order, Refund>::new(|o, r| o.tenant == r.tenant && o.id == r.order_id);
     let via_rel = orders
-        .join(lines.via(ORDER_LINES))
+        .join(order_lines.on(&lines))
         .select(|o, l| (o.tenant, o.id, l.qty))
         .all()
         .unwrap();
     assert_eq!(via_rel, vec![(1, 10, 2), (1, 10, 5), (1, 20, 1), (2, 10, 3)]);
 
     let refunded = orders
-        .has_rel(&refunds)
+        .with(refunded_by.on(&refunds))
         .select(|o| (o.tenant, o.id))
         .all()
         .unwrap();
     assert_eq!(refunded, vec![(1, 10), (2, 10)]);
 
     let unrefunded = orders
-        .lacks_rel(&refunds)
+        .without(refunded_by.on(&refunds))
         .select(|o| (o.tenant, o.id))
         .all()
         .unwrap();

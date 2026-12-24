@@ -1,6 +1,6 @@
 //! Certifies the JSON document provider across every capability and mutant
 //! and exercises `JsonDoc::new()`, `Db` / `Collection`, `Rows`, `Monitor`,
-//! `Permit`, `inner_join` / `left_join` / semi-joins, `seek_after`, and the expression operators.
+//! `Permit`, `join` / `left_join` / semi-joins, `seek_after`, and the expression operators.
 
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError};
 use linqr::ir::{ColumnDef, EvalError};
@@ -514,16 +514,16 @@ fn jsondoc_supports_composite_inner_left_semi_joins_and_refuses_cross_database_j
     let tenant_owned = orders.scoped(|o| o.tenant_id == 7);
     let tenant = &tenant_owned;
 
-    // Semi-joins `.has` and `.lacks`
+    // Semi-joins `.with` and `.without`
     let has_ids: Vec<u64> = tenant
-        .has(&lines, |o, l| o.id == l.order_id)
+        .with(lines.on(|o, l| o.id == l.order_id))
         .order_by(|o| o.id)
         .select(|o| o.id)
         .all()?;
     assert_eq!(has_ids, [1]);
 
     let lacks_ids: Vec<u64> = tenant
-        .lacks(&lines, |o, l| o.id == l.order_id)
+        .without(lines.on(|o, l| o.id == l.order_id))
         .order_by(|o| o.id)
         .select(|o| o.id)
         .all()?;
@@ -531,24 +531,24 @@ fn jsondoc_supports_composite_inner_left_semi_joins_and_refuses_cross_database_j
 
     // Joined `.sum`, `.count`, `.exists`, and `.select(..).group_by(..)`
     let sum: Decimal = tenant
-        .inner_join(&lines, |o, l| o.id == l.order_id)
+        .join(lines.on(|o, l| o.id == l.order_id))
         .sum(|_, l| l.unit_price * l.qty)?;
     assert_eq!(sum, dec("450"));
 
     assert_eq!(
         tenant
-            .inner_join(&lines, |o, l| o.id == l.order_id)
+            .join(lines.on(|o, l| o.id == l.order_id))
             .count()?,
         2
     );
     assert!(
         tenant
-            .inner_join(&lines, |o, l| o.id == l.order_id)
+            .join(lines.on(|o, l| o.id == l.order_id))
             .exists()?
     );
 
     let rollup: Vec<(String, u64, Decimal)> = tenant
-        .inner_join(&lines, |o, l| o.id == l.order_id)
+        .join(lines.on(|o, l| o.id == l.order_id))
         .select(|o, l| (o.region.clone(), l.unit_price * l.qty))
         .group_by(|r| r.0.clone())
         .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
@@ -558,7 +558,7 @@ fn jsondoc_supports_composite_inner_left_semi_joins_and_refuses_cross_database_j
 
     // Filtered right branch + `.left_join(..)`
     let left_rows: Vec<(u64, Option<String>)> = tenant
-        .left_join(lines.query(|l| l.line_no >= 1), |o, l| o.id == l.order_id)
+        .left_join(lines.query(|l| l.line_no >= 1).on(|o, l| o.id == l.order_id))
         .select(|o, l| (o.id, l.sku))
         .order_by(|r| (r.0, r.1.clone()))
         .all()?;
@@ -576,7 +576,7 @@ fn jsondoc_supports_composite_inner_left_semi_joins_and_refuses_cross_database_j
     other_db.insert(&lines_seed)?;
     let other_lines = other_db.collection::<LedgerLine>();
     let err = tenant
-        .inner_join(&other_lines, |o, l| o.id == l.order_id)
+        .join(other_lines.on(|o, l| o.id == l.order_id))
         .count()
         .unwrap_err();
     assert!(matches!(err, StorageError::Unsupported(_)), "{err:?}");

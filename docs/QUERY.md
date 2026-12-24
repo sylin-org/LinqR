@@ -115,7 +115,7 @@ common messages.
 | --- | --- | --- |
 | How it is captured | Replays the decisions reached by the closure. Unused flags add no paths. | Rewritten at compile time and called once |
 | Control flow | pure Rust over the supported proxy operations | `&&` `\|\|` `!`, comparisons, arithmetic, `if`/`else`, `match` on unit enums and literals with an `if` guard on any arm but the last, `let`, calls to predicate helpers taking the row (`#[rules]` methods) |
-| Joined bindings | Flat closures (`\|a, b\| ..`) for `inner_join`, `left_join`, `has`, `lacks`, `select`, `query`, and `sum` | Single- and multi-row `q!(\|a, b\| ..)` across joins and single-source stages |
+| Joined bindings | Flat closures (`\|a, b\| ..`) for `join`, `left_join`, `with`, `without`, `select`, `query`, and `sum` | Single- and multi-row `q!(\|a, b\| ..)` across joins and single-source stages |
 | Wide entities | Direct proxy fields allow >128-column structs under default recursion limits | Single-pass AST lowering with zero replay budget |
 | Rebinding values | capture a closure with current values | `q!(Ticket => \|t, min: i64\| t.points >= min)` returns a function that builds a rule for each threshold; `Ticket::rule(q!(\|t\| ..))` names an explicit rule |
 
@@ -353,19 +353,30 @@ assert_eq!(busiest, Some((42, 4)));
 
 ## Joins and relationships
 
-LinqR supports composite-key `inner_join` (`.join`), `left_join` (yielding `NullableRow<R>` fields
-on the right), `.has` / `.lacks` (`.with` / `.without`), declared `Rel<A, B>` relationships, and
-qualified `having` subqueries:
+Name the two roles once. `join` emits each matching pair. `left_join` also
+keeps unmatched parents, with optional right fields. `with` and `without`
+keep each qualifying parent occurrence once. Combine equalities with `&&`
+for a composite key.
+
+For one use, write `orders.join(items.on(|o, i| o.id == i.order_id))`.
+The enclosing join supplies the row types. Inline keys are noncapturing.
+Use `Rel::<Order, OrderItem>::new(...)` to capture a local choice of key,
+reuse a condition or apply a per-parent test. The declaration holds no data
+source. Each `lines.on(&items)` supplies the child rows for that use.
 
 <!-- example: join -->
 ```rust
-let large = orders
-    .with(items.having(|g| g.at_least(2)).on(|o, i| o.id == i.order_id))
+let lines = Rel::<Order, OrderItem>::new(|o, i| o.id == i.order_id);
+let large = orders.with(lines.on(&items).at_least(2))
     .select(|o| o.id).all()?;
 assert_eq!(large, [1]);
 
-let regions: Vec<String> = orders
-    .has(&items, |o, i| o.id == i.order_id)
+let amounts = orders.left_join(lines.on(&items))
+    .select(|o, i| (o.id, i.qty)).all()?;
+assert_eq!(amounts, [(1, Some(dec("2"))), (1, Some(dec("3"))),
+                     (2, Some(dec("1"))), (3, None)]);
+
+let regions: Vec<String> = orders.with(lines.on(&items))
     .select(|o| o.region)
     .distinct()
     .order_by(|r| *r).all()?;
@@ -373,13 +384,23 @@ assert_eq!(regions, ["NA"]);
 
 let by_region: Vec<(String, u64, Decimal)> = orders
     .query(|o| o.status == Status::Paid)
-    .inner_join(&items, |o, i| o.id == i.order_id)
+    .join(lines.on(&items))
     .select(|o, i| (o.region, i.qty * i.unit_price))
     .group_by(|r| r.0)
     .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
     .order_by(|r| r.0).all()?;
 assert_eq!(by_region, [("NA".into(), 2, dec("36.00"))]);
 ```
+
+`lines.on(&items).query(shipped.test())` limits the children **before**
+counting or summing. `every` holds for an empty set, and both `at_least(0)`
+and `sum(value).above(-1)` admit a parent with no matching children.
+See [per-parent tests](SCENARIOS.md#20-which-orders-have-enough-qualifying-items).
+
+To save a question before either source exists, start with a parent rule.
+With `let ids = paid.without(&lines).select(|o| o.id).all();`, ask for
+missing orders using `(&orders, &items).ask(&ids)?`. The first input
+supplies the parent role even when both inputs have the same row type.
 
 ## Observe a run with `Monitor`
 

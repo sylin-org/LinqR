@@ -313,7 +313,7 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
         .scoped_permit(&permit)
         .scoped_permit(&first);
     let visible = (&async_products_owned)
-        .has(&eligible, |p, e| p.id == e.id)
+        .with(eligible.on(|p, e| p.id == e.id))
         .select(|p| p.discount)
         .all()
         .await?;
@@ -359,7 +359,7 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
     let explained = tenant.query(|p| p.id == 1).explain().await?;
     assert_eq!(explained.engine, "MongoDB");
 
-    // 3. `left_join`, `inner_join`, semi-joins, and cross-binding join refusal:
+    // 3. `left_join`, `join`, semi-joins, and cross-binding join refusal:
     let dec = |s: &str| s.parse::<Decimal>().unwrap();
     let orders_scratch = Scratch::seeded(
         raw_sync_db,
@@ -399,7 +399,7 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
     let async_orders = async_db.collection_named::<LedgerOrder>(orders_scratch.0.name());
     let async_lines = async_db.collection_named::<LedgerLine>(lines_scratch.0.name());
     let left_joined: Vec<(u64, Option<String>)> = (&async_orders)
-        .left_join(&async_lines, |o, l| o.id == l.order_id)
+        .left_join(async_lines.on(|o, l| o.id == l.order_id))
         .select(|o, l| (o.id, l.sku))
         .order_by(|r| r.0)
         .all()
@@ -412,7 +412,7 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
     let other_binding = Mongo::connect(&uri, raw_sync_db.name()).await?;
     let foreign_lines = other_binding.collection_named::<LedgerLine>(lines_scratch.0.name());
     let cross_err = (&async_orders)
-        .inner_join(&foreign_lines, |o, l| o.id == l.order_id)
+        .join(foreign_lines.on(|o, l| o.id == l.order_id))
         .count()
         .await
         .unwrap_err();

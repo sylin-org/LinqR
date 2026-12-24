@@ -91,27 +91,27 @@ async fn without_keeps_both_inputs_and_rebinds_across_engines() -> anyhow::Resul
     assert!(!description.contains("987654321"));
     let tickets = tickets();
     let work = work();
-    assert_eq!(saved.bind((&tickets, &work)).count()?, 1);
-    assert_eq!(saved.bind((&tickets, &Vec::<Work>::new())).count()?, 2);
-    assert_eq!(saved.bind((&tickets, &work)).first()?.unwrap().id, 2);
+    assert_eq!(saved.on((&tickets, &work)).count()?, 1);
+    assert_eq!(saved.on((&tickets, &Vec::<Work>::new())).count()?, 2);
+    assert_eq!(saved.on((&tickets, &work)).first()?.unwrap().id, 2);
 
     let db = Sqlite::in_memory()?;
     let t = db.create_table_named::<Ticket>("tickets")?;
     db.insert_named("tickets", &tickets)?;
     let w = db.create_table_named::<Work>("work")?;
     db.insert_named("work", &work)?;
-    let found: Vec<Ticket> = saved.bind((&t, &w)).all().await?;
+    let found: Vec<Ticket> = saved.on((&t, &w)).all().await?;
     assert_eq!(found.iter().map(|t| t.id).collect::<Vec<_>>(), [2]);
     let scoped = t.scoped(|t| t.id == 1);
-    assert!(!saved.bind((&scoped, &w)).exists().await?);
-    assert_eq!(saved.bind((&scoped, &w)).plan().describe(), description);
+    assert!(!saved.on((&scoped, &w)).exists().await?);
+    assert_eq!(saved.on((&scoped, &w)).plan().describe(), description);
 
     let docs = JsonDoc::new();
     docs.replace_named("tickets", &tickets)?;
     docs.replace_named("work", &work)?;
     let dt = docs.collection_named::<Ticket>("tickets");
     let dw = docs.collection_named::<Work>("work");
-    assert_eq!(saved.bind((&dt, &dw)).all()?[0].id, 2);
+    assert_eq!(saved.on((&dt, &dw)).all()?[0].id, 2);
     Ok(())
 }
 
@@ -145,17 +145,19 @@ async fn a_join_is_reusable_before_and_after_projection_grouping_and_windowing(
             "missing {part} in {description}"
         );
     }
-    assert_eq!(raw.bind((&tickets, &work)).sum(|_, w| w.points)?, 20);
+    assert_eq!(raw.on((&tickets, &work)).sum(|_, w| w.points)?, 20);
     let expected = [(7, 2, 20)];
-    assert_eq!(saved.bind((&tickets, &work)).all()?, expected);
+    let totals = saved.all();
+    assert_eq!((&tickets, &work).ask(&totals)?, expected);
 
     let db = Sqlite::in_memory()?;
     let t = db.create_table_named::<Ticket>("tickets")?;
     db.insert_named("tickets", &tickets)?;
     let w = db.create_table_named::<Work>("work")?;
     db.insert_named("work", &work)?;
-    assert_eq!(raw.bind((&t, &w)).sum(|_, w| w.points).await?, 20);
-    let joined = saved.bind((&t, &w));
+    assert_eq!(raw.on((&t, &w)).sum(|_, w| w.points).await?, 20);
+    assert_eq!((&t, &w).ask(&totals).await?, expected);
+    let joined = saved.on((&t, &w));
     let evidence = joined.explain()?;
     assert_eq!(evidence.logical, description);
     assert!(!evidence.steps.is_empty());
@@ -167,7 +169,7 @@ async fn a_join_is_reusable_before_and_after_projection_grouping_and_windowing(
     docs.replace_named("work", &work)?;
     let dt = docs.collection_named::<Ticket>("tickets");
     let dw = docs.collection_named::<Work>("work");
-    assert_eq!(saved.bind((&dt, &dw)).all()?, expected);
+    assert_eq!((&dt, &dw).ask(&totals)?, expected);
     Ok(())
 }
 
@@ -187,15 +189,17 @@ fn repeated_types_bind_by_occurrence_and_nested_relationships_keep_their_inputs(
         .without(second.on(|t, s| t.id == s.id))
         .select(|t| t.id)
         .plan();
-    assert_eq!(saved.bind(((&tickets, &work), &second)).all()?, [2]);
-    assert_eq!(saved.bind(((&second, &work), &tickets)).count()?, 0);
+    assert_eq!(saved.on(((&tickets, &work), &second)).all()?, [2]);
+    assert_eq!(saved.on(((&second, &work), &tickets)).count()?, 0);
     let joined = tickets
         .join(work.on(|t, w| t.id == w.ticket))
         .join(second.on(|t, _, s| t.id == s.id))
         .join(work.on(|_, _, s, w| s.id == w.ticket))
         .query(|_, w, _, other| w.points > other.points);
     let plan = joined.plan();
-    let pairs = plan.bind((&tickets, &work, &second, &work)).tuples()?;
+    let scores = joined.select(|_, w, _, other| (w.points, other.points)).plan().all();
+    assert_eq!((&tickets, &work, &second, &work).ask(&scores)?, [(16, 4)]);
+    let pairs = plan.on((&tickets, &work, &second, &work)).tuples()?;
     assert_eq!(pairs.len(), 1);
     assert!(std::ptr::eq(pairs[0].0, &tickets[0]));
     assert!(std::ptr::eq(pairs[0].2, &second[0]));

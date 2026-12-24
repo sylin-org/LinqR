@@ -39,5 +39,5 @@ impl<T: Queryable> JoinStart for ForeignTable<T> {}
 fn main() {
     let remote: ForeignTable<Order> = ForeignTable(std::marker::PhantomData);
     let local: Vec<Tier> = Vec::new();
-    let _ = remote.inner_join(&local, |o, t| o.tier_id == t.id);
+    let _ = remote.join(local.on(|o, t| o.tier_id == t.id));
 }

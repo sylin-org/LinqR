@@ -211,15 +211,15 @@ async fn live_pg_database_supports_scoped_permits_joins_semi_joins_grouping_rows
     assert!(report.opened_after <= report.first_row_after.unwrap());
     assert!(report.first_row_after.unwrap() <= report.elapsed);
 
-    // Inner join, left join, and semi-joins (`.has(..)` / `.lacks(..)`):
+    // Inner join, left join, and semi-joins (`.with(..)` / `.without(..)`):
     let paired = (&tenant_orders)
-        .inner_join(&lines, |o, l| o.id == l.order_id)
+        .join(lines.on(|o, l| o.id == l.order_id))
         .select(|o, l| (o.id, l.id));
     assert!(!paired.explain().await?.steps.is_empty());
     assert_eq!(paired.count().await?, 2);
 
     let left_paired: Vec<(u64, Option<u64>)> = (&tenant_orders)
-        .left_join(&lines, |o, l| o.id == l.order_id)
+        .left_join(lines.on(|o, l| o.id == l.order_id))
         .select(|o, l| (o.id, l.id))
         .order_by(|r| (r.0, r.1))
         .all()
@@ -227,24 +227,24 @@ async fn live_pg_database_supports_scoped_permits_joins_semi_joins_grouping_rows
     assert_eq!(left_paired, vec![(1, Some(101)), (1, Some(102)), (2, None)]);
 
     let active_ids: Vec<u64> = (&tenant_orders)
-        .has(&lines, |o, l| o.id == l.order_id)
+        .with(lines.on(|o, l| o.id == l.order_id))
         .select(|o| o.id)
         .all()
         .await?;
     assert_eq!(active_ids, vec![1]);
 
     let empty_order_ids: Vec<u64> = (&tenant_orders)
-        .lacks(&lines, |o, l| o.id == l.order_id)
+        .without(lines.on(|o, l| o.id == l.order_id))
         .select(|o| o.id)
         .all()
         .await?;
     assert_eq!(empty_order_ids, vec![2]);
 
-    // Projected `.inner_join(..)` -> `.group_by(..)` -> `.select(..)` with Decimal sum:
+    // Projected `.join(..)` -> `.group_by(..)` -> `.select(..)` with Decimal sum:
     let joined_by_region: Vec<(String, u64, Decimal)> = (&tenant_orders)
-        .inner_join((&lines).query(|l| l.sku.contains("PRO")), |o, l| {
+        .join((&lines).query(|l| l.sku.contains("PRO")).on(|o, l| {
             o.id == l.order_id
-        })
+        }))
         .select(|o, l| (o.region, l.qty * l.unit_price))
         .group_by(|r| r.0)
         .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
@@ -257,13 +257,13 @@ async fn live_pg_database_supports_scoped_permits_joins_semi_joins_grouping_rows
     );
 
     let joined_gross: Decimal = (&tenant_orders)
-        .inner_join(&lines, |o, l| o.id == l.order_id)
+        .join(lines.on(|o, l| o.id == l.order_id))
         .sum(|_, l| l.qty * l.unit_price)
         .await?;
     assert_eq!(joined_gross, Decimal::new(300, 0));
 
     let invalid = (&tenant_orders)
-        .inner_join(&lines, |o, l| o.id < l.order_id)
+        .join(lines.on(|o, l| o.id < l.order_id))
         .sum(|_, l| l.qty * l.unit_price)
         .await;
     assert!(matches!(
@@ -364,7 +364,7 @@ async fn live_pg_database_supports_scoped_permits_joins_semi_joins_grouping_rows
     assert_eq!((&layered).select(|o| o.id).all().await?, vec![1]);
     let eligible = protected.scoped_permit(&permit);
     let visible = (&protected)
-        .has(&eligible, |o, e| o.id == e.id)
+        .with(eligible.on(|o, e| o.id == e.id))
         .select(|o| o.secret)
         .all()
         .await?;
@@ -375,7 +375,7 @@ async fn live_pg_database_supports_scoped_permits_joins_semi_joins_grouping_rows
     let db2 = Postgres::pool(&pool2);
     let foreign_lines = db2.table_named::<LedgerLine>(&lines_name);
     let cross_err: Result<Vec<u64>, StorageError> = (&tenant_orders)
-        .inner_join(&foreign_lines, |o, l| o.id == l.order_id)
+        .join(foreign_lines.on(|o, l| o.id == l.order_id))
         .select(|o, _| o.id)
         .all()
         .await;

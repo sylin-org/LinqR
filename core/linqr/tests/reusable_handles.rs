@@ -145,7 +145,7 @@ fn scoped_permitted_and_guarded_handles_are_reusable_without_borrows_and_seal_sc
     assert_eq!(without_lines, vec![2]);
 
     let joined: Vec<(u64, i64)> = tenant_invoices
-        .inner_join(&tenant_lines, |i, l| i.id == l.invoice_id)
+        .join(tenant_lines.on(|i, l| i.id == l.invoice_id))
         .query(|_i, l| 10 / l.divisor == 5)
         .select(|i, l| (i.id, l.qty))
         .all()
@@ -155,7 +155,7 @@ fn scoped_permitted_and_guarded_handles_are_reusable_without_borrows_and_seal_sc
     // `.seam()` on reusable `Scoped` handles also leaves both handles intact!
     let seam_joined: Vec<(u64, i64)> = tenant_invoices
         .seam()
-        .inner_join(tenant_lines.seam(), |i, l| i.id == l.invoice_id)
+        .join(tenant_lines.seam().on(|i, l| i.id == l.invoice_id))
         .query(|_i, l| 10 / l.divisor == 5)
         .select(|i, l| (i.id, l.qty))
         .all()

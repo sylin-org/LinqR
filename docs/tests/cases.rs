@@ -837,7 +837,8 @@ mod scenarios {
         assert_eq!(total, 135);
         example!(having);
         assert_eq!(large.select(|o| o.id).all()?, [1]);
-        assert_eq!(ready.select(|o| o.id).all()?, [1]);
+        assert_eq!(ready.select(|o| o.id).all()?, [1, 3]);
+        assert_eq!(packed.select(|o| o.id).all()?, [1]);
         Ok(())
     }
 

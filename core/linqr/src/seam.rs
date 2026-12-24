@@ -14,10 +14,9 @@
 //!   no pre-join `skip`/`take` window, distinct non-null left join keys are partitioned into
 //!   disjoint batches of [`SEAM_IN_BATCH`] on the most selective equijoin column (accompanied by
 //!   co-occurring `IN (...)` filters on secondary composite key columns) and pushed into the right
-//!   engine — including before `GROUP BY` on `.having(..)` qualified semi-joins.
-//! - **Cross-source semi-joins & anti-joins:** `.has`, `.lacks`, `.with`, `.without`, and
-//!   `.having(..)` work across heterogeneous `.seam()` / `.seam_async()` handles and compose with
-//!   subsequent `.inner_join` / `.left_join` stages.
+//!   engine, including before `GROUP BY` for per-parent counts and sums.
+//! - **Cross-source membership:** `.with` and `.without` accept related rows from other
+//!   `.seam()` or `.seam_async()` handles and compose with `.join` and `.left_join`.
 //! - **Bounded-memory `Rows` / `Pages` streaming:** When the post-join plan contains no `Sort` or
 //!   `Group` barrier, `.rows()` and `.pages(n)` stream the left branch in chunks of
 //!   [`SEAM_IN_BATCH`] rows from a live database cursor and batch-probe right branches per chunk so
@@ -129,7 +128,7 @@ impl<'a> JoinBackend for SeamSyncBackend<'a> {
 /// Explicit federated join handle over a synchronous [`Executor`] source.
 ///
 /// Created via [`SeamExt::seam`]. Implements [`JoinStart`], [`Executor`], [`RowSource`], and
-/// [`SyncRowSource`], so `.inner_join(...)`, `.left_join(...)`, `.has(...)`, `.lacks(...)`,
+/// [`SyncRowSource`], so `.join(...)`, `.left_join(...)`,
 /// `.with(...)`, `.without(...)`, `.query(...)`, `.order_by(...)`, `.select(...)`, `.rows()`,
 /// `.pages(...)`, `.count()`, `.exists()`, `.all()`, and `.first()` work
 /// uniformly.
@@ -269,10 +268,10 @@ impl<'a, T: Queryable> JoinStart for AsyncSeam<'a, T> {}
 impl<'a, T: Queryable> JoinStart for &AsyncSeam<'a, T> {}
 
 // ============================================================================
-// Plan inspection, pushdown & `.having()` helpers
+// Plan inspection, pushdown & grouped relationships
 // ============================================================================
 
-/// When a right branch was qualified via `.having(..)`, extracts the group key `FieldId`s in
+/// For a grouped right branch, extracts the group key `FieldId`s in
 /// projection order.
 fn group_key_fields<T: Queryable>(plan: &LogicalPlan<T>) -> Option<Vec<FieldId>> {
     if !plan.has_group() {
@@ -321,8 +320,8 @@ fn append_branch_rows(
     }
 }
 
-/// Appends conjunctive `InSet` filters to `base`. When `base` contains a `Group` stage (from
-/// `.having(..)`), inserts the filter immediately before the first `Group` stage so `WHERE key IN`
+/// Appends conjunctive `InSet` filters to `base`. When `base` contains a `Group` stage,
+/// inserts the filter immediately before the first `Group` stage so `WHERE key IN`
 /// filters groups server-side before aggregation.
 fn apply_pushdown_filters<T: Queryable>(
     base: &LogicalPlan<T>,

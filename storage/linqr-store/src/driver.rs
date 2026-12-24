@@ -619,7 +619,7 @@ pub struct Open;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sealed;
 
-/// Access marker for a relationship-filtered (`has` / `lacks` / `with` / `without`) dataset.
+/// Access marker for a relationship-filtered (`with` / `without`) dataset.
 /// Prevents attaching mandatory row scopes or boundary permits mid-pipeline after user stages.
 #[doc(hidden)]
 pub struct Related;
@@ -816,7 +816,7 @@ impl<'a, D: DriverBase> JoinBackend for StoreJoin<'a, D> {
     }
 }
 
-/// Semi-joined (`.has(..)` / `.lacks(..)` / `.with(..)` / `.without(..)`) query source preserving
+/// Semi-joined (`.with(..)` / `.without(..)`) query source preserving
 /// the left entity `T`.
 pub type RelatedDataset<'a, D, T> = Dataset<'a, D, T, Related, StoreJoin<'a, D>>;
 
@@ -1790,9 +1790,9 @@ mod tests {
         let orders: Table<'_, _, Order> = db.table();
         let items: Table<'_, _, LineItem> = db.table_named("line_items");
 
-        // `.inner_join(..)`
+        // `.join(..)`
         let joined = (&orders)
-            .inner_join(&items, |o, i| o.id == i.order_id)
+            .join(items.on(|o, i| o.id == i.order_id))
             .select(|o, i| (o.id, i.sku))
             .all()
             .unwrap();
@@ -1803,7 +1803,7 @@ mod tests {
 
         // `.left_join(..)`
         let left_res = (&orders)
-            .left_join(&items, |o, i| o.id == i.order_id)
+            .left_join(items.on(|o, i| o.id == i.order_id))
             .select(|o, i| (o.id, i.sku))
             .all();
         match left_res {
@@ -1812,7 +1812,7 @@ mod tests {
             Err(other) => panic!("unexpected left_join error: {other}"),
         }
 
-        // `.has(..)` semi-join
+        // `.with(..)` semi-join
         let related_driver = MockSyncDriver::new(
             1,
             vec![vec![Scalar::I64(10), Scalar::I64(7), Scalar::Str("ok".into())]],
@@ -1821,7 +1821,7 @@ mod tests {
         let r_orders: Table<'_, _, Order> = rdb.table();
         let r_items: Table<'_, _, LineItem> = rdb.table_named("line_items");
         let has_rows = r_orders
-            .has(&r_items, |o, i| o.id == i.order_id)
+            .with(r_items.on(|o, i| o.id == i.order_id))
             .all()
             .unwrap();
         assert_eq!(has_rows.len(), 1);
@@ -1833,13 +1833,13 @@ mod tests {
         let other_db = Db::new(MockSyncDriver::new(2, vec![]));
         let other_items: Table<'_, _, LineItem> = other_db.table();
         let cross_join_err = (&orders)
-            .inner_join(&other_items, |o, i| o.id == i.order_id)
+            .join(other_items.on(|o, i| o.id == i.order_id))
             .count()
             .unwrap_err();
         assert!(cross_join_err.is_refusal());
 
         let cross_has_err = orders
-            .has(&other_items, |o, i| o.id == i.order_id)
+            .with(other_items.on(|o, i| o.id == i.order_id))
             .exists()
             .unwrap_err();
         assert!(cross_has_err.is_refusal());
@@ -1946,7 +1946,7 @@ mod tests {
         let s_orders = db2.table::<Order>().scoped_permit(&narrowed);
         let s_lines = db2.table::<CostLine>().scoped(|l| l.id > 0);
         let joined = (&s_orders)
-            .inner_join(&s_lines, |o, l| o.id == l.order_id)
+            .join(s_lines.on(|o, l| o.id == l.order_id))
             .select(|o, l| (o.id, l.sku))
             .all()
             .unwrap();

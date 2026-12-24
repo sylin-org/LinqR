@@ -1,150 +1,110 @@
-//! Qualify a relationship by grouping its existing right branch on the join key.
-//! The left side still uses an ordinary semi-join, preserving its multiplicity.
+//! Membership tests reuse the right branch. No per-parent executor is needed.
 use super::*;
 use crate::group::{append_slots, Measure, TotalOf};
 use crate::query::{IntoFilter, IntoSelect};
 
-pub struct Qualified<T>(pub(super) Option<Criterion>, PhantomData<fn() -> T>);
+#[doc(hidden)]
+pub enum Test<T: Queryable> {
+    Exists,
+    Every(Rule<T>),
+    Compare(LogicalPlan<T>, CmpOp, Scalar),
+}
 
-impl<T> From<()> for Qualified<T> {
-    fn from(_: ()) -> Self {
-        Self(None, PhantomData)
+impl<T: Queryable> From<()> for Test<T> {
+    fn from(_: ()) -> Self { Self::Exists }
+}
+
+/// A per-parent sum waiting for its threshold.
+pub struct RelatedSum<I: JoinInput, P, F, V> {
+    edge: Relationship<I, P, F>,
+    measure: LogicalPlan<I::Row>,
+    output: PhantomData<fn() -> V>,
+}
+
+impl<I: JoinSource, P, F> Relationship<I, P, F> {
+    /// Limit the related rows before testing membership or grouping by parent.
+    pub fn query<R: IntoFilter<I::Entity>>(
+        self, f: impl Fn(&<I::Entity as Queryable>::Proxy) -> R,
+    ) -> Relationship<Query<I>, P, F> {
+        Relationship { input: self.input.query(f), key: self.key, criterion: (), proxy: PhantomData }
     }
 }
 
-pub struct RelatedSum<T, V> {
-    measure: (PlanArena, AggregateOp),
-    output: PhantomData<fn() -> (T, V)>,
-}
-
-pub(super) struct Criterion {
-    measure: (PlanArena, AggregateOp),
-    comparison: CmpOp,
-    threshold: Scalar,
-}
-
-impl Criterion {
-    pub(super) fn apply<T: Queryable>(
-        self,
-        plan: &mut LogicalPlan<T>,
-        keys: &[FieldId],
-    ) -> Result<(), EvalError> {
-        let (src, op) = self.measure;
-        if let Some(e) = src.capture_error() {
-            return Err(EvalError::Capture(e));
-        }
-        let key_exprs: Vec<ExprId> = keys.iter().map(|&k| plan.field_expr(k)).collect();
-        let measure = op.import_into(&mut plan.data_mut().arena, &src);
-        let mut slots: Vec<GroupSlot> = (0..key_exprs.len())
-            .map(GroupSlot::Key)
-            .collect();
-        slots.push(GroupSlot::Aggregate(measure));
-        append_slots(plan, key_exprs, slots, false);
-        let data = plan.data_mut();
-        let output = data.projections.pop().expect("measure slot");
-        let condition = data
-            .arena
-            .compare_literal(self.comparison, output, self.threshold);
-        data.stages.push(LogicalStage::Filter(condition));
-        plan.validate()
-    }
-}
-
-pub struct Matches<T>(pub(super) PhantomData<fn() -> T>);
-
-pub struct Having<I: JoinInput>(pub(super) I, pub(super) Qualified<I::Row>);
-impl<I: JoinInput> Having<I> {
-    pub fn on<F>(
-        self,
-        predicate: F,
-    ) -> Relationship<I, <I::Row as Queryable>::Proxy, F, Qualified<I::Row>> {
-        Relationship {
-            input: self.0,
-            predicate,
-            proxy: PhantomData,
-            criterion: self.1,
-        }
+impl<I: JoinInput, P, F> Relationship<I, P, F> {
+    fn require(self, criterion: Test<I::Row>) -> Relationship<I, P, F, Test<I::Row>> {
+        Relationship { input: self.input, key: self.key, criterion, proxy: PhantomData }
     }
 
-    pub fn via<A: Queryable>(
-        self,
-        rel: Rel<A, I::Row>,
-    ) -> Relationship<
-        I,
-        <I::Row as Queryable>::Proxy,
-        fn(&A::Proxy, &<I::Row as Queryable>::Proxy) -> bool,
-        Qualified<I::Row>,
-    > {
-        Relationship {
-            input: self.0,
-            predicate: rel.0,
-            proxy: PhantomData,
-            criterion: self.1,
-        }
-    }
-}
-
-impl<T: Queryable> Matches<T> {
-    /// Match a nonempty group containing at least n related rows.
-    pub fn at_least(self, n: usize) -> Qualified<T> {
-        Qualified(
-            Some(Criterion {
-                measure: (PlanArena::default(), AggregateOp::Count),
-                comparison: CmpOp::Ge,
-                threshold: Scalar::U64(n as u64),
-            }),
-            PhantomData,
-        )
+    /// Require at least `n` matching children. Zero admits every parent.
+    pub fn at_least(self, n: usize) -> Relationship<I, P, F, Test<I::Row>> {
+        let (plan, _) = I::Row::plan().summarize(|g| g.count()).into_parts();
+        self.require(Test::Compare(plan, CmpOp::Ge, Scalar::U64(n as u64)))
     }
 
-    /// Require a match and that every related row satisfies the predicate.
-    pub fn every<R: IntoFilter<T>>(
-        self,
-        f: impl Fn(&<T as Queryable>::Proxy) -> R,
-    ) -> Qualified<T> {
-        let mut arena = PlanArena::for_schema(T::schema());
-        let predicate = R::lower(&mut arena, f);
-        let yes = arena.bind_param(Scalar::I64(1));
-        let no = arena.bind_param(Scalar::I64(0));
-        let expr = arena.intern(ExprNode::CaseWhen {
-            arms: vec![(predicate, yes)],
-            else_expr: no,
-        });
-        Qualified(
-            Some(Criterion {
-                measure: (arena, AggregateOp::Min { expr }),
-                comparison: CmpOp::Eq,
-                threshold: Scalar::I64(1),
-            }),
-            PhantomData,
-        )
+    /// No matching child may fail the rule. This includes parents without children.
+    pub fn every<R: IntoFilter<I::Row>>(
+        self, f: impl Fn(&<I::Row as Queryable>::Proxy) -> R,
+    ) -> Relationship<I, P, F, Test<I::Row>> {
+        self.require(Test::Every(Rule::empty().unless(f)))
     }
 
-    pub fn sum<M: IntoSelect<T>>(
-        self,
-        f: impl Fn(&<T as Queryable>::Proxy) -> M,
-    ) -> RelatedSum<T, TotalOf<M::Out>>
+    pub fn sum<M: IntoSelect<I::Row>>(
+        self, f: impl Fn(&<I::Row as Queryable>::Proxy) -> M,
+    ) -> RelatedSum<I, P, F, TotalOf<M::Out>>
     where
         M::Out: Measure,
         <M::Out as Measure>::Base: Summable,
     {
-        let (plan, _) = T::plan().sum(f).into_parts();
-        RelatedSum {
-            measure: (plan.arena().clone(), plan.measures()[0]),
-            output: PhantomData,
-        }
+        let (plan, _) = I::Row::plan().sum(f).into_parts();
+        RelatedSum { edge: self, measure: plan, output: PhantomData }
     }
 }
 
-impl<T, V: SumTotal> RelatedSum<T, V> {
-    pub fn above(self, threshold: V) -> Qualified<T> {
-        Qualified(
-            Some(Criterion {
-                measure: self.measure,
-                comparison: CmpOp::Gt,
-                threshold: threshold.to_scalar(),
+impl<I: JoinInput, P, F, V: SumTotal> RelatedSum<I, P, F, V> {
+    /// Compare the sum of each parent's matching rows, including zero for no rows.
+    pub fn above(self, threshold: V) -> Relationship<I, P, F, Test<I::Row>> {
+        self.edge.require(Test::Compare(self.measure, CmpOp::Gt, threshold.to_scalar()))
+    }
+}
+
+impl<L: Queryable, R: Queryable, A, B> RelatedPlan<Branch<L, A>, Branch<R, B>> {
+    pub(super) fn new(
+        left: Branch<L, A>, mut right: Branch<R, B>, on: Result<JoinExpression, EvalError>,
+        test: Test<R>, mut presence: bool,
+    ) -> Self {
+        let on = match test {
+            Test::Exists => on,
+            Test::Every(failures) => {
+                presence = !presence;
+                right.plan = Plan::<R>::from_logical(right.plan).append_logical(&failures);
+                on
+            }
+            Test::Compare(src, mut cmp, threshold) => on.and_then(|on| {
+                if let Some(error) = src.capture_error() {
+                    return Err(EvalError::Capture(error));
+                }
+                let pairs = on.equality_key_pairs(L::LEAVES)?;
+                let op = src.measures()[0];
+                // A missing key has no group. If the empty aggregate passes,
+                // exclude the groups that fail instead.
+                if cmp.test(&op.empty_scalar(), &threshold) {
+                    presence = !presence;
+                    cmp = cmp.complement_non_null();
+                }
+                let plan = &mut right.plan;
+                let keys: Vec<_> = pairs.into_iter().map(|(_, k)| plan.field_expr(k)).collect();
+                let measure = op.import_into(&mut plan.data_mut().arena, src.arena());
+                let mut slots: Vec<_> = (0..keys.len()).map(GroupSlot::Key).collect();
+                slots.push(GroupSlot::Aggregate(measure));
+                append_slots(plan, keys, slots, false);
+                let data = plan.data_mut();
+                let output = data.projections.pop().expect("measure slot");
+                let condition = data.arena.compare_literal(cmp, output, threshold);
+                data.stages.push(LogicalStage::Filter(condition));
+                plan.validate()?;
+                Ok(on)
             }),
-            PhantomData,
-        )
+        };
+        Self { left, right, on, presence }
     }
 }

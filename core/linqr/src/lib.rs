@@ -120,7 +120,7 @@ pub mod prelude {
         ScalarRow, SortDir, Transition, WholeRow,
     };
     pub use crate::join::{
-        FlatJoinExt, HasExt, IndexRelationships, Join, On, Rel, RelatedTo, With,
+        AskInputs, IndexRelationships, Join, LeftJoin, On, Rel, With,
     };
     pub use crate::monitor::{LifecycleMonitor, Monitor, Observe, Progress, RunFacts, RunReport};
     #[cfg(feature = "policy")]
@@ -150,7 +150,7 @@ pub use ir::{
     AggregateOp, CaptureError, Delta, EvalError, Rule, GroupSlot, GroupSpec, Plan, Predicate,
     Projected, ScalarRow, SortDir, Transition, VectorData, VectorMetric, WholeRow,
 };
-pub use join::{FlatJoinExt, HasExt, Rel, RelatedTo};
+pub use join::{Join, LeftJoin, On, Rel, With};
 pub use linqr_macros::{guard, q, rules, Projection, Queryable, Validatable};
 pub use monitor::{LifecycleMonitor, Monitor, Observe, Progress, RunFacts, RunReport};
 pub use query::{AsyncExecutor, BoxFuture, Collect, Executor, Fetch, LinqSource, PlanAlgebraError, Query};

@@ -390,7 +390,7 @@ async fn relational_attributes_joins_left_joins_and_self_joins() -> Result<(), S
     );
 
     let pairs: Vec<(String, String)> = people
-        .inner_join(people, |a, b| a.home.city == b.home.city)
+        .join(people.on(|a, b| a.home.city == b.home.city))
         .query(|a, b| a.id < b.id)
         .select(|a, b| (a.name.clone(), b.name.clone()))
         .order_by(|p| (p.0.clone(), p.1.clone()))
@@ -407,7 +407,7 @@ async fn relational_attributes_joins_left_joins_and_self_joins() -> Result<(), S
     let selected = city.scoped_permit(&bo);
     assert_eq!((&selected).count().await?, 1);
     let pairs = (&selected)
-        .inner_join(&city, |a, b| a.home.city == b.home.city)
+        .join(city.on(|a, b| a.home.city == b.home.city))
         .select(|a, b| (a.id, b.id))
         .order_by(|p| p.1)
         .all()
@@ -415,7 +415,7 @@ async fn relational_attributes_joins_left_joins_and_self_joins() -> Result<(), S
     assert_eq!(pairs, [(2, 1), (2, 2)]);
     assert_eq!(
         people
-            .has(&selected, |p, q| p.id == q.id)
+            .with(selected.on(|p, q| p.id == q.id))
             .select(|p| p.id)
             .all().await?,
         [2]
@@ -457,7 +457,7 @@ async fn relational_attributes_joins_left_joins_and_self_joins() -> Result<(), S
     let lines = &lines_tbl;
 
     let left_rows: Vec<(u64, Option<String>)> = scoped_orders
-        .left_join(lines, |o, l| o.id == l.order_id)
+        .left_join(lines.on(|o, l| o.id == l.order_id))
         .select(|o, l| (o.id, l.sku))
         .order_by(|r| r.0)
         .all()
@@ -468,7 +468,7 @@ async fn relational_attributes_joins_left_joins_and_self_joins() -> Result<(), S
     );
 
     let total: linqr::Decimal = scoped_orders
-        .inner_join(lines, |o, l| o.id == l.order_id)
+        .join(lines.on(|o, l| o.id == l.order_id))
         .sum(|_, l| l.qty * l.unit_price).await?;
     assert_eq!(total, dec("201.00"));
     Ok(())

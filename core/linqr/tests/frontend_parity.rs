@@ -179,7 +179,7 @@ fn one_condition_works_in_predicate_positions_and_keeps_the_right_join_role() ->
     assert_eq!(tickets.scoped(urgent.test()).query(|_| true).count()?, 1);
     let right = urgent.test();
     let other = vec![Ticket { id: 2, open: false, points: 0 }];
-    let peers = other.inner_join(&tickets, |l, r| l.id == r.id)
+    let peers = other.join(tickets.on(|l, r| l.id == r.id))
         .query(q!(|_, r| right(r)))
         .select(|l, _| l.id)
         .all()?;

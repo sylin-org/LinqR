@@ -496,23 +496,23 @@ fn proptest_observable_compositions_match_rust() {
             }
             13..=15 => {
                 let expected = lines.iter().filter(|left| {
-                    let mut peers = population.clone().filter(|right| right.units == left.units).peekable();
-                    peers.peek().is_some() && if shape == 13 {
-                        peers.count() >= take
-                    } else if shape == 14 { peers.map(|r| r.id).sum::<i64>() > delta }
+                    let mut peers = population.clone().filter(|right| right.units == left.units);
+                    if shape == 13 { peers.count() >= take }
+                    else if shape == 14 { peers.map(|r| r.id).sum::<i64>() > delta }
                     else { peers.all(|r| !r.exempt) }
                 }).map(|l| l.id).collect::<Vec<_>>();
-                let peers = range(lo, hi).on(&lines).having(|g| if shape == 13 {
-                    g.at_least(take)
-                } else if shape == 14 { g.sum(|r| r.id).above(delta) }
-                else { g.every(q!(|r| !r.exempt)) });
-                let query = lines.with(peers.on(|l, r| l.units == r.units)).order_by(|l| l.id).select(|l| l.id);
+                let same_units = Rel::<Line, Line>::new(|l, r| l.units == r.units);
+                let peers = same_units.on(range(lo, hi).on(&lines));
+                let matches = if shape == 13 { peers.at_least(take) }
+                    else if shape == 14 { peers.sum(|r| r.id).above(delta) }
+                    else { peers.every(q!(|r| !r.exempt)) };
+                let query = lines.with(matches).order_by(|l| l.id).select(|l| l.id);
                 let plan = query.plan();
                 assert_eq!(query.all().unwrap(), expected);
-                assert_eq!(plan.bind((js, js)).all().unwrap(), expected);
-                assert_eq!(rt.block_on(async { plan.bind((sq, sq)).all().await }).unwrap(), expected);
-                if let Some(pg) = &table { assert_eq!(rt.block_on(async { plan.bind((pg, pg)).all().await }).unwrap(), expected); }
-                if let Some(coll) = &coll { assert_eq!(plan.bind((coll, coll)).all().unwrap(), expected); }
+                assert_eq!(plan.on((js, js)).all().unwrap(), expected);
+                assert_eq!(rt.block_on(async { plan.on((sq, sq)).all().await }).unwrap(), expected);
+                if let Some(pg) = &table { assert_eq!(rt.block_on(async { plan.on((pg, pg)).all().await }).unwrap(), expected); }
+                if let Some(coll) = &coll { assert_eq!(plan.on((coll, coll)).all().unwrap(), expected); }
             }
             0 => {
                 let distinct = population.map(|l| l.owner).collect::<BTreeSet<_>>();

@@ -31,7 +31,7 @@ used by the adapter itself. Put features used solely by tests in
 | Text & case folding | Compare `trim`, byte length, Unicode scalar count, `starts_with`, `ends_with`, `contains`, and full-Unicode `to_lowercase` / `to_uppercase` (`CaseFold`) with Rust. Refuse `CaseFold` if the native operator only folds ASCII. |
 | Required input | Honor `QueryBlock::requires_input`. Follow a checked sort with `take(0)`, a false filter and contradictory filters. Each must report the original error. |
 | Membership | Read the `InSet` operand as an expression. Preserve its checks even for an empty list. |
-| Composition & joins | Support composite non-null equijoin keys, `left_join` (`NullableRow`), `.with` / `.without` / `.has` / `.lacks` semi-joins, and post-group `HAVING` filters, sorts and windows. |
+| Composition & joins | Support composite non-null equijoin keys, `left_join` (`NullableRow`), `.with` / `.without` semi-joins, and post-group `HAVING` filters, sorts and windows. |
 | Exact totals & cancellation | Count after the final window and pass the selected total straight to `RunFacts::output`. Keep pending work on the cursor across waits. Dropping the traversal or a running query future cancels its work. |
 
 An optional capability can be refused. A successful result must satisfy the whole contract.

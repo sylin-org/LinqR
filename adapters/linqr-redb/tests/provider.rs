@@ -485,8 +485,8 @@ fn single_file_persistence_and_three_way_redb_parquet_sqlite_seam_join() {
     // Three-way federated join across KV (redb) + Relational (SQLite) + Columnar (Parquet)!
     let rows: Vec<(String, i64)> = scoped_accounts
         .seam()
-        .inner_join(enabled_flags.seam(), |a, f| a.id == f.account_id)
-        .inner_join(scoped_events.seam(), |a, _f, e| a.id == e.account_id)
+        .join(enabled_flags.seam().on(|a, f| a.id == f.account_id))
+        .join(scoped_events.seam().on(|a, _f, e| a.id == e.account_id))
         .select(|a, _f, e| (a.handle, e.ms))
         .order_by(|r| r.1)
         .all()
