@@ -420,13 +420,12 @@ fn proptest_pipeline_equivalence() {
         let streamed = rt
             .block_on(
                 projected.on(feed)
-                    .rows()
-                    .monitor(
+                    .observe(
                         Monitor::new()
                             .on_item(|id: &u64, _| from_feed.lock().unwrap().push(*id))
                             .on_percent(|p| feed_percent.lock().unwrap().push(p)),
                     )
-                    .try_for_each::<linqr_stream::FeedError, _>(async |_| Ok(())),
+                    .for_each(async |_| {}),
             )
             .unwrap();
         prop_assert_eq!(from_vec.into_inner().unwrap(), &expected_ids[..]);
@@ -906,7 +905,7 @@ proptest! {
         let mut pages = orders.query(q!(|o| o.paid)).order_by(|o| o.id)
             .take(right_limit).select(q!(|o| o.id)).rows();
         let mut paged = Vec::new();
-        while let Some(page) = pages.pull_sync(1 + items.len() % 5).unwrap() {
+        while let Some(page) = pages.pull(1 + items.len() % 5).unwrap() {
             paged.extend(page);
             prop_assert_eq!(pages.position(), paged.len() as u64);
         }

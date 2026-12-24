@@ -135,308 +135,58 @@ where
     }
 }
 
-impl<'g, S, Out, Mode> RowSource<Out, Mode> for Restricted<'g, S>
-where
-    S: OneShotSource + RowSource<Out, Mode>,
-{
-    type Item = S::Item;
-    type Error = GuardedError<S::Error>;
-    type Cursor<'a>
-        = GuardedCursor<S::Cursor<'a>>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a;
-    type OpenFuture<'a>
-        = GuardedOpenFuture<S::OpenFuture<'a>>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a;
+// Only the receiver changes. Use the same restricted split as other questions,
+// so no cursor can be opened until every column demand has been accepted.
+macro_rules! guarded_rows {
+    ([$($lt:lifetime),+] $receiver:ty, $scope:ident, $source:ty, |$this:ident, $plan:ident| $facts:expr) => {
+        impl<$($lt,)+ S: $scope, O, M> RowSource<O, M> for $receiver
+        where
+            $source: RowSource<O, M>,
+        {
+            type Item = <$source as RowSource<O, M>>::Item;
+            type Error = GuardedError<<$source as RowSource<O, M>>::Error>;
+            type Cursor<'a> = GuardedCursor<<$source as RowSource<O, M>>::Cursor<'a>>
+            where Self: 'a, O: 'a, M: 'a;
+            type OpenFuture<'a> = GuardedOpenFuture<<$source as RowSource<O, M>>::OpenFuture<'a>>
+            where Self: 'a, O: 'a, M: 'a;
 
-    fn initial_facts(&self, plan: &LogicalPlan<Self::Entity>) -> RunFacts {
-        self.source.initial_facts(plan)
-    }
+            fn initial_facts(&$this, $plan: &LogicalPlan<Self::Entity>) -> RunFacts {
+                $facts
+            }
 
-    fn open_rows<'a>(self, plan: Plan<Self::Entity, Out, Mode>) -> Self::OpenFuture<'a>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        self.open_rows_with_options(plan, true)
-    }
-
-    fn open_rows_with_options<'a>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-        exact_output_total: bool,
-    ) -> Self::OpenFuture<'a>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        if let Err(denied) = self.columns.check_access(&plan, true) {
-            return GuardedOpenFuture::Denied(Some(denied));
+            fn open_rows<'a>(self, plan: Plan<Self::Entity, O, M>, total: bool) -> Self::OpenFuture<'a>
+            where Self: 'a, O: 'a, M: 'a {
+                match self.split_restricted(|cols| cols.check_access(&plan, true)) {
+                    Ok(source) => GuardedOpenFuture::Opening(source.open_rows(plan, total)),
+                    Err(denied) => GuardedOpenFuture::Denied(Some(denied)),
+                }
+            }
         }
-        GuardedOpenFuture::Opening(
-            self.source.open_rows_with_options(plan, exact_output_total),
-        )
-    }
-}
 
-impl<'g, S, Out, Mode> SyncRowSource<Out, Mode> for Restricted<'g, S>
-where
-    S: OneShotSource + SyncRowSource<Out, Mode>,
-{
-    fn open_rows_sync<'a>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-    ) -> Result<(RunFacts, Self::Cursor<'a>), Self::Error>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        self.open_rows_sync_with_options(plan, true)
-    }
+        impl<$($lt,)+ S: $scope, O, M> SyncRowSource<O, M> for $receiver
+        where
+            $source: SyncRowSource<O, M>,
+        {
+            fn open_rows_sync<'a>(self, plan: Plan<Self::Entity, O, M>, total: bool)
+                -> Result<(RunFacts, Self::Cursor<'a>), Self::Error>
+            where Self: 'a, O: 'a, M: 'a {
+                let source = self.split_restricted(|cols| cols.check_access(&plan, true))?;
+                let (facts, cursor) = source.open_rows_sync(plan, total).map_err(GuardedError::Source)?;
+                Ok((facts, GuardedCursor(cursor)))
+            }
 
-    fn open_rows_sync_with_options<'a>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-        exact_output_total: bool,
-    ) -> Result<(RunFacts, Self::Cursor<'a>), Self::Error>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        self.columns.check_access(&plan, true)?;
-        let (facts, cursor) = self
-            .source
-            .open_rows_sync_with_options(plan, exact_output_total)
-            .map_err(GuardedError::Source)?;
-        Ok((facts, GuardedCursor(cursor)))
-    }
-
-    fn next_row_sync<'a>(
-        cursor: &mut Self::Cursor<'a>,
-    ) -> Result<Option<Self::Item>, Self::Error>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        S::next_row_sync(&mut cursor.0).map_err(GuardedError::Source)
-    }
-}
-
-impl<'r, 'g, S, Out, Mode> RowSource<Out, Mode> for &'r Restricted<'g, S>
-where
-    S: ReusableScope,
-    S::Borrowed<'r>: RowSource<Out, Mode>,
-{
-    type Item = <S::Borrowed<'r> as RowSource<Out, Mode>>::Item;
-    type Error = GuardedError<<S::Borrowed<'r> as RowSource<Out, Mode>>::Error>;
-    type Cursor<'a>
-        = GuardedCursor<<S::Borrowed<'r> as RowSource<Out, Mode>>::Cursor<'a>>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a;
-    type OpenFuture<'a>
-        = GuardedOpenFuture<<S::Borrowed<'r> as RowSource<Out, Mode>>::OpenFuture<'a>>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a;
-
-    fn initial_facts(&self, plan: &LogicalPlan<Self::Entity>) -> RunFacts {
-        self.source.borrow_source().initial_facts(plan)
-    }
-
-    fn open_rows<'a>(self, plan: Plan<Self::Entity, Out, Mode>) -> Self::OpenFuture<'a>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        self.open_rows_with_options(plan, true)
-    }
-
-    fn open_rows_with_options<'a>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-        exact_output_total: bool,
-    ) -> Self::OpenFuture<'a>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        if let Err(denied) = self.columns.check_access(&plan, true) {
-            return GuardedOpenFuture::Denied(Some(denied));
+            fn next_row_sync<'a>(cursor: &mut Self::Cursor<'a>) -> Result<Option<Self::Item>, Self::Error>
+            where Self: 'a, O: 'a, M: 'a {
+                <$source as SyncRowSource<O, M>>::next_row_sync(&mut cursor.0)
+                    .map_err(GuardedError::Source)
+            }
         }
-        GuardedOpenFuture::Opening(
-            self.source
-                .borrow_source()
-                .open_rows_with_options(plan, exact_output_total),
-        )
-    }
+    };
 }
 
-impl<'r, 'g, S, Out, Mode> SyncRowSource<Out, Mode> for &'r Restricted<'g, S>
-where
-    S: ReusableScope,
-    S::Borrowed<'r>: SyncRowSource<Out, Mode>,
-{
-    fn open_rows_sync<'a>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-    ) -> Result<(RunFacts, Self::Cursor<'a>), Self::Error>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        self.open_rows_sync_with_options(plan, true)
-    }
-
-    fn open_rows_sync_with_options<'a>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-        exact_output_total: bool,
-    ) -> Result<(RunFacts, Self::Cursor<'a>), Self::Error>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        self.columns.check_access(&plan, true)?;
-        let (facts, cursor) = self
-            .source
-            .borrow_source()
-            .open_rows_sync_with_options(plan, exact_output_total)
-            .map_err(GuardedError::Source)?;
-        Ok((facts, GuardedCursor(cursor)))
-    }
-
-    fn next_row_sync<'a>(
-        cursor: &mut Self::Cursor<'a>,
-    ) -> Result<Option<Self::Item>, Self::Error>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        <S::Borrowed<'r> as SyncRowSource<Out, Mode>>::next_row_sync(&mut cursor.0)
-            .map_err(GuardedError::Source)
-    }
-}
-
-impl<'g, S, Out, Mode> RowSource<Out, Mode> for OwnedRestricted<'g, S>
-where
-    S: NarrowScope,
-    S::OwnedSource: RowSource<Out, Mode>,
-{
-    type Item = <S::OwnedSource as RowSource<Out, Mode>>::Item;
-    type Error = GuardedError<<S::OwnedSource as RowSource<Out, Mode>>::Error>;
-    type Cursor<'a>
-        = GuardedCursor<<S::OwnedSource as RowSource<Out, Mode>>::Cursor<'a>>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a;
-    type OpenFuture<'a>
-        = GuardedOpenFuture<<S::OwnedSource as RowSource<Out, Mode>>::OpenFuture<'a>>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a;
-
-    fn initial_facts(&self, _plan: &LogicalPlan<Self::Entity>) -> RunFacts {
-        RunFacts::unknown()
-    }
-
-    fn open_rows<'a>(self, plan: Plan<Self::Entity, Out, Mode>) -> Self::OpenFuture<'a>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        self.open_rows_with_options(plan, true)
-    }
-
-    fn open_rows_with_options<'a>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-        exact_output_total: bool,
-    ) -> Self::OpenFuture<'a>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        if let Err(denied) = self.0.columns.check_access(&plan, true) {
-            return GuardedOpenFuture::Denied(Some(denied));
-        }
-        GuardedOpenFuture::Opening(
-            self.0
-                .source
-                .into_owned_source()
-                .open_rows_with_options(plan, exact_output_total),
-        )
-    }
-}
-
-impl<'g, S, Out, Mode> SyncRowSource<Out, Mode> for OwnedRestricted<'g, S>
-where
-    S: NarrowScope,
-    S::OwnedSource: SyncRowSource<Out, Mode>,
-{
-    fn open_rows_sync<'a>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-    ) -> Result<(RunFacts, Self::Cursor<'a>), Self::Error>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        self.open_rows_sync_with_options(plan, true)
-    }
-
-    fn open_rows_sync_with_options<'a>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-        exact_output_total: bool,
-    ) -> Result<(RunFacts, Self::Cursor<'a>), Self::Error>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        self.0.columns.check_access(&plan, true)?;
-        let (facts, cursor) = self
-            .0
-            .source
-            .into_owned_source()
-            .open_rows_sync_with_options(plan, exact_output_total)
-            .map_err(GuardedError::Source)?;
-        Ok((facts, GuardedCursor(cursor)))
-    }
-
-    fn next_row_sync<'a>(
-        cursor: &mut Self::Cursor<'a>,
-    ) -> Result<Option<Self::Item>, Self::Error>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        <S::OwnedSource as SyncRowSource<Out, Mode>>::next_row_sync(&mut cursor.0)
-            .map_err(GuardedError::Source)
-    }
-}
-
+guarded_rows!(['g] Restricted<'g, S>, OneShotSource, S,
+    |self, plan| self.source.initial_facts(plan));
+guarded_rows!(['r, 'g] &'r Restricted<'g, S>, ReusableScope, S::Borrowed<'r>,
+    |self, plan| self.source.borrow_source().initial_facts(plan));
+guarded_rows!(['g] OwnedRestricted<'g, S>, NarrowScope, S::OwnedSource,
+    |self, _plan| RunFacts::unknown());

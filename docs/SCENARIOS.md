@@ -130,50 +130,51 @@ let items = db.collection_named::<OrderItem>("items");
 
 ## 7. How do I watch open tickets as they arrive?
 
-For a [basic cursor loop](wiki/Follow-a-count.md#streaming-rows-with-a-cursor), call `rows().next().await?` directly. To report progress alongside each ID, save the projection and attach a `Monitor` to each execution:
+Use [a cursor](wiki/Follow-a-count.md#streaming-rows-with-a-cursor) to choose when to read.
+Use `for_each` to process each row as it arrives. A feed can deliver the same ID
+twice. Progress counts both deliveries even when the final total is unknown.
 
 <!-- example: watch_ids -->
 ```rust
 let open_ids = Ticket::rule(|t| t.open).select(|t| t.id);
-let show_id = |id: &i64, _| println!("open ticket {id}");
-let show_percent = |p: u8| println!("{p}%");
+let show = |id| println!("open ticket {id}");
+let report = |p: Progress| println!("delivered {}", p.yielded);
 
-let (_, local) = open_ids.on(&tickets)
-    .observe(Monitor::new().on_item(show_id).on_percent(show_percent))
-    .all()?;
-
+let local = open_ids.on(&tickets).for_each(show)?;
 let from_sqlite = open_ids.on(&sqlite)
-    .rows()
-    .monitor(Monitor::new().on_item(show_id).on_percent(show_percent))
-    .try_for_each::<linqr_store::StorageError, _>(async |_| Ok(()))
+    .with_total()
+    .on_progress(|p| {
+        if let Some(percent) = p.output_percent() {
+            println!("{percent}%");
+        }
+    })
+    .for_each(async |id| show(id))
     .await?;
 
 let live = linqr_stream::Feed::new(incoming);
 let streamed = open_ids.on(live)
-    .rows()
-    .monitor(Monitor::new().on_item(show_id).on_percent(show_percent))
-    .try_for_each::<linqr_stream::FeedError, _>(async |_| Ok(()))
+    .on_progress(report)
+    .for_each(async |id| show(id))
     .await?;
 ```
 
-For asynchronous MongoDB (`linqr-mongodb`), obtain a `Dataset` from `Mongo::db`. By default, `.rows()` computes the exact post-query total in the same aggregation so `on_percent` receives progress updates (pass `.rows().uncounted()` to skip counting):
+Use `with_total()` when an exact percentage is worth counting the selected rows.
+For asynchronous MongoDB (`linqr-mongodb`), the count runs in the same aggregation.
+A monitor can observe both the item and changes in whole percentage.
 
 <!-- example: mongo_watch -->
 ```rust
 let mongo = linqr_mongodb::Mongo::db(&raw_async_db);
 let collection = mongo.collection_named::<Ticket>("tickets");
 let remote = open_ids.on(&collection)
-    .rows()
-    .monitor(
-        Monitor::new()
-            .on_item(show_id)
-            .on_percent(show_percent),
-    )
-    .try_for_each::<linqr_store::StorageError, _>(async |_| Ok(()))
+    .with_total()
+    .observe(Monitor::new().on_item(show_id).on_percent(show_percent))
+    .for_each(async |_| {})
     .await?;
 ```
 
-`try_for_each` takes a closure whose error type must convert from the source's error (`StorageError` or `FeedError`); the turbofish sets that error type when the closure body only returns `Ok(())`.
+Use `try_for_each(save)` for a fallible handler. Its error type must accept
+the source error. The first failed write stops consumption and cancels the run.
 
 ## 8. Pull the next page when the caller asks
 
@@ -183,12 +184,12 @@ let mut pages = tickets.query(|t| t.open)
     .order_by(|t| (t.points.desc(), t.id))
     .take(3)
     .select(|t| t.id)
-    .rows();
+    .pages(2)?;
 
-assert_eq!(pages.pull_sync(2)?, Some(vec![3, 4]));
+assert_eq!(pages.next()?, Some(vec![3, 4]));
 assert_eq!(pages.position(), 2);
-assert_eq!(pages.pull_sync(2)?, Some(vec![2]));
-assert_eq!(pages.pull_sync(2)?, None);
+assert_eq!(pages.next()?, Some(vec![2]));
+assert_eq!(pages.next()?, None);
 ```
 
 ## 9. Count the backlog and its points in one result
@@ -342,7 +343,6 @@ rust.on(&fs.files(root))
     .query(|f| f.size > 0)
     .changes()
     .take(10)
-    .rows()
     .try_for_each::<linqr_stream::FeedError, _>(async |c| {
         println!("{:?} {}", c.kind, c.file.path);
         Ok(())

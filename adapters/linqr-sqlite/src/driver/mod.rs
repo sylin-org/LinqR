@@ -688,7 +688,7 @@ mod tests {
         let driver = SqliteDriver::from_connection(Connection::open_in_memory()?)?;
         let table = driver.create_table::<Sample>()?;
         driver.insert(&(1..=64).map(|id| Sample { id }).collect::<Vec<_>>())?;
-        let monitor = || Monitor::lifecycle().on_start(|_| panic!("unpolled execution started"));
+        let monitor = || Monitor::new().on_start(|_| panic!("unpolled execution started"));
         drop(table.observe(monitor()).count().into_future());
         drop(table.measure().count());
         drop(
@@ -699,7 +699,7 @@ mod tests {
         );
         assert!(driver.inner.worker.lock().unwrap().is_none());
 
-        let mut rows = table.order_by(|r| r.id).rows().uncounted();
+        let mut rows = table.order_by(|r| r.id).rows();
         for expected in [1, 34] {
             {
                 let _busy = driver.lock_conn()?;
@@ -712,13 +712,12 @@ mod tests {
             assert!(!rows.is_closed());
             assert_eq!(rows.position(), expected - 1);
             if expected == 1 {
-                assert!(matches!(rows.next_sync(), Err(PageError::Opening)));
                 assert_eq!(rows.next().await?.unwrap().id, 1);
                 for id in 2..=33 {
-                    assert_eq!(rows.next_sync()?.unwrap().id, id);
+                    assert_eq!(rows.next().await?.unwrap().id, id);
                 }
             } else {
-                assert_eq!(rows.next_sync()?.unwrap().id, 34);
+                assert_eq!(rows.next().await?.unwrap().id, 34);
             }
         }
         assert_eq!(rows.pull(64).await?.unwrap().len(), 30);
@@ -727,11 +726,11 @@ mod tests {
         let events = Mutex::new(Vec::new());
         {
             let _busy = driver.lock_conn()?;
-            let mut opening = table.rows().monitor(
+            let mut opening = table.observe(
                 Monitor::new()
                     .on_start(|_| events.lock().unwrap().push("start"))
                     .on_cancel(|_| events.lock().unwrap().push("cancel")),
-            );
+            ).rows();
             let mut wait = std::pin::pin!(opening.next());
             assert!(wait
                 .as_mut()
@@ -755,17 +754,16 @@ mod tests {
         let mut rows = table
             .order_by(|r| r.id)
             .select(|r| r.id * (r.id - bad) / (r.id - bad))
-            .rows()
-            .uncounted()
-            .monitor(
+            .observe(
                 Monitor::new()
                     .on_item(|item: &i64, _| seen.push(*item))
                     .on_error(|_, _| failures += 1)
                     .on_cancel(|_| panic!("only the wait was dropped"))
                     .on_finish(|_| panic!("the query must fail")),
-            );
-        assert_eq!(rows.next_sync()?, Some(1));
-        assert_eq!(rows.next_sync()?, Some(2));
+            )
+            .rows();
+        assert_eq!(rows.next().await?, Some(1));
+        assert_eq!(rows.next().await?, Some(2));
         {
             // The remaining buffered rows can be read, but the next refill must wait.
             let _busy = driver.lock_conn()?;
@@ -778,14 +776,14 @@ mod tests {
         assert_eq!(rows.position(), 2);
         assert_eq!(rows.next().await?, Some(3));
         assert_eq!(
-            rows.pull_sync(CURSOR_BUFFER_CAP - 2)?,
+            rows.pull(CURSOR_BUFFER_CAP - 2).await?,
             Some((4..bad).collect())
         );
         assert!(matches!(
             rows.next().await,
             Err(PageError::Source(StorageError::Eval(linqr::EvalError::DivisionByZero)))
         ));
-        assert!(matches!(rows.next_sync(), Err(PageError::Closed)));
+        assert!(matches!(rows.next().await, Err(PageError::Closed)));
         assert!(rows.report().is_none());
         drop(rows);
         assert_eq!(seen, (1..bad).collect::<Vec<_>>());
@@ -799,30 +797,29 @@ mod tests {
         use linqr::prelude::*;
 
         let driver = SqliteDriver::from_connection(Connection::open_in_memory()?)?;
-        let table = driver.create_table::<Sample>()?;
+        let table = driver.blocking().create_table::<Sample>()?;
         driver.insert(&(1..=64).map(|id| Sample { id }).collect::<Vec<_>>())?;
         let reader = || {
             table
                 .order_by(|r| r.id)
                 .select(|r| r.id)
                 .rows()
-                .uncounted()
         };
         let mut first = reader();
         let mut second = reader();
-        assert_eq!(first.next_sync()?, Some(1));
-        assert_eq!(second.next_sync()?, Some(1));
+        assert_eq!(first.next()?, Some(1));
+        assert_eq!(second.next()?, Some(1));
         assert!(driver.with_connection(|_| ()).is_err());
         thread::scope(|scope| {
             scope
                 .spawn(move || {
-                    assert_eq!(first.next_sync().unwrap(), Some(2));
+                    assert_eq!(first.next().unwrap(), Some(2));
                     drop(first);
                 })
                 .join()
                 .unwrap();
         });
-        assert_eq!(second.next_sync()?, Some(2));
+        assert_eq!(second.next()?, Some(2));
         drop(second);
         driver.with_connection(|_| ())?;
         assert!(driver.inner.worker.lock().unwrap().is_none());

@@ -320,10 +320,10 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
     assert_eq!(visible, vec![Some(10)]);
 
     let events = std::sync::Mutex::new(Vec::new());
-    let mut partial = tenant.order_by(|p| p.id).select(|p| p.id).rows()
-        .monitor(Monitor::new()
+    let mut partial = tenant.order_by(|p| p.id).select(|p| p.id).observe(Monitor::new()
             .on_start(|_| events.lock().unwrap().push(("start", 0)))
-            .on_cancel(|p| events.lock().unwrap().push(("cancel", p.yielded))));
+            .on_cancel(|p| events.lock().unwrap().push(("cancel", p.yielded))))
+        .rows();
     assert_eq!(partial.next().await?, Some(1));
     drop(partial);
     assert_eq!(events.into_inner().unwrap(), [("start", 0), ("cancel", 1)]);
@@ -332,9 +332,8 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
     let mut pages = tenant
         .order_by(|p| p.id)
         .select(|p| p.id)
-        .rows()
-        .monitor(Monitor::new().on_item(|id: &u64, _| seen.lock().unwrap().push(*id)))
-        .pages(2);
+        .observe(Monitor::new().on_item(|id: &u64, _| seen.lock().unwrap().push(*id)))
+        .with_total().pages(2)?;
     assert_eq!(pages.next().await?.unwrap(), vec![1, 2]);
     assert_eq!(pages.total(), Some(3));
     assert_eq!(pages.next().await?.unwrap(), vec![3]);

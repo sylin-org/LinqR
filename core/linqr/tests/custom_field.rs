@@ -190,8 +190,7 @@ fn projection_materialization_propagates_decode_errors() {
     ));
     assert!(matches!(
         projection.on(&rows)
-            .rows()
-            .try_for_each_sync(|_| Ok::<_, EvalError>(())),
-        Err(linqr::PageError::Source(EvalError::Decode(_)))
+            .for_each(|_| {}),
+        Err(EvalError::Decode(_))
     ));
 }

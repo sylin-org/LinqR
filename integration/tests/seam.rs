@@ -276,7 +276,7 @@ async fn seam_phase2_semi_joins_having_composite_pushdown_and_bounded_streaming(
         Region { code: "POISON".into(), active: true, divisor: 0, currency: "XXX".into() },
     ])?;
 
-    // Sync `Rows::pull_sync(3)` stops in chunk 0 without touching rows 901..=1200!
+    // Sync `Rows::pull(3)` stops in chunk 0 without touching rows 901..=1200!
     let mut sync_cursor = big_orders_tbl
         .order_by(|o| o.id)
         .seam()
@@ -284,7 +284,7 @@ async fn seam_phase2_semi_joins_having_composite_pushdown_and_bounded_streaming(
         .query(|o, r| o.amount / r.divisor == 50)
         .select(|o, r| (o.id, r.currency))
         .rows();
-    let first_three = sync_cursor.pull_sync(3)?.expect("non-empty batch");
+    let first_three = sync_cursor.pull(3)?.expect("non-empty batch");
     assert_eq!(
         first_three,
         vec![
@@ -303,8 +303,7 @@ async fn seam_phase2_semi_joins_having_composite_pushdown_and_bounded_streaming(
         .join(region_coll.seam_async().on(|o, r| o.region_code == r.code))
         .query(|o, r| o.amount / r.divisor == 50)
         .select(|o, _r| o.id)
-        .rows()
-        .pages(4);
+        .pages(4).unwrap();
     let page1 = async_pages.next().await?.expect("first page");
     assert_eq!(page1, vec![1, 2, 3, 4]);
     drop(async_pages);
@@ -348,7 +347,7 @@ async fn rejected_last_place_still_exhausts_the_join_window() -> anyhow::Result<
     assert_eq!(joined!(seam, 1).count()?, 0);
     assert_eq!(joined!(seam_async, 1).all().await?, expected);
     assert_eq!(joined!(seam, 1).all()?, expected);
-    assert_eq!(joined!(seam, 1).rows().pull_sync(2)?, None);
+    assert_eq!(joined!(seam, 1).rows().pull(2)?, None);
     assert_eq!(joined!(seam_async, 1).rows().pull(2).await?, None);
 
     // Widening the window makes the second row's error observable.
@@ -381,17 +380,16 @@ async fn join_windows_span_chunks_and_drain_accepted_rows() -> anyhow::Result<()
                 .skip(n - 1)
                 .take(3)
                 .query(|row| row.1)
-                .rows()
         };
     }
-    let mut sync = joined!(seam).uncounted();
-    let mut pages = joined!(seam_async).pages(1);
+    let mut sync = joined!(seam).rows();
+    let mut pages = joined!(seam_async).pages(1).unwrap();
     for divisor in [1, 2] {
         let expected = Some(vec![(divisor, true)]);
-        assert_eq!(sync.pull_sync(1)?, expected);
+        assert_eq!(sync.pull(1)?, expected);
         assert_eq!(pages.next().await?, expected);
     }
-    assert_eq!(sync.pull_sync(1)?, None);
+    assert_eq!(sync.pull(1)?, None);
     assert_eq!(pages.next().await?, None);
     Ok(())
 }
@@ -416,7 +414,7 @@ async fn exhausted_semi_join_does_not_pull_another_chunk() -> anyhow::Result<()>
                 .rows()
         };
     }
-    assert_eq!(joined!(seam).pull_sync(1)?, None);
+    assert_eq!(joined!(seam).pull(1)?, None);
     assert_eq!(joined!(seam_async).pull(1).await?, None);
     Ok(())
 }
@@ -500,7 +498,7 @@ async fn windowed_right_preserves_duplicates_and_null_padding_across_chunks() ->
     assert_eq!(joined!(seam).all()?, expected);
     assert_eq!(joined!(seam_async).all().await?, expected);
     assert_eq!(
-        joined!(seam).rows().pull_sync(expected.len() + 1)?.unwrap(),
+        joined!(seam).rows().pull(expected.len() + 1)?.unwrap(),
         expected
     );
     assert_eq!(
@@ -578,7 +576,7 @@ async fn predicate_joins_evaluate_pairs_in_order_and_semi_joins_stop_on_a_match(
         };
     }
     let expected = vec![(1, Some(3)), (1, Some(4)), (2, None)];
-    assert_eq!(joined!(seam).rows().pull_sync(4)?, Some(expected.clone()));
+    assert_eq!(joined!(seam).rows().pull(4)?, Some(expected.clone()));
     assert_eq!(joined!(seam_async).all().await?, expected);
     let right = vec![quote(3, "A", 2), quote(4, "C", 0)];
     assert_eq!(

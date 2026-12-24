@@ -217,8 +217,8 @@ establish declaration order.
 - Restrictions: `ScopeExt::seal` seals a mandatory predicate on a base source, and each join or semi-join input keeps its own row scope. With the `guard` feature, `Restricted<'g, S>` adds column checks to single-entity sources, narrowing the scoped handle via `NarrowScope` at bind time so input totals and observed rows stay consistent regardless of attachment order. All grants check distinct field uses before any `on_access` callback fires. Saved seek pages retain their key requirements even if the final output changes, and guards reject masked cursor keys because cursors encode values reversibly. Bound wire selections own both execution and JSON presentation. See [ADR 0048](adr/0048-binding-demands-and-presentation.md) and [ADR 0053](adr/0053-expression-and-result-boundaries.md).
 - Inspection: `LogicalPlan::visit_columns` traverses stages, group slots, cursor keys, and consumed output expressions for inspection, routing, and column checks. Row-producing operations (including audits) share `Fetch`, and `linqr-store` compiles against `linqr` with all optional features disabled.
 - Async execution: sources own pinning for their futures, while core and storage poll movable future handles (`Ready` or pinned boxes). Watches pair an initial run with one refresh per signal, and `Changes` pins the subscription and suppresses equal consecutive answers. See [ADR 0054](adr/0054-movable-future-handles.md).
-- Traversal: `Rows` owns one open operation, cursor, and partial page; `next()`, `pull(n)`, and `pages(n)` follow the [same delivery rules](QUERY.md#reading-rows-and-pages). On feeds, `.all()` and `.first()` drive the same cursor with a shared per-poll input budget, and both `linqr-fs` and `linqr-stream` decode accepted rows through `StreamingSelection`. Dropping a cursor cancels pending work, and `ActiveRun` ensures the monitor receives exactly one terminal event (finish, error, or cancel).
-- Observation belongs to a run. Place `.observe(mon)` or `.measure()` before the terminal. A pull cursor uses `.monitor(mon)`.
+- Traversal: `Rows` owns one open operation, cursor and partial page. Fixed pages, variable pulls and callback terminals follow the [same delivery rules](QUERY.md#reading-rows-and-pages). On feeds, `.all()` and `.first()` drive the same cursor with a shared per-poll input budget, and both `linqr-fs` and `linqr-stream` decode accepted rows through `StreamingSelection`. Dropping a cursor cancels pending work, and `ActiveRun` ensures the monitor receives exactly one terminal event (finish, error, or cancel).
+- Observation belongs to a run. Place `.observe(mon)` or `.measure()` before the terminal. The same `.observe(mon)` attaches to a pull traversal. Only `.with_total()` asks a source to compute the selected count.
 
 ### Federated joins
 
@@ -345,8 +345,8 @@ would give the wrong answer when the filter rejects a candidate.
 | [Qdrant](../adapters/linqr-qdrant/src/lib.rs) | Bind the filter, metric, vector and window. Exact ranking with residual filters or secondary keys falls back to scrolling. Approximate mode is explicit. | A JSON point lends strings. Hexadecimal binary values need decoding. |
 
 Each driver checks bindings before acquisition. The shared implementation
-opens the cursor, counts selected rows and decodes typed outputs. An uncounted
-flat cursor can release its source on early drop. An exact total requires
+opens the cursor and decodes typed outputs. A flat cursor can release its
+source on early drop. Requesting a total with `with_total()` can require
 finishing the selection before returning the first row. The
 [smallest example](../storage/linqr-store/tests/native_input.rs) uses no
 compiler family or artifact cache.
@@ -369,7 +369,7 @@ independent of the native candidate type.
 
 Redb advances keys within one read snapshot. It skips intervening values by length and rewinds for earlier fields. Parquet projects the required leaves and uses footer counts for a zero-column scan. Qdrant requests just the required payload keys and their lossless numeric companions for both scrolls and native vector searches. With no required fields, it requests `with_payload: false` and still pages through point IDs.
 
-A flat typed query decodes straight into its result vector. With `.rows().uncounted()`, dropping the cursor also stops upstream reads. An exact cursor total requires completing the selected output before the first delivery. A sort retains native candidates and evaluates sort keys before the window. A rejected or skipped row can avoid an invalid projected value. Schema checks, framing needed to reach a field, Arrow batch construction and HTTP response parsing can still fail earlier.
+A flat typed query decodes straight into its result vector. With `.rows()`, dropping the cursor also stops upstream reads. An exact cursor total requires completing the selected output before the first delivery. A sort retains native candidates and evaluates sort keys before the window. A rejected or skipped row can avoid an invalid projected value. Schema checks, framing needed to reach a field, Arrow batch construction and HTTP response parsing can still fail earlier.
 
 ### Joining native rows
 

@@ -869,13 +869,13 @@ where
         mem_cursor_facts(self, plan)
     }
 
-    fn open_rows<'a>(self, plan: Plan<Self::Entity, S::Entity, M>) -> Self::OpenFuture<'a>
+    fn open_rows<'a>(self, plan: Plan<Self::Entity, S::Entity, M>, _: bool) -> Self::OpenFuture<'a>
     where
         Self: 'a,
         S::Entity: 'a,
         M: 'a,
     {
-        std::future::ready(Self::open_rows_sync(self, plan))
+        std::future::ready(Self::open_rows_sync(self, plan, false))
     }
 }
 
@@ -887,6 +887,7 @@ where
     fn open_rows_sync<'a>(
         self,
         plan: Plan<Self::Entity, S::Entity, M>,
+        _: bool,
     ) -> Result<(RunFacts, Self::Cursor<'a>), EvalError>
     where
         Self: 'a,
@@ -933,12 +934,12 @@ where
         mem_cursor_facts(self, plan)
     }
 
-    fn open_rows<'a>(self, plan: Plan<Self::Entity, Out, Projected>) -> Self::OpenFuture<'a>
+    fn open_rows<'a>(self, plan: Plan<Self::Entity, Out, Projected>, _: bool) -> Self::OpenFuture<'a>
     where
         Self: 'a,
         Out: 'a,
     {
-        std::future::ready(Self::open_rows_sync(self, plan))
+        std::future::ready(Self::open_rows_sync(self, plan, false))
     }
 }
 
@@ -950,6 +951,7 @@ where
     fn open_rows_sync<'a>(
         self,
         plan: Plan<Self::Entity, Out, Projected>,
+        _: bool,
     ) -> Result<(RunFacts, Self::Cursor<'a>), EvalError>
     where
         Self: 'a,

@@ -1,18 +1,5 @@
 use linqr::prelude::*;
 use std::collections::BTreeSet;
-use std::future::{Future, IntoFuture};
-use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
-
-fn block_on_ready<F: IntoFuture>(fut: F) -> F::Output {
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut pinned = Box::pin(fut.into_future());
-    match Pin::as_mut(&mut pinned).poll(&mut cx) {
-        Poll::Ready(out) => out,
-        Poll::Pending => panic!("in-memory LinqR future did not resolve immediately"),
-    }
-}
-
 #[derive(Queryable, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Item {
     id: u64,
@@ -136,10 +123,10 @@ fn report_and_reusable_lifecycle_monitor_track_success_error_and_cancel() {
     assert_eq!(report_sync.progress.seen, Some(5));
     assert!(report_sync.progress.is_finished());
 
-    // LifecycleMonitor reused across heterogeneous query output types
+    // Monitor reused across heterogeneous query output types
     let mut starts = Vec::new();
     let mut finishes = Vec::new();
-    let mut mon = LifecycleMonitor::new()
+    let mut mon = Monitor::new()
         .on_start(|facts| starts.push(facts))
         .on_finish(|report| finishes.push(report.progress.yielded));
     assert_eq!(mon.last_report(), None);
@@ -187,15 +174,15 @@ fn report_and_reusable_lifecycle_monitor_track_success_error_and_cancel() {
     {
         let mut cursor = items
             .order_by(|i| i.id)
-            .rows()
-            .monitor(
+            .observe(
                 Monitor::new()
                     .on_cancel(|p| canceled_at = Some(p.yielded))
                     .on_finish(|_| finish_called = true)
                     .on_error(|_, _| error_called = true),
-            );
-        assert_eq!(cursor.next_sync().unwrap().unwrap().id, 10);
-        assert_eq!(cursor.next_sync().unwrap().unwrap().id, 20);
+            )
+            .rows();
+        assert_eq!(cursor.next().unwrap().unwrap().id, 10);
+        assert_eq!(cursor.next().unwrap().unwrap().id, 20);
         assert_eq!(cursor.position(), 2);
     }
     assert_eq!(canceled_at, Some(2));
@@ -204,54 +191,29 @@ fn report_and_reusable_lifecycle_monitor_track_success_error_and_cancel() {
 }
 
 #[test]
-fn pull_first_rows_pages_and_async_try_for_each_work_and_cancel_on_user_error() {
+fn rows_pages_and_callbacks_share_delivery() -> Result<(), Box<dyn std::error::Error>> {
     let items = sample_items();
+    let mut rows = items.order_by(|i| i.id).rows();
+    let mut ids = Vec::new();
+    while let Some(item) = rows.next()? {
+        ids.push(item.id);
+    }
+    assert!(rows.report().is_some());
+    assert_eq!(ids, [10, 20, 30, 42, 50]);
 
-    // rows.next().await
-    let seen_next = block_on_ready(async {
-        let mut rows = items.as_slice().order_by(|i| i.id).rows();
-        let mut ids = Vec::new();
-        while let Some(item) = rows.next().await? {
-            ids.push(item.id);
-        }
-        assert!(rows.report().is_some());
-        Ok::<_, PageError<EvalError>>(ids)
-    })
-    .unwrap();
-    assert_eq!(seen_next, vec![10, 20, 30, 42, 50]);
+    let mut pages = items.order_by(|i| i.id).pages(3)?;
+    for expected in ids.chunks(3) {
+        let page = pages.next()?.unwrap();
+        assert_eq!(page.iter().map(|i| i.id).collect::<Vec<_>>(), expected);
+    }
+    assert!(pages.next()?.is_none());
+    assert_eq!(pages.position(), 5);
+    assert_eq!(pages.percent(), Some(100));
 
-    // rows.pages(3).next().await
-    let paged = block_on_ready(async {
-        let mut pages = items.as_slice().order_by(|i| i.id).rows().pages(3);
-        let p1 = pages.next().await?.unwrap();
-        let p2 = pages.next().await?.unwrap();
-        let p3 = pages.next().await?;
-        assert!(p3.is_none());
-        assert_eq!(pages.position(), 5);
-        assert_eq!(pages.percent(), Some(100));
-        Ok::<_, PageError<EvalError>>((
-            p1.iter().map(|i| i.id).collect::<Vec<_>>(),
-            p2.iter().map(|i| i.id).collect::<Vec<_>>(),
-        ))
-    })
-    .unwrap();
-    assert_eq!(paged, (vec![10, 20, 30], vec![42, 50]));
-
-    // rows.try_for_each(async |item| ...)
     let mut visited = Vec::new();
-    let report = block_on_ready(
-        items
-            .as_slice()
-            .query(|i| i.active)
-            .order_by(|i| i.id)
-            .rows()
-            .try_for_each(async |item| {
-                visited.push(item.id);
-                Ok::<(), EvalError>(())
-            }),
-    )
-    .unwrap();
-    assert_eq!(visited, vec![10, 30, 42, 50]);
+    let report = items.query(|i| i.active).order_by(|i| i.id)
+        .for_each(|item| visited.push(item.id))?;
+    assert_eq!(visited, [10, 30, 42, 50]);
     assert_eq!(report.progress.yielded, 4);
 
     // Mid-loop user error cancels cleanly and fires on_cancel with exact yielded count
@@ -259,31 +221,29 @@ fn pull_first_rows_pages_and_async_try_for_each_work_and_cancel_on_user_error() 
     let mut finished = false;
     let mut errored = false;
     let mut partial = Vec::new();
-    let loop_err = block_on_ready(
-        items
+    let loop_err = items
             .as_slice()
             .order_by(|i| i.id)
-            .rows()
-            .monitor(
+            .observe(
                 Monitor::new()
                     .on_cancel(|p| canceled_at = Some(p.yielded))
                     .on_finish(|_| finished = true)
                     .on_error(|_, _| errored = true),
             )
-            .try_for_each(async |item| {
+            .try_for_each(|item| {
                 partial.push(item.id);
                 if partial.len() == 2 {
                     return Err(EvalError::DivisionByZero);
                 }
                 Ok::<(), EvalError>(())
-            }),
-    )
-    .unwrap_err();
-    assert_eq!(loop_err, PageError::Source(EvalError::DivisionByZero));
+            })
+            .unwrap_err();
+    assert_eq!(loop_err, EvalError::DivisionByZero);
     assert_eq!(partial, vec![10, 20]);
     assert_eq!(canceled_at, Some(2));
     assert!(!finished);
     assert!(!errored);
+    Ok(())
 }
 
 #[test]

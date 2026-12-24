@@ -4,7 +4,6 @@ use linqr::prelude::*;
 use linqr_jsondoc::JsonDoc;
 use linqr_live::mongo as live;
 use linqr_sqlite::Sqlite;
-use linqr_store::StorageError;
 use std::sync::Mutex;
 
 #[derive(Queryable, Debug)]
@@ -192,16 +191,15 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
     macro_rules! observe {
         ($source:expr) => {{
             let source = $source;
-            let mut pager = bounded.on(source).rows();
+            let mut pager = bounded.on(source).with_total().rows();
             assert_eq!(pager.pull(1).await?, Some(vec![0]));
             assert_eq!(pager.total(), Some(1));
             drop(pager);
 
             let ids = Mutex::new(Vec::new());
             bounded.on(source)
-                .rows()
-                .monitor(Monitor::new().on_item(|id: &i64, _| ids.lock().unwrap().push(*id)))
-                .try_for_each::<StorageError, _>(async |_| Ok(()))
+                .observe(Monitor::new().on_item(|id: &i64, _| ids.lock().unwrap().push(*id)))
+                .for_each(async |_| {})
                 .await?;
             assert_eq!(ids.into_inner().unwrap(), [0]);
 
@@ -210,7 +208,7 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
                 .skip(2)
                 .take(3)
                 .select(|r| r.id)
-                .rows();
+                .with_total().rows();
             assert_eq!(pages.pull(2).await?, Some(vec![5, 4]));
             assert_eq!(pages.total(), Some(3));
             assert_eq!(pages.pull(2).await?, Some(vec![3]));

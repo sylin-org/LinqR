@@ -276,13 +276,13 @@ macro_rules! impl_fs_source {
                 Out: 'a,
                 Mode: 'a;
 
-            fn open_rows<'a>(self, plan: Plan<Self::Entity, Out, Mode>) -> Self::OpenFuture<'a>
+            fn open_rows<'a>(self, plan: Plan<Self::Entity, Out, Mode>, _: bool) -> Self::OpenFuture<'a>
             where
                 Self: 'a,
                 Out: 'a,
                 Mode: 'a,
             {
-                ready(Self::open_rows_sync(self, plan))
+                ready(Self::open_rows_sync(self, plan, false))
             }
         }
 
@@ -290,6 +290,7 @@ macro_rules! impl_fs_source {
             fn open_rows_sync<'a>(
                 self,
                 plan: Plan<Self::Entity, Out, Mode>,
+                _: bool,
             ) -> Result<(RunFacts, Self::Cursor<'a>)>
             where
                 Self: 'a,
@@ -342,7 +343,7 @@ mod tests {
             .query(|f| f.size >= 2)
             .rows();
         let mut names = Vec::new();
-        while let Some(entry) = rows.next_sync().unwrap() {
+        while let Some(entry) = rows.next().unwrap() {
             names.push(entry.name);
         }
         assert_eq!(names, vec!["b.txt", "c.txt"]);

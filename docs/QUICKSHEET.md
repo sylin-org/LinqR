@@ -80,9 +80,10 @@ On vectors whose elements implement `Ord`, call `LinqSource::max(&tickets, |t| t
 
 | Operator | What it does | Example |
 | --- | --- | --- |
-| `rows()` | Create a lazy `Rows` cursor over any source. Add `.uncounted()` on large database tables when you do not need exact totals (`COUNT(*) OVER ()`). | `let mut cursor = plan.on(&table).rows().uncounted();` |
-| `next` / `pull` / `pull_sync` | Read one item or up to `n`. [Resume after a timeout](QUERY.md#reading-rows-and-pages). | `while let Some(page) = cursor.pull(20).await? { process(page); }` |
-| `pages(n)` | Adapt a `Rows` cursor into fixed-size `Pages` batches. | `let mut pages = plan.on(&table).pages(20);` |
+| `rows()` | Start a lazy traversal. Request an exact selected total only when needed. | `let mut cursor = plan.on(&table).with_total().rows();` |
+| `for_each` / `try_for_each` | Consume one row at a time. A failed handler cancels the traversal. | `plan.on(&table).on_progress(render).try_for_each(save).await?` |
+| `next` / `pull` | Read one item or up to `n`. [Resume after a timeout](QUERY.md#reading-rows-and-pages). | `while let Some(page) = cursor.pull(20).await? { process(page); }` |
+| `pages(n)` | Choose a positive batch size before reading. | `let mut pages = plan.on(&table).pages(20)?;` |
 | `try_for_each` | Drain a `Rows` cursor through an async closure and return `RunReport`. | `cursor.try_for_each::<StorageError, _>(async \|row\| Ok(())).await?` |
 | `position` / `total` / `percent` | Read delivered count, exact output total (when known), and whole percentage synchronously. | `(cursor.position(), cursor.total(), cursor.percent())` |
 | `Monitor::new()` | Build a reusable observer with `on_start`, `on_item`, `on_progress`, `on_percent`, `on_finish`, `on_error`, `on_cancel`. | `Monitor::new().on_percent(\|p\| show_percent(p))` |

@@ -23,7 +23,7 @@ use linqr_mongodb::{compile_cached_mongo, Mongo, MongoSync};
 use linqr_sqlite::Sqlite;
 use linqr_live::postgres as pg_live;
 use linqr_sqlx::Postgres;
-use linqr_store::{lower_to_physical, StorageError, Fetch};
+use linqr_store::{lower_to_physical, Fetch};
 use linqr_stream::{Feed, FeedError};
 use std::pin::Pin;
 use std::str::FromStr;
@@ -596,11 +596,11 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
             .group_by(|row| row.0)
             .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
             .order_by(|r| r.0)
-            .rows()
-            .monitor(Monitor::new().on_item(|row: &(Tier, u64, Decimal), _| {
+            .observe(Monitor::new().on_item(|row: &(Tier, u64, Decimal), _| {
                 watched_pg.lock().unwrap().push(*row)
             }))
-            .try_for_each::<StorageError, _>(async |_| Ok(()))
+            .with_total()
+            .for_each(async |_| {})
             .await
             .unwrap();
         assert_eq!(watched_pg.into_inner().unwrap(), expected_tier_rollup);
@@ -707,9 +707,9 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
             .without(am_refunds.on(|o, r| o.id == r.order_id))
             .order_by(|o| o.id)
             .select(|o| o.id)
-            .rows()
-            .monitor(Monitor::new().on_item(|id: &u64, _| watched_mongo.lock().unwrap().push(*id)))
-            .try_for_each::<StorageError, _>(async |_| Ok(()))
+            .observe(Monitor::new().on_item(|id: &u64, _| watched_mongo.lock().unwrap().push(*id)))
+            .with_total()
+            .for_each(async |_| {})
             .await
             .unwrap();
         assert_eq!(watched_mongo.into_inner().unwrap(), expected_settled_ids);

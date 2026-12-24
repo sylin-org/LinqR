@@ -101,7 +101,7 @@ fn a_column_guard_preserves_known_collection_totals_without_skipping_row_scopes(
         assert_eq!(run.progress, report.progress);
         let mut cursor = source.select(|t| t.id).rows();
         assert_eq!(cursor.progress().facts.input_total, None);
-        assert_eq!(cursor.pull_sync(6).unwrap().unwrap(), ids);
+        assert_eq!(cursor.pull(6).unwrap().unwrap(), ids);
         // The reader scanned all six rows. A grant that admits two reports no input count.
         assert_eq!(cursor.progress().seen, None);
     }
@@ -114,7 +114,7 @@ fn a_column_guard_preserves_known_collection_totals_without_skipping_row_scopes(
 fn a_scoped_cursor_keeps_the_size_of_its_collection_to_itself() {
     let rows = tickets(6);
     let mut whole = rows.rows();
-    assert_eq!(whole.pull_sync(6).unwrap().unwrap().len(), 6);
+    assert_eq!(whole.pull(6).unwrap().unwrap().len(), 6);
     assert_eq!(whole.progress().seen, Some(6));
 
     // A fold visits the rows in scope and counts those.
@@ -127,10 +127,10 @@ fn a_scoped_cursor_keeps_the_size_of_its_collection_to_itself() {
     for plan in [Ticket::plan(), Ticket::plan().order_by(|t| t.id.desc())] {
         let mut cursor = plan.on(&scoped).rows();
         assert_eq!((cursor.progress().seen, cursor.progress().facts.input_total), (None, None));
-        assert_eq!(cursor.pull_sync(1).unwrap().unwrap().len(), 1);
+        assert_eq!(cursor.pull(1).unwrap().unwrap().len(), 1);
         assert_eq!(cursor.progress().seen, None);
-        assert_eq!(cursor.pull_sync(6).unwrap().unwrap().len(), 1);
-        assert!(cursor.pull_sync(6).unwrap().is_none());
+        assert_eq!(cursor.pull(6).unwrap().unwrap().len(), 1);
+        assert!(cursor.pull(6).unwrap().is_none());
         let finished = cursor.report().unwrap().progress;
         assert_eq!((finished.seen, finished.yielded, finished.facts.input_total), (None, 2, None));
     }
@@ -460,7 +460,7 @@ fn watched_materialization_reports_projection_failure() {
 fn finish_reports_one_run_including_empty_and_failed_delivery() {
     let rows = tickets(8);
     let mut reports = Vec::new();
-    let mut mon = LifecycleMonitor::new().on_finish(|r| reports.push(r));
+    let mut mon = Monitor::new().on_finish(|r| reports.push(r));
     let filtered = rows
         .query(|r| r.open)
         .observe(&mut mon)

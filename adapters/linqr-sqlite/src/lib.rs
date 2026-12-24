@@ -345,7 +345,7 @@ mod tests {
         assert!(err.reason::<linqr::DecodeError>().is_some(), "{err:?}");
 
         let mut rows = sensors.query(|s| s.id == 1).rows();
-        let linqr::PageError::Source(row_err) = rows.next_sync().unwrap_err() else {
+        let linqr::PageError::Source(row_err) = rows.next().unwrap_err() else {
             panic!("expected a source error")
         };
         assert!(matches!(row_err, StorageError::Engine(_)), "{row_err:?}");
@@ -451,7 +451,7 @@ mod tests {
         holder.join().unwrap();
         assert_eq!((count, sum), (1, 7));
 
-        let mut rows = (&buckets).query(|b| b.val > 0).rows();
+        let mut rows = (&buckets).query(|b| b.val > 0).with_total().rows();
         assert_eq!(rows.next().await?.unwrap().id, 1);
         assert_eq!(rows.next().await?, None);
         assert_eq!(rows.total(), Some(1));

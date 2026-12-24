@@ -78,7 +78,7 @@ async fn one_monitored_plan_runs_on_vec_live_channel_and_databases() -> anyhow::
         rx.recv().await.map(|row| (row, rx))
     }));
     let live_ids = Mutex::new(Vec::new());
-    let rows_cursor = plan.on(feed).rows().monitor(
+    let live_query = plan.on(feed).observe(
         Monitor::new()
             .on_item(|id: &u64, _| live_ids.lock().unwrap().push(*id))
             .on_percent(|_| panic!("an open channel has no output total")),
@@ -89,7 +89,7 @@ async fn one_monitored_plan_runs_on_vec_live_channel_and_databases() -> anyhow::
         }
     };
     let (streamed, ()) = tokio::join!(
-        rows_cursor.try_for_each::<linqr_stream::FeedError, _>(async |_| Ok(())),
+        live_query.for_each(async |_| {}),
         publish
     );
     let streamed = streamed?;
@@ -109,13 +109,13 @@ async fn one_monitored_plan_runs_on_vec_live_channel_and_databases() -> anyhow::
     let cursor_ids = Mutex::new(Vec::new());
     let percent = Mutex::new(Vec::new());
     let sqlite_report = plan.on(&sqlite_table)
-        .rows()
-        .monitor(
+        .observe(
             Monitor::new()
                 .on_item(|id: &u64, _| cursor_ids.lock().unwrap().push(*id))
                 .on_percent(|p| percent.lock().unwrap().push(p)),
         )
-        .try_for_each::<linqr_store::StorageError, _>(async |_| Ok(()))
+        .with_total()
+        .for_each(async |_| {})
         .await?;
     assert_eq!(cursor_ids.into_inner().unwrap(), local_ids);
     assert_eq!(sqlite_report.progress.facts, RunFacts::output(2));
@@ -129,13 +129,13 @@ async fn one_monitored_plan_runs_on_vec_live_channel_and_databases() -> anyhow::
         let cursor_ids = Mutex::new(Vec::new());
         let percent = Mutex::new(Vec::new());
         let remote = plan.on(&source)
-            .rows()
-            .monitor(
+            .observe(
                 Monitor::new()
                     .on_item(|id: &u64, _| cursor_ids.lock().unwrap().push(*id))
                     .on_percent(|p| percent.lock().unwrap().push(p)),
             )
-            .try_for_each::<linqr_store::StorageError, _>(async |_| Ok(()))
+            .with_total()
+            .for_each(async |_| {})
             .await?;
         assert_eq!(cursor_ids.into_inner().unwrap(), local_ids);
         assert_eq!(remote.progress.facts, RunFacts::output(2));
@@ -153,8 +153,8 @@ async fn one_ordered_plan_pulls_the_same_pages_from_vec_and_databases() -> anyho
         .select(|a| a.id);
     let data = articles();
     let mut local = plan.on(&data).rows();
-    let first = local.pull_sync(1)?;
-    let rest = local.pull_sync(4)?;
+    let first = local.pull(1)?;
+    let rest = local.pull(4)?;
     assert_eq!(
         (first.as_deref(), rest.as_deref()),
         (Some(&[4][..]), Some(&[1, 3][..]))
@@ -167,7 +167,7 @@ async fn one_ordered_plan_pulls_the_same_pages_from_vec_and_databases() -> anyho
     let sqlite_db = Sqlite::in_memory()?;
     let sql = sqlite_db.create_table::<NewsArticle>()?;
     sqlite_db.insert(&data)?;
-    let mut cursor = plan.on(&sql).rows();
+    let mut cursor = plan.on(&sql).with_total().rows();
     assert_eq!((cursor.position(), cursor.total()), (0, None));
     assert_eq!(cursor.pull(1).await?, first);
     assert_eq!(
@@ -186,7 +186,7 @@ async fn one_ordered_plan_pulls_the_same_pages_from_vec_and_databases() -> anyho
         let uri = live::discover_uri().expect("scratch database is available");
         let mongo_db = Mongo::connect(&uri, db.name()).await?;
         let mongo = mongo_db.collection_named::<NewsArticle>(scratch.0.name());
-        let mut cursor = plan.on(&mongo).rows();
+        let mut cursor = plan.on(&mongo).with_total().rows();
         assert_eq!(cursor.pull(1).await?, first);
         assert_eq!(cursor.pull(4).await?, rest);
         assert_eq!(cursor.pull(1).await?, None);
@@ -250,7 +250,7 @@ async fn interrupted_pull_preserves_buffer_and_drop_releases_the_cursor() {
             RunFacts::output(2)
         }
 
-        fn open_rows<'a>(self, _: Plan<NewsArticle, u64, Projected>) -> Self::OpenFuture<'a> {
+        fn open_rows<'a>(self, _: Plan<NewsArticle, u64, Projected>, _: bool) -> Self::OpenFuture<'a> {
             std::future::ready(Ok((
                 RunFacts::output(2),
                 HangingCursor {
@@ -263,7 +263,7 @@ async fn interrupted_pull_preserves_buffer_and_drop_releases_the_cursor() {
 
     let dropped = Arc::new(AtomicBool::new(false));
     let plan = NewsArticle::plan().select(|a| a.id);
-    let mut rows = Rows::new(HangingSource(dropped.clone()), plan);
+    let mut rows = plan.on(HangingSource(dropped.clone())).rows();
     let mut pull = Box::pin(rows.pull(2));
     assert_eq!(futures_util::poll!(&mut pull), Poll::Pending);
     drop(pull);

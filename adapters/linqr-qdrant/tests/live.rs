@@ -222,7 +222,7 @@ fn qdrant_is_certified_across_all_capabilities_and_every_mutant_is_caught() {
 }
 
 #[test]
-fn uncounted_scroll_resumes_at_the_page_boundary_without_prefetching() {
+fn default_scroll_resumes_at_the_page_boundary_without_prefetching() {
     let Some(uri) = discover_qdrant_uri() else {
         return;
     };
@@ -245,12 +245,12 @@ fn uncounted_scroll_resumes_at_the_page_boundary_without_prefetching() {
     assert_eq!(fixture.db.scan_stats().scrolls, 3);
     fixture.db.reset_scan_stats();
 
-    let mut cursor = docs.select(|d| d.id).rows().uncounted();
+    let mut cursor = docs.select(|d| d.id).rows();
     for id in 1..=256 {
-        assert_eq!(cursor.next_sync().unwrap(), Some(id));
+        assert_eq!(cursor.next().unwrap(), Some(id));
     }
     assert_eq!(fixture.db.scan_stats().scrolls, 1);
-    assert_eq!(cursor.next_sync().unwrap(), Some(257));
+    assert_eq!(cursor.next().unwrap(), Some(257));
     drop(cursor);
     let stats = fixture.db.scan_stats();
     assert_eq!(stats.scrolls, 2);

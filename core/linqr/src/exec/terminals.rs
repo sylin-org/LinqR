@@ -445,19 +445,6 @@ impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>, D> Query<S, 
     }
 }
 
-impl<S: LinqSource, Out, M, I: crate::join::QueryInput<S>> Query<S, Out, M, I> {
-    /// Opens a pull-first [`Rows`](crate::Rows) cursor over the selected rows.
-    pub fn rows<'a>(self) -> crate::rows::Rows<'a, S, Out, M>
-    where
-        S: crate::rows::RowSource<Out, M> + 'a,
-        Out: 'a,
-        M: 'a,
-    {
-        let (source, plan) = self.into_parts();
-        crate::rows::Rows::new(source, plan)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::futures::run_sync_scalar;

@@ -151,7 +151,7 @@ fn local() {
     measure("LinqR first pull of 20", expected[..20].to_vec(), || {
         ids.on(black_box(&rows))
             .rows()
-            .pull_sync(20)
+            .pull(20)
             .unwrap()
             .unwrap()
     });
@@ -170,8 +170,7 @@ fn local() {
     measure("LinqR rows full traversal", expected_sum, || {
         let mut sum = 0;
         ids.on(black_box(&rows))
-            .rows()
-            .try_for_each_sync::<EvalError, _>(|id| {
+            .try_for_each::<EvalError, _>(|id| {
                 sum += id;
                 Ok(())
             })
@@ -179,9 +178,9 @@ fn local() {
         sum
     });
     measure("LinqR full traversal in pages of 256", expected_sum, || {
-        let mut pages = ids.on(black_box(&rows)).rows().pages(256);
+        let mut pages = ids.on(black_box(&rows)).pages(256).unwrap();
         let mut sum = 0;
-        while let Some(page) = pages.next_sync().unwrap() {
+        while let Some(page) = pages.next().unwrap() {
             sum += page.iter().sum::<i64>();
         }
         sum
@@ -301,13 +300,13 @@ macro_rules! database_pages {
         let source = &$dataset;
         measure(&format!("{} first 20", $name), 20, || {
             $runtime.block_on(async {
-                let mut pages = $ids.on(source).rows().pages(20);
+                let mut pages = $ids.on(source).pages(20).unwrap();
                 pages.next().await.unwrap().unwrap().len()
             })
         });
         measure(&format!("{} all pages of 256", $name), $sum, || {
             $runtime.block_on(async {
-                let mut pages = $ids.on(source).rows().pages(256);
+                let mut pages = $ids.on(source).pages(256).unwrap();
                 let mut sum = 0;
                 while let Some(rows) = pages.next().await.unwrap() {
                     sum += rows.iter().sum::<i64>();

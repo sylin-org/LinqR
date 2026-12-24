@@ -141,7 +141,7 @@ async fn short_stage_sequences_preserve_results_and_first_error() -> anyhow::Res
                 // One page bigger than the input drains every possible answer.
                 let size = rows.len() + 1;
                 assert_eq!(
-                    drain(p.on(&rows).rows().pull_sync(size)),
+                    drain(p.on(&rows).rows().pull(size)),
                     expected,
                     "Vec cursor {p}"
                 );
@@ -151,13 +151,13 @@ async fn short_stage_sequences_preserve_results_and_first_error() -> anyhow::Res
                     "SQLite cursor {p}"
                 );
                 assert_eq!(
-                    evaluated(drain(p.on(docs).rows().pull_sync(size))),
+                    evaluated(drain(p.on(docs).rows().pull(size))),
                     expected,
                     "JsonDoc cursor {p}"
                 );
                 // A single branch isolates post-join stages from join cardinality.
                 assert_eq!(
-                    drain(p.on((&rows).seam()).rows().pull_sync(size)).map_err(seam_eval),
+                    drain(p.on((&rows).seam()).rows().pull(size)).map_err(seam_eval),
                     expected,
                     "sync seam cursor {p}"
                 );

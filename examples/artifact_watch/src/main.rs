@@ -37,7 +37,6 @@ async fn watch(
 
     if signing_only {
         releases.query(unsigned.test())
-            .rows()
             .try_for_each(check_signature)
             .await?;
         return Ok(());

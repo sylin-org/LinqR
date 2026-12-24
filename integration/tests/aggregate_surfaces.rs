@@ -609,15 +609,15 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
 
     let watched_sql = Mutex::new(Vec::new());
     let sql_report = by_stage.on(sqlite)
-        .rows()
-        .monitor(Monitor::new().on_item(|row: &StageRollup, _| watched_sql.lock().unwrap().push(row.clone())))
-        .try_for_each::<StorageError, _>(async |_| Ok(()))
+        .observe(Monitor::new().on_item(|row: &StageRollup, _| watched_sql.lock().unwrap().push(row.clone())))
+        .with_total()
+        .for_each(async |_| {})
         .await?;
     assert_eq!(sql_report.progress.facts.output_total, Some(3));
     assert_eq!(sql_report.progress.yielded, 3);
     assert_eq!(watched_sql.into_inner().unwrap(), expected_stages);
 
-    let mut sql_pager = by_stage.on(sqlite).rows();
+    let mut sql_pager = by_stage.on(sqlite).with_total().rows();
     let p1 = sql_pager.pull(2).await?.unwrap();
     assert_eq!(p1.len(), 2);
     assert_eq!(sql_pager.total(), Some(3));
@@ -701,17 +701,17 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
 
         let watched_mongo = Mutex::new(Vec::new());
         let mongo_report = by_stage.on(async_mongo)
-            .rows()
-            .monitor(Monitor::new().on_item(|row: &StageRollup, _| {
+            .observe(Monitor::new().on_item(|row: &StageRollup, _| {
                 watched_mongo.lock().unwrap().push(row.clone())
             }))
-            .try_for_each::<StorageError, _>(async |_| Ok(()))
+            .with_total()
+            .for_each(async |_| {})
             .await?;
         assert_eq!(mongo_report.progress.facts.output_total, Some(3));
         assert_eq!(mongo_report.progress.yielded, 3);
         assert_eq!(watched_mongo.into_inner().unwrap(), expected_stages);
 
-        let mut mongo_pager = by_stage.on(async_mongo).rows();
+        let mut mongo_pager = by_stage.on(async_mongo).with_total().rows();
         let mp1 = mongo_pager.pull(2).await?.unwrap();
         assert_eq!(mp1.len(), 2);
         assert_eq!(mongo_pager.total(), Some(3));

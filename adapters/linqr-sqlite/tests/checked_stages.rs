@@ -150,8 +150,8 @@ async fn projection_only_observes_visible_rows_in_rows_and_monitors() -> anyhow:
 
     assert_eq!(selected.on(&db.blocking().table::<Reading>()).all()?, [0]);
     assert_eq!(selected.on(table).all().await?, [0]);
-    let mut cursor = selected.on(table).rows();
-    assert_eq!(cursor.pull_sync(1)?, Some(vec![0]));
+    let mut cursor = selected.on(table).with_total().rows();
+    assert_eq!(cursor.pull(1).await?, Some(vec![0]));
     assert_eq!(cursor.total(), Some(1));
     drop(cursor);
 
@@ -203,7 +203,7 @@ async fn wide_grouped_sums_keep_numeric_order() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn streaming_sqlite_cursor_evaluates_lazily_supports_uncounted_and_aborts_on_drop() -> anyhow::Result<()> {
+async fn streaming_sqlite_cursor_evaluates_lazily_counts_on_request_and_aborts_on_drop() -> anyhow::Result<()> {
     let db = Sqlite::in_memory()?;
     let table_owned = db.create_table_named::<Reading>("streaming_readings")?;
     let mut seed: Vec<Reading> = (1..=80)
@@ -226,11 +226,12 @@ async fn streaming_sqlite_cursor_evaluates_lazily_supports_uncounted_and_aborts_
         .order_by(|r| r.id)
         .select(|r| r.numerator + 1);
 
-    // 1. Default counted cursor computes `total() == Some(80)` over base columns WITHOUT
+    // 1. Explicitly counted cursor computes `total() == Some(80)` over base columns WITHOUT
     //    evaluating `numerator + 1` on row 80; pulling 2 rows and dropping aborts cleanly!
     {
-        let mut sync_cur = fallible_proj.on(table).rows();
-        assert_eq!(sync_cur.pull_sync(2)?, Some(vec![11, 21]));
+        let blocking = db.blocking().table_named::<Reading>("streaming_readings");
+        let mut sync_cur = fallible_proj.on(&blocking).with_total().rows();
+        assert_eq!(sync_cur.pull(2)?, Some(vec![11, 21]));
         assert_eq!(sync_cur.total(), Some(80));
         // Dropping early releases the statement without reaching row 80.
     }
@@ -238,14 +239,14 @@ async fn streaming_sqlite_cursor_evaluates_lazily_supports_uncounted_and_aborts_
     // 2. Uncounted async cursor skips `COUNT(*) OVER ()` (`total() == None`), streams bounded
     //    batches, and aborts cleanly on drop before reaching row 80.
     {
-        let mut async_cur = fallible_proj.on(table).rows().uncounted();
+        let mut async_cur = fallible_proj.on(table).rows();
         assert_eq!(async_cur.pull(5).await?, Some(vec![11, 21, 31, 41, 51]));
         assert_eq!(async_cur.total(), None);
     }
 
     // 3. Immediately reusing the connection after dropping an open cursor works without contention,
     //    and pulling all the way to row 80 surfaces the exact `ArithmeticOverflow`.
-    let mut full_cur = fallible_proj.on(table).rows().uncounted();
+    let mut full_cur = fallible_proj.on(table).rows();
     let _first_79 = full_cur.pull(79).await?;
     let err = full_cur.pull(1).await.unwrap_err();
     assert!(matches!(
@@ -268,14 +269,11 @@ async fn nested_queries_and_two_readers_progress_across_refill_boundaries() -> a
             })
             .collect();
         db.replace_rows(&rows)?;
-        let mut a = (&table).order_by(|r| r.id).rows().uncounted();
-        let mut b = (&table).order_by(|r| r.id.desc()).rows();
+        let sync = db.blocking().table::<Reading>();
+        let mut a = sync.order_by(|r| r.id).rows();
+        let mut b = (&table).order_by(|r| r.id.desc()).with_total().rows();
         for id in 1..=n {
-            let (ascending, descending) = if id == 1 || (id - 2) / 32 % 2 == 1 {
-                (a.next_sync()?, b.next().await?)
-            } else {
-                (a.next().await?, b.next_sync()?)
-            };
+            let (ascending, descending) = (a.next()?, b.next().await?);
             assert_eq!(ascending.unwrap().id, id);
             assert_eq!(descending.unwrap().id, n + 1 - id);
             if id == 1 && n > 32 {
@@ -288,7 +286,7 @@ async fn nested_queries_and_two_readers_progress_across_refill_boundaries() -> a
             }
         }
         assert_eq!(b.total(), Some(n as u64));
-        assert!(a.next_sync()?.is_none());
+        assert!(a.next()?.is_none());
         assert!(b.next().await?.is_none());
         db.with_connection(|_| ())?;
     }
@@ -499,9 +497,9 @@ async fn refill_errors_are_delivered_once_in_both_modes() -> anyhow::Result<()> 
         )?;
         for asynchronous in [false, true] {
             let opened = if asynchronous {
-                (&table).open_rows_with_options(plan.clone(), false).await
+                (&table).open_rows(plan.clone(), false).await
             } else {
-                (&table).open_rows_sync_with_options(plan.clone(), false)
+                (&table).open_rows_sync(plan.clone(), false)
             };
             if bad == 1 {
                 assert!(matches!(

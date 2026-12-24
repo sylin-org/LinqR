@@ -66,7 +66,7 @@ async fn buffered_questions_match_the_same_inventory_in_memory() {
     assert_eq!(selected.on(&files).count().unwrap(), expected.len());
     assert_eq!(selected.on(&files).exists().unwrap(), !expected.is_empty());
     assert_eq!(selected.on(&files).exactly(1).unwrap(), expected.len() == 1);
-    assert_eq!(selected.on(&files).rows().pull(9).await.unwrap().unwrap(), expected);
+    assert_eq!(selected.on(&files).rows().pull(9).unwrap().unwrap(), expected);
     let grouped = FileEntry::plan().group_by(|f| f.depth)
         .select(|g| (g.key, g.sum(|f| f.size))).sum(|g| g.1);
     assert_eq!((&files).ask(&grouped).unwrap(), 9);
@@ -197,24 +197,23 @@ async fn finite_barriers_progress_and_pages() {
     assert_eq!(groups, [(1, 1, 3), (2, 1, 5), (3, 1, 1)]);
 
     let mut rows = query().order_by(|f| f.depth).rows();
-    assert_eq!(rows.pull_sync(2).unwrap().unwrap().len(), 2);
+    assert_eq!(rows.pull(2).unwrap().unwrap().len(), 2);
     assert_eq!(rows.total(), Some(3));
-    assert_eq!(rows.pull_sync(2).unwrap().unwrap().len(), 1);
+    assert_eq!(rows.pull(2).unwrap().unwrap().len(), 1);
     assert_eq!(rows.percent(), Some(100));
 
-    let mut pages = query().rows().pages(2);
-    assert_eq!(pages.next_sync().unwrap().unwrap().len(), 2);
+    let mut pages = query().pages(2).unwrap();
+    assert_eq!(pages.next().unwrap().unwrap().len(), 2);
     assert_eq!(pages.total(), None);
 
     let mut emitted = 0;
     query()
-        .rows()
-        .monitor(
+        .observe(
             Monitor::new()
                 .on_item(|_, _| emitted += 1)
                 .on_percent(|_| panic!("unknown total")),
         )
-        .try_for_each_sync(|_| Ok::<_, FeedError>(()))
+        .for_each(|_| {})
         .unwrap();
     assert_eq!(emitted, 3);
 
@@ -238,23 +237,22 @@ async fn errors_are_not_exhaustion_and_unsupported_views_fail_before_open() {
     assert!(fs.files(&missing).matching("*").count().is_err());
     assert!(fs.files(&missing).matching("*").exists().is_err());
     assert!(fs.files(&missing).sum(|f| f.size).is_err());
-    assert!(fs.files(&missing).rows().next_sync().is_err());
+    assert!(fs.files(&missing).rows().next().is_err());
 
     let mut opened = false;
     assert!(matches!(
         fs.files(&missing)
             .changes()
-            .rows()
-            .monitor(Monitor::new().on_item(|_, _| opened = true))
-            .try_for_each(async |_| Ok::<_, FeedError>(()))
+            .observe(Monitor::new().on_item(|_, _| opened = true))
+            .for_each(async |_| {})
             .await,
-        Err(linqr::PageError::Source(FeedError::Input(
+        Err(FeedError::Input(
             std::io::ErrorKind::NotFound,
             _
-        )))
+        ))
     ));
     assert!(!opened);
-    assert!(fs.files(&missing).rows().pull_sync(1).is_err());
+    assert!(fs.files(&missing).rows().pull(1).is_err());
     assert!(matches!(
         fs.files(&missing).take(5).changes().ask(&linqr_fs::Change::plan().first()).await,
         Err(FeedError::Input(std::io::ErrorKind::InvalidInput, _))
@@ -299,8 +297,7 @@ async fn live_changes_reconcile_membership_on_every_spelling() {
             .query(|f| f.size >= 3)
             .changes()
             .take(5)
-            .rows()
-            .monitor(
+            .observe(
                 Monitor::new()
                     .on_start(|facts| {
                         assert_eq!(facts.output_total, None);
@@ -354,7 +351,7 @@ async fn initial_rows_are_additions_and_event_streams_are_queryable() {
     .unwrap()
     .unwrap();
     assert_eq!(events, [3, 5]);
-    let mut pages = feed().rows().pages(1);
+    let mut pages = feed().pages(1).unwrap();
     let first = timeout(Duration::from_secs(5), pages.next())
         .await
         .unwrap()
@@ -370,8 +367,7 @@ async fn initial_rows_are_additions_and_event_streams_are_queryable() {
         .changes()
         .query(|c| c.kind == ChangeKind::Removed)
         .take(1)
-        .rows()
-        .monitor(Monitor::new().on_start(|_| {
+        .observe(Monitor::new().on_start(|_| {
             disk::rename(dir.path().join("main.rs"), dir.path().join("main.txt")).unwrap()
         }))
         .try_for_each(async |c| {
@@ -394,8 +390,7 @@ async fn initial_snapshot_and_live_updates_share_one_subscription() {
         .matching("**/*.rs")
         .changes()
         .take(4)
-        .rows()
-        .monitor(Monitor::new().on_start(|_| {
+        .observe(Monitor::new().on_start(|_| {
             disk::write(root.join("during.rs"), "new").unwrap();
         }))
         .try_for_each(async |c| {
@@ -536,7 +531,7 @@ fn file_terminals_observe_the_same_window_as_the_inventory() {
         let p = plan.select(|f| f.size);
         let expected = p.on(&rows).all().map_err(FeedError::Evaluation);
         assert_eq!(p.on(&entries).all(), expected);
-        let page = p.on(&entries).rows().pull_sync(rows.len() + 1);
+        let page = p.on(&entries).rows().pull(rows.len() + 1);
         assert_eq!(
             page.map(Option::unwrap_or_default),
             expected.map_err(PageError::Source)

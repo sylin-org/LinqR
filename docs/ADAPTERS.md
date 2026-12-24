@@ -52,9 +52,10 @@ Out-of-tree adapters: `linqr-conformance` is not published to crates.io (`publis
 Use `SyncAdapter` when the terminal returns its answer directly and
 `AsyncAdapter` when the terminal returns a future. A driver can expose
 separate handles for each, as managed SQLite does with `db.blocking()`
-and `db`. Cursor pulls are independent. A synchronous cursor also supports
-asynchronous pulls, and a driver providing both cursor interfaces uses the
-same cursor type.
+and `db`. The same choice governs `next()`, `pull(n)` and callback terminals.
+Forward the total request in `open_rows(plan, with_total)` or its synchronous
+counterpart. Only pay for a count if asked. A source can always publish an
+exact total that it already knows. An unknown total stays `None`.
 
 Return movable future handles (`Future + Unpin`) from `AsyncExecutor`,
 `RowSource::open_rows` and `AsyncCursor::next_item`. A ready result can use
@@ -268,7 +269,7 @@ The expected count is 1: the first block applies the tenant filter, sort, and tw
 If you supply your own execution, implement `open_cursor_sync` on `SyncDriver` (`SyncCursor`) or `open_cursor_async` on `AsyncDriver`
 (`AsyncCursor`). `linqr-store` wires `Dataset<D, T>` into `linqr::rows::RowSource`, so `.rows()`
 and `.pages(n)` work automatically with `Monitor` hooks (`on_start`, `on_item`, `on_progress`,
-`on_percent`, `on_finish`, `on_error`, `on_cancel`) and cancellation-safe `pull` / `try_for_each`.
+`on_percent`, `on_finish`, `on_error`, `on_cancel`) and resumable `pull` waits. Dropping the `try_for_each` future cancels its traversal.
 
 ## Mandatory certification baseline
 

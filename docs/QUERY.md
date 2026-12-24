@@ -170,7 +170,21 @@ Both `count()` and `summarize(...)` evaluate fallible expressions in the final p
 
 ## Reading rows and pages
 
-`.rows()` opens a pull cursor. Read one item with `rows.next().await?`, up to `n` items with `rows.pull(n).await?`, or fixed-size batches with `rows.pages(n)`. Synchronous sources also expose `next_sync()` and `pull_sync(n)`.
+Choose how to receive the selected rows before the first read. The source
+determines whether a read returns immediately or needs `.await`.
+
+| Intent | Collection or blocking handle | Async table or feed |
+| --- | --- | --- |
+| Read one | `rows.next()?` | `rows.next().await?` |
+| Choose the next batch size | `rows.pull(n)?` | `rows.pull(n).await?` |
+| Read a fixed page | `pages.next()?` | `pages.next().await?` |
+| Visit each item | `query.for_each(show)?` | `query.for_each(show).await?` |
+| Stop on a failed write | `query.try_for_each(save)?` | `query.try_for_each(save).await?` |
+
+Create `rows` with `query.rows()` or `pages` with `query.pages(n)?`. Each owns
+a single traversal. A zero page size fails before the source opens. No page
+reads ahead to discover whether another page exists. To resume across requests
+without retaining a traversal, use [`seek_after`](#order-windows-and-keyset-pagination).
 
 This loop passes batches from `ranked` to `render` until exhaustion (a `take` on the query caps the full traversal):
 
@@ -182,9 +196,19 @@ while let Some(page) = pages.pull(20).await? {
 }
 ```
 
-If a timeout drops a pending `next` or `pull` future, keep the `Rows` cursor and call it again to resume the same read (even after a partial page, with a different batch size, or with `next()`). A `Monitor` sees each materialized item once, while `position()` and `percent()` count only items already delivered to the caller. Dropping an opened cursor cancels it (if dropped during startup, `on_start` runs with the facts known so far followed by `on_cancel`); dropping an unopened cursor emits no events.
+If a timeout drops a pending `next` or `pull` future, the traversal still owns
+the open operation, cursor and partial batch. A subsequent read can use another
+size. A monitor observes each delivered item once. Dropping an unopened traversal
+emits no events. Dropping one during startup reports the initial facts and cancellation.
 
-Only normal exhaustion returns `Ok(None)`. A source failure yields `PageError::Source`, after which further reads return `PageError::Closed`. Requesting zero items returns `PageError::ZeroSize` without advancing, and calling a sync read while an async open is still pending returns `PageError::Opening` (resume with an async read). `try_for_each` consumes the cursor and wraps callback errors in `PageError::Source`. Return `Result<_, PageError<E>>` to propagate traversal errors with `?`, or use `.map_err(PageError::map_source)` to convert the source error while preserving `Opening`, `Closed`, and `ZeroSize`.
+Only normal exhaustion returns `Ok(None)`. After a source failure, the first
+read reports `PageError::Source` and later reads report `PageError::Closed`.
+A zero-sized pull returns `PageError::ZeroSize` without advancing.
+
+`for_each` and `try_for_each` return a `RunReport` on success. A handler runs
+to completion before LinqR requests the next item. A failed read triggers
+`on_error`. A failed handler returns its own error and cancels the remaining
+traversal, triggering `on_cancel`. The failing item counts as delivered.
 
 ## Bind and compare rules
 
@@ -406,7 +430,18 @@ supplies the parent role even when both inputs have the same row type.
 
 Use `.measure()` before a terminal to receive `(answer, report)`.
 Use `.observe(monitor)` for the same report with item or lifecycle callbacks.
-Pull cursors take `.monitor(monitor)` directly. Plans contain no callbacks.
+Use `query.observe(monitor).rows()` or `query.observe(monitor).pages(n)?` to
+observe a traversal. For a progress callback alone, use `query.on_progress(render)`.
+A monitor without item callbacks can observe different answer types across runs.
+Plans contain no callbacks.
+
+`position()` counts rows delivered to the caller. `total()` and `percent()` on
+a cursor describe selected output only. Request `with_total()` before the
+terminal to let a supporting source compute that total. This can delay the
+first delivery. Without a request, a source may still know the total for free.
+`Progress::output_percent()` stays unknown without a selected total, while
+`Progress::percent()` and `Monitor::on_percent` can also report known input
+progress. An open feed has neither denominator.
 
 <!-- example: watch -->
 ```rust

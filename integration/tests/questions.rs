@@ -555,13 +555,13 @@ async fn a_cursor_can_learn_its_total_during_a_run() {
         type Cursor<'a> = LateTotalCursor;
         type OpenFuture<'a> = Ready<Result<(RunFacts, LateTotalCursor), Infallible>>;
 
-        fn open_rows<'a>(self, _: Plan<Ticket, i64, Projected>) -> Self::OpenFuture<'a> {
+        fn open_rows<'a>(self, _: Plan<Ticket, i64, Projected>, _: bool) -> Self::OpenFuture<'a> {
             std::future::ready(Ok((RunFacts::unknown(), LateTotalCursor(0))))
         }
     }
 
     let plan = Ticket::plan().select(|t| t.id);
-    let mut rows = Rows::new(LateTotalSource, plan.clone());
+    let mut rows = plan.on(LateTotalSource).rows();
     assert_eq!(rows.pull(1).await.unwrap(), Some(vec![1]));
     assert_eq!(rows.percent(), None);
     assert_eq!(rows.pull(1).await.unwrap(), Some(vec![2]));
@@ -572,8 +572,7 @@ async fn a_cursor_can_learn_its_total_during_a_run() {
     assert_eq!(rows.pull(3).await.unwrap(), Some(vec![3, 4]));
     assert_eq!(rows.percent(), Some(100));
 
-    let report = Rows::new(LateTotalSource, plan)
-        .try_for_each::<Infallible, _>(async |_| Ok(()))
+    let report = plan.on(LateTotalSource).for_each(async |_| {})
         .await
         .unwrap();
     assert_eq!(

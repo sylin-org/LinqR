@@ -274,18 +274,19 @@ fn jsondoc_db_collection_exec_rows_monitor_row_scope_and_seek(
     let mut cursor = col
         .query(|i| i.tenant_id == 7)
         .order_by(|i| i.id)
-        .rows()
-        .monitor(
+        .with_total()
+        .observe(
             Monitor::new()
                 .on_start(|facts| started.push(facts.output_total))
                 .on_item(|item: &Item, _| seen_ids.push(item.id))
                 .on_finish(|report| finished = Some(report.progress.yielded)),
-        );
-    assert_eq!(cursor.next_sync()?.map(|r| r.id), Some(1));
+        )
+        .rows();
+    assert_eq!(cursor.next()?.map(|r| r.id), Some(1));
     assert_eq!(cursor.total(), Some(3));
-    assert_eq!(cursor.next_sync()?.map(|r| r.id), Some(2));
-    assert_eq!(cursor.next_sync()?.map(|r| r.id), Some(3));
-    assert_eq!(cursor.next_sync()?, None);
+    assert_eq!(cursor.next()?.map(|r| r.id), Some(2));
+    assert_eq!(cursor.next()?.map(|r| r.id), Some(3));
+    assert_eq!(cursor.next()?, None);
     drop(cursor);
     assert_eq!(started, vec![Some(3)]);
     assert_eq!(seen_ids, vec![1, 2, 3]);

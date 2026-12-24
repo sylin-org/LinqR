@@ -121,7 +121,7 @@ fn row_scopeted_and_guarded_handles_are_reusable_without_borrows_and_seal_scopes
 
     // Cursor streaming (`rows()`) does NOT consume `tenant_invoices`!
     let mut cursor = tenant_invoices.order_by(|i| i.id).rows();
-    assert_eq!(cursor.next_sync().unwrap().unwrap().id, 1);
+    assert_eq!(cursor.next().unwrap().unwrap().id, 1);
     drop(cursor);
     assert_eq!(tenant_invoices.find(2).unwrap().unwrap().id, 2);
 

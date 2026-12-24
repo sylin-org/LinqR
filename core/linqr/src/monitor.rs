@@ -224,6 +224,7 @@ impl<Item: ?Sized, M: Observe<Item>> Observe<Item> for Reporting<M> {
     }
 }
 
+#[derive(Default)]
 struct LifecycleHooks<'a> {
     starts: Vec<Box<dyn FnMut(RunFacts) + Send + 'a>>,
     progresses: Vec<Box<dyn FnMut(Progress) + Send + 'a>>,
@@ -236,19 +237,6 @@ struct LifecycleHooks<'a> {
 }
 
 impl<'a> LifecycleHooks<'a> {
-    fn new() -> Self {
-        Self {
-            starts: Vec::new(),
-            progresses: Vec::new(),
-            percents: Vec::new(),
-            last_percent: None,
-            finishes: Vec::new(),
-            errors: Vec::new(),
-            cancels: Vec::new(),
-            last_report: None,
-        }
-    }
-
     fn dispatch_start(&mut self, facts: RunFacts) {
         self.last_percent = None;
         for hook in &mut self.starts {
@@ -292,34 +280,29 @@ impl<'a> LifecycleHooks<'a> {
     }
 }
 
-/// Reusable, composable execution monitor that receives lifecycle hooks and item callbacks.
-pub struct Monitor<'a, Item: ?Sized> {
+/// A monitor can observe any answer until an item callback specifies its type.
+#[derive(Default)]
+pub struct Monitor<'a, H = ()> {
     lifecycle: LifecycleHooks<'a>,
-    items: Vec<Box<dyn FnMut(&Item, Progress) + Send + 'a>>,
+    items: H,
 }
 
-impl<Item: ?Sized> Default for Monitor<'_, Item> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<'a> Monitor<'a, ()> {
-    /// Creates an item-agnostic lifecycle monitor implementing `Observe<T>` for all `T: ?Sized`.
-    pub fn lifecycle() -> LifecycleMonitor<'a> {
-        LifecycleMonitor::new()
-    }
-}
-
-impl<'a, Item: ?Sized> Monitor<'a, Item> {
-    /// Creates an empty monitor with no registered hooks.
+impl Monitor<'_> {
     pub fn new() -> Self {
-        Self {
-            lifecycle: LifecycleHooks::new(),
-            items: Vec::new(),
-        }
+        Self::default()
     }
+}
 
+struct ItemHook<H, F>(H, F);
+
+impl<T: ?Sized, H: Observe<T>, F: FnMut(&T, Progress)> Observe<T> for ItemHook<H, F> {
+    fn on_item(&mut self, item: &T, progress: Progress) {
+        self.0.on_item(item, progress);
+        (self.1)(item, progress);
+    }
+}
+
+impl<'a, H> Monitor<'a, H> {
     /// Registers a callback invoked when a run starts.
     pub fn on_start(mut self, f: impl FnMut(RunFacts) + Send + 'a) -> Self {
         self.lifecycle.starts.push(Box::new(f));
@@ -327,9 +310,12 @@ impl<'a, Item: ?Sized> Monitor<'a, Item> {
     }
 
     /// Registers a callback invoked for each delivered item.
-    pub fn on_item(mut self, f: impl FnMut(&Item, Progress) + Send + 'a) -> Self {
-        self.items.push(Box::new(f));
-        self
+    pub fn on_item<T: ?Sized>(self, f: impl FnMut(&T, Progress) + Send + 'a)
+        -> Monitor<'a, impl Observe<T>>
+    where
+        H: Observe<T>,
+    {
+        Monitor { lifecycle: self.lifecycle, items: ItemHook(self.items, f) }
     }
 
     /// Registers a callback invoked whenever progress advances.
@@ -368,98 +354,13 @@ impl<'a, Item: ?Sized> Monitor<'a, Item> {
     }
 }
 
-impl<Item: ?Sized> Observe<Item> for Monitor<'_, Item> {
+impl<Item: ?Sized, H: Observe<Item>> Observe<Item> for Monitor<'_, H> {
     fn on_start(&mut self, facts: RunFacts) {
         self.lifecycle.dispatch_start(facts);
     }
 
     fn on_item(&mut self, item: &Item, progress: Progress) {
-        for hook in &mut self.items {
-            hook(item, progress);
-        }
-    }
-
-    fn on_progress(&mut self, progress: Progress) {
-        self.lifecycle.dispatch_progress(progress);
-    }
-
-    fn on_finish(&mut self, report: RunReport) {
-        self.lifecycle.dispatch_finish(report);
-    }
-
-    fn on_error(&mut self, error: &dyn Display, progress: Progress) {
-        self.lifecycle.dispatch_error(error, progress);
-    }
-
-    fn on_cancel(&mut self, progress: Progress) {
-        self.lifecycle.dispatch_cancel(progress);
-    }
-}
-
-/// Item-agnostic lifecycle monitor implementing `Observe<T>` for all `T: ?Sized`.
-pub struct LifecycleMonitor<'a> {
-    lifecycle: LifecycleHooks<'a>,
-}
-
-impl Default for LifecycleMonitor<'_> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<'a> LifecycleMonitor<'a> {
-    /// Creates an empty lifecycle monitor with no registered hooks.
-    pub fn new() -> Self {
-        Self {
-            lifecycle: LifecycleHooks::new(),
-        }
-    }
-
-    /// Registers a callback invoked when a run starts.
-    pub fn on_start(mut self, f: impl FnMut(RunFacts) + Send + 'a) -> Self {
-        self.lifecycle.starts.push(Box::new(f));
-        self
-    }
-
-    /// Registers a callback invoked whenever progress advances.
-    pub fn on_progress(mut self, f: impl FnMut(Progress) + Send + 'a) -> Self {
-        self.lifecycle.progresses.push(Box::new(f));
-        self
-    }
-
-    /// Registers a callback invoked on deduplicated whole-percentage transitions per run.
-    pub fn on_percent(mut self, f: impl FnMut(u8) + Send + 'a) -> Self {
-        self.lifecycle.percents.push(Box::new(f));
-        self
-    }
-
-    /// Registers a callback invoked when a run completes cleanly.
-    pub fn on_finish(mut self, f: impl FnMut(RunReport) + Send + 'a) -> Self {
-        self.lifecycle.finishes.push(Box::new(f));
-        self
-    }
-
-    /// Registers a callback invoked when a run fails with an error.
-    pub fn on_error(mut self, f: impl FnMut(&dyn Display, Progress) + Send + 'a) -> Self {
-        self.lifecycle.errors.push(Box::new(f));
-        self
-    }
-
-    /// Registers a callback invoked if an active run is dropped before completion or failure.
-    pub fn on_cancel(mut self, f: impl FnMut(Progress) + Send + 'a) -> Self {
-        self.lifecycle.cancels.push(Box::new(f));
-        self
-    }
-
-    /// Returns the report from the most recent completed run, if any.
-    pub fn last_report(&self) -> Option<RunReport> {
-        self.lifecycle.last_report
-    }
-}
-
-impl<T: ?Sized> Observe<T> for LifecycleMonitor<'_> {
-    fn on_start(&mut self, facts: RunFacts) {
-        self.lifecycle.dispatch_start(facts);
+        self.items.on_item(item, progress);
     }
 
     fn on_progress(&mut self, progress: Progress) {
@@ -687,7 +588,7 @@ mod tests {
         let mut canceled = false;
         let mut finished = false;
         {
-            let monitor = Monitor::<i32>::new()
+            let monitor = Monitor::new()
                 .on_error(|err, p| {
                     error_msg = Some(err.to_string());
                     error_yielded = Some(p.yielded);
@@ -707,7 +608,7 @@ mod tests {
     #[test]
     fn monitor_reuse_resets_percent_deduplication_and_updates_last_report() {
         let mut percents = Vec::new();
-        let mut monitor = Monitor::<()>::new().on_percent(|p| percents.push(p));
+        let mut monitor = Monitor::new().on_percent(|p| percents.push(p));
         assert_eq!(monitor.last_report(), None);
 
         let mut run1 = ActiveRun::begin(&mut monitor, Instant::now(), RunFacts::output(1));
@@ -716,7 +617,7 @@ mod tests {
         assert_eq!(monitor.last_report(), Some(report1));
         assert_eq!(report1.progress.yielded, 1);
 
-        let run2 = ActiveRun::begin(&mut monitor, Instant::now(), RunFacts::output(2));
+        let run2 = ActiveRun::<(), _>::begin(&mut monitor, Instant::now(), RunFacts::output(2));
         let report2 = run2.complete();
         assert_eq!(monitor.last_report(), Some(report2));
         assert_eq!(report2.progress.yielded, 0);
@@ -733,9 +634,23 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_monitor_observes_any_item_type() {
+    fn item_callbacks_share_the_same_delivery_in_registration_order() {
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        let monitor = Monitor::new()
+            .on_item(|id: &i32, p| left.push((*id, p.yielded)))
+            .on_item(|id, p| right.push((*id, p.yielded)));
+        let mut run = ActiveRun::begin(monitor, Instant::now(), RunFacts::output(1));
+        run.observe_item(&7);
+        run.complete();
+        assert_eq!(left, [(7, 1)]);
+        assert_eq!(left, right);
+    }
+
+    #[test]
+    fn one_monitor_observes_any_item_type() {
         let mut percents = Vec::new();
-        let mut monitor = Monitor::<()>::lifecycle().on_percent(|p| percents.push(p));
+        let mut monitor = Monitor::new().on_percent(|p| percents.push(p));
 
         let mut int_run =
             ActiveRun::<i32, _>::begin(&mut monitor, Instant::now(), RunFacts::output(1));

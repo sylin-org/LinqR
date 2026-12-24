@@ -122,14 +122,14 @@ pub mod prelude {
     pub use crate::join::{
         AskInputs, IndexRelationships, Join, LeftJoin, On, Rel, With,
     };
-    pub use crate::monitor::{LifecycleMonitor, Monitor, Observe, Progress, RunFacts, RunReport};
+    pub use crate::monitor::{Monitor, Observe, Progress, RunFacts, RunReport};
     #[cfg(feature = "policy")]
     pub use crate::policy::{Policy, PolicyExt, Rejected, RuleSeverity, Violation};
     pub use crate::query::{LinqSource, Query, SortDirection};
     pub use crate::question::Question;
     #[cfg(feature = "router")]
     pub use crate::router::{Router, SubId};
-    pub use crate::rows::{PageError, Pages, Rows, RowsExt};
+    pub use crate::rows::{AsyncForEach, ForEach, PageError, Pages, Rows, RowsExt};
     pub use crate::scoped::{ScopeExt, Scoped, Under};
     pub use crate::seam::{AsyncSeam, AsyncSeamExt, Seam, SeamError, SeamExt};
     pub use crate::seek::{Cursor, SeekError, SeekPage};
@@ -152,12 +152,12 @@ pub use ir::{
 };
 pub use join::{Join, LeftJoin, On, Rel, With};
 pub use linqr_macros::{guard, q, rules, Projection, Queryable};
-pub use monitor::{LifecycleMonitor, Monitor, Observe, Progress, RunFacts, RunReport};
+pub use monitor::{Monitor, Observe, Progress, RunFacts, RunReport};
 pub use query::{AsyncExecutor, BoxFuture, Collect, Executor, Fetch, LinqSource, PlanAlgebraError, Query};
 pub use question::{Cardinality, Question};
 pub use rows::{
-    AsyncCursor, CountMode, Counted, PageError, Pages, ReadyCursor, RowSource, Rows, RowsExt,
-    SyncCursor, SyncRowSource, Uncounted,
+    AsyncCursor, AsyncForEach, ForEach, PageError, Pages, ReadyCursor, RowSource, Rows, RowsExt,
+    SyncCursor, SyncRowSource,
 };
 pub use scoped::{ScopeExt, Scoped, Under};
 pub use seek::{Cursor, SeekError, SeekPage};

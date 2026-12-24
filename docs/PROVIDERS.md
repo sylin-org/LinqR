@@ -126,9 +126,9 @@ Each request enforces a row limit, allows each sort field at most once, caps fil
 
 Your application owns schema changes, transactions, and writes. Wrap a PostgreSQL pool with `Postgres::pool(pool)` or an active transaction with `Postgres::tx(&mut tx)`, calling `table::<Ticket>()` for the mapped name or `table_named::<Ticket>("backlog")` for an existing table. Use `Sqlite::open(path)` for file-backed managed SQLite, `SqlxSqlite` for a caller-owned SQLx SQLite pool or transaction, and `Mongo::db` or `MongoSync::db` for an existing [MongoDB handle](#mongodb-execution).
 
-Managed SQLite cursors keep one statement per reader, delivering one row at startup and up to 32 rows per refill; a paused reader frees the connection for other queries. Sync reads run on the calling thread, async reads share an on-demand worker, and a reader can mix `pull_sync` and `pull`. Dropping a reader cancels pending work and releases its statement. `with_connection` needs exclusive mutable access, so close suspended statements first or it returns an error.
+Managed SQLite cursors keep one statement per reader, delivering one row at startup and up to 32 rows per refill; a paused reader frees the connection for other queries. A reader from `db.blocking()` runs on the calling thread. A reader from `db` uses the shared worker and awaits each pull. Dropping a reader cancels pending work and releases its statement. `with_connection` needs exclusive mutable access, so close suspended statements first or it returns an error.
 
-Counted reads may materialize rows to compute the output total; call `.uncounted()` when you want the first row earlier. Neither mode guarantees snapshot isolation from writes on the same connection ([SQLite leaves visibility of concurrent same-connection writes undefined](https://www.sqlite.org/isolation.html)), so finish a traversal before mutating its table on that handle or use separate connections.
+`.with_total()` can require materializing the selected rows before the first delivery. The default skips that count. Neither mode guarantees snapshot isolation from writes on the same connection ([SQLite leaves visibility of concurrent same-connection writes undefined](https://www.sqlite.org/isolation.html)), so finish a traversal before mutating its table on that handle or use separate connections.
 
 PostgreSQL `create_table` and `create_table_named` create regular logged tables and fail without modifying an existing table of the same name; use `insert_named` to append. Temporary tables live for one session, so call `create_temp_table_named` inside a transaction or on a dedicated connection, and wrap creation and loading in an explicit transaction when they must be atomic.
 
@@ -285,13 +285,13 @@ MongoDB generates missing `_id` values on insert (`insert_ordered` sends rows in
 | Source | Open a cursor or terminal | Facts at startup |
 | --- | --- | --- |
 | Vec / slices | `?` | Exact input length. A projection, sort or window can also preserve a known output count. |
-| `linqr_mongodb::Mongo` (`Dataset`) | `.await?` | `rows()` cursors compute the exact post-query count in the same aggregation (`RunFacts::output(n)`), or skip counting with `.rows().uncounted()`. |
-| `linqr_sqlite::Sqlite` (`Dataset`) | `.await?` or `?` via `db.blocking()` | Streams rows on demand through a 32-row bounded cursor (`COUNT(*) OVER ()` for `rows()`, omitted on `.rows().uncounted()`). Each refill releases the connection before delivering the batch. |
-| `linqr_sqlx::Postgres` / `SqlxSqlite` (`Dataset`) | `.await?` | Streams rows from SQLx pool cursors with `COUNT(*) OVER ()` exact post-query totals (omitted on `.rows().uncounted()`); active transaction cursors materialize on `&mut Transaction`. |
-| `linqr-jsondoc`, `linqr-parquet`, `linqr-redb`, `linqr-qdrant` (`Dataset`) | `?` | Computes exact output totals after filtering/windowing (`RunFacts::output(n)`) and exposes compiled pushdown plans (`ProjectionMask`, row-group pruning, B-tree key ranges, or Qdrant `/points/query` filters) via `explain()`. |
+| `linqr_mongodb::Mongo` (`Dataset`) | `.await?` | `with_total()` computes the selected count in the same aggregation. The default streams without a counting stage. |
+| `linqr_sqlite::Sqlite` (`Dataset`) | `.await?` or `?` via `db.blocking()` | Streams rows on demand through a 32-row bounded cursor (`COUNT(*) OVER ()` only with `with_total()`). Each refill releases the connection before delivering the batch. |
+| `linqr_sqlx::Postgres` / `SqlxSqlite` (`Dataset`) | `.await?` | Streams rows from SQLx pool cursors and adds `COUNT(*) OVER ()` with `with_total()`. Active transaction cursors materialize on `&mut Transaction`. |
+| `linqr-jsondoc`, `linqr-parquet`, `linqr-redb`, `linqr-qdrant` (`Dataset`) | `?` | Supports selected totals with `with_total()` and exposes compiled pushdown plans (`ProjectionMask`, row-group pruning, B-tree key ranges, or Qdrant `/points/query` filters) via `explain()`. |
 | `linqr_stream::Feed::new(stream)` | `.await?` | An open stream counts arrivals and yielded rows (`RunFacts::stream()`). Its total stays unknown. |
 
-Use `.observe(mon)` before a terminal or `.monitor(mon)` on a cursor to observe progress, delivery and cancellation. Use `.measure()` before a terminal for the answer and report alone.
+Use `.observe(mon)` before a terminal, including `rows()` and `pages(n)`, to observe progress, delivery and cancellation. Use `.measure()` before a terminal for the answer and report alone.
 
 ## Inspect a run
 

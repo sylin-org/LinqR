@@ -160,7 +160,7 @@ async fn stage_boundaries_preserve_membership_order_and_demand() -> anyhow::Resu
                 assert_eq!(selected.on(&rows).all()?, expected);
                 assert_eq!((&table).ask(&all).await?, expected);
                 assert_eq!((&docs).ask(&all)?, expected);
-                let mut pages = selected.on(&table).rows().pages(1);
+                let mut pages = selected.on(&table).pages(1).unwrap();
                 let mut paged = vec![];
                 while let Some(items) = pages.next().await? {
                     paged.extend(items);
@@ -366,16 +366,12 @@ async fn zero_output_does_not_cancel_required_work() -> anyhow::Result<()> {
     for plan in [checked.skip(10), sorted.take(0)] {
         assert_eq!(plan.on(&rows).all(), Err(err.clone()));
         assert_eq!(
-            plan.on(&rows).rows().next_sync(),
-            Err(PageError::Source(err.clone()))
-        );
-        assert_eq!(
-            plan.on(&rows).rows().next().await,
+            plan.on(&rows).rows().next(),
             Err(PageError::Source(err.clone()))
         );
     }
     assert_eq!(
-        grouped.take(0).on(&rows).rows().next_sync(),
+        grouped.take(0).on(&rows).rows().next(),
         Err(PageError::Source(err.clone()))
     );
     for q in [sorted.at_least(0), grouped.at_least(0)] {

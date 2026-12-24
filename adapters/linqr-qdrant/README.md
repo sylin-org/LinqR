@@ -20,7 +20,7 @@ entire filter to be supported. The planner records that coverage on
 `VectorAccess::fully_pushed_filter`, and the adapter checks whether
 Qdrant can express it exactly.
 
-Single-collection scrolls request another page only when the query needs more rows. `scan_stats().points_fetched` includes the whole response, even if `exists()` succeeds on its first point. Dropping a flat `.rows().uncounted()` cursor prevents further page requests.
+Single-collection scrolls request another page only when the query needs more rows. `scan_stats().points_fetched` includes the whole response, even if `exists()` succeeds on its first point. Dropping a flat `.rows()` cursor prevents further page requests.
 
 Both scrolls and native searches request the payload fields needed for evaluation. Projecting only `id` from a `u64` field requests `id` and `__linqr_u64_id` to preserve values above the signed range. Local filter checks and final ranking can require additional fields. The HTTP client parses the response as JSON. LinqR converts each payload field to a scalar only when evaluation reaches it. Joins keep the input points and read their payloads through references. Plain counts and existence checks request no payload and still visit point IDs.
 

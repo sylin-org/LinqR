@@ -471,13 +471,13 @@ fn detached_grouped_plan_supports_post_group_having_window_watch_paging_and_comp
     assert_eq!(report.progress.yielded, 3);
 
     let mut pager = leaderboard.on(slice).rows();
-    let page1 = pager.pull_sync(2).unwrap().unwrap();
-    let page2 = pager.pull_sync(2).unwrap().unwrap();
+    let page1 = pager.pull(2).unwrap().unwrap();
+    let page2 = pager.pull(2).unwrap().unwrap();
     assert_eq!(page1.len(), 2);
     assert_eq!(page2.len(), 2);
     assert_eq!(pager.total(), None);
     assert_eq!(pager.position(), 4);
-    assert!(pager.pull_sync(2).unwrap().is_none());
+    assert!(pager.pull(2).unwrap().is_none());
 
     // Second-level grouping composed via `.then(..)` across both frontends:
     let by_author_totals = Plan::<((u64, bool), u64, i64, Option<f64>)>::new()

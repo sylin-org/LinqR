@@ -642,7 +642,7 @@ macro_rules! impl_feed_sources {
                 RunFacts::stream()
             }
 
-            fn open_rows<'a>(self, $plan: Plan<S::Item, Out, M>) -> Self::OpenFuture<'a>
+            fn open_rows<'a>(self, $plan: Plan<S::Item, Out, M>, _: bool) -> Self::OpenFuture<'a>
             where
                 Self: 'a,
                 Out: 'a,
@@ -881,7 +881,7 @@ macro_rules! impl_refused_join_source {
                 RunFacts::stream()
             }
 
-            fn open_rows<'a>(self, _plan: Plan<$entity, Out, M>) -> Self::OpenFuture<'a>
+            fn open_rows<'a>(self, _plan: Plan<$entity, Out, M>, _: bool) -> Self::OpenFuture<'a>
             where
                 Self: 'a,
                 Out: 'a,

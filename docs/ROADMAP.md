@@ -24,6 +24,7 @@ The records below link each milestone to its implementation or measurements.
 | M10.2 | Named rules and calculations, reusable selections and questions | Implemented | [Naming](#m102--naming), [query guide](QUERY.md#rules-plans-and-questions) |
 | M10.3 | Pairs, membership and per-parent tests from one relationship | Implemented | [Relationships](#m103--relationships), [query guide](QUERY.md#joins-and-relationships) |
 | M10.4 | Validation, audits, evidence and access through rules and questions | Implemented | [Trust](#m104--trust), [examples](SCENARIOS.md#12-validate-a-batch-and-audit-stored-rows) |
+| M10.5 | Source-directed pulls, pages, callbacks and progress | Implemented | [Execution](#m105--execution), [read examples](QUERY.md#reading-rows-and-pages) |
 
 <a id="m5-give-time-an-explicit-meaning"></a>
 
@@ -205,6 +206,38 @@ returns an error even if another rule already selected the row.
 repeated grants and narrower sources. [Proof tests](../core/linqr/src/verify.rs)
 keep an undecided policy audit from reporting a clean result.
 
+### M10.5 — Execution
+
+The source decides when a read can answer. The bound query selects one
+consumer. The traversal owns an in-flight open, any partial batch and a
+single run. `ActiveRun` counts delivery. A saved question carries none of
+that state and can be asked again.
+
+| Before | Now | Meaning |
+| --- | --- | --- |
+| `query.rows().next_sync()?` | `query.rows().next()?` | Sync sources answer directly. Async sources use `next().await?`. Choose `db.blocking()` for a synchronous SQLite handle. |
+| `query.rows().pull_sync(n)?` | `query.rows().pull(n)?` | Change the batch size between reads. A zero-sized request leaves the position unchanged. |
+| `query.rows().pages(n)` | `query.pages(n)?` | Check the size before opening. A page owns the same traversal state as a single-row read. |
+| `query.rows().uncounted()` | `query.rows()` | No extra count by default. A source can report an exact total it already knows. |
+| `query.rows()` when a count is needed | `query.with_total().rows()` | Request an exact selected count where supported. An open feed still has no denominator. |
+| `query.rows().monitor(m)` | `query.observe(m).rows()` | Configure observation before execution. For progress alone, use `query.on_progress(render)`. |
+| `Monitor::lifecycle()` or `LifecycleMonitor::new()` | `Monitor::new()` | Reuse one monitor across answer types until an item callback fixes its type. |
+| `query.rows().try_for_each(save)` | `query.try_for_each(save)` | The first source or handler error returns directly. Only manual reads need `PageError`. |
+| `try_for_each` with an always-successful callback | `query.for_each(show)` | Consume each item once. The result is the completed run report. |
+| Separate default and options methods on row sources | `open_rows(plan, with_total)` and `open_rows_sync(plan, with_total)` | Forward one demand flag per endpoint. Guards check the plan before opening. |
+
+An interrupted wait can resume without losing rows. A failed handler
+cancels the traversal, including any unread rows. Fixed pages leave the
+next item untouched. Across requests use `seek_after` and its opaque token
+instead of keeping a live traversal. `explain()` predicts access while
+`measure().all()` reports what a completed read delivered.
+
+[Cursor tests](../core/linqr/src/rows.rs) cover interrupted batches and errors.
+[Feed tests](../adapters/linqr-stream/tests/feed.rs) count upstream polls,
+repeated deliveries and cancellation. [Driver tests](../storage/linqr-store/src/driver.rs)
+check denied opens and explicit totals. [Federated joins](../core/linqr/src/seam.rs)
+reuse the same bounded pull for branch reads.
+
 ### M10.0 — Consumer design
 
 The following sketches show proposed calls and return types.
@@ -383,7 +416,7 @@ before relying on a particular first row.
 | E1 | Read one more row | `let mut rows = open.on(&table).rows(); let row = rows.next().await?;` | A cancelled wait can resume. Only exhaustion means end. A failed source cannot look empty. |
 | E2 | Pay for a percentage | `open.on(&table).with_total().on_progress(render).for_each(show).await?` | Compute the exact selected total only on request where supported. Unknown totals give no invented percentage. |
 | E3 | Stop on a write failure | `open.on(&table).try_for_each(save).await?` | Return the first failure. Release the cursor and distinguish cancellation from success. |
-| E4 | Observe without retaining | `open.on(&table).observe(&observer).for_each(send).await?` | One lifecycle per execution. Observe progress and the final outcome without collecting rows. |
+| E4 | Observe without retaining | `open.on(&table).observe(&mut observer).for_each(send).await?` | One lifecycle per execution. Observe progress and the final outcome without collecting rows. |
 | L1 | Count arrivals so far | `feed.running().query(open.test()).count()` | A repeated match increments twice. No rescan or assumed initial table. |
 | L2 | Count the last minute | `feed.window(minute, \|e\| e.at).count()` | At time t include (t − minute, t]. Replay uses the same supplied time. Refuse a backwards clock. |
 | L3 | Classify a change | `urgent.change(Some(&old), Some(&new))?` | An edit from 5 to 8 on an open ticket enters. Closing it exits. |
@@ -481,7 +514,7 @@ boundary so both ends can move together.
 | [M10.2 · Naming](#m102--naming) · implemented | 04, 11, R1–R6 | Reuse a rule, value, window and question. Compare the logical stages and current bound values. No proxy annotation, clone requirement or new capture engine. |
 | [M10.3 · Relationships](#m103--relationships) · implemented | 05, 06, 09, 10, 20, A6, A11–A12 | One relationship declaration across pairs, existence, absence and per-parent measures. Check duplicates, unmatched rows, self-joins and empty groups. |
 | [M10.4 · Trust](#m104--trust) · implemented | 12–15, 18, R7–R8, P1–P6 | Check required failures, warnings, witnesses, unknown proofs, hidden fields and denial before reads. Test both bridge directions independently. |
-| M10.5 · Execution | 07, 08, 17, A13, E1–E4 | Count opens, reads, callback invocations and cancellations. Demonstrate a single consumer and no implicit drain. Distinguish an opaque page token from cursor state. |
+| [M10.5 · Execution](#m105--execution) · implemented | 07, 08, 17, A13, E1–E4 | Count opens, reads, callback invocations and cancellations. Demonstrate a single consumer and no implicit drain. Distinguish an opaque page token from cursor state. |
 | M10.6 · Time | 16, 19, L1–L9 | Replay repeated arrivals, replacements with equal totals, hidden edits, deletes, gaps and recovery. Compare emitted batches and read counts with complete recomputation. |
 | M10.7 · Requests | W1–W9 | Submit the same request through console, JSON and tool discovery. Vary one forbidden clause, permission, key or limit at a time. Refuse invalid requests before reading. Detect overflow during execution without publishing partial state. |
 | M10.8 · Providers | 14, 15, 17, D1–D10 | Compare local, SQLite, SQLx/PostgreSQL, MongoDB, JSON documents, redb, Parquet and Qdrant where supported. Test actual bindings, first errors, read counts and deliberate refusals. |

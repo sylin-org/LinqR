@@ -91,11 +91,11 @@ fn scope_and_page_share_one_demand() {
     let scoped = rows.scoped(|r| r.x / r.y > 0);
     let ids = Row::plan().select(|r| r.id);
     let mut pages = ids.on(&scoped).rows();
-    assert_eq!(pages.pull_sync(1).unwrap(), Some(vec![1]));
-    assert!(matches!(pages.pull_sync(1), Err(PageError::Source(EvalError::DivisionByZero))));
+    assert_eq!(pages.pull(1).unwrap(), Some(vec![1]));
+    assert!(matches!(pages.pull(1), Err(PageError::Source(EvalError::DivisionByZero))));
     drop(pages);
-    assert_eq!(ids.on(&scoped).take(0).rows().pull_sync(1).unwrap(), None);
-    assert_eq!(ids.on(&scoped).take(1).rows().pull_sync(3).unwrap(), Some(vec![1]));
+    assert_eq!(ids.on(&scoped).take(0).rows().pull(1).unwrap(), None);
+    assert_eq!(ids.on(&scoped).take(1).rows().pull(3).unwrap(), Some(vec![1]));
 }
 
 #[derive(Projection)]

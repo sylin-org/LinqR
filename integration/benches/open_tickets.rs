@@ -459,7 +459,9 @@ fn local_pipeline() -> Result<(), Box<dyn std::error::Error>> {
     let rows = tickets(100_000);
     let expected: i64 = rows.iter().filter(|t| t.open).map(|t| t.points).sum();
     let total = Ticket::plan().query(|t| t.open).sum(|t| t.points);
-    let db = Sqlite::in_memory()?.blocking();
+    let worker = Sqlite::in_memory()?;
+    let db = worker.blocking();
+    let async_table = worker.table_named::<Ticket>("tickets");
     let table = db.create_table_named::<Ticket>("tickets")?;
     db.insert_named("tickets", &rows)?;
     let before = sqlite_cache_stats();
@@ -502,19 +504,19 @@ fn local_pipeline() -> Result<(), Box<dyn std::error::Error>> {
     let mut reused = Vec::new();
     for trial in 0..105 {
         let start = Instant::now();
-        let mut owner = table.rows().uncounted();
-        let item = owner.pull_sync(1)?.unwrap();
+        let mut owner = table.rows();
+        let item = owner.pull(1)?.unwrap();
         let first_elapsed = start.elapsed();
         assert_eq!(item[0].points, rows[0].points);
         assert_eq!(item[0].open, rows[0].open);
         let start = Instant::now();
         drop(owner);
-        let mut next = table.rows().uncounted();
-        assert!(next.pull_sync(1)?.is_some());
+        let mut next = table.rows();
+        assert!(next.pull(1)?.is_some());
         let reuse_elapsed = start.elapsed();
         drop(next);
         let cancel_elapsed = db.with_connection(|_| {
-            let mut waiter = table.rows().uncounted();
+            let mut waiter = async_table.rows();
             let mut pull = Box::pin(waiter.pull(1));
             assert!(pull
                 .as_mut()
@@ -604,7 +606,7 @@ fn polling() -> Result<(), Box<dyn std::error::Error>> {
     });
     measure("SQLite cursor 65, await", 100, batch_sum, || {
         rt.block_on(async {
-            let mut rows = table.rows().uncounted();
+            let mut rows = table.rows();
             let mut total = 0;
             while let Some(row) = rows.next().await.unwrap() {
                 if row.open {

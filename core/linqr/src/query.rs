@@ -865,6 +865,17 @@ pub struct Query<S: LinqSource, Out = <S as LinqSource>::Entity, Mode = WholeRow
     _marker: PhantomData<fn() -> Out>,
 }
 
+impl<S: LinqSource, O, M, I, D> Query<S, O, M, I, D> {
+    pub(crate) fn map_delivery<N>(self, f: impl FnOnce(D) -> N) -> Query<S, O, M, I, N> {
+        Query {
+            delivery: f(self.delivery),
+            source: self.source,
+            plan: self.plan,
+            _marker: PhantomData,
+        }
+    }
+}
+
 impl<S: LinqSource, Out, M> Query<S, Out, M> {
     pub(crate) fn start(source: S, plan: Plan<S::Entity, Out, M>) -> Self {
         Self::from_input(source, plan)
@@ -884,12 +895,14 @@ impl<S: LinqSource, Out, M, I: QueryInput<S>> Query<S, Out, M, I> {
 
     /// Observe execution and return the report alongside the answer.
     pub fn observe<Mon>(self, observer: Mon) -> Query<S, Out, M, I, crate::monitor::Reporting<Mon>> {
-        Query {
-            delivery: crate::monitor::Reporting(observer),
-            source: self.source,
-            plan: self.plan,
-            _marker: PhantomData,
-        }
+        self.map_delivery(|_| crate::monitor::Reporting(observer))
+    }
+
+    /// Observe progress without retaining rows.
+    pub fn on_progress<'p>(self, f: impl FnMut(crate::Progress) + Send + 'p)
+        -> Query<S, Out, M, I, crate::monitor::Reporting<crate::Monitor<'p>>>
+    {
+        self.observe(crate::Monitor::new().on_progress(f))
     }
 
     /// Resolves the input graph for execution and returns its remaining output stages.
@@ -960,6 +973,13 @@ pub trait LinqSource: Sized {
     /// Observe this execution and return its report with the answer.
     fn observe<Mon>(self, observer: Mon) -> Query<Self, Self::Entity, WholeRow, Self, crate::monitor::Reporting<Mon>> {
         Query::start(self, Plan::new()).observe(observer)
+    }
+
+    /// Observe the progress of a single execution.
+    fn on_progress<'p>(self, f: impl FnMut(crate::Progress) + Send + 'p)
+        -> Query<Self, Self::Entity, WholeRow, Self, crate::monitor::Reporting<crate::Monitor<'p>>>
+    {
+        Query::start(self, Plan::new()).on_progress(f)
     }
 
     fn query<R, F>(self, f: F) -> Query<Self, Self::Entity>

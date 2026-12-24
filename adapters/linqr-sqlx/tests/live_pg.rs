@@ -271,7 +271,7 @@ async fn live_pg_database_supports_row_scopes_joins_semi_joins_grouping_rows_and
         Err(StorageError::Eval(EvalError::UnsupportedJoin(_)))
     ));
 
-    // `.rows()` + `.monitor(..)` + `.pages(n)`:
+    // The same selected total is available to callbacks and pages.
     let mut seen_total = None;
     let mut watched_ids = Vec::new();
     let mon = Monitor::new()
@@ -280,9 +280,9 @@ async fn live_pg_database_supports_row_scopes_joins_semi_joins_grouping_rows_and
     let report = (&tenant_orders)
         .order_by(|o| o.id)
         .select(|o| o.id)
-        .rows()
-        .monitor(mon)
-        .try_for_each::<StorageError, _>(async |_id| Ok(()))
+        .with_total()
+        .observe(mon)
+        .for_each(async |_| {})
         .await?;
     assert_eq!(seen_total, Some(2));
     assert_eq!(report.progress.yielded, 2);
@@ -292,11 +292,10 @@ async fn live_pg_database_supports_row_scopes_joins_semi_joins_grouping_rows_and
     let mut pages = (&tenant_orders)
         .order_by(|o| o.id)
         .select(|o| o.id)
-        .rows()
-        .monitor(Monitor::new()
+        .observe(Monitor::new()
             .on_start(|_| events.lock().unwrap().push(("start", 0)))
             .on_cancel(|p| events.lock().unwrap().push(("cancel", p.yielded))))
-        .pages(1);
+        .with_total().pages(1)?;
     let p1 = pages.next().await?.unwrap();
     assert_eq!(p1, vec![1]);
     assert_eq!(pages.total(), Some(2));
@@ -633,24 +632,23 @@ async fn cancelling_before_startup_releases_the_pool_waiter() -> anyhow::Result<
     let held = pool.acquire().await?;
     let deadline = Duration::from_millis(20);
     let events = std::sync::Mutex::new(Vec::new());
-    let mut blocked = jobs.query(|_| true).rows().monitor(Monitor::new()
+    let mut blocked = jobs.query(|_| true).observe(Monitor::new()
         .on_start(|_| events.lock().unwrap().push(("start", 0)))
-        .on_cancel(|p| events.lock().unwrap().push(("cancel", p.yielded))));
+        .on_cancel(|p| events.lock().unwrap().push(("cancel", p.yielded)))).rows();
     assert!(timeout(deadline, blocked.pull(1)).await.is_err());
     drop(blocked);
     assert_eq!(events.into_inner().unwrap(), [("start", 0), ("cancel", 0)]);
     assert!(timeout(
         deadline,
         jobs.query(|_| true)
-            .rows()
-            .try_for_each::<StorageError, _>(async |_| Ok(())),
+            .for_each(async |_| {}),
     )
     .await
     .is_err());
     tokio::task::yield_now().await;
     drop(held);
     // The pool serves existing waiters first. The first successful read must be #1.
-    let mut pages = jobs.select(|j| j.id).rows().pages(1);
+    let mut pages = jobs.select(|j| j.id).with_total().pages(1)?;
     assert_eq!(pages.next().await?, Some(vec![1]));
     assert_eq!(pages.total(), Some(1));
     Ok(())
@@ -700,14 +698,13 @@ async fn integer_arithmetic_and_checked_projection_use_the_logical_input() -> an
         .order_by(|l| (l.n, l.id))
         .take(1)
         .select(|l| l.n + 1);
-    let mut pages = p.on(lines).rows().pages(1);
+    let mut pages = p.on(lines).with_total().pages(1)?;
     assert_eq!(pages.next().await?, Some(vec![0]));
     assert_eq!(pages.total(), Some(1));
     drop(pages);
 
     let mut values = Vec::new();
     p.on(lines)
-        .rows()
         .try_for_each::<StorageError, _>(async |n| {
             values.push(n);
             Ok(())

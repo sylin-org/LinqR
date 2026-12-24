@@ -14,6 +14,66 @@ struct Event {
 }
 
 #[test]
+fn callback_failure_stops_at_the_delivered_row_and_cancels_once() {
+    #[derive(Debug)]
+    enum SaveError { Read, Write }
+    impl From<FeedError> for SaveError {
+        fn from(_: FeedError) -> Self { Self::Read }
+    }
+
+    let reads = AtomicUsize::new(0);
+    let delivered = Mutex::new(Vec::new());
+    let cancelled = Mutex::new(Vec::new());
+    let incoming = stream::poll_fn(|_| {
+        let index = reads.fetch_add(1, Ordering::Relaxed);
+        assert!(index < 3, "polled past the failed write");
+        Poll::Ready(Some(Event { id: 7, visible: index != 1 }))
+    });
+    let query = Event::rule(|e| e.visible).on(Feed::new(incoming)).select(|e| e.id);
+    let handler = query.with_total().observe(Monitor::new()
+        .on_progress(|p| assert_eq!(p.output_percent(), None))
+        .on_finish(|_| panic!("a failed write is not exhaustion"))
+        .on_error(|_, _| panic!("the source did not fail"))
+        .on_cancel(|p| cancelled.lock().unwrap().push(p.yielded)));
+    let run = handler.try_for_each(async |id| {
+        let mut ids = delivered.lock().unwrap();
+        ids.push(id);
+        if ids.len() == 2 { return Err(SaveError::Write); }
+        Ok(())
+    });
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    assert!(matches!(run.now_or_never(), Some(Err(SaveError::Write))));
+    assert_eq!(reads.load(Ordering::Relaxed), 3);
+    assert_eq!(delivered.into_inner().unwrap(), [7, 7]);
+    assert_eq!(cancelled.into_inner().unwrap(), [2]);
+}
+
+#[test]
+fn a_page_does_not_prefetch_and_an_unopened_consumer_does_not_poll() {
+    fn assert_send<T: Send>(_: T) {}
+    let reads = Arc::new(AtomicUsize::new(0));
+    let arrivals = || {
+        let reads = reads.clone();
+        Feed::new(stream::poll_fn(move |_| {
+            let id = reads.fetch_add(1, Ordering::Relaxed) as u64;
+            Poll::Ready(Some(Event { id, visible: true }))
+        }))
+    };
+    let ids = Event::plan().select(|e| e.id);
+    let observed = AtomicUsize::new(0);
+    assert_send(ids.on(arrivals()).on_progress(|_| {
+        observed.fetch_add(1, Ordering::Relaxed);
+    }).for_each(async |_| {}));
+    assert_eq!(observed.load(Ordering::Relaxed), 0);
+    assert!(matches!(ids.on(arrivals()).pages(0), Err(PageError::ZeroSize)));
+    let mut pages = ids.on(arrivals()).pages(2).unwrap();
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    assert_eq!(pages.next().now_or_never().unwrap().unwrap(), Some(vec![0, 1]));
+    drop(pages);
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn capture_refusal_never_opens_or_polls_a_feed() {
     let never_poll = || stream::poll_fn(|_| -> Poll<Option<Event>> { panic!("unexpected poll") });
     let predicate = |event: &EventProxy| {
@@ -84,7 +144,7 @@ fn capture_refusal_never_opens_or_polls_a_feed() {
         .on_item(|_: &Event, _| panic!("a refused query never yields items"))
         .on_finish(|_| panic!("a refused query never finishes"))
         .on_error(|_, _| errored.store(true, std::sync::atomic::Ordering::Relaxed));
-    let mut rows = plan.on(Feed::new(never_poll())).rows().monitor(mon);
+    let mut rows = plan.on(Feed::new(never_poll())).observe(mon).rows();
     assert_eq!(
         rows.next().now_or_never().unwrap(),
         Err(linqr::PageError::Source(refused.clone()))
@@ -93,8 +153,7 @@ fn capture_refusal_never_opens_or_polls_a_feed() {
 
     let mut pages = plan.on(Feed::new(never_poll()))
         .select(|event| event.id)
-        .rows()
-        .pages(1);
+        .pages(1).unwrap();
     assert!(matches!(
         pages.next().now_or_never().unwrap(),
         Err(PageError::Source(error)) if error == refused
@@ -115,8 +174,7 @@ fn channel_delivers_while_open_and_detaches_on_a_limit_before_a_filter() {
         .take(3)
         .query(|event| event.visible)
         .select(q!(|event| event.id))
-        .rows()
-        .monitor(
+        .observe(
             Monitor::new()
                 .on_start(|facts| starts.lock().unwrap().push(facts))
                 .on_item(|id, _| items.lock().unwrap().push(*id))
@@ -219,8 +277,8 @@ fn dropping_a_pending_cursor_disconnects_a_live_sender_and_cancels_monitor() {
     {
         let mut rows = Feed::new(rx)
             .take(1)
-            .rows()
-            .monitor(Monitor::new().on_cancel(|_| canceled = true));
+            .observe(Monitor::new().on_cancel(|_| canceled = true))
+            .rows();
         let mut run = Box::pin(rows.next());
         assert!(run
             .as_mut()
@@ -244,9 +302,8 @@ fn natural_close_completes_after_delivering_queued_events() {
     let mut ids = Vec::new();
     let run = Feed::new(rx)
         .query(q!(|event| event.visible))
-        .rows()
-        .monitor(Monitor::new().on_item(|event: &Event, _| ids.push(event.id)))
-        .try_for_each(async |_| Ok::<_, FeedError>(()));
+        .observe(Monitor::new().on_item(|event: &Event, _| ids.push(event.id)))
+        .for_each(async |_| {});
     assert!(run.now_or_never().unwrap().is_ok());
     assert_eq!(ids, [12]);
 }
@@ -261,8 +318,7 @@ fn zero_limit_and_sort_do_not_poll_upstream() {
     let zero = Feed::new(never_poll())
         .query(q!(|event| event.visible))
         .take(0)
-        .rows()
-        .try_for_each(async |_| Ok::<_, FeedError>(()));
+        .for_each(async |_| {});
     assert!(zero.now_or_never().unwrap().is_ok());
 
     let sorted = Feed::new(never_poll())
@@ -287,8 +343,8 @@ fn evaluation_error_disconnects_a_live_sender() {
     tx.try_send(Measurement { value: f64::NAN }).unwrap();
     let mut rows = Feed::new(rx)
         .select(q!(|reading| reading.value))
-        .rows()
-        .monitor(Monitor::new().on_item(|_, _| panic!("invalid data reached the callback")));
+        .observe(Monitor::new().on_item(|_, _| panic!("invalid data reached the callback")))
+        .rows();
     assert!(matches!(
         rows.next().now_or_never(),
         Some(Err(linqr::PageError::Source(FeedError::Evaluation(
@@ -560,12 +616,11 @@ fn feed_supports_scoped_async_terminals_sums_and_micro_batch_paging() {
             .unwrap()
     );
 
-    // 3. Live stream micro-batch `.rows().pages(2)`:
+    // 3. Live stream micro-batch `.pages(2)`:
     let mut pages = Feed::new(make_stream())
         .scoped(|e| e.tenant == 42)
         .select(|e| (e.id, e.amount))
-        .rows()
-        .pages(2);
+        .pages(2).unwrap();
     assert_eq!(
         pages.next().now_or_never().unwrap().unwrap(),
         Some(vec![(2, 10), (3, 25)])
@@ -697,18 +752,16 @@ fn distinct_and_joins_refuse_without_polling_upstream() {
         Feed::new(counted_left())
             .select(|r| r.id)
             .distinct()
-            .rows()
-            .monitor(Monitor::new().on_item(|_, _| panic!("distinct must refuse before polling")))
-            .try_for_each(async |_| Ok::<_, FeedError>(()))
+            .observe(Monitor::new().on_item(|_, _| panic!("distinct must refuse before polling")))
+            .for_each(async |_| {})
             .now_or_never()
             .unwrap(),
-        Err(linqr::PageError::Source(FeedError::UnsupportedDistinct))
+        Err(FeedError::UnsupportedDistinct)
     );
     let mut distinct_pages = Feed::new(counted_left())
         .select(|r| r.id)
         .distinct()
-        .rows()
-        .pages(4);
+        .pages(4).unwrap();
     assert_eq!(
         distinct_pages.next().now_or_never().unwrap(),
         Err(PageError::Source(FeedError::UnsupportedDistinct))
@@ -823,14 +876,13 @@ fn distinct_and_joins_refuse_without_polling_upstream() {
     );
     assert_eq!(
         make_joined()
-            .rows()
-            .monitor(Monitor::new().on_item(|_, _| panic!("join must refuse before polling")))
-            .try_for_each(async |_| Ok::<_, FeedError>(()))
+            .observe(Monitor::new().on_item(|_, _| panic!("join must refuse before polling")))
+            .for_each(async |_| {})
             .now_or_never()
             .unwrap(),
-        Err(linqr::PageError::Source(FeedError::UnsupportedJoin))
+        Err(FeedError::UnsupportedJoin)
     );
-    let mut joined_pages = make_joined().rows().pages(4);
+    let mut joined_pages = make_joined().pages(4).unwrap();
     assert_eq!(
         joined_pages.next().now_or_never().unwrap(),
         Err(PageError::Source(FeedError::UnsupportedJoin))
@@ -895,14 +947,13 @@ fn distinct_and_joins_refuse_without_polling_upstream() {
     );
     assert_eq!(
         make_without()
-            .rows()
-            .monitor(Monitor::new().on_item(|_, _| panic!("without must refuse before polling")))
-            .try_for_each(async |_| Ok::<_, FeedError>(()))
+            .observe(Monitor::new().on_item(|_, _| panic!("without must refuse before polling")))
+            .for_each(async |_| {})
             .now_or_never()
             .unwrap(),
-        Err(linqr::PageError::Source(FeedError::UnsupportedJoin))
+        Err(FeedError::UnsupportedJoin)
     );
-    let mut rel_pages = make_without().rows().pages(4);
+    let mut rel_pages = make_without().pages(4).unwrap();
     assert_eq!(
         rel_pages.next().now_or_never().unwrap(),
         Err(PageError::Source(FeedError::UnsupportedJoin))

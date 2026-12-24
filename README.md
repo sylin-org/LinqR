@@ -158,7 +158,7 @@ let count = waiting.on(&table).count().await?;
 
 The database runs the count server-side and returns a single integer.
 
-To pull matching rows incrementally instead of collecting them into a `Vec`, call `rows()` (add `.uncounted()` on large tables when you do not need `Monitor` progress percentages, so the database skips `COUNT(*) OVER ()`):
+Use `rows()` for incremental reads. A database cursor skips extra counting work by default. Request `with_total().rows()` when you need a percentage.
 
 <!-- example: readme_rows -->
 ```rust
@@ -268,7 +268,7 @@ Pass an async handler such as `send_alert` to `try_for_each`:
 
 <!-- example: readme_alerts -->
 ```rust
-alerts.rows().try_for_each(send_alert).await?;
+alerts.try_for_each(send_alert).await?;
 ```
 
 When ticket 43 arrives, `send_alert((43, 13))` runs immediately even if ticket 44 is an hour away. LinqR awaits each handler call before polling the next item, so backpressure comes from the stream itself.
@@ -277,7 +277,7 @@ To stop after five alerts, add `take(5)`:
 
 <!-- example: readme_five_alerts -->
 ```rust
-alerts.take(5).rows().try_for_each(send_alert).await?;
+alerts.take(5).try_for_each(send_alert).await?;
 ```
 
 ## Exposing a text query syntax

@@ -1253,16 +1253,7 @@ macro_rules! dataset_readers {
                 Out: 'c,
                 Mode: 'c;
 
-            fn open_rows<'c>(self, plan: Plan<Self::Entity, Out, Mode>) -> Self::OpenFuture<'c>
-            where
-                Self: 'c,
-                Out: 'c,
-                Mode: 'c,
-            {
-                self.open_rows_with_options(plan, true)
-            }
-
-            fn open_rows_with_options<'c>(
+            fn open_rows<'c>(
                 self,
                 plan: Plan<Self::Entity, Out, Mode>,
                 exact_output_total: bool,
@@ -1287,18 +1278,6 @@ macro_rules! dataset_readers {
             Out: FromRow,
         {
             fn open_rows_sync<'c>(
-                self,
-                plan: Plan<Self::Entity, Out, Mode>,
-            ) -> Result<(RunFacts, Self::Cursor<'c>), Self::Error>
-            where
-                Self: 'c,
-                Out: 'c,
-                Mode: 'c,
-            {
-                self.open_rows_sync_with_options(plan, true)
-            }
-
-            fn open_rows_sync_with_options<'c>(
                 self,
                 plan: Plan<Self::Entity, Out, Mode>,
                 exact_output_total: bool,
@@ -1747,8 +1726,17 @@ mod tests {
         // `.under(&permit)` checks column access before hitting the driver and pushes row scope
         let guard = Guard::allow_unclassified().with(DenySecret);
         let permit = Permit::new(Order::rule(|o| o.tenant == 9), guard, false);
+        let before = driver.calls().len();
         let denied = orders.under(&permit).all();
         assert!(matches!(denied, Err(GuardedError::Denied(_))));
+
+        let restricted = orders.under(&permit);
+        let mut denied_rows = restricted.with_total().rows();
+        assert!(matches!(denied_rows.next(), Err(PageError::Source(GuardedError::Denied(_)))));
+        assert!(matches!(denied_rows.next(), Err(PageError::Closed)));
+        assert!(matches!(orders.pages(0), Err(PageError::ZeroSize)));
+        drop(orders.rows());
+        assert_eq!(driver.calls().len(), before);
 
         let permitted = orders
             .under(&permit)
@@ -1762,18 +1750,17 @@ mod tests {
         // `o.id > 0` canonicalizes to `o.id >= 1`
         assert!(permit_call.params.contains(&Scalar::I64(1)));
 
-        // `.rows()` pull cursor works both synchronously (`next_sync`) and asynchronously (`next().await`)
-        let mut sync_rows = orders.rows();
-        assert_eq!(sync_rows.next_sync().unwrap().unwrap().id, 1);
-        assert_eq!(sync_rows.next_sync().unwrap().unwrap().id, 2);
-        assert_eq!(sync_rows.next_sync().unwrap(), None);
-        assert_eq!(sync_rows.total(), Some(2));
-        assert!(driver.calls().pop().unwrap().exact_output_total);
+        let mut rows = orders.rows();
+        assert_eq!(rows.next().unwrap().unwrap().id, 1);
+        assert_eq!(rows.next().unwrap().unwrap().id, 2);
+        assert_eq!(rows.next().unwrap(), None);
+        assert!(!driver.calls().pop().unwrap().exact_output_total);
 
-        let mut async_rows = (&orders).rows();
-        assert_eq!(block_on_ready(async_rows.next()).unwrap().unwrap().id, 1);
-        assert_eq!(block_on_ready(async_rows.next()).unwrap().unwrap().id, 2);
-        assert_eq!(block_on_ready(async_rows.next()).unwrap(), None);
+        let mut counted = restricted.select(|o| (o.id, o.tenant)).with_total().rows();
+        assert_eq!(counted.next().unwrap().unwrap().0, 1);
+        assert_eq!(counted.total(), Some(2));
+        let opened = driver.calls().pop().unwrap();
+        assert!(opened.exact_output_total && opened.has_filter);
 
         // `.explain()` works on `Query`
         let explained = (&orders).query(|o| o.tenant == 7).explain().unwrap();
@@ -1861,7 +1848,7 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].id, 42);
 
-        let mut rows = (&orders).rows();
+        let mut rows = orders.with_total().rows();
         assert_eq!(block_on_ready(rows.next()).unwrap().unwrap().id, 42);
         assert_eq!(block_on_ready(rows.next()).unwrap(), None);
         assert_eq!(rows.total(), Some(1));
