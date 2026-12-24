@@ -10,9 +10,9 @@
 use futures_util::Stream;
 use linqr::entity::ColumnDef;
 use linqr::guard::{
-    guard, AccessDecision, ColumnUsage, Guard, GuardContributor, GuardSourceExt, GuardedError,
+    guard, AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError,
 };
-use linqr::policy::{rules, PolicyExt, Validate};
+use linqr::policy::{rules, PolicyExt};
 use linqr::prelude::*;
 use linqr::Decimal;
 use linqr_conformance::fixture::Tier;
@@ -781,7 +781,7 @@ async fn satellites_rules_garde_cedar_and_multi_relation_guard_join_work_togethe
             o.valid_tax_rate()
         }))
         .unwrap();
-    assert!(orders.clone().validate(&policy).is_ok());
+    assert!(policy.validate_batch(orders.clone()).is_ok());
 
     let bad = InvoiceOrder {
         id: 99,
@@ -801,13 +801,13 @@ async fn satellites_rules_garde_cedar_and_multi_relation_guard_join_work_togethe
 
     let contains_filter =
         InvoiceOrder::rule(|o| o.customer.contains("Acme.") && o.region == "NA");
-    let cedar_when = linqr_cedar::emit_when(&contains_filter).unwrap();
+    let cedar_when = linqr_cedar::when(&contains_filter).unwrap();
     let cedar_rendered = cedar_when.to_string();
     assert!(
         cedar_rendered.contains("like \"*Acme.*\""),
         "{cedar_rendered}"
     );
-    assert!(linqr_cedar::emit_when(&policy.compliant_filter()).is_err());
+    assert!(linqr_cedar::when(&policy.passing()).is_err());
 
     let order_guard = Guard::allow_unclassified().with(FinanceGuard);
     let line_guard = Guard::allow_unclassified().with(FinanceGuard);
@@ -826,12 +826,12 @@ async fn satellites_rules_garde_cedar_and_multi_relation_guard_join_work_togethe
     };
 
     let credit_plan = InvoiceOrder::plan().query(|o| o.credit == Some(dec("15.50")));
-    let denied_desc = credit_plan.describe_presented(&order_guard.presenter(&analyst));
+    let denied_desc = credit_plan.describe_presented(&order_guard.on::<InvoiceOrder>(&analyst));
     assert!(
         denied_desc.contains("[REDACTED]") && !denied_desc.contains("15.50"),
         "{denied_desc}"
     );
-    let veiled_desc = credit_plan.describe_presented(&order_guard.presenter(&support));
+    let veiled_desc = credit_plan.describe_presented(&order_guard.on::<InvoiceOrder>(&support));
     assert!(
         veiled_desc.contains("[REDACTED DECIMAL]") && !veiled_desc.contains("15.50"),
         "{veiled_desc}"
@@ -864,21 +864,21 @@ async fn satellites_rules_garde_cedar_and_multi_relation_guard_join_work_togethe
     );
 
     let denied_res = sq_lines
-        .guarded(&line_guard, &analyst)
+        .under(&line_guard.on(&analyst))
         .select(|l| (l.order_id, l.secret_cost))
         .all()
         .await;
     assert!(matches!(denied_res, Err(GuardedError::Denied(_))));
 
     let denied_sum = sq_lines
-        .guarded(&line_guard, &analyst)
+        .under(&line_guard.on(&analyst))
         .query(|l| l.tenant_id == 1)
         .sum(|l| l.secret_cost)
         .await;
     assert!(matches!(denied_sum, Err(GuardedError::Denied(_))));
 
     let allowed_sum = sq_lines
-        .guarded(&line_guard, &controller)
+        .under(&line_guard.on(&controller))
         .query(|l| l.tenant_id == 1)
         .sum(|l| l.secret_cost)
         .await
@@ -890,7 +890,7 @@ async fn satellites_rules_garde_cedar_and_multi_relation_guard_join_work_togethe
     json_db.replace_named("lines", &lines).unwrap();
     let jd_lines = json_db.collection_named::<InvoiceLine>("lines");
     let jd_denied = (&jd_lines)
-        .guarded(&line_guard, &analyst)
+        .under(&line_guard.on(&analyst))
         .select(|l| l.secret_cost)
         .all();
     assert!(matches!(jd_denied, Err(GuardedError::Denied(_))));

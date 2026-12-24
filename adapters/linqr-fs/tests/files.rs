@@ -38,8 +38,8 @@ fn narrowing_a_source_preserves_each_handle() {
     assert_eq!(entries.count().unwrap(), 5);
     assert_eq!(nested.count().unwrap(), 2);
 
-    let filter = Permit::from_filter(FileEntry::rule(|f| f.matching("nested/**")));
-    let restricted = rust.permit(&Permit::unrestricted()).permit(&filter);
+    let filter = Permit::from(FileEntry::rule(|f| f.matching("nested/**")));
+    let restricted = rust.under(&Permit::unrestricted()).under(&filter);
     assert_eq!((&restricted).sum(|f| f.size).unwrap(), 6);
     let summary = restricted
         .summarize(|g| (g.count(), g.sum(|f| f.size + 4), g.sum(|f| f.depth)))
@@ -54,8 +54,8 @@ async fn buffered_questions_match_the_same_inventory_in_memory() {
     let entries = fs.files(dir.path());
     let rows = (&entries).all().unwrap();
     let scope = FileEntry::rule(|f| f.matching("**/*.rs"));
-    let memory = rows.scoped_filter(&scope);
-    let files = entries.scoped_filter(&scope);
+    let memory = rows.under(&scope);
+    let files = entries.under(&scope);
     let plan = FileEntry::plan().order_by(|f| f.path).skip(1);
     let summary = plan.summarize(|g| (g.count(), g.sum(|f| f.size), g.sum(|f| f.depth)));
     assert_eq!((&files).ask(&summary).unwrap(), (&memory).ask(&summary).unwrap());

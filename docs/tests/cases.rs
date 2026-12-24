@@ -230,6 +230,14 @@ mod readme {
         );
         assert_eq!((count, ids), (2, vec![41, 43]));
 
+        example!(readme_trust);
+        assert!(matches!(submission, Ok(ticket) if std::ptr::eq(ticket, &tickets[2])));
+        let findings: Vec<_> = findings.iter().map(|(t, v)| (t.id, v[0].code.as_str())).collect();
+        assert_eq!(findings, [(42, "waiting"), (43, "large"), (44, "waiting")]);
+        example!(readme_checked);
+        answers("readme_checked", &[&format!("result: {eligible:?}")]);
+        assert_eq!(eligible, [41, 43]);
+
         example!(provider_filter);
         assert_eq!(local, 2);
         example!(ticket_table);
@@ -302,7 +310,7 @@ mod readme {
         // Three tickets are worth eight points or more.
         assert_eq!(tickets.query(|t| t.points >= 8).count()?, 3);
         let widened = table
-            .scoped_filter(&waiting)
+            .under(&waiting)
             .query(|_| true)
             .count()
             .await?;
@@ -853,6 +861,7 @@ mod scenarios {
         store.insert(&tickets)?;
         example!(rules);
         assert_eq!(triage.accepted.len(), 3);
+        assert!(audit.iter().any(|(t, _)| t.id == 1));
         assert_eq!(archived.len(), 1);
         assert_eq!(archived[0].id, 1);
 

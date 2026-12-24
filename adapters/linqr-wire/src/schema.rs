@@ -115,7 +115,7 @@ fn column_type_schema(col: &ColumnDef, include_nullable: bool) -> Value {
 /// denied across all usages (`Filter`, `Sort`, `Project`) by `permit` and
 /// annotating allowed fields with `"x-linqr-usages"`.
 pub fn entity_json_schema<T: Queryable>(permit: Option<&Permit<T>>) -> Value {
-    entity_json_schema_inner(T::NAME, T::schema(), permit.map(|p| p as &dyn ColumnAccess))
+    entity_json_schema_inner(T::NAME, T::schema(), permit.map(|p| p.columns() as &dyn ColumnAccess))
 }
 
 fn entity_json_schema_inner(
@@ -304,7 +304,7 @@ pub fn mcp_query_tool_descriptor<T: Queryable>(
         T::schema(),
         tool_name,
         description,
-        permit.map(|p| p as &dyn ColumnAccess),
+        permit.map(|p| p.columns() as &dyn ColumnAccess),
         max_take,
     )
 }
@@ -674,7 +674,7 @@ pub fn mcp_keyed_subscription_descriptor<T: Queryable>(
         T::schema(),
         tool_name,
         description,
-        permit.map(|p| p as &dyn ColumnAccess),
+        permit.map(|p| p.columns() as &dyn ColumnAccess),
         max_rows,
     )
 }

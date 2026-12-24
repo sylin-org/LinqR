@@ -1,5 +1,4 @@
-//! `#[rules]` domain vocabulary (including declarative `#[must]` / `#[should]` invariants)
-//! and `#[derive(Validatable)]`.
+//! `#[rules]` domain vocabulary (including declarative `#[must]` / `#[should]` invariants).
 
 use proc_macro2::{Group, Ident, TokenStream as Tokens, TokenTree};
 use quote::{format_ident, quote, ToTokens};
@@ -318,60 +317,4 @@ fn replace_receiver_tokens(tokens: Tokens, receiver: &Ident) -> Tokens {
             token => token,
         })
         .collect()
-}
-
-pub fn derive_validatable(input: syn::DeriveInput) -> syn::Result<Tokens> {
-    let syn::Data::Struct(data) = &input.data else {
-        return Err(Error::new_spanned(
-            &input,
-            "Validatable requires a single-field wrapper",
-        ));
-    };
-    let syn::Fields::Unnamed(fields) = &data.fields else {
-        return Err(Error::new_spanned(
-            &input,
-            "Validatable requires a tuple wrapper",
-        ));
-    };
-    if fields.unnamed.len() != 1 {
-        return Err(Error::new_spanned(
-            fields,
-            "Validatable requires a single-field wrapper",
-        ));
-    }
-    let Type::Path(path) = &fields.unnamed[0].ty else {
-        return Err(Error::new_spanned(
-            fields,
-            "Validatable requires a Vec<Row> wrapper",
-        ));
-    };
-    let Some(segment) = path
-        .path
-        .segments
-        .last()
-        .filter(|segment| segment.ident == "Vec")
-    else {
-        return Err(Error::new_spanned(
-            path,
-            "Validatable requires a Vec<Row> wrapper",
-        ));
-    };
-    let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
-        return Err(Error::new_spanned(segment, "expected Vec<Row>"));
-    };
-    let Some(syn::GenericArgument::Type(row)) = args.args.first() else {
-        return Err(Error::new_spanned(args, "expected Vec<Row>"));
-    };
-    let name = &input.ident;
-    let (impl_generics, ty_generics, clause) = input.generics.split_for_impl();
-    Ok(quote! {
-        impl #impl_generics ::core::convert::AsRef<[#row]> for #name #ty_generics #clause {
-            fn as_ref(&self) -> &[#row] { &self.0 }
-        }
-        impl #impl_generics ::linqr::policy::Validate<#row> for #name #ty_generics #clause {
-            fn validate(self, policy: &::linqr::policy::Policy<#row>) -> Result<Self, ::linqr::policy::Rejected<Self>> {
-                ::linqr::policy::RuleBatch::validate_batch(self, policy)
-            }
-        }
-    })
 }

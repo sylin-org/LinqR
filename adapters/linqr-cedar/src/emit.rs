@@ -2,10 +2,10 @@ use crate::{supports_kind, supports_kind_cmp};
 use cedar_policy::pst::{BinaryOp, Clause, Expr, Literal, NonEmpty, PatternElem, UnaryOp, Var};
 use linqr::entity::Schema;
 use linqr::ir::{
-    CmpOp, ExprId, ExprNode, FieldId, LogicalPlan, LogicalStage, PlanArena, Scalar, ValueKind,
+    CmpOp, ExprId, ExprNode, FieldId, LogicalStage, PlanArena, Scalar, ValueKind,
     ValueType,
 };
-use linqr::{CaptureError, Queryable};
+use linqr::{CaptureError, Queryable, Rule};
 use std::fmt;
 use std::sync::Arc;
 
@@ -13,7 +13,6 @@ use std::sync::Arc;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CedarEmitRefusal {
     Capture(CaptureError),
-    FilterPlanRequired,
     UnsupportedAttribute(String),
     UnsupportedExpression,
     IncompatibleComparison,
@@ -24,9 +23,6 @@ impl fmt::Display for CedarEmitRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Capture(error) => fmt::Display::fmt(error, f),
-            Self::FilterPlanRequired => {
-                f.write_str("a Cedar condition requires a filter-only plan")
-            }
             Self::UnsupportedAttribute(path) => write!(
                 f,
                 "resource attribute {path} must be a Boolean, Long, String, or unit enum"
@@ -51,20 +47,23 @@ impl std::error::Error for CedarEmitRefusal {
     }
 }
 
-/// Emits a Cedar `when` clause for a filter-only plan, such as
-/// `emit_when(&policy.compliant_filter())` or `emit_when(&policy.compliant_plan())`.
+/// Emit a Cedar `when` clause for a rule such as `when(&policy.passing())`.
+///
+/// ```compile_fail
+/// use linqr::prelude::*;
+/// #[derive(Queryable)]
+/// struct Item { open: bool }
+/// let _ = linqr_cedar::when(&Item::rule(|i| i.open).take(1));
+/// ```
 ///
 /// The resource must provide attributes matching the entity schema's field paths (omitting
 /// `Option<T>` attributes when `None`). Boolean logic, same-type equality (including unit enums
 /// and `Option<T>`), signed and in-range unsigned integer comparisons, string `.contains(..)`
 /// (`like "*...*"`), and `.is_in(..)` set membership are translated. Types Cedar cannot represent
 /// losslessly (such as `Decimal`, `f64`, `Bytes`, `Timestamp`, `Date`, `Uuid`) are refused.
-pub fn emit_when<T: Queryable>(plan: &LogicalPlan<T>) -> Result<Clause, CedarEmitRefusal> {
+pub fn when<T: Queryable>(plan: &Rule<T>) -> Result<Clause, CedarEmitRefusal> {
     if let Some(error) = plan.capture_error() {
         return Err(CedarEmitRefusal::Capture(error));
-    }
-    if !plan.is_filter_only() {
-        return Err(CedarEmitRefusal::FilterPlanRequired);
     }
     let cx = Emit {
         arena: plan.arena(),
@@ -72,7 +71,7 @@ pub fn emit_when<T: Queryable>(plan: &LogicalPlan<T>) -> Result<Clause, CedarEmi
     };
     let conditions = plan.stages().iter().map(|stage| match stage {
         LogicalStage::Filter(expr) => cx.boolean(*expr),
-        _ => Err(CedarEmitRefusal::FilterPlanRequired),
+        _ => unreachable!("rules contain only predicates"),
     });
     let condition = boolean_chain(BinaryOp::And, true, conditions)?;
     Ok(Clause::When(Arc::new(condition)))

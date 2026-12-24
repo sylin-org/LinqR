@@ -14,7 +14,7 @@ Share one `Ticket::rule` between a LinqR count and a handwritten SQLx `SELECT`:
 
 ```rust
 use linqr::prelude::*;
-use linqr_sqlx::{compile_postgres_where, push_postgres, Postgres};
+use linqr_sqlx::{Postgres, PushFilter};
 use sqlx::{PgPool, QueryBuilder};
 
 #[derive(Queryable)]
@@ -34,9 +34,8 @@ async fn waiting(pool: &PgPool) -> Result<(usize, Vec<i64>), Box<dyn std::error:
     let count = unassigned.on(&tickets).count().await?;
 
     // Or add the same rule to a statement of your own.
-    let predicate = compile_postgres_where(&unassigned)?;
-    let mut query = QueryBuilder::new("SELECT id FROM tickets WHERE ");
-    push_postgres(&mut query, &predicate);
+    let mut query = QueryBuilder::<sqlx::Postgres>::new("SELECT id FROM tickets WHERE ");
+    query.push_filter(&unassigned)?;
     let ids: Vec<i64> = query.build_query_scalar().fetch_all(pool).await?;
 
     Ok((count, ids))
@@ -45,7 +44,7 @@ async fn waiting(pool: &PgPool) -> Result<(usize, Vec<i64>), Box<dyn std::error:
 
 ## Connections and limits
 
-Use `Postgres::pool`, `Postgres::connect`, or `Postgres::tx` for PostgreSQL, and `SqlxSqlite::pool`, `SqlxSqlite::connect`, or `SqlxSqlite::tx` for SQLite. To embed a LinqR predicate in a handwritten statement, compile it and push it onto a `sqlx::QueryBuilder` with `push_postgres` or `push_sqlite`.
+Use `Postgres::pool`, `Postgres::connect`, or `Postgres::tx` for PostgreSQL, and `SqlxSqlite::pool`, `SqlxSqlite::connect`, or `SqlxSqlite::tx` for SQLite. To embed a LinqR predicate in a handwritten statement, import `PushFilter` and call `query.push_filter(&rule)?` on the SQLx builder. The builder supplies the dialect.
 
 SQLx SQLite connections do not have the custom functions that `linqr-sqlite` registers, so `SqlxSqlite` refuses expressions that require them. On PostgreSQL, an evaluation error fails the SQL statement and aborts an enclosing transaction unless wrapped in a savepoint.
 

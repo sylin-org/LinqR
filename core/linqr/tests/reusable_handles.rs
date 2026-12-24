@@ -1,4 +1,4 @@
-//! Proves that derived boundary handles (`Scoped`, `Permitted`, `Restricted`) over reusable
+//! Proves that derived boundary handles (`Scoped`, `Restricted`) over reusable
 //! sources auto-borrow on `.` calls just like `Vec` and `Table`, never consume themselves, and
 //! keep their mandatory row scopes sealed ahead of stage 0 across every terminal, cursor, join,
 //! relationship filter, and `.seam()`.
@@ -91,7 +91,7 @@ fn sample_lines() -> Vec<Line> {
 }
 
 #[test]
-fn scoped_permitted_and_guarded_handles_are_reusable_without_borrows_and_seal_scopes() {
+fn row_scopeted_and_guarded_handles_are_reusable_without_borrows_and_seal_scopes() {
     let invoices = sample_invoices();
     let lines = sample_lines();
 
@@ -163,12 +163,12 @@ fn scoped_permitted_and_guarded_handles_are_reusable_without_borrows_and_seal_sc
     assert_eq!(seam_joined, vec![(1, 4)]);
     assert_eq!(tenant_invoices.count().unwrap(), 2);
 
-    // 2. Reusable `Permitted` and `Restricted` (`guarded`) handles!
+    // 2. Reusable `Restricted` handles under borrowed and owned grants.
     let guard = Guard::allow_unclassified().with(AllowNotes(false));
     let deny_ctx = AllowNotes(false);
     let allow_ctx = AllowNotes(true);
 
-    let guarded = tenant_invoices.guarded(&guard, &deny_ctx);
+    let guarded = tenant_invoices.under(&guard.on(&deny_ctx));
     assert_eq!(guarded.count().unwrap(), 2);
     assert_eq!(
         guarded
@@ -187,7 +187,7 @@ fn scoped_permitted_and_guarded_handles_are_reusable_without_borrows_and_seal_sc
         Guard::allow_unclassified().with(AllowNotes(true)),
         allow_ctx,
     );
-    let permitted = (&invoices).permit(&permit);
+    let permitted = (&invoices).under(&permit);
     assert_eq!(permitted.count().unwrap(), 2);
     assert_eq!(
         permitted
@@ -198,7 +198,7 @@ fn scoped_permitted_and_guarded_handles_are_reusable_without_borrows_and_seal_sc
         vec!["alpha".to_owned(), "beta".to_owned()]
     );
     // Narrowing `permitted` with another `Permit` leaves `permitted` reusable!
-    let narrower = permitted.permit(&Permit::from_filter(Invoice::rule(|i| i.amount > 150)));
+    let narrower = permitted.under(&Permit::from(Invoice::rule(|i| i.amount > 150)));
     assert_eq!(narrower.count().unwrap(), 1);
     assert_eq!(permitted.count().unwrap(), 2);
 

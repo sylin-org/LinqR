@@ -5,7 +5,7 @@ use super::{Entries, FileEntry, ScopedEntries};
 use linqr::group::MeasureFold;
 use linqr::ir::LogicalPlan;
 use linqr::question::{Measures, Question};
-use linqr::prelude::{LinqSource, ScopeExt};
+use linqr::prelude::{LinqSource, Under};
 use linqr::scoped::prepend_scope_logical;
 use linqr::streaming::{StreamingSelection, StreamingStages};
 use linqr::{
@@ -104,7 +104,7 @@ impl Entries {
         let Ok(mut stages) = StreamingStages::new(effective_plan(scope, plan)) else {
             let rows = self.inventory()?;
             return Ok(match scope {
-                Some(scope) => rows.scoped_filter(scope).ask(question)?,
+                Some(scope) => rows.under(scope).ask(question)?,
                 None => rows.as_slice().exec_aggregate(question)?,
             });
         };

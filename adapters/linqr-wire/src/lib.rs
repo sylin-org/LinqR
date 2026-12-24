@@ -53,7 +53,7 @@
 //!     }))?;
 //!
 //!     // The caller sees tenant 42 only, whatever the request asks for.
-//!     let permit = Permit::from_filter(Ticket::rule(|t| t.tenant_id == 42));
+//!     let permit = Permit::from(Ticket::rule(|t| t.tenant_id == 42));
 //!     let limits = WireLimits { default_take: 10, max_take: 50 };
 //!     let rows = request.execute_sync(&tickets, Some(&permit), limits)?;
 //!

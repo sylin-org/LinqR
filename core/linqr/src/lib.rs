@@ -113,7 +113,7 @@ pub mod prelude {
     pub use crate::explicit::{Ex, Pred, Q};
     pub use crate::group::{GroupBy, Groups};
     #[cfg(feature = "guard")]
-    pub use crate::guard::{Guard, GuardSourceExt, Permit, PermitSourceExt};
+    pub use crate::guard::{Grant, Guard, Permit};
     pub use crate::inspect::ExplainSource;
     pub use crate::ir::{
         CaptureError, Delta, EvalError, Rule, OrderState, Plan, Predicate, Projected, Scalar,
@@ -124,19 +124,19 @@ pub mod prelude {
     };
     pub use crate::monitor::{LifecycleMonitor, Monitor, Observe, Progress, RunFacts, RunReport};
     #[cfg(feature = "policy")]
-    pub use crate::policy::{Policy, PolicyExt, Rejected, RuleSeverity, Validate, Violation};
+    pub use crate::policy::{Policy, PolicyExt, Rejected, RuleSeverity, Violation};
     pub use crate::query::{LinqSource, Query, SortDirection};
     pub use crate::question::Question;
     #[cfg(feature = "router")]
     pub use crate::router::{Router, SubId};
     pub use crate::rows::{PageError, Pages, Rows, RowsExt};
-    pub use crate::scoped::{ScopeExt, Scoped};
+    pub use crate::scoped::{ScopeExt, Scoped, Under};
     pub use crate::seam::{AsyncSeam, AsyncSeamExt, Seam, SeamError, SeamExt};
     pub use crate::seek::{Cursor, SeekError, SeekPage};
     pub use crate::value::{Date, Decimal, Timestamp, Uuid, Vector};
     #[cfg(feature = "verify")]
-    pub use crate::verify::{Proof, Satisfiability, Verify};
-    pub use linqr_macros::{guard, q, rules, Projection, Queryable, Validatable};
+    pub use crate::verify::{Proof, Satisfiability};
+    pub use linqr_macros::{guard, q, rules, Projection, Queryable};
 }
 
 pub use describe::ScalarPresenter;
@@ -151,7 +151,7 @@ pub use ir::{
     Projected, ScalarRow, SortDir, Transition, VectorData, VectorMetric, WholeRow,
 };
 pub use join::{Join, LeftJoin, On, Rel, With};
-pub use linqr_macros::{guard, q, rules, Projection, Queryable, Validatable};
+pub use linqr_macros::{guard, q, rules, Projection, Queryable};
 pub use monitor::{LifecycleMonitor, Monitor, Observe, Progress, RunFacts, RunReport};
 pub use query::{AsyncExecutor, BoxFuture, Collect, Executor, Fetch, LinqSource, PlanAlgebraError, Query};
 pub use question::{Cardinality, Question};
@@ -159,6 +159,6 @@ pub use rows::{
     AsyncCursor, CountMode, Counted, PageError, Pages, ReadyCursor, RowSource, Rows, RowsExt,
     SyncCursor, SyncRowSource, Uncounted,
 };
-pub use scoped::{ScopeExt, Scoped};
+pub use scoped::{ScopeExt, Scoped, Under};
 pub use seek::{Cursor, SeekError, SeekPage};
 pub use value::{Date, Decimal, Timestamp, Uuid, Vector};

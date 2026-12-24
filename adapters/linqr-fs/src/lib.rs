@@ -137,7 +137,7 @@ pub struct ScopedEntries {
 impl ScopeExt for &Entries {
     type Scoped = ScopedEntries;
 
-    fn scoped_filter(self, filter: &Rule<FileEntry>) -> ScopedEntries {
+    fn seal(self, filter: &Rule<FileEntry>) -> ScopedEntries {
         ScopedEntries {
             entries: self.clone(),
             mandatory_scope: filter.clone(),
@@ -148,7 +148,7 @@ impl ScopeExt for &Entries {
 impl ScopeExt for &ScopedEntries {
     type Scoped = ScopedEntries;
 
-    fn scoped_filter(self, filter: &Rule<FileEntry>) -> ScopedEntries {
+    fn seal(self, filter: &Rule<FileEntry>) -> ScopedEntries {
         self.clone().narrow(filter)
     }
 }

@@ -206,13 +206,7 @@ where
             || {
                 let (rows, _) =
                     collections::exec_mem_projected_all::<S, S::Entity, ()>(source, question.plan(), ())?;
-                Ok(rows
-                    .into_iter()
-                    .map(|row| {
-                        let violations = policy.explain(&row);
-                        (row, violations)
-                    })
-                    .collect())
+                policy.audit_rows(rows)
             },
             Ok,
         )

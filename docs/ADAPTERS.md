@@ -75,7 +75,7 @@ the observer receives its initial facts before the corresponding terminal event.
 
 Implement `ScopeExt` only for base sources. For a reusable handle, implement it on
 `&Handle`. For an owned stream, consume the handle. The implementation supplies
-`type Scoped` and `scoped_filter`. Implement `linqr::scoped::NarrowScope`
+`type Scoped` and `seal`. Implement `linqr::scoped::NarrowScope`
 on that scoped handle. Its `narrow(self, filter)` method must retain every
 earlier restriction. Use `Rule::then` for a stored filter. Apply all scopes
 ahead of every caller stage and preserve capture errors even for a filter with
@@ -90,7 +90,7 @@ scope that costs more to test than the caller's expression.
 Report input facts for the scoped source. Check that reversing the order of
 a column guard and a row permit leaves both results and progress unchanged.
 
-The `guard` feature provides `.permit(&permit)` and `.guarded(&guard, &ctx)` on base sources to check columns in single-entity queries. For trusted joins, `.scoped_permit(&permit)` applies only the row predicate. Scope each input separately (including both sides of a self-join), test a filter followed by a window and a semi-join, and verify that a derived relation cannot accept a fresh base scope after a window.
+The `guard` feature provides `.under(&permit)` and `.under(&guard.on(&ctx))` on base sources to check columns in single-entity queries. For trusted joins, `.under(&rule)` applies only the row predicate. Scope each input separately (including both sides of a self-join), test a filter followed by a window and a semi-join, and verify that a derived relation cannot accept a fresh base scope after a window.
 
 ## Preparing an execution
 
@@ -208,7 +208,7 @@ Use `execute_*` for one-off JSON responses, or call `compile_scalar_plan` / `com
 
 Compilation checks names, types, and request limits. A `select` lists each field at most once (since JSON objects have unique keys), and each filter object must be either one comparison or one of `and`, `or`, and `not`. With a permit, compilation checks field permissions before reading operands so a refused field returns `WireError::AccessDenied` without revealing its type or enum variants. Binding combines the compiled permit with the source's grants, and implicit selections include only columns permitted by every grant. The `execute_*` methods check the permit and source grants together before reading operands; a standalone compiled request checks only its own permit at compile time, so columns denied solely by a source grant fail at bind time. A seek page used as a bounded input keeps its cursor-key requirements even under `.count()`, and malformed cursors fail at bind time after those checks.
 
-Implement `GuardContributor::veil` to return a formatter from scalar and context to `String` (returning `None` preserves the JSON type, and conflicting replacements across grants redact the value). Filtering or sorting on a veiled column needs an explicit grant, and `Explain` governs diagnostics separately. `Guard::new()` uses an allowlist; choose `Guard::allow_unclassified()` only when unclassified columns are public by default. `Permit::from_filter` adds row filtering with no column rules.
+Implement `GuardContributor::veil` to return a formatter from scalar and context to `String` (returning `None` preserves the JSON type, and conflicting replacements across grants redact the value). Filtering or sorting on a veiled column needs an explicit grant, and `Explain` governs diagnostics separately. `Guard::new()` uses an allowlist; choose `Guard::allow_unclassified()` only when unclassified columns are public by default. `Permit::from(rule)` adds row filtering with no column rules.
 
 Build dynamic predicates with `Rule::try_from_expr`. Use the builder's
 `compare_literal`, `ieq` and `icontains` methods for their shared comparison rules.

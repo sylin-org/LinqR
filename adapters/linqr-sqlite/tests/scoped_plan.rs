@@ -10,7 +10,7 @@ struct Record {
 #[tokio::test]
 async fn a_detached_scope_gates_reads_sync_and_async() -> anyhow::Result<()> {
     let tenant = 42;
-    let visible_to = Record::plan().query(|row| row.tenant == tenant);
+    let visible_to = Record::rule(|row| row.tenant == tenant);
     let seed = [
         Record { id: 1, tenant: 99 },
         Record { id: 2, tenant },
@@ -20,7 +20,7 @@ async fn a_detached_scope_gates_reads_sync_and_async() -> anyhow::Result<()> {
     let table = db.create_table::<Record>()?;
     db.insert(&seed)?;
 
-    let scoped_tbl = (&table).try_scoped_plan(&visible_to)?;
+    let scoped_tbl = (&table).under(&visible_to);
     let scoped = &scoped_tbl;
 
     let initial: Vec<Record> = scoped.order_by(|row| row.id).take(1).all().await?;
@@ -44,7 +44,6 @@ async fn a_detached_scope_gates_reads_sync_and_async() -> anyhow::Result<()> {
     );
 
     let windowed = visible_to.take(1);
-    assert!(table.try_scoped_plan(&windowed).is_err());
     let unsupported = compile_sqlite_where(&windowed).unwrap_err();
     assert_eq!(
         unsupported.reason::<SqliteRefusal>(),

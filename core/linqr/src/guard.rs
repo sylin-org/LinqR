@@ -8,7 +8,7 @@
 
 #[cfg(test)]
 use crate::entity::FromRow;
-use crate::entity::{ColumnDef, Schema};
+use crate::entity::ColumnDef;
 use crate::exec::{Binding, PrecheckedFuture, QuestionAsync, QuestionSync};
 use crate::ir::{FieldId, Rule, LogicalPlan, Plan, Scalar};
 #[cfg(test)]
@@ -21,7 +21,7 @@ use crate::question::{Question, Terminal};
 #[cfg(test)]
 use crate::question::Measures;
 use crate::rows::{AsyncCursor, RowSource, SyncRowSource};
-use crate::scoped::{NarrowScope, OneShotSource, ReusableScope, ScopeExt};
+use crate::scoped::{NarrowScope, OneShotSource, ReusableScope, ScopeExt, Under};
 use crate::Queryable;
 use std::collections::BTreeSet;
 use std::fmt::Display;
@@ -58,7 +58,7 @@ impl std::fmt::Display for Denied {
 }
 impl std::error::Error for Denied {}
 
-/// Error returned when running a query through a [`Restricted`] or [`Permitted`] boundary.
+/// Error returned when running a query through a [`Restricted`] boundary.
 #[derive(Debug, PartialEq, Eq)]
 pub enum GuardedError<E> {
     Denied(Denied),
@@ -200,40 +200,6 @@ impl<Ctx> Guard<Ctx> {
         }
     }
 
-    /// Inspects all explicit filter, sort, and projection references before row execution.
-    /// A whole-row result implicitly projects every leaf.
-    pub fn check<E: Queryable>(&self, plan: &LogicalPlan<E>, context: &Ctx) -> Result<(), Denied> {
-        self.check_touches(E::schema(), &collect_plan_touches(plan), context, true)
-    }
-
-    fn check_touches(
-        &self,
-        schema: &'static Schema,
-        touches: &BTreeSet<(u16, ColumnUsage)>,
-        context: &Ctx,
-        notify: bool,
-    ) -> Result<(), Denied> {
-        for &(fid, usage) in touches {
-            self.allowed_column(schema.col(FieldId(fid)), usage, context)?;
-        }
-        if notify {
-            for &(fid, usage) in touches {
-                self.publish_column(schema.col(FieldId(fid)), usage, context);
-            }
-        }
-        Ok(())
-    }
-
-    pub fn presenter<'a>(&'a self, context: &'a Ctx) -> impl ScalarPresenter + 'a {
-        Presentation(self, context)
-    }
-
-    /// Applies the diagnostic display view granted to the context (requesting [`ColumnUsage::Explain`]).
-    pub fn present(&self, column: &ColumnDef, value: &Scalar, context: &Ctx) -> String {
-        self.replacement(column, value, context, true)
-            .unwrap_or_else(|| value.display_human())
-    }
-
     fn replacement(
         &self,
         column: &ColumnDef,
@@ -248,17 +214,6 @@ impl<Ctx> Guard<Ctx> {
             self.publish_column(column, ColumnUsage::Explain, context);
         }
         self.veil(column, context).map(|render| render(value, context))
-    }
-}
-
-struct Presentation<'a, Ctx>(&'a Guard<Ctx>, &'a Ctx);
-
-impl<Ctx> ScalarPresenter for Presentation<'_, Ctx> {
-    fn replacement(&self, column: Option<&ColumnDef>, value: &Scalar) -> Option<String> {
-        column.map_or_else(
-            || Some("[REDACTED]".into()),
-            |column| self.0.replacement(column, value, self.1, true),
-        )
     }
 }
 
@@ -307,9 +262,9 @@ mod exec;
 #[cfg(test)]
 mod tests;
 
-pub use permit::{Columns, Permit};
+pub use permit::{Columns, Grant, Permit};
+use restricted::AsRestricted;
 pub use restricted::{
-    AsRestricted, GuardSourceExt, GuardedFamily, IntoRestricted, OwnedRestricted,
-    PermitSourceExt, Permitted, Restricted,
+    Checked, GuardedFamily, IntoRestricted, OwnedRestricted, Restricted,
 };
 pub use exec::{GuardedCursor, GuardedNextFuture, GuardedOpenFuture};

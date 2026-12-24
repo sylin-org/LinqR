@@ -96,7 +96,7 @@ impl GuardContributor<bool> for DenySecret {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn live_pg_database_supports_scoped_permits_joins_semi_joins_grouping_rows_and_seek(
+async fn live_pg_database_supports_row_scopes_joins_semi_joins_grouping_rows_and_seek(
 ) -> anyhow::Result<()> {
     let Some(uri) = discover_uri() else {
         return Ok(());
@@ -321,7 +321,7 @@ async fn live_pg_database_supports_scoped_permits_joins_semi_joins_grouping_rows
     assert!(!seek2.has_more);
     assert!(seek2.next_cursor.is_none());
 
-    // `.permit(&permit)` row scope + column-level guard enforcement:
+    // `.under(&permit)` row scope + column-level guard enforcement:
     #[guard]
     #[derive(Queryable, Debug, PartialEq)]
     struct ProtectedOrder {
@@ -349,20 +349,20 @@ async fn live_pg_database_supports_scoped_permits_joins_semi_joins_grouping_rows
         .await?;
     let guard = Guard::allow_unclassified().with(DenySecret);
     let permit = Permit::new(ProtectedOrder::rule(|o| o.tenant_id == 10), guard, false);
-    let denied = protected.permit(&permit).all().await;
+    let denied = protected.under(&permit).all().await;
     assert!(matches!(denied, Err(GuardedError::Denied(_))));
     let permitted_ids = protected
-        .permit(&permit)
+        .under(&permit)
         .order_by(|o| o.id)
         .select(|o| o.id).all().await?;
     assert_eq!(permitted_ids, vec![1]);
 
-    // Layered boundary permits deduplicate repeated grants; `scoped_permit` lifts
+    // Layered boundary permits deduplicate repeated grants; a separate rule restricts
     // the mandatory row scope into same-entity relationship queries.
-    let layered = protected.permit(&permit).permit(&permit);
+    let layered = protected.under(&permit).under(&permit);
     assert!(matches!((&layered).all().await, Err(GuardedError::Denied(_))));
     assert_eq!((&layered).select(|o| o.id).all().await?, vec![1]);
-    let eligible = protected.scoped_permit(&permit);
+    let eligible = protected.under(&ProtectedOrder::rule(|o| o.tenant_id == 10));
     let visible = (&protected)
         .with(eligible.on(|o, e| o.id == e.id))
         .select(|o| o.secret)

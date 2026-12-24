@@ -39,7 +39,7 @@ The application restricts this console to open tickets, regardless of what the c
 <!-- example: wiki_answer -->
 ```rust
 let tickets = backlog();
-let permit = Permit::from_filter(Ticket::rule(|t| t.open));
+let permit = Permit::from(Ticket::rule(|t| t.open));
 let limits = WireLimits { default_take: 10, max_take: 50 };
 let answer = command.query.answer_sync(&tickets, Some(&permit), limits)?;
 assert_eq!(answer, WireResponse::Count(2));
@@ -84,7 +84,7 @@ Decode the command once, reject any unknown trailing flags, and stop after the f
 let command = codec.decode(&input)?;
 command.clauses.reject_unhandled(&["watch"])?;
 
-let permit = Permit::from_filter(Ticket::rule(|t| t.open));
+let permit = Permit::from(Ticket::rule(|t| t.open));
 let limits = WireLimits { default_take: 10, max_take: 50 };
 let tickets = backlog();
 let mut edited = backlog();

@@ -153,6 +153,15 @@ mod time_support {
     /// `Date::from_calendar_date(1970, Month::January, 1).unwrap().to_julian_day()`.
     const UNIX_EPOCH_JULIAN_DAY: i32 = 2_440_588;
 
+    // Cargo can enable time's large-dates through another dependency. Proofs
+    // must use the intersection of the host range and LinqR's microseconds.
+    const fn timestamp_bound(date: time::PrimitiveDateTime) -> i64 {
+        let us = date.assume_utc().unix_timestamp_nanos() / 1_000;
+        if us < i64::MIN as i128 { i64::MIN }
+        else if us > i64::MAX as i128 { i64::MAX }
+        else { us as i64 }
+    }
+
     #[diagnostic::do_not_recommend]
     impl ColumnType for Date {
         const COL: ColType = ColType::Date;
@@ -196,8 +205,8 @@ mod time_support {
     impl ColumnType for OffsetDateTime {
         const COL: ColType = ColType::Timestamp;
         const DOMAIN: ScalarDomain = ScalarDomain::Timestamp {
-            min: (time::PrimitiveDateTime::MIN.assume_utc().unix_timestamp_nanos() / 1_000) as i64,
-            max: (time::PrimitiveDateTime::MAX.assume_utc().unix_timestamp_nanos() / 1_000) as i64,
+            min: timestamp_bound(time::PrimitiveDateTime::MIN),
+            max: timestamp_bound(time::PrimitiveDateTime::MAX),
         };
         fn try_to_scalar(&self) -> Result<Scalar, EncodeError> {
             if self.offset() != UtcOffset::UTC {
@@ -428,9 +437,13 @@ mod tests {
         else {
             panic!("expected Timestamp domain");
         };
-        assert!(time::OffsetDateTime::try_from_scalar(Scalar::Timestamp(tmin)).is_ok());
-        assert!(time::OffsetDateTime::try_from_scalar(Scalar::Timestamp(tmax)).is_ok());
-        assert!(time::OffsetDateTime::try_from_scalar(Scalar::Timestamp(tmin - 1)).is_err());
-        assert!(time::OffsetDateTime::try_from_scalar(Scalar::Timestamp(tmax + 1)).is_err());
+        assert!(tmin < 0 && tmax > 0);
+        for bound in [tmin, tmax] {
+            let value = time::OffsetDateTime::try_from_scalar(Scalar::Timestamp(bound)).unwrap();
+            assert_eq!(value.to_scalar(), Scalar::Timestamp(bound));
+        }
+        for outside in [tmin.checked_sub(1), tmax.checked_add(1)].into_iter().flatten() {
+            assert!(time::OffsetDateTime::try_from_scalar(Scalar::Timestamp(outside)).is_err());
+        }
     }
 }

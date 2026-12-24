@@ -271,48 +271,25 @@ impl<T> PartialEq for Comparison<T> {
 
 impl<T> Eq for Comparison<T> {}
 
-pub trait Verify {
-    /// The row type the filter is about. Witnesses and counterexamples materialize into it.
-    type Entity;
-
-    fn is_satisfiable(&self) -> Satisfiability<Self::Entity>;
-    fn is_subset_of(&self, other: &Self) -> Proof<Self::Entity>;
-    fn is_disjoint(&self, other: &Self) -> Proof<Self::Entity>;
-    fn compare(&self, new: &Self) -> Comparison<Self::Entity>;
-}
-
-impl<T: Queryable> Verify for Rule<T> {
-    type Entity = T;
-
-    fn is_satisfiable(&self) -> Satisfiability<T> {
+impl<T: Queryable> Rule<T> {
+    /// Find a witness or report that the question is undecided.
+    pub fn is_satisfiable(&self) -> Satisfiability<T> {
         search(self, &Rule::empty(), |a, _| a)
     }
-    fn is_subset_of(&self, other: &Self) -> Proof<T> {
+    pub fn implies(&self, other: &Self) -> Proof<T> {
         search(self, other, |a, b| a && !b).absence()
     }
-    fn is_disjoint(&self, other: &Self) -> Proof<T> {
+    pub fn is_disjoint(&self, other: &Self) -> Proof<T> {
         search(self, other, |a, b| a && b).absence()
     }
-    fn compare(&self, new: &Self) -> Comparison<T> {
+    pub fn compare(&self, new: &Self) -> Comparison<T> {
         Comparison {
             added: search(self, new, |a, b| b && !a),
             removed: search(self, new, |a, b| a && !b),
         }
     }
-}
-
-pub fn is_satisfiable<T: Queryable>(filter: &Rule<T>) -> Satisfiability<T> {
-    filter.is_satisfiable()
-}
-
-pub fn implies<T: Queryable>(lhs: &Rule<T>, rhs: &Rule<T>) -> Proof<T> {
-    lhs.is_subset_of(rhs)
-}
-
-pub fn are_equivalent<T: Queryable>(lhs: &Rule<T>, rhs: &Rule<T>) -> Proof<T> {
-    match lhs.is_subset_of(rhs) {
-        Proof::Proven => rhs.is_subset_of(lhs),
-        other => other,
+    pub fn equivalent(&self, other: &Self) -> Proof<T> {
+        search(self, other, |a, b| a != b).absence()
     }
 }
 
@@ -412,7 +389,7 @@ impl<T: Queryable> Policy<T> {
             let mut redundant = false;
             let mut implied_by_musts = false;
             if !prior_must_codes.is_empty() {
-                match acc_must.is_subset_of(&rule_filter) {
+                match acc_must.implies(&rule_filter) {
                     Proof::Proven => implied_by_musts = true,
                     Proof::Unknown => undecided = true,
                     Proof::Counterexample(_) => {}
@@ -430,7 +407,7 @@ impl<T: Queryable> Policy<T> {
             } else if entry.severity == RuleSeverity::Warn {
                 let mut implied_by = None;
                 for (prior_code, warn) in &prior_warns {
-                    match warn.is_subset_of(&rule_filter) {
+                    match warn.implies(&rule_filter) {
                         Proof::Proven => {
                             implied_by = Some(prior_code);
                             break;
@@ -1699,7 +1676,7 @@ mod tests {
             let found = rule.is_satisfiable().materialize().unwrap().expect("a row the rule admits");
             assert!(admits(&rule, found.min_price, found.quota));
             assert!(nothing.compare(&rule).added.witness().is_some());
-            assert!(matches!(rule.is_subset_of(&nothing), Proof::Counterexample(_)));
+            assert!(matches!(rule.implies(&nothing), Proof::Counterexample(_)));
         }
 
         // The only prices below a quota that are also above 253 are 254 with a quota of 255.
@@ -1719,7 +1696,7 @@ mod tests {
         // `starts_with("INV-")` implies `starts_with("INV")`:
         let narrow = Deal::rule(|d| d.code.starts_with("INV-") && d.code.ends_with(".pdf"));
         let wide = Deal::rule(|d| d.code.starts_with("INV"));
-        assert_eq!(narrow.is_subset_of(&wide), Proof::Proven);
+        assert_eq!(narrow.implies(&wide), Proof::Proven);
 
         // Conflicting prefixes `starts_with("INV-") && starts_with("PO-")` -> Unsatisfiable:
         let conflict = Deal::rule(|d| d.code.starts_with("INV-") && d.code.starts_with("PO-"));

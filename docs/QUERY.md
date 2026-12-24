@@ -188,22 +188,22 @@ Only normal exhaustion returns `Ok(None)`. A source failure yields `PageError::S
 
 ## Bind and compare rules
 
-With `linqr`'s `verify` feature (`linqr::verify::Verify`), compare two rules formally and
+With `linqr`'s `verify` feature, compare two rules formally and
 synthesize concrete counterexample witnesses without opening a database:
 
 <!-- example: verify -->
 ```rust
-use linqr::verify::{Proof, Verify};
+use linqr::verify::Proof;
 
 let backlog = q!(Ticket => |t, min: i64| t.open && t.points >= min);
 let urgent = backlog(8);
 let critical = backlog(13);
 
-assert_eq!(critical.is_subset_of(&urgent), Proof::Proven);
-assert!(matches!(urgent.is_subset_of(&critical), Proof::Counterexample(_)));
+assert_eq!(critical.implies(&urgent), Proof::Proven);
+assert!(matches!(urgent.implies(&critical), Proof::Counterexample(_)));
 ```
 
-`Verify` supports Booleans, unit enums, `InSet`, signed and unsigned integers, `Decimal`, finite
+The verifier supports Booleans, unit enums, `InSet`, signed and unsigned integers, `Decimal`, finite
 floats, `Date`, `Timestamp`, `Uuid`, `char`, `String` prefixes/suffixes and ordering, byte strings,
 field-to-field inequality chains, `Witness::materialize()`, and `policy.audit_rules()`.
 
@@ -302,9 +302,9 @@ let from_docs: Vec<Ticket> = filtered.on(docs).all()?;
 A mandatory filter runs before the first caller stage. Collections, datasets
 and filesystem handles support borrowing for `.scoped(..)`. A reusable scoped
 collection can initiate a join with `orders.join(items.on(|o, i| o.id == i.order_id))`.
-Base single-entity sources also support `.permit(&permit)` and `.guarded(&guard, &ctx)`
-for boundary column and row rules, and `.scoped_permit(&permit)` to lift a permit's
-mandatory row scope into multi-relation joins.
+Use `source.under(&rule)` for a named row restriction or `source.under(&permit)`
+to enforce both row and column grants. Give each join input its own row rule.
+A source carrying column checks cannot become a join input.
 
 <!-- example: scope -->
 ```rust
@@ -443,24 +443,40 @@ not decide in `unchecked_codes`, and `is_clean()` is true only when that list an
 are both empty.
 
 Save an audit with `Ticket::plan().audit(&policy)` and run it on multiple sources
-with `source.ask(&audit)`. Its plan pushes down `policy.any_violating_filter()`, selecting
+with `source.ask(&audit)`. The audit pushes down a single condition, selecting
 every row for which `policy.explain(&row)` is non-empty (both `Must` and `Warn` rules,
 preserving `RuleSeverity`). Narrow with `policy.only(RuleSeverity::Must)` or
 `policy.only(RuleSeverity::Warn)` to audit and push down a single severity.
 
-`validate`, `triage`, `compliant_filter`, and `violating_filter` enforce `Must` rules only.
-`audit_slice`, `triage`, and source audits stop on the first evaluation error
+`policy.passing()` and `policy.failing()` are rules over required checks.
+`rule.failing()` also works on a single rule. Use `policy.validate(value)`
+for one submission, `policy.validate_batch(batch)` for all-or-nothing
+acceptance, and `policy.triage(&rows)` to separate accepted and rejected rows.
+Validation, triage and source audits stop on the first evaluation error
 in any evaluated predicate. `validate` preserves the input in either
 `Rejected::Violations { value, violations }` or `Rejected::Evaluation { value, error }`.
 Guard division in the predicate when a zero denominator should fail the rule,
 as in `|t| t.units != 0 && t.price / t.units > 5`. `explain` is diagnostic
 and can report an individual rule's error in `Violation::error`.
 
-At a base single-entity source boundary, `.guarded(&guard, &context)` borrows a `Sync` context and `.permit(&permit)` attaches owned column rules and a sealed row filter. Combining them merges all rules into one flat binding; borrow cloneable handles as `(&checked).count()?` to reuse them. `permit.and_filter(&extra)` retains the original checks. A column guard preserves a collection's known length, while adding a row filter makes the input total unknown regardless of attachment order (collected results report the in-scope count, whereas `.rows()` on a scoped or permitted collection scans underneath and leaves `Progress::seen` as `None`). `permit.matches(&filter, &row)` validates capture first and skips the caller predicate when the scope excludes the row.
+Use `source.under(&permit)` to attach a sealed row rule and column checks.
+`let grant = guard.on(&context);` borrows a request context. Attach it with
+`source.under(&grant)`. `Permit::from(rule)` grants row access without column
+restrictions. `Permit::new(rule, guard, context)` owns both. Repeated grants
+intersect, and `permit.and(&extra)` combines them before binding.
 
-For multi-relation joins and semi-joins, attach row visibility per input with `.scoped(..)` or `.scoped_permit(&permit)` (which applies only the row predicate, for trusted joins). Two inputs of the same Rust type keep independent row scopes.
+A column guard preserves the known length of a collection. A row rule hides
+the input total. Collected results report the in-scope count, while `rows()`
+leaves `Progress::seen` unset on scoped collections. `permit.matches(&rule, &row)`
+checks column access and skips the caller predicate on excluded rows.
 
-`on_access` fires once per grant for each approved column use after every grant in the binding approves. `Guard::new()` requires explicit grants for all column uses, whereas `Guard::allow_unclassified()` allows unclassified columns unless a contributor denies them (classified columns still need a grant, and a row scope alone does not restrict columns).
+To review a saved question, use `let checked = question.under(&permit)?;`.
+`checked.describe()` redacts parameters. `checked.on(&table).await?` runs
+with the same permit, checking current grants before reading. Review alone
+publishes no access events. For joins, `orders.under(&buyer)` and
+`items.under(&seller)` each take a row rule, even in a self-join.
+
+At execution, `on_access` fires once per grant for each approved column use after every grant in the binding approves. `Guard::new()` requires explicit grants for all column uses, whereas `Guard::allow_unclassified()` allows unclassified columns unless a contributor denies them (classified columns still need a grant, and a row scope alone does not restrict columns).
 
 `GuardContributor::veil` chooses a formatter for a field and context before reading rows, applying to presented scalars including wire JSON while leaving typed Rust values intact. Filtering or sorting on a masked field requires an explicit permit, and cursor keys must be unmasked. `ColumnUsage::Explain` governs diagnostics: because an audit embeds the values its rules read into each explanation, a guarded handle requires `Explain` on those columns and refuses the audit if any is masked. To explain rows with masked values, call `policy.explain_with(&row, handle.columns())`. See [`linqr-wire`'s column-grant and veiling example](../adapters/linqr-wire/README.md#column-grants-and-veiling) for a complete runnable implementation of `GuardContributor` and `Permit::new`.
 

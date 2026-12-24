@@ -202,7 +202,7 @@ async fn short_stage_sequences_preserve_results_and_first_error() -> anyhow::Res
                         "JsonDoc {p} at_least({k})"
                     );
                     assert_eq!(
-                        rows.permit(&permit)
+                        rows.under(&permit)
                             .ask(&question)
                             .map_err(|e| match e {
                                 linqr::guard::GuardedError::Source(e) => e,

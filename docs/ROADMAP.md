@@ -23,6 +23,7 @@ The records below link each milestone to its implementation or measurements.
 | M10.1 | Typed answers on collections, synchronous stores, asynchronous stores and feeds | Implemented | [Asking](#m101--asking), [examples](SCENARIOS.md) |
 | M10.2 | Named rules and calculations, reusable selections and questions | Implemented | [Naming](#m102--naming), [query guide](QUERY.md#rules-plans-and-questions) |
 | M10.3 | Pairs, membership and per-parent tests from one relationship | Implemented | [Relationships](#m103--relationships), [query guide](QUERY.md#joins-and-relationships) |
+| M10.4 | Validation, audits, evidence and access through rules and questions | Implemented | [Trust](#m104--trust), [examples](SCENARIOS.md#12-validate-a-batch-and-audit-stored-rows) |
 
 <a id="m5-give-time-an-explicit-meaning"></a>
 
@@ -176,6 +177,34 @@ the same question across engines. [Relationship tests](../integration/tests/ques
 and the [generated oracle](../integration/tests/algebra/observable.rs) check
 empty groups, duplicate children and strict thresholds.
 
+### M10.4 — Trust
+
+A rule decides whether a row qualifies. A policy gives rules a code, severity
+and explanation. An audit asks for rows and evidence. A permit limits what
+the caller may ask and see.
+
+| Before | Now | Meaning |
+| --- | --- | --- |
+| `row.validate(&rules)` | `rules.validate(row)` | Return the original submission on acceptance or rejection. |
+| `batch.validate(&rules)` or `#[derive(Validatable)]` | `rules.validate_batch(batch)` | Accept a batch implementing `AsRef<[T]>`. For a deque, pass `deque.make_contiguous()`. |
+| `rules.violating_plan()` or `violating_filter()` | `rules.failing()` | Select required failures. `passing()` selects the complement. |
+| `rules.audit_slice(&rows)` | `rows.audit(&rules)?` | Return rows and diagnostics, including warnings. Use `triage` for original rejection indices. |
+| `a.is_subset_of(&b)` or `verify::implies(&a, &b)` | `a.implies(&b)` | Proven, refuted with a witness, or unknown. `a.equivalent(&b)` checks both directions. |
+| `source.scoped_filter(&rule)` | `source.under(&rule)` | Seal a row constraint before caller stages, independently on each join role. |
+| `source.permit(&permit)` or `source.guarded(&guard, &ctx)` | `source.under(&permit)` or `source.under(&guard.on(&ctx))` | Borrowed and owned contexts use the same grant checks. |
+| `source.scoped_permit(&permit)` | Removed | A full grant cannot be converted to a row-only join input. Supply a separately authorized row rule or refuse the join. |
+| `guard.check(&plan, &ctx)` before an unrelated execution | `let checked = question.under(&permit)?;` | Review terminal demand and retain the permit through `checked.on(&table).await?`. |
+| Compile a WHERE fragment and append it | `sql.push_filter(&rules.failing())?` | SQLx selects the dialect and binds values on the caller's statement. |
+| `emit_when` and `lift_authorization` | `linqr_cedar::when(&rule)` and `linqr_cedar::authorized::<Ticket>(&partial)` | Emit only a rule. Lift only supported residuals. Wrap the rule in `Permit::new` when column checks are needed. |
+
+A failed advisory check never rejects an otherwise valid submission. An
+[explanation](../core/linqr/src/policy.rs) can retain an evaluation error
+and its field paths for a form. An [audit](../integration/tests/semantic_laws.rs)
+returns an error even if another rule already selected the row.
+[Guard tests](../core/linqr/src/guard/tests.rs) cover redaction, denied reads,
+repeated grants and narrower sources. [Proof tests](../core/linqr/src/verify.rs)
+keep an undecided policy audit from reporting a clean result.
+
 ### M10.0 — Consumer design
 
 The following sketches show proposed calls and return types.
@@ -299,9 +328,9 @@ before relying on a particular first row.
 | Case | Intent | Proposed Rust | Expected outcome |
 | --- | --- | --- | --- |
 | 12 | Validate now and later | `let split = rules.triage(&batch)?; let rejected = rules.failing().on(&saved).all().await?;` | Only mandatory failures reject. `saved.audit(&rules).await?` also explains warnings. |
-| 13 | Review before sending | `let checked = question.under(&permit)?; let preview = checked.describe();` | Deny forbidden fields locally. Describe the allowed shape without literals. Execute the checked question. |
+| 13 | Review before sending | `let checked = question.under(&permit)?; let preview = checked.describe(); let ids = checked.on(&table).await?;` | Deny forbidden fields locally. Describe the allowed shape without literals. Execute the checked question. |
 | 14 | Audit inside my SQLx statement | `sql.push_filter(&rules.failing())?;` | Append a bound predicate to the caller’s builder. The caller supplies the transaction and owns commit. |
-| 15 | Bridge to Cedar | `let condition = cedar.when(&rules.passing())?; let allowed = cedar.authorized::<Ticket>(&partial)?;` | Emit a condition. Independently lift a partial authorization response. Refuse unsupported residuals. |
+| 15 | Bridge to Cedar | `let condition = linqr_cedar::when(&rules.passing())?; let allowed = linqr_cedar::authorized::<Ticket>(&partial)?;` | Emit a condition. Independently lift a partial authorization response. Refuse unsupported residuals. |
 | 17 | Will this search use an index? | `let plan = ranked.explain()?; let (rows, run) = ranked.measure().all().await?;` | Predict access before the read. Only a measurement can report deliveries and elapsed time. |
 | 18 | Which invoices fail? | `rate.failing().on(&invoices).select(\|i\| i.id).all()?` | Guarded zero quantity fails the rule. Unguarded division by zero stops with an evaluation error. |
 
@@ -340,10 +369,10 @@ before relying on a particular first row.
 
 | Case | Intent | Proposed Rust | Expected outcome |
 | --- | --- | --- | --- |
-| P1 | Declare required and advisory rules | `let rules = Ticket::policy().must("active", "Open the ticket", &open)?.warn("size", "Estimate it", &sized)?;` | Stable codes and severity survive every audit. A duplicate code fails at construction. |
+| P1 | Declare required and advisory rules | `let rules = Ticket::policy().must("active", "Open the ticket", open.test())?.warn("size", "Estimate it", sized.test())?;` | Stable codes and severity survive every audit. A duplicate code fails at construction. |
 | P2 | Accept one submitted value | `rules.validate(ticket)` | Return the value on success. Preserve the submission with violations or the first evaluation error on failure. |
-| P3 | Restrict both inputs | `orders.under(&buyer)?.join(items.under(&seller)?.on(by_order)).all().await?` | Check each role independently before any caller stage. Reject an unsupported grant instead of dropping column checks. |
-| P4 | Present the allowed fields | `table.under(&permit)?.select(\|t\| (t.id, t.title)).all().await?` | Respect masking. Permission to display a value does not grant permission to test or order by it. |
+| P3 | Restrict both inputs | `orders.under(&buyer).join(items.under(&seller).on(\|o, i\| o.id == i.order_id)).select(\|o, i\| (o.id, i.item_value)).all().await?` | Check each role independently before any caller stage. Reject an unsupported grant instead of dropping column checks. |
+| P4 | Present the allowed fields | `table.under(&permit).select(\|t\| (t.id, t.title)).all().await?` | Project typed fields only when allowed. Apply veils at presentation. Display permission alone cannot authorize filtering or sorting on a masked field. |
 | P5 | Find a concrete exception | `open.implies(&urgent).counterexample()` | An actual open ticket below 8 if refuted. Distinguish absence of proof from proof of absence. |
 | P6 | Use an external validator | `#[garde(custom(rules.as_garde()))]` | Return field diagnostics at the form boundary. Reuse eligible domain rules without translating arbitrary host code. |
 
@@ -372,7 +401,7 @@ before relying on a particular first row.
 | W1 | Match trusted local input | `let rule = query.compile::<Reading>()?;` | `rule.matches(&reading)?` yields a Boolean or error. No authority argument filled with None. |
 | W2 | Match for this caller | `let rule = permit.compile(&query)?;` | Infer the entity from the grant. Validate field uses before touching a row. Never detach the scope. |
 | W3 | Read a dynamic answer | `let question = permit.answers(limits)?.compile(&request)?;` | `table.ask(&question).await?` preserves the requested fields, aggregate or page. No caller dispatch by result encoding. |
-| W4 | Choose columns at runtime | `table.under(&permit)?.select_fields(&names)?.all().await?` | Check each requested path and present only permitted output. A misspelling fails before I/O. |
+| W4 | Choose columns at runtime | `table.under(&permit).select_fields(&names)?.all().await?` | Check each requested path and present only permitted output. A misspelling fails before I/O. |
 | W5 | Subscribe by identity | `let selection = watch.compile(&request)?;` | Require complete membership and an accessible unmasked key. Reject sorting, windows and overflow. No truncation. |
 | W6 | Tell an agent what it can ask | `let tool = permit.keyed(capacity)?.describe_tool("watch")?;` | Discovery and execution share the same restrictions. A hidden field is neither offered nor accepted. |
 | W7 | Read a console command | `let request = catalog.parse(text)?;` | JSON and parsed commands converge on the same question. Unknown or unconsumed host clauses fail closed. |
@@ -451,7 +480,7 @@ boundary so both ends can move together.
 | [M10.1 · Asking](#m101--asking) · implemented | 01–04, A1–A5, A7–A10 | Compile local, synchronous store and async store calls. Test empty, singleton, duplicate and tied rows, first error, ownership and accidental materialization. |
 | [M10.2 · Naming](#m102--naming) · implemented | 04, 11, R1–R6 | Reuse a rule, value, window and question. Compare the logical stages and current bound values. No proxy annotation, clone requirement or new capture engine. |
 | [M10.3 · Relationships](#m103--relationships) · implemented | 05, 06, 09, 10, 20, A6, A11–A12 | One relationship declaration across pairs, existence, absence and per-parent measures. Check duplicates, unmatched rows, self-joins and empty groups. |
-| M10.4 · Trust | 12–15, 18, R7–R8, P1–P6 | Check required failures, warnings, witnesses, unknown proofs, hidden fields and denial before reads. Test both bridge directions independently. |
+| [M10.4 · Trust](#m104--trust) · implemented | 12–15, 18, R7–R8, P1–P6 | Check required failures, warnings, witnesses, unknown proofs, hidden fields and denial before reads. Test both bridge directions independently. |
 | M10.5 · Execution | 07, 08, 17, A13, E1–E4 | Count opens, reads, callback invocations and cancellations. Demonstrate a single consumer and no implicit drain. Distinguish an opaque page token from cursor state. |
 | M10.6 · Time | 16, 19, L1–L9 | Replay repeated arrivals, replacements with equal totals, hidden edits, deletes, gaps and recovery. Compare emitted batches and read counts with complete recomputation. |
 | M10.7 · Requests | W1–W9 | Submit the same request through console, JSON and tool discovery. Vary one forbidden clause, permission, key or limit at a time. Refuse invalid requests before reading. Detect overflow during execution without publishing partial state. |

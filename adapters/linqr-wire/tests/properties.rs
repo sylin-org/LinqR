@@ -149,16 +149,16 @@ macro_rules! in_mode {
                 settle($call)
             }
             Mode::Source => {
-                let ($source, $permit) = (stage.rows.permit(&stage.permit), None);
+                let ($source, $permit) = (stage.rows.under(&stage.permit), None);
                 settle($call)
             }
             Mode::Both => {
-                let ($source, $permit) = (stage.rows.permit(&stage.permit), Some(&stage.permit));
+                let ($source, $permit) = (stage.rows.under(&stage.permit), Some(&stage.permit));
                 settle($call)
             }
             Mode::Two => {
                 let beside = stage.beside.as_ref().expect("a second grant");
-                let ($source, $permit) = (stage.rows.permit(beside), Some(&stage.permit));
+                let ($source, $permit) = (stage.rows.under(beside), Some(&stage.permit));
                 settle($call)
             }
         }
@@ -498,7 +498,7 @@ proptest! {
         let permit = policy.permit();
         for (c, column) in Parcel::schema().columns.iter().enumerate() {
             for usage in [ColumnUsage::Filter, ColumnUsage::Sort, ColumnUsage::Project, ColumnUsage::Cursor] {
-                prop_assert_eq!(permit.is_column_allowed(column, usage), policy.allows(c, usage), "{:?} of `{}`", usage, COLS[c].name);
+                prop_assert_eq!(permit.columns().allows(column, usage), policy.allows(c, usage), "{:?} of `{}`", usage, COLS[c].name);
             }
         }
     }
@@ -1259,7 +1259,7 @@ fn a_filter_at_the_depth_limit_runs_on_a_one_megabyte_stack() {
             let expected: Vec<u64> = if negated { vec![2] } else { vec![1, 3] };
             assert_eq!(open_rows(&query, &rows, WireLimits::default()).map(|out| ids(&out)), Ok(expected.clone()), "`{name}`");
             let permit = Policy::open().permit();
-            let guarded = settle(query.execute_seek_sync(rows.permit(&permit), Some(&permit), WireLimits::default()));
+            let guarded = settle(query.execute_seek_sync(rows.under(&permit), Some(&permit), WireLimits::default()));
             assert_eq!(guarded.map(|page| ids(&page.items)), Ok(expected), "`{name}`");
         }
     });
@@ -1479,7 +1479,7 @@ fn a_source_grant_refuses_a_field_before_its_operand_is_read() {
     // Compiling is a step of its own and knows only the permit it is given.
     assert!(matches!(wrong.compile_scalar_plan(Some(&stage.permit), stage.limits), Err(WireError::AccessDenied(_))));
     assert!(matches!(wrong.compile_scalar_plan::<Parcel>(None, stage.limits), Err(WireError::TypeMismatch { .. })));
-    let unread = refused.compile_scalar_plan::<Parcel>(None, stage.limits).unwrap().bind(rows.permit(&stage.permit));
+    let unread = refused.compile_scalar_plan::<Parcel>(None, stage.limits).unwrap().bind(rows.under(&stage.permit));
     assert!(matches!(unread, Err(WireError::AccessDenied(ref d)) if d.field == "gem" && d.usage == ColumnUsage::Filter));
 }
 

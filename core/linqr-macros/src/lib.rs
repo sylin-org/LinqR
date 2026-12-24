@@ -54,15 +54,6 @@ pub fn rules(args: TokenStream, input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Derives `AsRef<[Row]>` and `Validate<Row>` for a newtype batch wrapper `struct Batch(Vec<Row>)`.
-#[proc_macro_derive(Validatable, attributes(validatable))]
-pub fn validatable(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as syn::DeriveInput);
-    rules::derive_validatable(input)
-        .unwrap_or_else(|e| e.to_compile_error())
-        .into()
-}
-
 /// Attaches column access classifications and veiling modes (`#[guard("pii.email")]` or
 /// `#[guard(class = "pii.ssn", veil = "last4")]`) as schema notes read by `linqr::guard`.
 #[proc_macro_attribute]

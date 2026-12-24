@@ -203,22 +203,22 @@ async fn scoped_summaries_keep_their_original_expressions() -> anyhow::Result<()
         if prefixes.is_empty() {
             prefixes.push(expected);
         }
-        let visible = Permit::from_filter(scope.clone());
+        let visible = Permit::from(scope.clone());
         let columns = Permit::from_guard(Guard::allow_unclassified(), ());
         for bound in [
-            rows.permit(&visible).permit(&columns),
-            rows.permit(&columns).permit(&visible),
+            rows.under(&visible).under(&columns),
+            rows.under(&columns).under(&visible),
         ] {
             assert_eq!((&bound).ask(&question)?, expected);
         }
-        assert_eq!(table.scoped_filter(&scope).ask(&question).await?, expected);
-        assert_eq!(docs.scoped_filter(&scope).ask(&question)?, expected);
+        assert_eq!(table.under(&scope).ask(&question).await?, expected);
+        assert_eq!(docs.under(&scope).ask(&question)?, expected);
         assert_eq!(
-            feed().scoped_filter(&scope).ask(&question).await?,
+            feed().under(&scope).ask(&question).await?,
             expected
         );
         let answers: Vec<_> = feed()
-            .scoped_filter(&scope)
+            .under(&scope)
             .changes(&question)
             .try_collect()
             .await?;
@@ -226,8 +226,8 @@ async fn scoped_summaries_keep_their_original_expressions() -> anyhow::Result<()
         let grouped = base
             .distinct()
             .summarize(|g| (g.count(), g.sum(|t| t.points * 3), g.sum(|t| t.id + 7)));
-        assert_eq!(rows.scoped_filter(&scope).ask(&grouped)?, expected);
-        assert_eq!(table.scoped_filter(&scope).ask(&grouped).await?, expected);
+        assert_eq!(rows.under(&scope).ask(&grouped)?, expected);
+        assert_eq!(table.under(&scope).ask(&grouped).await?, expected);
     }
     Ok(())
 }
@@ -312,9 +312,9 @@ async fn only_selected_rows_contribute_errors_to_a_scoped_measure() -> anyhow::R
     let scope = Ticket::rule(|t| t.id != 5);
     let cost = Ticket::plan().sum(|t| 12 / (t.id - 5));
     let expected = -1;
-    assert_eq!(rows.scoped_filter(&scope).ask(&cost)?, expected);
-    assert_eq!(table.scoped_filter(&scope).ask(&cost).await?, expected);
-    assert_eq!(feed().scoped_filter(&scope).ask(&cost).await?, expected);
+    assert_eq!(rows.under(&scope).ask(&cost)?, expected);
+    assert_eq!(table.under(&scope).ask(&cost).await?, expected);
+    assert_eq!(feed().under(&scope).ask(&cost).await?, expected);
     assert_eq!(rows.ask(&cost), Err(EvalError::DivisionByZero));
     assert!(matches!(
         (&table).ask(&cost).await,
@@ -340,7 +340,7 @@ async fn feed_fetch_and_cursor_share_selection_and_first_error() -> anyhow::Resu
     assert_eq!(cursor.next().await?, Some(-4));
     assert!(matches!(cursor.next().await, Err(PageError::Source(e)) if e == error));
     let scope = Ticket::rule(|t| t.id != 5);
-    let scoped = || feed().scoped_filter(&scope);
+    let scoped = || feed().under(&scope);
     let expected = vec![-4, 3];
     assert_eq!(cost.on(scoped()).all().await?, expected);
     assert_eq!(cost.on(scoped()).rows().pull(3).await?, Some(expected));
@@ -464,36 +464,32 @@ async fn zero_bound_keeps_group_column_requirements() -> anyhow::Result<()> {
         .at_least(0);
     let unused = Ticket::plan().select(|t| 12 / (t.points - 10)).at_least(0);
     assert!(matches!(
-        rows.permit(&permit).ask(&grouped),
+        rows.under(&permit).ask(&grouped),
         Err(GuardedError::Denied(_))
     ));
     assert!(matches!(
-        (&table).permit(&permit).ask(&grouped).await,
+        (&table).under(&permit).ask(&grouped).await,
         Err(GuardedError::Denied(_))
     ));
-    assert!(rows.permit(&permit).ask(&unused)?);
-    assert!((&table).permit(&permit).ask(&unused).await?);
+    assert!(rows.under(&permit).ask(&unused)?);
+    assert!((&table).under(&permit).ask(&unused).await?);
     Ok(())
 }
 
 #[tokio::test]
 async fn policy_decisions_propagate_the_same_first_error() -> anyhow::Result<()> {
-    use linqr::policy::{Policy, Rejected, Validate};
+    use linqr::policy::{Policy, Rejected};
     let rows = tickets();
     let db = Sqlite::in_memory()?;
     let table = db.create_table::<Ticket>()?;
     db.insert(&rows)?;
     let rule = Policy::<Ticket>::new().must("ratio", "positive", |t| t.points / (t.id - 5) > 0)?;
-    assert!(matches!(
-        rule.audit_slice(&rows),
-        Err(EvalError::DivisionByZero)
-    ));
     assert!(matches!(rule.triage(&rows), Err(EvalError::DivisionByZero)));
     assert!(
-        matches!((&rows).validate(&rule), Err(Rejected::Evaluation { value, error: EvalError::DivisionByZero }) if std::ptr::eq(value, &rows))
+        matches!(rule.validate_batch(&rows), Err(Rejected::Evaluation { value, error: EvalError::DivisionByZero }) if std::ptr::eq(value, &rows))
     );
     assert!(matches!(
-        (&rows[1]).validate(&rule),
+        rule.validate(&rows[1]),
         Err(Rejected::Evaluation {
             error: EvalError::DivisionByZero,
             ..
@@ -510,10 +506,10 @@ async fn policy_decisions_propagate_the_same_first_error() -> anyhow::Result<()>
     let guarded = Policy::<Ticket>::new().must("ratio", "positive", |t| {
         t.id != 5 && t.points / (t.id - 5) > 0
     })?;
-    assert_eq!(guarded.audit_slice(&rows)?.len(), 2);
+    assert_eq!(rows.audit(&guarded)?.len(), 2);
     assert_eq!((&table).audit(&guarded).await?.len(), 2);
     assert!(matches!(
-        (&rows).validate(&guarded),
+        guarded.validate_batch(&rows),
         Err(Rejected::Violations { .. })
     ));
     Ok(())
@@ -636,7 +632,7 @@ fn composed_refusal_preserves_terminal_demand() {
     }
     let permit = Permit::from_guard(Guard::allow_unclassified().with(HideTitle), ());
     let rows = tickets();
-    let permitted = rows.permit(&permit);
+    let permitted = rows.under(&permit);
     let bad = || {
         permitted.order_by(|t| {
             (
@@ -744,5 +740,38 @@ async fn composed_reductions_observe_checked_output_in_order() -> anyhow::Result
             .summarize(|g| g.count())?,
         3
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_warning_can_fail_an_audit_but_cannot_change_a_decision() -> anyhow::Result<()> {
+    let rows = tickets();
+    let sql = Sqlite::in_memory()?;
+    let table = sql.create_table::<Ticket>()?;
+    sql.insert(&rows)?;
+    let docs = JsonDoc::new();
+    docs.replace_named("tickets", &rows)?;
+    let collection = docs.collection_named::<Ticket>("tickets");
+    let required = Ticket::rule(|t| t.id != 5);
+    let rules = Ticket::policy()
+        .must("eligible", "Eligibility required", required.test())?
+        .warn("ratio", "Check ratio", |t| t.points / (t.id - 5) > 0)?;
+
+    // The required failure already selects ticket 5. Explaining the later
+    // advisory rule must still surface its arithmetic error on every source.
+    let audit = Ticket::plan().audit(&rules);
+    assert_eq!(rows.ask(&audit), Err(EvalError::DivisionByZero));
+    assert!(matches!(collection.ask(&audit),
+        Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))));
+    assert!(matches!(table.ask(&audit).await,
+        Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))));
+    assert_eq!(rules.triage(&rows)?.accepted.len(), 2);
+    assert_eq!(rules.failing().on(&table).select(|t| t.id).all().await?, [5]);
+    let accepted = rules.validate(&rows[0]).unwrap();
+    assert!(std::ptr::eq(accepted, &rows[0]));
+    assert!(matches!(rules.validate(&rows[1]), Err(Rejected::Violations { value, violations })
+        if value.id == 5 && violations.len() == 1 && violations[0].code == "eligible"));
+    assert!(matches!(rules.validate_batch(rows), Err(Rejected::Violations { value, violations })
+        if value.len() == 3 && violations[0].index == Some(1)));
     Ok(())
 }

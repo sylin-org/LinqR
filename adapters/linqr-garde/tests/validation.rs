@@ -1,5 +1,5 @@
 use garde::Validate;
-use linqr::policy::{Policy, RuleSeverity};
+use linqr::policy::Policy;
 use linqr::prelude::*;
 use linqr_garde::GardePolicyExt;
 
@@ -27,20 +27,10 @@ struct Request {
 }
 
 fn policy() -> OrderPolicy {
-    Policy::new()
-        .with_rule(
-            "capacity",
-            RuleSeverity::Must,
-            "Quantity exceeds capacity",
-            Order::plan().query(q!(|p| p.quantity <= p.limits.maximum)),
-        )
+    Policy::<Order>::new()
+        .must("capacity", "Quantity exceeds capacity", q!(|p| p.quantity <= p.limits.maximum))
         .unwrap()
-        .with_rule(
-            "expedited",
-            RuleSeverity::Warn,
-            "Expedited processing is recommended",
-            Order::plan().query(q!(|p| p.expedited)),
-        )
+        .warn("expedited", "Expedited processing is recommended", q!(|p| p.expedited))
         .unwrap()
 }
 
@@ -78,12 +68,7 @@ fn custom_derive_runs_required_rules_alongside_built_in_rules() {
 #[test]
 fn a_row_report_maps_failures_to_nested_and_top_level_fields() {
     let policy = policy()
-        .with_rule(
-            "root",
-            RuleSeverity::Must,
-            "",
-            Order::plan().query(q!(|_p| false)),
-        )
+        .must("root", "", q!(|_p| false))
         .unwrap();
     let row = Order {
         quantity: 750,
@@ -235,4 +220,18 @@ fn garde_attributes_contains_and_decimal_predicates_across_nested_paths_and_cust
         overflow_paths,
         vec!["pricing.discount", "pricing.unit_price"]
     );
+}
+
+#[test]
+fn validation_keeps_warnings_out_and_reports_evaluation_errors_at_the_field() {
+    #[derive(Queryable)]
+    struct Item { count: i64 }
+    let item = Item { count: 0 };
+    let policy = Item::policy().warn("empty", "Missing items", |i| i.count > 0).unwrap();
+    assert!(policy.validate_garde(&item).is_ok());
+    let policy = policy.must("ratio", "Ratio", |i| (i.count + 1) / i.count == 1).unwrap();
+    let report = policy.validate_garde(&item).unwrap_err();
+    let (path, error) = report.iter().next().unwrap();
+    assert_eq!(path.to_string(), "count");
+    assert_eq!(error.to_string(), format!("{} (ratio)", linqr::EvalError::DivisionByZero));
 }

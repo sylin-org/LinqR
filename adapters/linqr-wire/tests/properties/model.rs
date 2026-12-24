@@ -481,7 +481,7 @@ impl Policy {
     /// The permit of this grant alone.
     pub fn permit(&self) -> Permit<Parcel> {
         match &self.rules {
-            None => Permit::from_filter(self.scope.filter()),
+            None => Permit::from(self.scope.filter()),
             Some(rules) => {
                 let guard = if self.strict { Guard::new() } else { Guard::allow_unclassified() };
                 Permit::new(self.scope.filter(), guard.with(Table(rules.clone())), ())

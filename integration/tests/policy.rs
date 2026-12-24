@@ -1,4 +1,4 @@
-use linqr::policy::{rules, Policy, PolicyExt, Validate};
+use linqr::policy::{rules, Policy, PolicyExt};
 use linqr::prelude::*;
 use linqr_live::mongo as live;
 use linqr_mongodb::{to_document, Mongo, MongoArtifact};
@@ -107,7 +107,7 @@ async fn rules_partition_vec_feed_and_sqlite_and_seal_the_scope() -> anyhow::Res
     }
 
     assert_eq!(policy.explain(&invoices[2])[0].code, "receipt");
-    assert!((&invoices[2]).validate(&policy).is_ok());
+    assert!(policy.validate(&invoices[2]).is_ok());
     let explanation = policy.explain(&invoices[3]);
     assert_eq!(
         explanation
@@ -149,8 +149,8 @@ async fn rules_partition_vec_feed_and_sqlite_and_seal_the_scope() -> anyhow::Res
     assert_eq!(ids(&sqlite.order_by(|i| i.id).audit(&policy.only(linqr::policy::RuleSeverity::Must)).await?), [2, 4]);
     assert_eq!(ids(&sqlite.order_by(|i| i.id).audit(&policy.only(linqr::policy::RuleSeverity::Warn)).await?), [3, 4]);
     for (plan, expected) in [
-        (policy.compliant_plan(), compliant),
-        (policy.violating_plan(), violating),
+        (policy.passing(), compliant),
+        (policy.failing(), violating),
     ] {
         let local: Vec<i64> = plan.on(&invoices)
             .select(|invoice| invoice.id)
@@ -177,7 +177,7 @@ async fn rules_partition_vec_feed_and_sqlite_and_seal_the_scope() -> anyhow::Res
     let scoped = sqlite.scoped(visibility.test());
     let expected = invoices
         .iter()
-        .filter(|invoice| invoice.validate(&authorization).is_ok())
+        .filter(|invoice| authorization.validate(*invoice).is_ok())
         .map(|invoice| invoice.id)
         .collect::<Vec<_>>();
     let selected: Vec<i64> = (&scoped)
@@ -196,11 +196,10 @@ async fn rules_partition_vec_feed_and_sqlite_and_seal_the_scope() -> anyhow::Res
         ..invoices[0].clone()
     };
     sqlite_db.insert_one(
-        (&allowed)
-            .validate(&authorization)
+        authorization.validate(&allowed)
             .expect("allowed invoice"),
     )?;
-    assert!((&denied).validate(&authorization).is_err());
+    assert!(authorization.validate(&denied).is_err());
     let selected: Vec<i64> = (&scoped)
         .order_by(|invoice| invoice.id)
         .select(|invoice| invoice.id)
@@ -245,8 +244,8 @@ async fn live_mongo_matches_policy_audits_and_enforces_validator_and_scope() -> 
         .map(|(_, invoice)| invoice.id)
         .collect::<Vec<_>>();
     for (plan, expected) in [
-        (policy.compliant_plan(), &expected_compliant),
-        (policy.violating_plan(), &expected_violating),
+        (policy.passing(), &expected_compliant),
+        (policy.failing(), &expected_violating),
     ] {
         let selected: Vec<i64> = plan.on(mongo)
             .order_by(|invoice| invoice.id)
@@ -277,7 +276,7 @@ async fn live_mongo_matches_policy_audits_and_enforces_validator_and_scope() -> 
     let scope = mongo.scoped(visibility.test());
     let expected = invoices
         .iter()
-        .filter(|invoice| invoice.validate(&authorization).is_ok())
+        .filter(|invoice| authorization.validate(*invoice).is_ok())
         .map(|invoice| invoice.id)
         .collect::<Vec<_>>();
     let selected: Vec<i64> = (&scope)
@@ -296,13 +295,12 @@ async fn live_mongo_matches_policy_audits_and_enforces_validator_and_scope() -> 
         id: 6,
         ..invoices[0].clone()
     };
-    let validated = (&allowed)
-        .validate(&authorization)
+    let validated = authorization.validate(&allowed)
         .expect("allowed invoice");
     mongo_db
         .insert_ordered_named(scratch.0.name(), std::slice::from_ref(validated))
         .await?;
-    assert!((&denied).validate(&authorization).is_err());
+    assert!(authorization.validate(&denied).is_err());
 
     let selected: Vec<i64> = (&scope)
         .order_by(|invoice| invoice.id)
@@ -311,7 +309,7 @@ async fn live_mongo_matches_policy_audits_and_enforces_validator_and_scope() -> 
         .await?;
     assert_eq!(selected, [2, 3, 4, 5]);
 
-    let validator = MongoArtifact::validator(&policy.compliant_plan())?;
+    let validator = MongoArtifact::validator(&policy.passing())?;
     let raw_db = mongo_db.database();
     let name = format!("{}_policy_validator", scratch.0.name());
     let collection = raw_db.collection::<Document>(&name);

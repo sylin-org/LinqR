@@ -154,6 +154,7 @@ where
 #[cfg(feature = "policy")]
 impl<S, Mon> QuestionSync<S, Mon, SyncAdapter> for AuditOp<S::Entity>
 where
+    S::Error: From<crate::EvalError>,
     S: Executor<Family = SyncAdapter>,
     S::Entity: FromRow,
 {
@@ -174,13 +175,7 @@ where
             monitor,
             || {
                 let rows: Vec<S::Entity> = source.exec_fetch(question.plan(), Fetch::All)?;
-                Ok(rows
-                    .into_iter()
-                    .map(|row| {
-                        let violations = policy.explain(&row);
-                        (row, violations)
-                    })
-                    .collect())
+                policy.audit_rows(rows).map_err(Into::into)
             },
             Ok,
         )
@@ -259,6 +254,7 @@ pub struct ExplainAuditFuture<Fut, T: Queryable> {
 #[cfg(feature = "policy")]
 impl<Fut, T, Err> Future for ExplainAuditFuture<Fut, T>
 where
+    Err: From<crate::EvalError>,
     T: Queryable,
     Fut: Future<Output = Result<Vec<T>, Err>> + Unpin,
 {
@@ -277,14 +273,7 @@ where
                     .policy
                     .take()
                     .expect("ExplainAuditFuture polled after completion");
-                let explained = rows
-                    .into_iter()
-                    .map(|row| {
-                        let violations = policy.explain(&row);
-                        (row, violations)
-                    })
-                    .collect();
-                Poll::Ready(Ok(explained))
+                Poll::Ready(policy.audit_rows(rows).map_err(Into::into))
             }
         }
     }
@@ -479,6 +468,7 @@ where
 #[cfg(feature = "policy")]
 impl<S, Mon, Q> QuestionAsync<S, Mon, AsyncAdapter, Q> for AuditOp<S::Entity>
 where
+    S::Error: From<crate::EvalError>,
     S: AsyncExecutor<Family = AsyncAdapter>,
     Q: Binding<Entity = S::Entity, Op = Self>,
     S::Entity: FromRow,

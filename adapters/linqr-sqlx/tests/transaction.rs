@@ -4,7 +4,7 @@ use linqr::prelude::*;
 use linqr_sqlx::{
     compile_postgres, compile_postgres_where, compile_sqlite, compile_sqlite_where,
     postgres_cache_stats, push_postgres, push_postgres_with_tables, push_sqlite,
-    sqlite_cache_stats, Postgres, SqlxRefusal, SqlxSqlite, StorageError,
+    sqlite_cache_stats, Postgres, PushFilter, SqlxRefusal, SqlxSqlite, StorageError,
 };
 use sqlx::{Connection, PgConnection, QueryBuilder, SqliteConnection};
 
@@ -84,19 +84,13 @@ async fn plans_and_policy_predicates_bind_inside_a_caller_transaction() -> anyho
         .await?;
     assert_eq!(rows, [1, 2]);
 
-    let policy = Policy::new().with_rule(
-        "approved-points",
-        RuleSeverity::Must,
-        "A qualifying record has twenty points",
-        Record::plan().query(|row| row.points == Some(20)),
-    )?;
-    let predicate = compile_sqlite_where(&policy.violating_plan())?;
+    let policy = Policy::<Record>::new().must("approved-points", "A qualifying record has twenty points", |row| row.points == Some(20))?;
+    let predicate = compile_sqlite_where(&policy.failing())?;
     assert_eq!(predicate.binds().len(), 1);
     assert!(predicate.outputs().is_empty());
     let mut builder = QueryBuilder::new("SELECT id FROM records WHERE tenant = ");
     builder.push_bind(42).push(" AND (");
-    push_sqlite(&mut builder, &predicate);
-    builder.push(") ORDER BY id");
+    builder.push_filter(&policy.failing())?.push(") ORDER BY id");
     let ids = builder
         .build_query_scalar::<i64>()
         .fetch_all(&mut *transaction)
@@ -153,7 +147,7 @@ async fn postgres_native_values_bind_inside_a_caller_transaction() -> anyhow::Re
     let due = Date::from_ymd(2000, 1, 1).unwrap();
     let delivered = Timestamp::from_micros(due.start().micros() + 123_456);
     let filter =
-        Delivery::plan().query(|row| row.id == id && row.due == due && row.delivered == delivered);
+        Delivery::rule(|row| row.id == id && row.due == due && row.delivered == delivered);
     let statement = compile_postgres(&filter.select(|row| row.id))?;
     let mut builder = QueryBuilder::<sqlx::Postgres>::new("SELECT id FROM (");
     push_postgres_with_tables(&mut builder, &statement, &["caller_deliveries".to_owned()]).unwrap();
@@ -165,11 +159,10 @@ async fn postgres_native_values_bind_inside_a_caller_transaction() -> anyhow::Re
         .await?;
     assert_eq!(selected, [sqlx::types::Uuid::from_u128(id.as_u128())]);
 
-    let fragment = compile_postgres_where(&filter)?;
     let mut builder = QueryBuilder::<sqlx::Postgres>::new(
         "SELECT pg_typeof(id)::text FROM caller_deliveries WHERE ",
     );
-    push_postgres(&mut builder, &fragment);
+    builder.push_filter(&filter)?;
     assert_eq!(
         builder
             .build_query_scalar::<String>()
@@ -560,9 +553,9 @@ async fn sqlx_sqlite_pool_and_tx_participate_in_uncommitted_transactions() -> an
 
         let guard = Guard::allow_unclassified().with(DenySecret);
         let permit = Permit::new(TxOrder::rule(|o| o.tenant == 10), guard, false);
-        assert!(matches!(orders.permit(&permit).all().await, Err(GuardedError::Denied(_))));
+        assert!(matches!(orders.under(&permit).all().await, Err(GuardedError::Denied(_))));
         let permitted = orders
-            .permit(&permit)
+            .under(&permit)
             .order_by(|o| o.id)
             .select(|o| o.customer).all().await?;
         assert_eq!(permitted, vec!["Committed", "Uncommitted A"]);
@@ -694,9 +687,9 @@ async fn postgres_tx_participates_in_uncommitted_transactions() -> anyhow::Resul
 
         let guard = Guard::allow_unclassified().with(DenySecret);
         let permit = Permit::new(TxPgOrder::rule(|o| o.tenant == 10), guard, false);
-        assert!(matches!(orders.permit(&permit).all().await, Err(GuardedError::Denied(_))));
+        assert!(matches!(orders.under(&permit).all().await, Err(GuardedError::Denied(_))));
         let permitted = orders
-            .permit(&permit)
+            .under(&permit)
             .order_by(|o| o.id)
             .select(|o| o.customer).all().await?;
         assert_eq!(permitted, vec!["Committed", "Draft"]);

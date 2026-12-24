@@ -215,7 +215,7 @@ where
 {
     type Scoped = ScopedFeed<S>;
 
-    fn scoped_filter(self, filter: &Rule<S::Item>) -> Self::Scoped {
+    fn seal(self, filter: &Rule<S::Item>) -> Self::Scoped {
         ScopedFeed {
             stream: self.stream,
             mandatory_scope: filter.clone(),
@@ -238,7 +238,7 @@ where
 {
     type Scoped = Self;
 
-    fn scoped_filter(self, filter: &Rule<S::Item>) -> Self {
+    fn seal(self, filter: &Rule<S::Item>) -> Self {
         self.narrow(filter)
     }
 }

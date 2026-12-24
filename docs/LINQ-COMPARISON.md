@@ -39,7 +39,7 @@ A few Rust-specific conventions to expect upfront:
 - `Where` is named `query` because `where` is a Rust keyword.
 - Collection queries return `Vec<&T>` (borrowing from the slice/`Vec`), while database and stream queries return owned `Vec<T>`. Call `.collect::<Vec<Ticket>>()` or `.into_source()` when you need owned values from a collection.
 - Synchronous terminals return a typed `Result` directly and asynchronous terminals yield one on `.await` (`EvalError` for collections, `StorageError` for databases); in examples or `main()`, `Result<(), Box<dyn std::error::Error>>` accepts both.
-- Base collections and tables are queried by borrow (`table.query(..)`), whereas handles returned by `.scoped(..)`, `.permit(..)`, or `.guarded(..)` are values; borrow them as `(&tenant).query(..)` to run more than one query on the same handle.
+- Base collections and tables are queried by borrow (`table.query(..)`), whereas handles returned by `.scoped(..)`, `.under(..)`, or `.under(&guard.on(&ctx))` are values; borrow them as `(&tenant).query(..)` to run more than one query on the same handle.
 
 ## Filtering, sorting, and taking rows
 
@@ -230,7 +230,7 @@ Evaluated against the four tickets, this returns `Count(2)`.
 | Author a query | Extension methods or C# query syntax. | Rust method chains with ordinary proxy closures or the explicit `q!` macro, including multi-row `q!(\|a, b\| ..)` joins. |
 | Named predicate | Save a `Func<T,bool>` or `Expression<Func<T,bool>>`. | `Ticket::rule(\|t\| ..)` returns a composable `Rule<T>` (`&`, `\|`, `!`); `q!(T => \|x, arg: V\| ..)` builds a function that builds a rule per argument. |
 | Reuse a complete query | `IQueryable<T>` retains its source; compiled queries cache shapes. | `T::plan()` describes stages without a source. `plan.on(source)` binds it to any compatible collection, database `Dataset`, or `Feed`. |
-| Scope & govern a source | Compose a prefiltered source or EF Core model-level query filters. | `.scoped(..)` restricts rows before user stages. `.permit(&permit)` also restricts how a query filters, sorts, and projects columns (including veiling). |
+| Scope & govern a source | Compose a prefiltered source or EF Core model-level query filters. | `.scoped(..)` restricts rows before user stages. `.under(&permit)` also restricts how a query filters, sorts, and projects columns (including veiling). |
 | Unified execution & streaming | Sync `Enumerable`, `IAsyncEnumerable` / `AsAsyncEnumerable()`, and EF Core `*Async` methods. | Collections return a `Result`. Async stores return a future. `.rows()` and `.pages(n)` stream incrementally. |
 
 ## Sequence operators

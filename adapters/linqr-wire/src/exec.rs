@@ -168,7 +168,7 @@ fn restrict<'g, S: IntoRestricted + 'g>(
 ) -> Checked<'g, S> {
     let checked = source.into_restricted();
     match permit {
-        Some(p) => checked.permit(p),
+        Some(p) => checked.under(p),
         None => checked,
     }
 }
@@ -395,7 +395,7 @@ impl WireQuery {
         &self,
         permit: Option<&Permit<T>>,
     ) -> Result<Compiled<T, Rule<T>>, WireError> {
-        let grants = permit.map(|p| p.presenter() as &dyn ColumnAccess);
+        let grants = permit.map(|p| p.columns() as &dyn ColumnAccess);
         let mut rec = DemandRecorder::new(grants);
         let filter = compile_user_filter(self, &mut rec)?;
         Ok(Compiled::new(filter, rec.finish(), permit))
@@ -422,7 +422,7 @@ impl WireQuery {
         &self, permit: Option<&Permit<T>>, limits: WireLimits,
     ) -> Result<Compiled<T, Window<T>>, WireError> {
         validate_rows_delivery(self, false, false)?;
-        let grants = permit.map(|p| p.presenter() as &dyn ColumnAccess);
+        let grants = permit.map(|p| p.columns() as &dyn ColumnAccess);
         let mut rec = DemandRecorder::new(grants);
         let (base, page) = self.base(&mut rec, limits)?;
         Ok(Compiled::new(window(base, page.as_ref()), rec.finish(), permit))
@@ -435,7 +435,7 @@ impl WireQuery {
     pub fn compile_scalar_plan<T: Queryable>(
         &self, permit: Option<&Permit<T>>, limits: WireLimits,
     ) -> Result<Selection<T, ScalarWindow<T>>, WireError> {
-        let grants = permit.map(|p| p.presenter() as &dyn ColumnAccess);
+        let grants = permit.map(|p| p.columns() as &dyn ColumnAccess);
         self.scalar_plan(grants, permit, limits)
     }
 
@@ -482,7 +482,7 @@ impl WireQuery {
     pub fn compile_seek_plan<T: Queryable>(
         &self, permit: Option<&Permit<T>>, limits: WireLimits,
     ) -> Result<Selection<T, Question<T, PageOp>>, WireError> {
-        let grants = permit.map(|p| p.presenter() as &dyn ColumnAccess);
+        let grants = permit.map(|p| p.columns() as &dyn ColumnAccess);
         self.seek_plan(grants, permit, limits)
     }
 
@@ -706,7 +706,7 @@ impl WireQuery {
         permit: Option<&Permit<T>>,
         limits: WireLimits,
     ) -> Result<PreparedAnswer<T>, WireError> {
-        let grants = permit.map(|p| p.presenter() as &dyn ColumnAccess);
+        let grants = permit.map(|p| p.columns() as &dyn ColumnAccess);
         self.prepare_answer(grants, permit, limits)
     }
 
@@ -722,7 +722,7 @@ impl WireQuery {
         permit: Option<&Permit<T>>,
         max_rows: usize,
     ) -> Result<KeyedSelection<T>, WireError> {
-        let grants = permit.map(|p| p.presenter() as &dyn ColumnAccess);
+        let grants = permit.map(|p| p.columns() as &dyn ColumnAccess);
         self.keyed_selection(grants, permit, max_rows)
     }
 
@@ -1062,19 +1062,19 @@ impl<T: Queryable> KeyedSelection<T> {
     /// Replays all recorded filter, projection, and unmasked-key demands against the combined
     /// authority before registering anything in `router`. When supplied, `extra_permit`
     /// represents the source restrictions and runs before the selection's compiled permit,
-    /// matching the scope order of `bind(source.permit(extra_permit))`.
+    /// matching the scope order of `bind(source.under(extra_permit))`.
     pub fn subscribe_router(
         &self,
         router: &mut linqr::router::Router<T>,
         extra_permit: Option<&Permit<T>>,
     ) -> Result<(linqr::router::SubId, KeyedRowPresenter<T>), WireError> {
         let combined = match (&self.permit, extra_permit) {
-            (Some(base), Some(extra)) => extra.and_permit(base),
+            (Some(base), Some(extra)) => extra.and(base),
             (Some(base), None) => base.clone(),
             (None, Some(extra)) => extra.clone(),
             (None, None) => Permit::unrestricted(),
         };
-        let access = combined.presenter() as &dyn ColumnAccess;
+        let access = combined.columns() as &dyn ColumnAccess;
         check_wire_demands(&self.demands, access)?;
         let (field_ids, columns, key_positions) = if self.implicit_select {
             let mut implicit_rec = DemandRecorder::new(None);
@@ -1142,7 +1142,7 @@ impl<T: Queryable> KeyedRowPresenter<T> {
             .map(|&pos| scalars[pos].clone())
             .collect();
         let scalar_row = ScalarRow(scalars);
-        let veil = self.permit.presenter().projected();
+        let veil = self.permit.columns().projected();
         let value = if self.nested {
             scalar_row_to_nested_json(&self.columns, &scalar_row, Some(&veil))
         } else {

@@ -8,7 +8,7 @@ cargo add linqr linqr-cedar
 
 Minimum supported Rust version: `1.89` (no async runtime required).
 
-`emit_when` writes a filter as a Cedar `when` clause. `lift_authorization` turns a partial authorization response for an unknown resource into a `Rule<T>` (and `lift_permit` into a `Permit<T>`), so the database returns only the rows the policy allows. Both directions cover Boolean, integer, string, and unit-enum attributes, plus optional attributes behind a `has` test rooted at the resource. Conditions outside that fragment are refused, never approximated.
+`when` writes a filter as a Cedar `when` clause. `authorized` turns a partial authorization response for an unknown resource into a `Rule<T>`, so the database returns only the rows the policy allows. Both directions cover Boolean, integer, string, and unit-enum attributes, plus optional attributes behind a `has` test rooted at the resource. Conditions outside that fragment are refused, never approximated.
 
 Because Cedar's partial evaluation and `cedar-policy-core` can change between minor releases, this crate pins `cedar-policy` to a single minor series (`~4.15.0`, accepting patch releases).
 
@@ -17,7 +17,7 @@ Because Cedar's partial evaluation and `cedar-policy-core` can change between mi
 ```rust
 use linqr::prelude::*;
 use linqr_cedar::cedar_policy::{Authorizer, Context, Entities, PolicySet, Request};
-use linqr_cedar::{emit_when, lift_authorization};
+use linqr_cedar::{when, authorized};
 
 #[derive(Queryable)]
 struct Ticket {
@@ -29,7 +29,7 @@ struct Ticket {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // LinqR to Cedar: a filter becomes a `when` clause.
     let urgent = Ticket::rule(|t| t.open && t.points >= 8);
-    let clause = emit_when(&urgent)?;
+    let clause = when(&urgent)?;
     let policies: PolicySet = format!("permit (principal, action, resource) {clause};").parse()?;
 
     // Cedar to LinqR: with the resource unknown, what Cedar leaves undecided becomes a filter.
@@ -39,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .context(Context::empty())
         .build();
     let partial = Authorizer::new().is_authorized_partial(&request, &policies, &Entities::empty());
-    let allowed: Rule<Ticket> = lift_authorization(&partial)?;
+    let allowed: Rule<Ticket> = authorized(&partial)?;
 
     let tickets = vec![
         Ticket { id: 41, open: true, points: 3 },

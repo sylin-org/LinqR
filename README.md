@@ -112,6 +112,40 @@ let queue = waiting.on(&tickets).all()?;
 
 At shift change, the same rule can [check whether any tickets still need an owner](docs/wiki/Run-the-example.md#is-the-queue-ready-for-handoff).
 
+## Checking a queue handoff
+
+A ticket must still be waiting to enter the handoff queue. A large estimate
+deserves a second look. Give each condition a code so the team can act on it.
+
+<!-- example: readme_trust -->
+```rust
+let rules = Ticket::policy()
+    .must("waiting", "Choose an open ticket without an owner", waiting.test())?
+    .warn("large", "Review estimates over eight points", |t| t.points <= 8)?;
+
+let submission = rules.validate(&tickets[2]);
+let findings = tickets.audit(&rules)?;
+```
+
+Ticket 43 passes validation with 13 points. The audit flags its size and
+explains why tickets 42 and 44 fail the handoff rule.
+
+Suppose the handoff dashboard may read only eligible tickets. Check its
+question once before opening the source. The checked question carries the
+row restriction into execution.
+
+<!-- example: readme_checked -->
+```rust
+let permit = Permit::from(rules.passing());
+let question = Ticket::plan().select(|t| t.id).all();
+let checked = question.under(&permit)?;
+let eligible = checked.on(&tickets)?;
+// result: [41, 43]
+```
+
+For column restrictions, [bind a guard to the permit](docs/QUERY.md#domain-rules-permit-guards-and-standing-query-routing).
+Execution also enforces any narrower restrictions on the source.
+
 ## Querying a database
 
 If the tickets live in a database table (see [SQLite](adapters/linqr-sqlite/README.md) or [PostgreSQL via SQLx](adapters/linqr-sqlx/README.md) for table setup), use the same rule and `.await` the result.
@@ -248,7 +282,7 @@ alerts.take(5).rows().try_for_each(send_alert).await?;
 
 ## Exposing a text query syntax
 
-With [`linqr-codec`](adapters/linqr-codec/README.md) and [`linqr-wire`](adapters/linqr-wire/README.md), you can [expose a bounded text or JSON query interface](docs/wiki/Build-a-query-language.md) to operators or tools. For a caller-facing console, pass the caller's `Permit` when generating the schema and executing the query. Passing `None` preserves existing source restrictions and adds no caller-specific scope. Use `Permit::from_filter` for row scope and `Permit::new` to add column grants and veiling.
+With [`linqr-codec`](adapters/linqr-codec/README.md) and [`linqr-wire`](adapters/linqr-wire/README.md), you can [expose a bounded text or JSON query interface](docs/wiki/Build-a-query-language.md) to operators or tools. For a caller-facing console, pass the caller's `Permit` when generating the schema and executing the query. Passing `None` preserves existing source restrictions and adds no caller-specific scope. Use `Permit::from(rule)` for row scope and `Permit::new` to add column grants and veiling.
 
 `WireLimits` sets the default and maximum row counts. The wire compiler separately limits filter depth to 64 levels and all `in` lists combined to 1,024 values.
 

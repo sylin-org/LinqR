@@ -7,7 +7,7 @@
 use crate::collections::{try_run, MemSource, Owned};
 use crate::entity::{FromRow, Queryable};
 use crate::ir::{EvalError, Rule, LogicalPlan, OrderState, Plan};
-use crate::query::{Executor, Fetch, IntoFilter, LinqSource, PlanAlgebraError};
+use crate::query::{Executor, Fetch, IntoFilter, LinqSource};
 use crate::question::{Measures, Question};
 use std::borrow::Borrow;
 
@@ -153,21 +153,42 @@ pub trait ScopeExt: LinqSource {
         R: IntoFilter<Self::Entity>,
         F: Fn(&<Self::Entity as Queryable>::Proxy) -> R,
     {
-        self.scoped_filter(&Self::Entity::rule(f))
+        self.seal(&Self::Entity::rule(f))
     }
 
-    /// Apply this restriction before the first user stage. Existing restrictions remain.
-    fn scoped_filter(self, filter: &Rule<Self::Entity>) -> Self::Scoped;
+    /// Source hook for sealing a rule before the first caller stage.
+    #[doc(hidden)]
+    fn seal(self, filter: &Rule<Self::Entity>) -> Self::Scoped;
+}
 
-    fn try_scoped_plan(self, plan: &Plan<Self::Entity>) -> Result<Self::Scoped, PlanAlgebraError> {
-        Ok(self.scoped_filter(&Rule::try_from(plan.clone())?))
+/// Apply a rule or a permit before any caller stage. Repeated grants only narrow access.
+///
+/// A window cannot serve as an access rule.
+///
+/// ```compile_fail
+/// use linqr::prelude::*;
+/// #[derive(Queryable)]
+/// struct Task { id: i64 }
+/// let rows = vec![Task { id: 1 }];
+/// let _ = rows.under(&Task::rule(|t| t.id > 0).take(1));
+/// ```
+pub trait Under<G>: Sized {
+    type Output;
+    fn under(self, grant: G) -> Self::Output;
+}
+
+impl<S: ScopeExt> Under<&Rule<S::Entity>> for S {
+    type Output = S::Scoped;
+
+    fn under(self, rule: &Rule<S::Entity>) -> Self::Output {
+        self.seal(rule)
     }
 }
 
 impl<S: BaseMemSource> ScopeExt for S {
     type Scoped = Scoped<S>;
 
-    fn scoped_filter(self, filter: &Rule<S::Entity>) -> Self::Scoped {
+    fn seal(self, filter: &Rule<S::Entity>) -> Self::Scoped {
         Scoped::new(self, filter.clone())
     }
 }
@@ -175,7 +196,7 @@ impl<S: BaseMemSource> ScopeExt for S {
 impl<S: LinqSource + Clone> ScopeExt for &Scoped<S> {
     type Scoped = Scoped<S>;
 
-    fn scoped_filter(self, filter: &Rule<S::Entity>) -> Self::Scoped {
+    fn seal(self, filter: &Rule<S::Entity>) -> Self::Scoped {
         self.clone().narrow(filter)
     }
 }
@@ -187,7 +208,7 @@ where
 {
     type Scoped = Self;
 
-    fn scoped_filter(self, filter: &Rule<Self::Entity>) -> Self {
+    fn seal(self, filter: &Rule<Self::Entity>) -> Self {
         self.narrow(filter)
     }
 }

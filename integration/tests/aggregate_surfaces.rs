@@ -5,7 +5,7 @@
 use futures_util::Stream;
 use linqr::entity::ColumnDef;
 use linqr::guard::{
-    guard, AccessDecision, ColumnUsage, Guard, GuardContributor, GuardSourceExt, GuardedError,
+    guard, AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError,
 };
 use linqr::prelude::*;
 use linqr_live::mongo as live;
@@ -757,10 +757,10 @@ async fn guard_inspects_group_slots_and_aggregate_demands() -> anyhow::Result<()
         .group_by(|d| d.region)
         .select(|g| (g.key, g.count(), g.sum(|d| d.amount)))
         .order_by(|r| r.0);
-    let rows_mem = public_rollup.on(&data.guarded(&guard, &false))
+    let rows_mem = public_rollup.on(&data.under(&guard.on(&false)))
         .all()
         .unwrap();
-    let rows_sql: Vec<(String, u64, i64)> = public_rollup.on(&sqlite.guarded(&guard, &false))
+    let rows_sql: Vec<(String, u64, i64)> = public_rollup.on(&sqlite.under(&guard.on(&false)))
         .all()
         .await
         .unwrap();
@@ -770,7 +770,7 @@ async fn guard_inspects_group_slots_and_aggregate_demands() -> anyhow::Result<()
     let margin_in_proj = Deal::plan()
         .group_by(|d| d.region)
         .select(|g| (g.key, g.sum(|d| d.secret_margin)));
-    let err_proj = margin_in_proj.on(&data.guarded(&guard, &false))
+    let err_proj = margin_in_proj.on(&data.under(&guard.on(&false)))
         .all()
         .unwrap_err();
     assert!(matches!(
@@ -783,7 +783,7 @@ async fn guard_inspects_group_slots_and_aggregate_demands() -> anyhow::Result<()
         .select(|g| (g.key, g.count(), g.sum(|d| d.secret_margin)))
         .query(|r| r.2 > 100)
         .select(|r| (r.0, r.1));
-    let err_having = margin_in_having.on(&sqlite.guarded(&guard, &false))
+    let err_having = margin_in_having.on(&sqlite.under(&guard.on(&false)))
         .count()
         .await
         .unwrap_err();
@@ -793,7 +793,7 @@ async fn guard_inspects_group_slots_and_aggregate_demands() -> anyhow::Result<()
     ));
 
     assert_eq!(
-        margin_in_having.on(&sqlite.guarded(&guard, &true))
+        margin_in_having.on(&sqlite.under(&guard.on(&true)))
             .count()
             .await
             .unwrap(),
@@ -801,10 +801,10 @@ async fn guard_inspects_group_slots_and_aggregate_demands() -> anyhow::Result<()
     );
 
     let sum_margin = Deal::plan().sum(|d| d.secret_margin);
-    let denied = guard.check(sum_margin.plan(), &false).unwrap_err();
+    let denied = guard.on(&false).check(sum_margin.plan()).unwrap_err();
     assert_eq!(denied.field, "secret_margin");
     assert_eq!(denied.usage, ColumnUsage::Project);
-    guard.check(sum_margin.plan(), &true).unwrap();
+    guard.on(&true).check(sum_margin.plan()).unwrap();
 
     Ok(())
 }

@@ -337,9 +337,9 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
     );
     let denied = Permit::new(Entry::rule(|r| r.active), Guard::allow_unclassified().with(HideId), ());
     // Both capabilities restrict rows, including a field denied to caller filters.
-    let restrict_ids = Permit::from_filter(Entry::rule(|r| r.id < 4));
-    let layered = || table.permit(&denied).permit(&restrict_ids);
-    assert_eq!(db.blocking().table::<Entry>().permit(&denied).permit(&restrict_ids).sum(|r| r.score)?, 6);
+    let restrict_ids = Permit::from(Entry::rule(|r| r.id < 4));
+    let layered = || table.under(&denied).under(&restrict_ids);
+    assert_eq!(db.blocking().table::<Entry>().under(&denied).under(&restrict_ids).sum(|r| r.score)?, 6);
     assert_eq!(layered().sum(|r| r.score).await?, 6);
     assert_eq!(
         layered().select(|r| r.score).rows().pull(3).await?.unwrap(),
@@ -367,9 +367,9 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
     for plan in [&refused, &prefixed] {
         let rule = deny("id");
         let count = plan.count();
-        assert!(matches!(rows.permit(&rule).ask(&count),
+        assert!(matches!(rows.under(&rule).ask(&count),
             Err(GuardedError::Denied(d)) if d.field == "id" && d.usage == ColumnUsage::Project));
-        assert!(matches!(table.permit(&rule).ask(&count).await,
+        assert!(matches!(table.under(&rule).ask(&count).await,
             Err(GuardedError::Denied(d)) if d.field == "id" && d.usage == ColumnUsage::Project));
     }
     let composed = Entry::plan().query(|e| e.active).then(&window);
@@ -377,14 +377,14 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
         let count = plan.count();
         for field in ["score", "id"] {
             let rule = deny(field);
-            assert!(matches!(rows.permit(&rule).ask(&count),
+            assert!(matches!(rows.under(&rule).ask(&count),
                 Err(GuardedError::Denied(d)) if d.field == field && d.usage == ColumnUsage::Project));
-            assert!(matches!(table.permit(&rule).ask(&count).await,
+            assert!(matches!(table.under(&rule).ask(&count).await,
                 Err(GuardedError::Denied(d)) if d.field == field && d.usage == ColumnUsage::Project));
         }
         let unrelated = deny("label");
-        assert_eq!(table.permit(&unrelated).ask(&count).await?, 2);
-        assert_eq!(rows.permit(&unrelated).ask(&count)?, 2);
+        assert_eq!(table.under(&unrelated).ask(&count).await?, 2);
+        assert_eq!(rows.under(&unrelated).ask(&count)?, 2);
     }
 
     let ordered = Entry::plan()
@@ -392,23 +392,23 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
         .select(|r| r.label.clone());
     let first = ordered.seek_after(None, 2);
     assert_eq!(first.plan().projections().len(), 3);
-    let local = (&rows).permit(&visible).ask(&first)?;
+    let local = (&rows).under(&visible).ask(&first)?;
     assert_eq!(local.items, ["r2", "r3"]);
-    assert_eq!(table.permit(&visible).ask(&first).await?, local);
+    assert_eq!(table.under(&visible).ask(&first).await?, local);
     let unscoped = (&table).ask(&first);
     assert!(table.explain(&first)?.logical.contains("seek_after(limit=2)"));
     assert_eq!(unscoped.await?.items, ["r1", "r2"]);
 
     let next = ordered.seek_after(local.next_cursor.as_ref(), 2);
-    let last = table.permit(&visible).ask(&next).await?;
+    let last = table.under(&visible).ask(&next).await?;
     assert_eq!(last.items, ["r4", "r5"]);
     assert!(!last.has_more);
-    assert_eq!((&rows).permit(&visible).ask(&next)?, last);
+    assert_eq!((&rows).under(&visible).ask(&next)?, last);
     // The implicit tie-breaker is absent from the user's projection.
     for page in [&first, &next] {
-        assert!(matches!(table.permit(&denied).ask(page).await,
+        assert!(matches!(table.under(&denied).ask(page).await,
             Err(GuardedError::Denied(d)) if d.field == "id"));
-        assert!(matches!((&rows).permit(&denied).ask(page),
+        assert!(matches!((&rows).under(&denied).ask(page),
             Err(GuardedError::Denied(d)) if d.field == "id"));
     }
     let forbidden = Entry::plan()
@@ -416,20 +416,20 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
         .order_by(|r| r.score)
         .select(|r| r.label.clone())
         .seek_after(None, 0);
-    assert!(matches!(table.permit(&denied).ask(&forbidden).await,
+    assert!(matches!(table.under(&denied).ask(&forbidden).await,
         Err(GuardedError::Denied(d)) if d.field == "id"));
     let bad = "invalid".parse().unwrap();
     let invalid_token = ordered.seek_after(Some(&bad), 2);
     let zero = ordered.seek_after(None, 0);
     for page in [&invalid_token, &zero] {
-        assert!(matches!((&rows).permit(&denied).ask(page),
+        assert!(matches!((&rows).under(&denied).ask(page),
             Err(GuardedError::Denied(d)) if d.field == "id"));
-        assert!(matches!(table.permit(&denied).ask(page).await,
+        assert!(matches!(table.under(&denied).ask(page).await,
             Err(GuardedError::Denied(d)) if d.field == "id"));
     }
-    assert!(matches!((&rows).permit(&visible).ask(&zero),
+    assert!(matches!((&rows).under(&visible).ask(&zero),
         Err(GuardedError::Source(SeekError::ZeroLimit))));
-    assert!(matches!(table.permit(&visible).ask(&zero).await,
+    assert!(matches!(table.under(&visible).ask(&zero).await,
         Err(GuardedError::Source(SeekError::ZeroLimit))));
     Ok(())
 }
@@ -447,7 +447,7 @@ async fn inspection_uses_the_prepared_question_or_its_refusal() -> anyhow::Resul
     let policy = Policy::<Issue>::new().must("valid", "id != 2", |r| r.id != 2)?;
     let saved = Issue::plan().audit(&policy);
     let direct = db.blocking().table::<Issue>();
-    let expected = policy.violating_filter().on(&table).explain()?;
+    let expected = policy.failing().on(&table).explain()?;
     let actual = table.explain(&saved)?;
     assert_eq!(actual.steps, expected.steps);
     assert_ne!(actual.steps, table.explain(&Issue::plan().all())?.steps);
@@ -581,7 +581,7 @@ fn row_scopes_compose_across_same_schema_joins_and_boundary_permits_notify_atomi
         ($source:expr) => {{
             let rows = $source;
             // A late capture error cannot hide an earlier denied field or publish partial access.
-            let checked = rows.permit(&permit);
+            let checked = rows.under(&permit);
             for result in [
                 refused.on(&checked).count(),
                 composed.on(&checked).count(),
@@ -592,7 +592,7 @@ fn row_scopes_compose_across_same_schema_joins_and_boundary_permits_notify_atomi
             }
             assert!(log.take().is_empty());
 
-            let right = rows.scoped_permit(&permit);
+            let right = rows.under(&Task::rule(|t| t.id == 2));
             let left = rows.scoped(|t| t.id == 1);
             let narrower = left.scoped(|t| t.points > 0);
             let ids = (&left).join((&right).on(|a, b| a.parent == b.id))
@@ -608,7 +608,7 @@ fn row_scopes_compose_across_same_schema_joins_and_boundary_permits_notify_atomi
             assert_eq!(matched[0].points, 8);
 
             let left = rows
-                .scoped_permit(&permit)
+                .under(&Task::rule(|t| t.id == 2))
                 .without(rows.query(|b| b.points > 0).on(|a, b| a.parent == b.id))
                 .select(|t| t.id)
                 .all()
@@ -624,15 +624,15 @@ fn row_scopes_compose_across_same_schema_joins_and_boundary_permits_notify_atomi
             assert_eq!(ids, [1]);
 
             assert_eq!(
-                rows.permit(&permit).select(|r| r.id).all().unwrap(),
+                rows.under(&permit).select(|r| r.id).all().unwrap(),
                 [2]
             );
             assert_eq!(log.take(), one_id_project);
 
             // A denial in any layered grant suppresses `on_access` across all grants.
             assert!(rows
-                .permit(&allow)
-                .permit(&permit)
+                .under(&allow)
+                .under(&permit)
                 .select(|r| r.points)
                 .all()
                 .is_err());
@@ -640,8 +640,8 @@ fn row_scopes_compose_across_same_schema_joins_and_boundary_permits_notify_atomi
 
             let borrowed_allow = rule(false);
             assert!(rows
-                .guarded(&borrowed_allow, &log)
-                .permit(&permit)
+                .under(&borrowed_allow.on(&log))
+                .under(&permit)
                 .select(|r| r.points)
                 .all()
                 .is_err());

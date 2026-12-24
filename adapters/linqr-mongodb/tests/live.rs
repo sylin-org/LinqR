@@ -291,27 +291,27 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
         (),
     );
     assert!(matches!(
-        async_products_owned.permit(&permit).all().await,
+        async_products_owned.under(&permit).all().await,
         Err(GuardedError::Denied(_))
     ));
     let permitted_ids: Vec<u64> = async_products_owned
-        .permit(&permit)
+        .under(&permit)
         .order_by(|p| p.id)
         .select(|p| p.id).all().await?;
     assert_eq!(permitted_ids, vec![1, 2, 3]);
 
     // Layered boundary permits intersect row scopes and preserve column rules;
-    // `scoped_permit` lifts the mandatory row scope into multi-relation queries.
-    let first = Permit::from_filter(Product::rule(|p| p.id == 1));
-    let layered = async_products_owned.permit(&permit).permit(&first);
+    // `row_scope` lifts the mandatory row scope into multi-relation queries.
+    let first = Permit::from(Product::rule(|p| p.id == 1));
+    let layered = async_products_owned.under(&permit).under(&first);
     assert!(matches!(
         (&layered).all().await,
         Err(GuardedError::Denied(_))
     ));
     assert_eq!((&layered).select(|p| p.id).all().await?, vec![1]);
     let eligible = async_products_owned
-        .scoped_permit(&permit)
-        .scoped_permit(&first);
+        .under(&Product::rule(|p| p.tenant_id == 7))
+        .under(&Product::rule(|p| p.id == 1));
     let visible = (&async_products_owned)
         .with(eligible.on(|p, e| p.id == e.id))
         .select(|p| p.discount)

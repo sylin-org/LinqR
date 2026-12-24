@@ -326,11 +326,11 @@ mod policy_tests {
         let large = Order { id: 2, total: 25_000 };
         let invalid = Order { id: 3, total: -15 };
 
-        assert_eq!((&valid).validate(&policy).unwrap(), &Order { id: 1, total: 250 });
+        assert_eq!(policy.validate(&valid).unwrap(), &Order { id: 1, total: 250 });
         assert!(policy.explain(&valid).is_empty());
 
         // `#[should]` surfaces in `explain`, while `validate` enforces `#[must]` rules.
-        assert!((&large).validate(&policy).is_ok());
+        assert!(policy.validate(&large).is_ok());
         let warnings = policy.explain(&large);
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].code, "ORD_LARGE");
@@ -341,7 +341,7 @@ mod policy_tests {
         let linqr::policy::Rejected::Violations {
             value: rejected_order,
             violations,
-        } = invalid.validate(&policy).unwrap_err()
+        } = policy.validate(invalid).unwrap_err()
         else {
             panic!("expected an ordinary rejection")
         };
@@ -359,7 +359,7 @@ mod policy_tests {
         assert_eq!(explained[0].description, "Order total must be positive");
         assert!(!explained[0].clauses.is_empty());
 
-        // `audit` & `audit_slice` evaluate both `#[must]` and `#[should]` rules in one pass,
+        // `audit` evaluates both `#[must]` and `#[should]` rules in one pass,
         // matching `explain` and preserving `RuleSeverity`.
         let orders = vec![
             Order { id: 1, total: 250 },
@@ -377,11 +377,6 @@ mod policy_tests {
         assert_eq!(audited[1].1[0].code, "ORD_POS");
         assert_eq!(audited[1].1[0].severity, RuleSeverity::Must);
 
-        let slice_audited = policy.audit_slice(&orders).unwrap();
-        assert_eq!(slice_audited.len(), 2);
-        assert_eq!(slice_audited[0].0, 1);
-        assert_eq!(slice_audited[1].0, 2);
-
         // `Policy::only` narrows audits (and pushdown filters) to a single severity.
         let must_only = policy.only(RuleSeverity::Must);
         let must_audited = orders.audit(&must_only).unwrap();
@@ -397,7 +392,7 @@ mod policy_tests {
         assert_eq!(warn_audited[0].1[0].code, "ORD_LARGE");
         assert_eq!(warn_audited[0].1[0].severity, RuleSeverity::Warn);
         // Enforcement gates (`validate`, `triage`) still enforce `Must` rules only.
-        assert!((&orders[1]).validate(&warn_only).is_ok());
+        assert!(warn_only.validate(&orders[1]).is_ok());
         assert!(policy.triage(&orders).unwrap().rejected.len() == 1);
     }
 }
@@ -748,7 +743,7 @@ mod guard_tests {
         // Allowed column (id) respects tenant row scope and cannot escape via .or or .take.
         let allowed = rows
             .as_slice()
-            .permit(&permit)
+            .under(&permit)
             .query(|u| u.id == 1 || u.tenant_id == 2)
             .take(10)
             .select(|u| u.id)
@@ -758,7 +753,7 @@ mod guard_tests {
 
         let all_tenant_ids = rows
             .as_slice()
-            .permit(&permit)
+            .under(&permit)
             .take(10)
             .select(|u| u.id)
             .all()
@@ -768,7 +763,7 @@ mod guard_tests {
         // Disallowed column (email) is rejected with GuardedError::Denied.
         let denied_proj = rows
             .as_slice()
-            .permit(&permit)
+            .under(&permit)
             .select(|u| u.email)
             .all();
         assert!(matches!(
@@ -776,14 +771,14 @@ mod guard_tests {
             Err(GuardedError::Denied(ref d)) if d.field == "email" && d.usage == ColumnUsage::Project
         ));
 
-        let denied_whole = rows.as_slice().permit(&permit).query(|_| true).all();
+        let denied_whole = rows.as_slice().under(&permit).query(|_| true).all();
         assert!(matches!(denied_whole, Err(GuardedError::Denied(_))));
 
         // Privileged role can project email, still isolated to tenant 1.
         let admin_permit = Permit::new(tenant_filter, guard, Role::Admin);
         let emails = rows
             .as_slice()
-            .permit(&admin_permit)
+            .under(&admin_permit)
             .query(|u| u.id >= 1 || u.tenant_id == 2)
             .select(|u| u.email)
             .all()
@@ -799,7 +794,7 @@ mod guard_tests {
 #[cfg(feature = "verify")]
 mod verify_tests {
     use super::*;
-    use linqr::verify::{self, Proof, Satisfiability};
+    use linqr::verify::{Proof, Satisfiability};
 
     #[test]
     fn verify_checks_equivalence_implication_and_satisfiability() {
@@ -808,14 +803,18 @@ mod verify_tests {
         let wider = Ticket::rule(q!(|t| t.open));
         let impossible = Ticket::rule(q!(|t| t.points > 10 && t.points < 11));
 
-        assert_eq!(verify::are_equivalent(&a, &b), Proof::Proven);
-        assert!(matches!(verify::are_equivalent(&a, &wider), Proof::Counterexample(_)));
+        assert_eq!(a.equivalent(&b), Proof::Proven);
+        assert!(matches!(a.equivalent(&wider), Proof::Counterexample(_)));
 
-        assert_eq!(verify::implies(&a, &wider), Proof::Proven);
-        assert!(matches!(verify::implies(&wider, &a), Proof::Counterexample(_)));
+        assert_eq!(a.implies(&wider), Proof::Proven);
+        let proof = wider.implies(&a);
+        let row = proof.counterexample().unwrap().materialize().unwrap();
+        assert_eq!(wider.matches(&row), Ok(true));
+        assert_eq!(a.matches(&row), Ok(false));
+        assert!(matches!(wider.implies(&a), Proof::Counterexample(_)));
 
-        assert!(matches!(verify::is_satisfiable(&a), Satisfiability::Satisfiable(_)));
-        assert_eq!(verify::is_satisfiable(&impossible), Satisfiability::Unsatisfiable);
+        assert!(matches!(a.is_satisfiable(), Satisfiability::Satisfiable(_)));
+        assert_eq!(impossible.is_satisfiable(), Satisfiability::Unsatisfiable);
     }
 }
 
@@ -1122,4 +1121,23 @@ fn enum_rename_all_and_per_variant_rename_preserve_declaration_order() {
     let by_q: Vec<u64> = ports.order_by(q!(|p| p.kind)).select(q!(|p| p.id)).all().unwrap();
     assert_eq!(by_closure, vec![2, 3, 1]);
     assert_eq!(by_q, vec![2, 3, 1]);
+}
+
+#[cfg(feature = "policy")]
+#[test]
+fn a_derived_policy_keeps_the_original_rules_and_refuses_duplicates() {
+    use linqr::policy::RuleError;
+    let open = Ticket::rule(|t| t.open);
+    let rules = Ticket::policy().must("open", "Open", open.test()).unwrap();
+    let saved = rules.passing();
+    let failures = rules.failing();
+    assert!(matches!(rules.clone().warn("open", "Size", |t| t.points > 0), Err(RuleError::DuplicateCode)));
+    assert!(matches!(rules.clone().must("also", "Same rule", q!(|t| t.open)), Err(RuleError::DuplicatePredicate)));
+    let sized = Ticket::policy().must("sized", "Size", |t| t.points > 10).unwrap();
+    let stricter = rules.and(&sized).unwrap();
+    let sample = [Ticket { open: true, points: 3, id: 1 }];
+    assert!(saved.on(&sample).exists().unwrap());
+    assert!(!failures.on(&sample).exists().unwrap());
+    assert!(stricter.failing().on(&sample).exists().unwrap());
+    assert!(!stricter.passing().on(&sample).exists().unwrap());
 }

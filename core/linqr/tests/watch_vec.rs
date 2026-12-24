@@ -59,14 +59,14 @@ fn whole_row_callbacks_keep_borrowed_and_owned_sources() {
 fn detached_matches_validates_capture_but_skips_excluded_row_arithmetic() {
     use linqr::guard::GuardedError;
     let rows = tickets(1);
-    let excluded = Permit::from_filter(Ticket::rule(|t| t.id > 0));
+    let excluded = Permit::from(Ticket::rule(|t| t.id > 0));
     let refused = Ticket::rule(|t| {
         (0..=linqr::ir::MAX_DECISIONS_PER_PROBE).filter(|_| t.id >= 0).count() > 2
     });
     let expected = refused.validate().unwrap_err();
     for result in [
         excluded.matches(&refused, &rows[0]),
-        refused.on(&rows.permit(&excluded)).exists(),
+        refused.on(&rows.under(&excluded)).exists(),
     ] {
         assert!(matches!(result, Err(GuardedError::Source(e)) if e == expected));
     }
@@ -80,21 +80,21 @@ fn a_column_guard_preserves_known_collection_totals_without_skipping_row_scopes(
     let rows = tickets(6);
     let mut facts = None;
     let guard = Guard::allow_unclassified();
-    let checked = rows.guarded(&guard, &());
+    let checked = rows.under(&guard.on(&()));
     let selected = (&checked).observe(Monitor::new().on_start(|f| facts = Some(f))).all().unwrap().0;
     assert_eq!(selected.len(), 6);
     assert_eq!(facts, Some(RunFacts::collection(6, Some(6))));
-    let visible = Permit::from_filter(Ticket::rule(|t| t.id < 2));
+    let visible = Permit::from(Ticket::rule(|t| t.id < 2));
     let columns = Permit::from_guard(Guard::allow_unclassified(), ());
-    let first = rows.permit(&visible).permit(&columns);
+    let first = rows.under(&visible).under(&columns);
     let (ids, report) = (&first).select(|t| t.id).measure().all().unwrap();
     assert_eq!(ids, [0, 1]);
     assert_eq!(report.progress.facts.input_total, None);
     assert_eq!(report.progress.seen, Some(2));
     for source in [
-        rows.permit(&columns).permit(&visible),
-        rows.permit(&visible).guarded(&guard, &()),
-        checked.permit(&visible),
+        rows.under(&columns).under(&visible),
+        rows.under(&visible).under(&guard.on(&())),
+        checked.under(&visible),
     ] {
         let (other, run) = (&source).select(|t| t.id).measure().all().unwrap();
         assert_eq!(other, ids);
@@ -107,7 +107,7 @@ fn a_column_guard_preserves_known_collection_totals_without_skipping_row_scopes(
     }
 
     let hidden = Ticket::rule(|t| t.id < 0);
-    assert_eq!(rows.permit(&Permit::from_filter(hidden)).count().unwrap(), 0);
+    assert_eq!(rows.under(&Permit::from(hidden)).count().unwrap(), 0);
 }
 
 #[test]

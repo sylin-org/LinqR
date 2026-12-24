@@ -255,7 +255,9 @@ let total = items.sum(&line_value)?;
 
 ## 12. Validate a batch and audit stored rows
 
-Requires `linqr`'s default `policy` feature (`PolicyExt` adds `Policy::triage`, which splits a slice into `accepted` rows and `rejected` rows with violation lists):
+A required failure rejects a ticket. A warning appears in the audit and
+leaves the ticket eligible. `validate` returns the submitted value on success
+and preserves it on rejection or evaluation error.
 
 <!-- example: rules -->
 ```rust
@@ -266,31 +268,34 @@ let rules = Ticket::policy()
     .warn("sized", "Estimate points before dispatch", |t| t.points > 0)?;
 
 let triage = rules.triage(&tickets)?;
-let archived = rules.violating_plan().on(&db).all().await?;
+let audit = db.audit(&rules).await?;
+let archived = rules.failing().on(&db).all().await?;
 ```
 
 ## 13. Check a plan before sending it to a provider
 
-Requires `linqr`'s default `guard` feature. Given a configured `guard: Guard<Context>` (see [`linqr-wire`'s guard example](../adapters/linqr-wire/README.md#column-grants-and-veiling)) and caller `context`, validate the plan before executing it:
+Check the complete question, including the fields its answer will expose.
+A denied question fails before a read. The preview hides literal values.
+Execution retains the permit and checks any additional source restrictions.
 
 <!-- example: guard -->
 ```rust
-let visible_ids = Ticket::rule(|t| t.open).select(|t| t.id);
-guard.check(&visible_ids, &context)?;
-let summary = visible_ids.describe_presented(&guard.presenter(&context));
-let ids = visible_ids.on(&db).all().await?;
+let permit = Permit::from_guard(guard, context);
+let question = Ticket::rule(|t| t.open).select(|t| t.id).all();
+let checked = question.under(&permit)?;
+let summary = checked.describe();
+let ids = checked.on(&db).await?;
 ```
 
 ## 14. Add a rule audit to a caller-owned SQLx transaction
 
 <!-- example: transaction -->
 ```rust
-use linqr_sqlx::{compile_sqlite_where, push_sqlite};
+use linqr_sqlx::PushFilter;
 use sqlx::{QueryBuilder, Sqlite as SqlxSqlite};
 
-let predicate = compile_sqlite_where(&rules.violating_filter())?;
 let mut query = QueryBuilder::<SqlxSqlite>::new("SELECT id FROM tickets WHERE ");
-push_sqlite(&mut query, &predicate);
+query.push_filter(&rules.failing())?;
 let violations: Vec<i64> = query.build_query_scalar().fetch_all(&mut *transaction).await?;
 ```
 
@@ -300,10 +305,9 @@ Requires `linqr-cedar`. Given a Cedar `Authorizer::is_authorized_partial` respon
 
 <!-- example: cedar -->
 ```rust
-let condition = linqr_cedar::emit_when(&rules.compliant_filter())?;
-let authorized: Rule<Ticket> = linqr_cedar::lift_authorization(&partial_response)?;
-let scoped = db.scoped_filter(&authorized);
-let ids = (&scoped).select(|t| t.id).all().await?;
+let condition = linqr_cedar::when(&rules.passing())?;
+let authorized: Rule<Ticket> = linqr_cedar::authorized(&partial_response)?;
+let ids = db.under(&authorized).select(|t| t.id).all().await?;
 ```
 
 ## 16. Which Rust files change?
@@ -368,11 +372,10 @@ let (rows, _) = ranked
 
 <!-- example: rate -->
 ```rust
-let valid_rate = Invoice::policy().must("rate", "Unit price must be positive", |i| {
-    i.quantity > 0 && i.total / i.quantity > 0
-})?;
-let rejected_ids = valid_rate.violating_plan().on(&invoices).select(|i| i.id).all()?;
-let violations = db.audit(&valid_rate).await?;
+let rate = Invoice::rule(|i| i.quantity > 0 && i.total / i.quantity > 0);
+let rejected_ids = rate.failing().on(&invoices).select(|i| i.id).all()?;
+let rules = Invoice::policy().must("rate", "Unit price must be positive", rate.test())?;
+let violations = db.audit(&rules).await?;
 ```
 
 ## 19. Render a total and follow updates

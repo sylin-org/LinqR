@@ -124,7 +124,7 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
     ));
     let tickets = Vec::<Ticket>::new();
     assert!(matches!(
-        denied_q.compile_filter::<Ticket>(None).unwrap().bind((&tickets).permit(&permit)),
+        denied_q.compile_filter::<Ticket>(None).unwrap().bind((&tickets).under(&permit)),
         Err(WireError::AccessDenied(_))
     ));
 
@@ -199,7 +199,7 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
         },
     ];
 
-    // Even against a raw `(&seed)` source (without manually calling `.permit(&permit)`),
+    // Even against a raw `(&seed)` source (without manually calling `.under(&permit)`),
     // `compile_scalar_plan` binds `permit`'s mandatory row scope ahead of stage 0!
     let raw_rows = plan.bind(&seed).unwrap().run().unwrap();
     assert_eq!(raw_rows.len(), 1);
@@ -253,7 +253,7 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
         Err(WireExecError::Wire(WireError::AccessDenied(_)))
     ));
 
-    let flat_json = plan.bind(seed.permit(&permit)).unwrap().run().unwrap();
+    let flat_json = plan.bind(seed.under(&permit)).unwrap().run().unwrap();
     assert_eq!(
         flat_json,
         vec![json!({
@@ -264,7 +264,7 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
         })]
     );
 
-    let nested_json = plan.bind(seed.permit(&permit)).unwrap().nested().run().unwrap()[0].clone();
+    let nested_json = plan.bind(seed.under(&permit)).unwrap().nested().run().unwrap()[0].clone();
     assert_eq!(
         nested_json,
         json!({
@@ -479,7 +479,7 @@ fn layered_permits_keep_user_fields_scopes_and_presentation_separate() {
             name: format!("n{id}"),
         })
         .collect();
-    let source = || (&seed).permit(&permit);
+    let source = || (&seed).under(&permit);
     let wire = WireQuery::from_json_value(json!({
         "select": ["name"], "order_by": [{"field":"id","dir":"asc"}], "take":1
     }))
@@ -536,8 +536,8 @@ fn layered_permits_keep_user_fields_scopes_and_presentation_separate() {
     );
     let guard = Guard::allow_unclassified().with(Private(calls.clone()));
     let ctx = ();
-    let borrowed = (&seed).guarded(&guard, &ctx);
-    let restricted = borrowed.permit(&permit);
+    let borrowed = (&seed).under(&guard.on(&ctx));
+    let restricted = borrowed.under(&permit);
     let first = vec![json!({"id":2,"name":"***"})];
     assert_eq!(
         implicit.execute_sync(&restricted, None, limits).unwrap(),
@@ -557,7 +557,7 @@ fn layered_permits_keep_user_fields_scopes_and_presentation_separate() {
         (&restricted).select(|r| r.id).rows().next_sync().unwrap(),
         Some(2)
     );
-    let narrowed = permit.and_filter(&Row::rule(|r| r.id > 2));
+    let narrowed = permit.and(&Permit::from(Row::rule(|r| r.id > 2)));
     calls.store(0, Ordering::SeqCst);
     let names = WireQuery::from_json_value(json!({"select":["name"]})).unwrap();
     assert_eq!(
@@ -585,14 +585,14 @@ fn layered_permits_keep_user_fields_scopes_and_presentation_separate() {
                 .unwrap()
         );
     }
-    let second = Permit::from_filter(Row::rule(|r| r.hidden));
+    let second = Permit::from(Row::rule(|r| r.hidden));
     assert!(wire
         .execute_sync(source(), Some(&second), limits)
         .unwrap()
         .is_empty());
-    let wrapped = source().permit(&permit);
+    let wrapped = source().under(&permit);
     assert_eq!(wrapped.sum(|r| r.id).unwrap(), 5);
-    let narrow = source().permit(&second);
+    let narrow = source().under(&second);
     assert!(narrow
         .select(|r| r.id)
         .rows()
@@ -643,7 +643,7 @@ fn borrowed_guard_masks_equal_and_unequal_numbers_on_every_wire_path() {
     ];
     let guard = Guard::allow_unclassified().with(Mask);
     let ctx = String::from("0");
-    let source = (&rows).guarded(&guard, &ctx);
+    let source = (&rows).under(&guard.on(&ctx));
     let query =
         WireQuery::from_json_value(json!({"order_by":[{"field":"id","dir":"asc"}]})).unwrap();
     let limits = WireLimits::default();
@@ -709,7 +709,7 @@ fn every_cursor_consumer_retains_the_implicit_key_until_binding() {
         "select":["points"], "order_by":[{"field":"points","dir":"asc"}], "take":1
     })).unwrap();
     let cursor = q.execute_seek_sync(&rows, None, limits).unwrap().next_cursor.unwrap();
-    let bound = (&rows).permit(&permit);
+    let bound = (&rows).under(&permit);
     q.cursor = Some(cursor.clone());
     let mut whole_q = q.clone();
     whole_q.select = None;
@@ -734,7 +734,7 @@ fn every_cursor_consumer_retains_the_implicit_key_until_binding() {
         }
         denied!(q.execute_sync(&rows, Some(&permit), limits));
         denied!(q.execute_sync(&bound, None, limits));
-        denied!(q.execute_nested_sync((&rows).guarded(&guard, &()), None, limits));
+        denied!(q.execute_nested_sync((&rows).under(&guard.on(&())), None, limits));
         denied!(q.execute_seek_sync(&bound, None, limits));
         let mut whole_q = q.clone();
         whole_q.select = None;
@@ -797,7 +797,7 @@ fn cursor_windows_only_require_keys_and_the_final_projection() {
         }
     }
     let rows = vec![Row { id: 1, points: 5, internal: 7 }, Row { id: 2, points: 6, internal: 8 }];
-    let source = rows.permit(&Permit::from_guard(Guard::allow_unclassified().with(HideInternal), ()));
+    let source = rows.under(&Permit::from_guard(Guard::allow_unclassified().with(HideInternal), ()));
     let limits = WireLimits::default();
     let mut q = WireQuery::from_json_value(json!({
         "order_by": [{"field": "points", "dir": "asc"}], "take": 1
@@ -867,8 +867,8 @@ fn a_cursor_requires_public_keys_including_the_implicit_tie_breaker() {
     }
     let guarded = Guard::new().with(Visible);
     let ranked = Item::plan().order_by(|r| r.rank).select(|r| r.rank);
-    assert!(Guard::new().check(&ranked, &()).is_err());
-    guarded.check(&ranked, &()).unwrap();
+    assert!(Guard::new().on(&()).check(&ranked).is_err());
+    guarded.on(&()).check(&ranked).unwrap();
     for key in ["id", "rank"] {
         let q = WireQuery::from_json_value(json!({
             "order_by": [{"field":key, "dir":"asc"}], "select":["rank"], "take":1
@@ -1759,26 +1759,26 @@ fn m1_reusable_prepared_answer_and_keyed_selection_enforce_current_authority_and
     }))
     .unwrap();
     let prepared_sum = sum_q.compile_answer::<Ticket>(None, limits).unwrap();
-    let tenant1 = Permit::from_filter(Ticket::rule(|t| t.tenant_id == 1));
-    let tenant2 = Permit::from_filter(Ticket::rule(|t| t.tenant_id == 2));
+    let tenant1 = Permit::from(Ticket::rule(|t| t.tenant_id == 1));
+    let tenant2 = Permit::from(Ticket::rule(|t| t.tenant_id == 2));
 
     assert_eq!(
-        prepared_sum.run_sync((&snap_a).permit(&tenant1)).unwrap(),
+        prepared_sum.run_sync((&snap_a).under(&tenant1)).unwrap(),
         WireResponse::Summary(serde_json::from_value(json!({ "total": 21 })).unwrap())
     );
     assert_eq!(
-        prepared_sum.run_sync((&snap_a).permit(&tenant2)).unwrap(),
+        prepared_sum.run_sync((&snap_a).under(&tenant2)).unwrap(),
         WireResponse::Summary(serde_json::from_value(json!({ "total": 21 })).unwrap())
     );
     assert_eq!(
-        prepared_sum.run_sync((&snap_b).permit(&tenant1)).unwrap(),
+        prepared_sum.run_sync((&snap_b).under(&tenant1)).unwrap(),
         WireResponse::Summary(serde_json::from_value(json!({ "total": 40 })).unwrap())
     );
 
     // Newly added veil on `points` at bind/run time must refuse reuse of the compiled summary.
     let veil_points = Guard::allow_unclassified().with(VeilColumn("points"));
     assert!(matches!(
-        prepared_sum.run_sync((&snap_a).guarded(&veil_points, &())),
+        prepared_sum.run_sync((&snap_a).under(&veil_points.on(&()))),
         Err(WireExecError::Wire(WireError::AccessDenied(d))) if d.field == "points"
     ));
 
@@ -1791,7 +1791,7 @@ fn m1_reusable_prepared_answer_and_keyed_selection_enforce_current_authority_and
     let keyed = keyed_q.compile_keyed_selection::<Ticket>(None, 2).unwrap();
 
     // Exact 2 rows for tenant 1 succeeds, preserving declared `HasKey` order `(tenant_id, id)`.
-    let got_a = keyed.bind((&snap_a).permit(&tenant1)).unwrap().run().unwrap();
+    let got_a = keyed.bind((&snap_a).under(&tenant1)).unwrap().run().unwrap();
     assert_eq!(
         got_a,
         vec![
@@ -1809,7 +1809,7 @@ fn m1_reusable_prepared_answer_and_keyed_selection_enforce_current_authority_and
     // 3 matching rows in `snap_b` exceeds `max_rows = 2` -> refuses with `SnapshotCapacityExceeded`
     // instead of returning a truncated 2-row snapshot!
     assert!(matches!(
-        keyed.bind((&snap_b).permit(&tenant1)).unwrap().run(),
+        keyed.bind((&snap_b).under(&tenant1)).unwrap().run(),
         Err(WireExecError::Wire(WireError::SnapshotCapacityExceeded { max_rows: 2 }))
     ));
 
@@ -1826,12 +1826,12 @@ fn m1_reusable_prepared_answer_and_keyed_selection_enforce_current_authority_and
     // Revoking or veiling a key column dynamically at bind time refuses immediately.
     let deny_id = Guard::allow_unclassified().with(DenyColumn("id"));
     assert!(matches!(
-        keyed.bind((&snap_a).guarded(&deny_id, &())),
+        keyed.bind((&snap_a).under(&deny_id.on(&()))),
         Err(WireError::AccessDenied(d)) if d.field == "id"
     ));
     let veil_id = Guard::allow_unclassified().with(VeilColumn("id"));
     assert!(matches!(
-        keyed.bind((&snap_a).guarded(&veil_id, &())),
+        keyed.bind((&snap_a).under(&veil_id.on(&()))),
         Err(WireError::MissingKeyColumn { ref field, .. }) if field == "id"
     ));
 }
@@ -1848,8 +1848,8 @@ fn router_and_full_refresh_apply_source_scope_before_compiled_scope() {
     }
 
     let rows = vec![Reading { id: 2, divisor: 0 }];
-    let visible = Permit::from_filter(Reading::rule(|r| r.id == 1));
-    let fallible = Permit::from_filter(Reading::rule(|r| 100 / r.divisor > 0));
+    let visible = Permit::from(Reading::rule(|r| r.id == 1));
+    let fallible = Permit::from(Reading::rule(|r| 100 / r.divisor > 0));
     for (source, compiled, expect_error) in [
         (&visible, &fallible, false),
         (&fallible, &visible, true),
@@ -1857,7 +1857,7 @@ fn router_and_full_refresh_apply_source_scope_before_compiled_scope() {
         let selection = WireQuery::default()
             .compile_keyed_selection(Some(compiled), 4)
             .unwrap();
-        let full = selection.bind((&rows).permit(source)).unwrap().run();
+        let full = selection.bind((&rows).under(source)).unwrap().run();
         let mut router = Router::new();
         let _subscription = selection.subscribe_router(&mut router, Some(source)).unwrap();
         let routed = router.route(&rows[0]);
@@ -1953,7 +1953,7 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
 
     impl linqr::ScopeExt for CountingSource {
         type Scoped = ScopedCounting;
-        fn scoped_filter(self, filter: &linqr::Rule<Metric>) -> Self::Scoped {
+        fn seal(self, filter: &linqr::Rule<Metric>) -> Self::Scoped {
             ScopedCounting {
                 inner: self,
                 scope: filter.clone(),
@@ -1963,7 +1963,7 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
 
     impl linqr::ScopeExt for ScopedCounting {
         type Scoped = Self;
-        fn scoped_filter(self, filter: &linqr::Rule<Metric>) -> Self::Scoped {
+        fn seal(self, filter: &linqr::Rule<Metric>) -> Self::Scoped {
             linqr::scoped::NarrowScope::narrow(self, filter)
         }
     }
@@ -1989,13 +1989,13 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
             fetch: Fetch,
         ) -> Result<Vec<Out>, linqr::EvalError> {
             self.inner.reads.fetch_add(1, Ordering::SeqCst);
-            let scoped = (&self.inner.rows).scoped_filter(&self.scope);
+            let scoped = (&self.inner.rows).under(&self.scope);
             (&scoped).exec_fetch(plan, fetch)
         }
 
         fn exec_count(&self, plan: &LogicalPlan<Metric>) -> Result<usize, linqr::EvalError> {
             self.inner.reads.fetch_add(1, Ordering::SeqCst);
-            let scoped = (&self.inner.rows).scoped_filter(&self.scope);
+            let scoped = (&self.inner.rows).under(&self.scope);
             (&scoped).exec_count(plan)
         }
 
@@ -2004,7 +2004,7 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
             question: &Question<Metric, Measures<Out>>,
         ) -> Result<Out, linqr::EvalError> {
             self.inner.reads.fetch_add(1, Ordering::SeqCst);
-            let scoped = (&self.inner.rows).scoped_filter(&self.scope);
+            let scoped = (&self.inner.rows).under(&self.scope);
             (&scoped).exec_aggregate(question)
         }
     }
@@ -2075,9 +2075,9 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
             match guard {
                 Some(g) => {
                     if is_async {
-                        poll_ready(q.answer_async(s.guarded(g, &()), permit, limits))
+                        poll_ready(q.answer_async(s.under(&g.on(&())), permit, limits))
                     } else {
-                        q.answer_sync(s.guarded(g, &()), permit, limits)
+                        q.answer_sync(s.under(&g.on(&())), permit, limits)
                     }
                 }
                 None => {
@@ -2112,11 +2112,11 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
             (Some((exp_field, exp_usage)), Ok(prepared)) => {
                 assert_eq!(reads_after_direct, 0, "denied direct query must not read provider: {raw}");
                 let prep_sync = match guard {
-                    Some(g) => prepared.run_sync(src.clone().guarded(g, &())),
+                    Some(g) => prepared.run_sync(src.clone().under(&g.on(&()))),
                     None => prepared.run_sync(src.clone()),
                 };
                 let prep_async = match guard {
-                    Some(g) => poll_ready(prepared.run_async(src.clone().guarded(g, &()))),
+                    Some(g) => poll_ready(prepared.run_async(src.clone().under(&g.on(&())))),
                     None => poll_ready(prepared.run_async(src.clone())),
                 };
                 assert_eq!(
@@ -2136,11 +2136,11 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
                 let d_sync = direct_sync.expect("direct sync allowed");
                 let d_async = direct_async.expect("direct async allowed");
                 let p_sync = match guard {
-                    Some(g) => prepared.run_sync(src.clone().guarded(g, &())).unwrap(),
+                    Some(g) => prepared.run_sync(src.clone().under(&g.on(&()))).unwrap(),
                     None => prepared.run_sync(src.clone()).unwrap(),
                 };
                 let p_async = match guard {
-                    Some(g) => poll_ready(prepared.run_async(src.clone().guarded(g, &()))).unwrap(),
+                    Some(g) => poll_ready(prepared.run_async(src.clone().under(&g.on(&())))).unwrap(),
                     None => poll_ready(prepared.run_async(src.clone())).unwrap(),
                 };
                 assert_eq!(d_sync, d_async, "sync vs async mismatch for {raw}");
@@ -2239,7 +2239,7 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
     assert_parity(exists_filtered.clone(), Some(&deny_filter_n), None, Some(("n", ColumnUsage::Filter)));
 
     // 5. Permit-only, source-only, and combined (permit + source) restrictions
-    let tenant1_permit = Permit::from_filter(Metric::rule(|m| m.tenant == 1));
+    let tenant1_permit = Permit::from(Metric::rule(|m| m.tenant == 1));
     let permit_deny_filter_n = Permit::from_guard(deny_filter_n.clone(), ());
     assert_parity(sum_n.clone(), None, Some(&permit_deny_filter_n), Some(("n", ColumnUsage::Filter)));
     assert_parity(group_with_agg.clone(), Some(&deny_filter_n), Some(&tenant1_permit), Some(("n", ColumnUsage::Filter)));
@@ -2251,9 +2251,9 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
         .compile_answer::<Metric>(None, limits)
         .unwrap();
     let (src, reads) = CountingSource::new(seed.clone());
-    let tenant2_permit = Permit::from_filter(Metric::rule(|m| m.tenant == 2));
+    let tenant2_permit = Permit::from(Metric::rule(|m| m.tenant == 2));
 
-    let r1 = prepared.run_sync(src.clone().permit(&tenant1_permit)).unwrap();
+    let r1 = prepared.run_sync(src.clone().under(&tenant1_permit)).unwrap();
     assert_eq!(
         r1,
         WireResponse::Groups(vec![
@@ -2264,7 +2264,7 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
     assert_eq!(reads.load(Ordering::SeqCst), 1);
 
     // Denied source: zero provider reads.
-    let r2 = prepared.run_sync(src.clone().guarded(&deny_filter_n, &()));
+    let r2 = prepared.run_sync(src.clone().under(&deny_filter_n.on(&())));
     assert!(matches!(
         r2,
         Err(WireExecError::Wire(WireError::AccessDenied(d)))
@@ -2273,7 +2273,7 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
     assert_eq!(reads.load(Ordering::SeqCst), 1);
 
     // Allowed again with a different row scope (tenant 2): reads once and obeys tenant 2 scope.
-    let r3 = prepared.run_sync(src.clone().permit(&tenant2_permit)).unwrap();
+    let r3 = prepared.run_sync(src.clone().under(&tenant2_permit)).unwrap();
     assert_eq!(
         r3,
         WireResponse::Groups(vec![json!({ "grp": 10, "c": 1, "total": 100 })])
@@ -2288,7 +2288,7 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
     assert_parity(json!({}), Some(&deny_project_n), None, None);
     let prep_implicit_rows = implicit_rows.compile_answer::<Metric>(None, limits).unwrap();
     let WireResponse::Rows(narrowed) = prep_implicit_rows
-        .run_sync(src.clone().guarded(&deny_project_n, &()))
+        .run_sync(src.clone().under(&deny_project_n.on(&())))
         .unwrap()
     else {
         panic!("expected Rows");
@@ -2299,12 +2299,12 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
     let prep_implicit_distinct = implicit_distinct.compile_answer::<Metric>(None, limits).unwrap();
     let before_reads = reads.load(Ordering::SeqCst);
     assert!(matches!(
-        prep_implicit_distinct.run_sync(src.clone().guarded(&deny_project_n, &())),
+        prep_implicit_distinct.run_sync(src.clone().under(&deny_project_n.on(&()))),
         Err(WireExecError::Wire(WireError::AccessDenied(d)))
             if d.field == "n" && d.usage == ColumnUsage::Project
     ));
     assert!(matches!(
-        prep_implicit_distinct.run_sync(src.clone().guarded(&veil_n, &())),
+        prep_implicit_distinct.run_sync(src.clone().under(&veil_n.on(&()))),
         Err(WireExecError::Wire(WireError::AccessDenied(d)))
             if d.field == "n" && d.usage == ColumnUsage::Filter
     ));
@@ -2352,7 +2352,7 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
         let keyed_q = WireQuery::from_json_value(json!({ "filter": flt, "select": ["id"] })).unwrap();
         let keyed = keyed_q.compile_keyed_selection::<Metric>(None, 16).unwrap();
         assert!(matches!(
-            keyed.bind(k_src.clone().guarded(&deny_filter_n, &())),
+            keyed.bind(k_src.clone().under(&deny_filter_n.on(&()))),
             Err(WireError::AccessDenied(d)) if d.field == "n" && d.usage == ColumnUsage::Filter
         ));
         assert_eq!(k_reads.load(Ordering::SeqCst), 0);
@@ -2364,14 +2364,14 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
         let scalar_q = WireQuery::from_json_value(json!({ "filter": flt, "select": ["id"] })).unwrap();
         let scalar = scalar_q.compile_scalar_plan::<Metric>(None, limits).unwrap();
         assert!(matches!(
-            scalar.bind(p_src.clone().guarded(&deny_filter_n, &())),
+            scalar.bind(p_src.clone().under(&deny_filter_n.on(&()))),
             Err(WireError::AccessDenied(d)) if d.field == "n" && d.usage == ColumnUsage::Filter
         ));
 
         let whole_q = WireQuery::from_json_value(json!({ "filter": flt })).unwrap();
         let predicate = whole_q.compile_filter::<Metric>(None).unwrap();
         assert!(matches!(
-            predicate.bind(p_src.clone().guarded(&deny_filter_n, &())),
+            predicate.bind(p_src.clone().under(&deny_filter_n.on(&()))),
             Err(WireError::AccessDenied(d)) if d.field == "n" && d.usage == ColumnUsage::Filter
         ));
         assert_eq!(p_reads.load(Ordering::SeqCst), 0);
@@ -2380,7 +2380,7 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
 
         let whole = whole_q.compile_whole_plan::<Metric>(None, limits).unwrap();
         assert!(matches!(
-            whole.bind(p_src.clone().guarded(&deny_filter_n, &())),
+            whole.bind(p_src.clone().under(&deny_filter_n.on(&()))),
             Err(WireError::AccessDenied(d)) if d.field == "n" && d.usage == ColumnUsage::Filter
         ));
 
@@ -2392,7 +2392,7 @@ fn m3_1_prepared_and_direct_authorization_parity_matrix() {
         .unwrap();
         let seek = seek_q.compile_seek_plan::<Metric>(None, limits).unwrap();
         assert!(matches!(
-            seek.bind(p_src.clone().guarded(&deny_filter_n, &())),
+            seek.bind(p_src.clone().under(&deny_filter_n.on(&()))),
             Err(WireError::AccessDenied(d)) if d.field == "n" && d.usage == ColumnUsage::Filter
         ));
         assert_eq!(p_reads.load(Ordering::SeqCst), 0);
@@ -2638,7 +2638,7 @@ fn m3_1_whole_plan_select_key_precedence_and_schema_runtime_agreement() {
     let compiled_only_id = implicit_q.compile_keyed_selection::<OnlyId>(None, 8).unwrap();
     let only_rows = vec![OnlyId { id: 1 }];
     assert!(matches!(
-        compiled_only_id.bind((&only_rows).guarded(&deny_id, &())),
+        compiled_only_id.bind((&only_rows).under(&deny_id.on(&()))),
         Err(WireError::AccessDenied(d)) if d.field == "id" && d.usage == ColumnUsage::Project
     ));
 
@@ -2669,7 +2669,7 @@ fn m3_1_whole_plan_select_key_precedence_and_schema_runtime_agreement() {
     let prepared_comp = explicit_all.compile_keyed_selection::<Composite>(None, 8).unwrap();
     let comp_rows = vec![Composite { k1: 1, k2: 2, val: 3 }];
     assert!(matches!(
-        prepared_comp.bind((&comp_rows).guarded(&veil_k1_deny_k2, &())),
+        prepared_comp.bind((&comp_rows).under(&veil_k1_deny_k2.on(&()))),
         Err(WireError::AccessDenied(d)) if d.field == "k2" && d.usage == ColumnUsage::Project
     ));
 

@@ -68,7 +68,7 @@ bridge can use `linqr` directly. The core is what the project is measured by.
    `&[Scalar]` and relation names as `&[String]`. Artifact caches are keyed on the template, so
    a value or table name inside it would be retained and reused.
 
-4. **A mandatory scope stays sealed.** `Scoped` and `Permitted` handles keep their mandatory
+4. **A mandatory scope stays sealed.** `Scoped` and `Restricted` handles keep their mandatory
    row scope private and prepend it ahead of stage 0 across every terminal. No public API returns,
    replaces or combines it with user stages. A security predicate is never evaluated after a
    window and never on the client.

@@ -1,7 +1,7 @@
 use super::*;
-use super::permit::StoredGuard;
+use crate::exec::{Answer, AnswerOf};
 
-/// Execution family marker for boundary [`Restricted`] and [`Permitted`] handles.
+/// Execution family marker for boundary [`Restricted`] handles.
 #[doc(hidden)]
 pub struct GuardedFamily<F>(PhantomData<fn() -> F>);
 
@@ -9,9 +9,31 @@ pub struct GuardedFamily<F>(PhantomData<fn() -> F>);
 ///
 /// Over reusable handles (`Scoped<&[T]>`, `ScopedTable`, `ScopedCollection`, `ScopedEntries`),
 /// `&Restricted<'g, S>` implements [`LinqSource`], so querying, counting, or streaming a
-/// `Restricted` / [`Permitted`] handle borrows it automatically without consuming it.
+/// `Restricted` handle borrows it automatically without consuming it.
 /// Over one-shot handles (`Scoped<Owned<C>>`, `ScopedFeed<S>`), `Restricted<'g, S>` executes
 /// once by value.
+/// Join roles accept row rules only. A full permit cannot lose its column checks.
+///
+/// ```compile_fail
+/// use linqr::prelude::*;
+/// #[derive(Queryable)]
+/// struct Task { id: i64 }
+/// let tasks = vec![Task { id: 1 }];
+/// let permit = Permit::from_guard(Guard::new(), ());
+/// let guarded = tasks.under(&permit);
+/// let _ = tasks.join(guarded.on(|a, b| a.id == b.id));
+/// ```
+///
+/// A derived relation cannot acquire a permit after a window.
+///
+/// ```compile_fail
+/// use linqr::prelude::*;
+/// #[derive(Queryable)]
+/// struct Task { id: i64 }
+/// let tasks = vec![Task { id: 1 }];
+/// let (related, _) = tasks.take(1).with(tasks.on(|a, b| a.id == b.id)).into_parts();
+/// let _ = related.under(&Permit::<Task>::unrestricted());
+/// ```
 pub struct Restricted<'g, S: NarrowScope> {
     pub(super) source: S,
     pub(super) parts: Vec<Arc<Rule<S::Entity>>>,
@@ -21,8 +43,6 @@ pub struct Restricted<'g, S: NarrowScope> {
 /// Internal owned runnable wrapper around [`Restricted`] used by wire compilation handles.
 #[doc(hidden)]
 pub struct OwnedRestricted<'g, S: NarrowScope>(pub(crate) Restricted<'g, S>);
-
-pub type Permitted<S> = Restricted<'static, S>;
 
 impl<S: NarrowScope + Clone> Clone for Restricted<'_, S> {
     fn clone(&self) -> Self {
@@ -41,7 +61,7 @@ impl<S: NarrowScope + Clone> Clone for OwnedRestricted<'_, S> {
 }
 
 impl<'g, S: NarrowScope> OwnedRestricted<'g, S> {
-    pub fn permit(self, permit: &Permit<S::Entity>) -> Self {
+    pub fn under(self, permit: &Grant<'g, S::Entity>) -> Self {
         Self(self.0.add_permit(permit))
     }
 
@@ -128,11 +148,8 @@ impl<S: NarrowScope> IntoRestricted for OwnedRestricted<'_, S> {
 /// `&Restricted<Reusable>`, or `OwnedRestricted<S>`) into its underlying `LinqSource` after
 /// verifying column policies.
 #[doc(hidden)]
-pub trait AsRestricted: LinqSource {
+pub(super) trait AsRestricted: LinqSource {
     type Inner: LinqSource<Entity = Self::Entity>;
-    fn inner_ref(&self) -> Option<&Self::Inner> {
-        None
-    }
     fn split_restricted(
         self,
         check: impl FnOnce(&Columns<'_, Self::Entity>) -> Result<(), Denied>,
@@ -141,9 +158,6 @@ pub trait AsRestricted: LinqSource {
 
 impl<S: OneShotSource> AsRestricted for Restricted<'_, S> {
     type Inner = S;
-    fn inner_ref(&self) -> Option<&S> {
-        Some(&self.source)
-    }
     fn split_restricted(
         self,
         check: impl FnOnce(&Columns<'_, Self::Entity>) -> Result<(), Denied>,
@@ -178,27 +192,23 @@ impl<S: NarrowScope> AsRestricted for OwnedRestricted<'_, S> {
 impl<'g, S: NarrowScope> Restricted<'g, S> {
     fn from_scope<R: ScopeExt<Entity = S::Entity, Scoped = S>>(
         source: R,
-        permit: &Permit<S::Entity>,
+        permit: &Grant<'g, S::Entity>,
     ) -> Self {
         Self {
-            source: source.scoped_filter(&permit.scope),
+            source: source.seal(&permit.scope),
             parts: permit.parts.clone(),
             columns: permit.columns.clone(),
         }
     }
 
-    pub(crate) fn add_permit(mut self, permit: &Permit<S::Entity>) -> Self {
+    pub(crate) fn add_permit(mut self, permit: &Grant<'g, S::Entity>) -> Self {
         for part in &permit.parts {
             if !self.parts.iter().any(|p| Arc::ptr_eq(p, part)) {
                 self.source = self.source.narrow(part);
                 self.parts.push(part.clone());
             }
         }
-        for guard in &permit.columns.0 {
-            if !self.columns.0.iter().any(|g| Arc::ptr_eq(g, guard)) {
-                self.columns.0.push(guard.clone());
-            }
-        }
+        self.columns.extend(&permit.columns);
         self
     }
 
@@ -211,125 +221,60 @@ impl<'g, S: NarrowScope> Restricted<'g, S> {
     pub fn validate_rows(&self, plan: &LogicalPlan<S::Entity>) -> Result<(), Denied> {
         self.columns.check_access(plan, false)
     }
-
-    fn with_guard<Ctx: Sync + 'g>(
-        mut self,
-        guard: &'g Guard<Ctx>,
-        context: &'g Ctx,
-    ) -> Self {
-        let identity = (
-            Arc::as_ptr(&guard.contributors) as usize,
-            context as *const Ctx as usize,
-        );
-        if !self.columns.0.iter().any(|existing| existing.identity() == Some(identity)) {
-            self.columns.0.push(Arc::new(StoredGuard {
-                guard: guard.clone(),
-                context,
-            }));
-        }
-        self
-    }
 }
 
-/// Bind restrictions before the first caller stage. Relationship inputs accept
-/// only row scopes. A derived relation cannot acquire a permit after a window.
-///
-/// ```compile_fail,E0599
-/// use linqr::prelude::*;
-/// #[derive(Queryable)]
-/// struct Task { id: i64 }
-/// let tasks = vec![Task { id: 1 }];
-/// let (related, _) = tasks.take(1).with(tasks.on(|a, b| a.id == b.id)).into_parts();
-/// let _ = related.permit(&Permit::<Task>::unrestricted());
-/// ```
-pub trait PermitSourceExt: Sized {
-    type Entity: Queryable;
-    type ScopedOut;
-    type PermittedOut;
+// Full grants cannot be turned into join leaves. Only a bare row rule
+// can use the source's ordinary scoped join implementation.
+impl<'g, S: ScopeExt> Under<&Grant<'g, S::Entity>> for S {
+    type Output = Restricted<'g, S::Scoped>;
 
-    /// Apply only the mandatory row predicate for a trusted query or join input.
-    fn scoped_permit(self, permit: &Permit<Self::Entity>) -> Self::ScopedOut;
-
-    /// Seal the row scope once and retain grant identities for later narrowing.
-    fn permit(self, permit: &Permit<Self::Entity>) -> Self::PermittedOut;
-}
-
-impl<R: ScopeExt> PermitSourceExt for R {
-    type Entity = R::Entity;
-    type ScopedOut = R::Scoped;
-    type PermittedOut = Permitted<R::Scoped>;
-
-    fn scoped_permit(self, permit: &Permit<Self::Entity>) -> Self::ScopedOut {
-        self.scoped_filter(&permit.scope)
-    }
-
-    fn permit(self, permit: &Permit<Self::Entity>) -> Self::PermittedOut {
+    fn under(self, permit: &Grant<'g, S::Entity>) -> Self::Output {
         Restricted::from_scope(self, permit)
     }
 }
 
-impl<'g, S: OneShotSource> PermitSourceExt for Restricted<'g, S> {
-    type Entity = <S as NarrowScope>::Entity;
-    type ScopedOut = S;
-    type PermittedOut = Restricted<'g, S>;
+impl<'a: 'g, 'g, S: OneShotSource> Under<&Grant<'g, <S as NarrowScope>::Entity>> for Restricted<'a, S> {
+    type Output = Restricted<'g, S>;
 
-    fn scoped_permit(self, permit: &Permit<Self::Entity>) -> S {
-        self.source.narrow(&permit.scope)
-    }
-
-    fn permit(self, permit: &Permit<Self::Entity>) -> Restricted<'g, S> {
+    fn under(self, permit: &Grant<'g, <S as NarrowScope>::Entity>) -> Self::Output {
         self.add_permit(permit)
     }
 }
 
-impl<'g, S: ReusableScope> PermitSourceExt for &Restricted<'g, S> {
-    type Entity = S::Entity;
-    type ScopedOut = S;
-    type PermittedOut = Restricted<'g, S>;
+impl<'a: 'g, 'g, S: ReusableScope> Under<&Grant<'g, S::Entity>> for &Restricted<'a, S> {
+    type Output = Restricted<'g, S>;
 
-    fn scoped_permit(self, permit: &Permit<Self::Entity>) -> S {
-        self.source.clone().narrow(&permit.scope)
-    }
-
-    fn permit(self, permit: &Permit<Self::Entity>) -> Restricted<'g, S> {
+    fn under(self, permit: &Grant<'g, S::Entity>) -> Self::Output {
         self.clone().add_permit(permit)
     }
 }
 
-/// Attach a borrowed [`Guard`] and a shareable (`Sync`) context at a base single-entity source boundary.
-pub trait GuardSourceExt<'g, G: 'g, Ctx: 'g>: Sized {
-    type Output;
-
-    fn guarded(self, guard: &'g G, context: &'g Ctx) -> Self::Output;
+/// A reviewed question retains its permit, including the private row scope.
+/// Execution checks the current grant together with any restrictions on the source.
+pub struct Checked<'q, T: Queryable, K> {
+    question: &'q Question<T, K>,
+    permit: &'q Grant<'q, T>,
 }
 
-impl<'g, R: ScopeExt, Ctx: Sync + 'g> GuardSourceExt<'g, Guard<Ctx>, Ctx> for R {
-    type Output = Restricted<'g, R::Scoped>;
-
-    fn guarded(self, guard: &'g Guard<Ctx>, context: &'g Ctx) -> Self::Output {
-        Restricted::from_scope(self, &Permit::unrestricted()).with_guard(guard, context)
+impl<T: Queryable, K: Terminal> Question<T, K> {
+    /// Check the complete question without opening a source or reporting a read.
+    pub fn under<'q>(&'q self, permit: &'q Grant<'q, T>) -> Result<Checked<'q, T, K>, Denied> {
+        permit.columns.check_question(self, false)?;
+        Ok(Checked { question: self, permit })
     }
 }
 
-impl<'orig: 'g, 'g, S: OneShotSource, Ctx: Sync + 'g> GuardSourceExt<'g, Guard<Ctx>, Ctx>
-    for Restricted<'orig, S>
-{
-    type Output = Restricted<'g, S>;
+impl<'q, T: Queryable, K: Terminal> Checked<'q, T, K> {
+    pub fn describe(&self) -> String {
+        self.question.describe()
+    }
 
-    fn guarded(self, guard: &'g Guard<Ctx>, context: &'g Ctx) -> Self::Output {
-        let narrowed: Restricted<'g, S> = self;
-        narrowed.with_guard(guard, context)
+    pub fn on<'s, S>(&self, source: S) -> AnswerOf<OwnedRestricted<'s, S::Base>, &'q Question<T, K>>
+    where
+        'q: 's,
+        S: IntoRestricted<Entity = T> + 's,
+        (): Answer<OwnedRestricted<'s, S::Base>, &'q Question<T, K>>,
+    {
+        source.into_restricted().under(self.permit).ask(self.question)
     }
 }
-
-impl<'orig: 'g, 'g, S: ReusableScope, Ctx: Sync + 'g> GuardSourceExt<'g, Guard<Ctx>, Ctx>
-    for &Restricted<'orig, S>
-{
-    type Output = Restricted<'g, S>;
-
-    fn guarded(self, guard: &'g Guard<Ctx>, context: &'g Ctx) -> Self::Output {
-        let narrowed: Restricted<'g, S> = self.clone();
-        narrowed.with_guard(guard, context)
-    }
-}
-

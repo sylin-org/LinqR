@@ -146,7 +146,7 @@ impl LinqSource for ScopedLiveProvider {
 
 impl linqr::ScopeExt for LiveTicketProvider {
     type Scoped = ScopedLiveProvider;
-    fn scoped_filter(self, filter: &linqr::Rule<Ticket>) -> Self::Scoped {
+    fn seal(self, filter: &linqr::Rule<Ticket>) -> Self::Scoped {
         ScopedLiveProvider {
             inner: self,
             scope: filter.clone(),
@@ -156,7 +156,7 @@ impl linqr::ScopeExt for LiveTicketProvider {
 
 impl linqr::ScopeExt for ScopedLiveProvider {
     type Scoped = Self;
-    fn scoped_filter(self, filter: &linqr::Rule<Ticket>) -> Self::Scoped {
+    fn seal(self, filter: &linqr::Rule<Ticket>) -> Self::Scoped {
         linqr::scoped::NarrowScope::narrow(self, filter)
     }
 }
@@ -183,14 +183,14 @@ impl Executor for ScopedLiveProvider {
     ) -> Result<Vec<Out>, linqr::EvalError> {
         self.inner.provider_reads.fetch_add(1, Ordering::SeqCst);
         let rows = self.inner.current().expect("valid snapshot");
-        let scoped = (&rows).scoped_filter(&self.scope);
+        let scoped = (&rows).under(&self.scope);
         (&scoped).exec_fetch(plan, fetch)
     }
 
     fn exec_count(&self, plan: &LogicalPlan<Ticket>) -> Result<usize, linqr::EvalError> {
         self.inner.provider_reads.fetch_add(1, Ordering::SeqCst);
         let rows = self.inner.current().expect("valid snapshot");
-        let scoped = (&rows).scoped_filter(&self.scope);
+        let scoped = (&rows).under(&self.scope);
         (&scoped).exec_count(plan)
     }
 
@@ -200,7 +200,7 @@ impl Executor for ScopedLiveProvider {
     ) -> Result<Out, linqr::EvalError> {
         self.inner.provider_reads.fetch_add(1, Ordering::SeqCst);
         let rows = self.inner.current().expect("valid snapshot");
-        let scoped = (&rows).scoped_filter(&self.scope);
+        let scoped = (&rows).under(&self.scope);
         (&scoped).exec_aggregate(question)
     }
 }
@@ -271,7 +271,7 @@ impl LinqSource for AsyncTicketProvider {
 
 impl linqr::ScopeExt for AsyncTicketProvider {
     type Scoped = Self;
-    fn scoped_filter(self, filter: &linqr::Rule<Ticket>) -> Self {
+    fn seal(self, filter: &linqr::Rule<Ticket>) -> Self {
         linqr::scoped::NarrowScope::narrow(self, filter)
     }
 }
@@ -313,7 +313,7 @@ impl AsyncExecutor for AsyncTicketProvider {
                 None
             };
             self.completions.fetch_add(1, Ordering::SeqCst);
-            let scoped = (&self.rows).scoped_filter(&self.scope);
+            let scoped = (&self.rows).under(&self.scope);
             (&scoped).exec_fetch(&plan, fetch)
         })
     }
@@ -321,7 +321,7 @@ impl AsyncExecutor for AsyncTicketProvider {
     fn count_async(self, plan: LogicalPlan<Ticket>) -> Self::CountFuture {
         Box::pin(async move {
             self.entries.fetch_add(1, Ordering::SeqCst);
-            let scoped = (&self.rows).scoped_filter(&self.scope);
+            let scoped = (&self.rows).under(&self.scope);
             (&scoped).exec_count(&plan)
         })
     }
@@ -332,7 +332,7 @@ impl AsyncExecutor for AsyncTicketProvider {
     ) -> Self::AggregateFuture<Out> {
         Box::pin(async move {
             self.entries.fetch_add(1, Ordering::SeqCst);
-            let scoped = (&self.rows).scoped_filter(&self.scope);
+            let scoped = (&self.rows).under(&self.scope);
             (&scoped).exec_aggregate(&question)
         })
     }
@@ -465,11 +465,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         v
     };
     let closure_rows = to_sorted(
-        plan_closure.on(&(&snap0).permit(&tenant1_permit))
+        plan_closure.on(&(&snap0).under(&tenant1_permit))
             .all()?,
     );
     let q_rows = to_sorted(
-        plan_q.on(&(&snap0).permit(&tenant1_permit))
+        plan_q.on(&(&snap0).under(&tenant1_permit))
             .all()?,
     );
     let codec_rows = to_sorted(
@@ -499,7 +499,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Refusals agree across surfaces: protected field, disallowed sort, and unsupported count+take.
     assert!((&snap0)
-        .permit(&tenant1_permit)
+        .under(&tenant1_permit)
         .select(|t| (t.id, t.secret_note))
         .all()
         .is_err());
@@ -723,7 +723,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let keyed_rows = if flag.load(Ordering::SeqCst) {
                 let deny = Guard::allow_unclassified().with(RevokePoints);
                 keyed
-                    .bind(prov.guarded(&deny, &()))
+                    .bind(prov.under(&deny.on(&())))
                     .map_err(WireExecError::Wire)?
                     .run()?
             } else {
@@ -915,7 +915,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // unsupported string predicate (`contains`).
     let unsupported_rule = Ticket::rule(|t| t.open && t.title.contains("urgent"));
     assert_eq!(
-        linqr::verify::is_satisfiable(&unsupported_rule),
+        unsupported_rule.is_satisfiable(),
         Satisfiability::Unknown,
         "unsupported string theory must report Unknown rather than a false proof"
     );
@@ -943,7 +943,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let revoke_points = Guard::allow_unclassified().with(RevokePoints);
     assert!(
         flagged_rows
-            .guarded(&revoke_points, &())
+            .under(&revoke_points.on(&()))
             .audit(&policy)
             .is_err(),
         "audit failure must stay distinct from a clean zero-violation audit"

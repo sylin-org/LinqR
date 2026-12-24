@@ -64,7 +64,7 @@ fn a_decision_does_not_depend_on_the_block_containing_the_next_error() {
         let mut rows: Vec<_> = (0..131).map(|id| Row { id, x: 1, y: 1 }).collect();
         rows[bad].y = 0;
         for checked in [Row::rule(|r| r.x / r.y > 0), Row::rule(q!(|r| r.x / r.y > 0))] {
-            let scoped = rows.scoped_filter(&checked);
+            let scoped = rows.under(&checked);
             let demand = Row::plan().query(|r| r.id >= 0);
             assert_eq!(checked.on(&rows).exists(), Ok(true));
             assert_eq!(demand.on(&scoped).exists(), Ok(true));
@@ -165,7 +165,7 @@ fn sibling_slots_do_not_inherit_each_others_decisions() {
 fn scopes_observe_the_same_barriers_and_zero_demand_as_explicit_stages() {
     let rows = vec![Row { id: 1, x: 1, y: 1 }, Row { id: 2, x: 1, y: 0 }];
     for f in [Row::rule(|r| r.x / r.y > 0), Row::rule(q!(|r| r.x / r.y > 0))] {
-        let scoped = rows.scoped_filter(&f);
+        let scoped = rows.under(&f);
         assert_eq!((&scoped).exists(), Ok(true));
         assert_eq!((&scoped).take(1).order_by(|r| r.id).exists(), Ok(true));
         assert_eq!((&scoped).order_by(|r| r.id).exists(), Err(EvalError::DivisionByZero));
@@ -175,7 +175,7 @@ fn scopes_observe_the_same_barriers_and_zero_demand_as_explicit_stages() {
     let bad = Row::rule(|r| (0..65).filter(|_| r.id >= 0).count() >= 2);
     let refused = EvalError::Capture(CaptureError::DecisionsPerProbe);
     for input in [&rows[..], &rows[..0]] {
-        let scoped = input.scoped_filter(&bad);
+        let scoped = input.under(&bad);
         assert_eq!((&scoped).take(0).count(), Err(refused.clone()));
         assert_eq!((&scoped).at_least(0), Err(refused.clone()));
         assert_eq!((&scoped).take(0).select(|r| r.id).all(), Err(refused.clone()));

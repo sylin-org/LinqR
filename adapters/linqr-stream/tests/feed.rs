@@ -26,9 +26,9 @@ fn capture_refusal_never_opens_or_polls_a_feed() {
     let refused = FeedError::Evaluation(EvalError::Capture(CaptureError::DecisionsPerProbe));
     // A failed capture can have no stages. Applying it to an existing scope
     // must refuse the run before asking the stream for even its first row.
-    let permit = Permit::from_filter(plan.clone());
-    let scoped = || Feed::new(never_poll()).scoped(|event| event.visible).permit(&permit);
-    let layered = Feed::new(never_poll()).permit(&Permit::unrestricted()).permit(&permit);
+    let permit = Permit::from(plan.clone());
+    let scoped = || Feed::new(never_poll()).scoped(|event| event.visible).under(&permit);
+    let layered = Feed::new(never_poll()).under(&Permit::unrestricted()).under(&permit);
     for result in [
         layered.count().into_future().now_or_never().unwrap().map(|_| ()),
         scoped().count().into_future().now_or_never().unwrap().map(|_| ()),
@@ -55,7 +55,7 @@ fn capture_refusal_never_opens_or_polls_a_feed() {
     );
     assert_eq!(
         Feed::new(never_poll())
-            .scoped_filter(&plan)
+            .under(&plan)
             .count()
             .into_future()
             .now_or_never()
@@ -476,11 +476,11 @@ fn feed_supports_scoped_async_terminals_sums_and_micro_batch_paging() {
         }))
     };
 
-    let allowed = Permit::from_filter(OrderEvent::rule(|e| e.tenant == 42));
-    let narrowed = allowed.and_filter(&OrderEvent::rule(|e| e.amount >= 25));
+    let allowed = Permit::from(OrderEvent::rule(|e| e.tenant == 42));
+    let narrowed = allowed.and(&Permit::from(OrderEvent::rule(|e| e.amount >= 25)));
     let total = Feed::new(make_stream())
-        .permit(&allowed)
-        .permit(&narrowed)
+        .under(&allowed)
+        .under(&narrowed)
         .take(1)
         .sum(|e| e.amount * 2)
         .into_future()

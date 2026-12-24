@@ -9,9 +9,7 @@ pub(super) trait ColumnRule: Send + Sync {
     fn publish(&self, column: &ColumnDef, usage: ColumnUsage);
     fn replacement(&self, column: &ColumnDef, value: &Scalar, diagnostic: bool) -> Option<String>;
     fn veils(&self, column: &ColumnDef) -> bool;
-    fn identity(&self) -> Option<(usize, usize)> {
-        None
-    }
+    fn identity(&self) -> (usize, usize);
 }
 
 pub(super) struct StoredGuard<Ctx, C> {
@@ -40,11 +38,11 @@ where
         self.guard.veil(column, self.context.borrow()).is_some()
     }
 
-    fn identity(&self) -> Option<(usize, usize)> {
-        Some((
+    fn identity(&self) -> (usize, usize) {
+        (
             Arc::as_ptr(&self.guard.contributors) as usize,
             self.context.borrow() as *const Ctx as usize,
-        ))
+        )
     }
 }
 
@@ -57,7 +55,15 @@ impl<T: Queryable> Clone for Columns<'_, T> {
     }
 }
 
-impl<T: Queryable> Columns<'_, T> {
+impl<'g, T: Queryable> Columns<'g, T> {
+    pub(super) fn extend(&mut self, extra: &Self) {
+        for guard in &extra.0 {
+            if !self.0.iter().any(|g| Arc::ptr_eq(g, guard) || g.identity() == guard.identity()) {
+                self.0.push(guard.clone());
+            }
+        }
+    }
+
     pub(super) fn check_access(
         &self,
         plan: &LogicalPlan<T>,
@@ -72,17 +78,17 @@ impl<T: Queryable> Columns<'_, T> {
     /// The question's plan, and the columns its terminal writes into the answer as text.
     /// That text is written without this handle's presentation, so each such column needs
     /// `Explain` access and must not be veiled for the caller.
-    pub(super) fn check_question(&self, plan: &LogicalPlan<T>, terminal: &impl Terminal) -> Result<(), Denied> {
+    pub(super) fn check_question<K: Terminal>(&self, question: &Question<T, K>, notify: bool) -> Result<(), Denied> {
         if self.0.is_empty() {
             return Ok(());
         }
-        let mut touches = collect_plan_touches(plan);
+        let mut touches = collect_plan_touches(question.plan());
         let mut explained = BTreeSet::new();
-        terminal.explained(&mut |field| {
+        question.terminal().explained(&mut |field| {
             explained.insert(field.0);
         });
         touches.extend(explained.iter().map(|&fid| (fid, ColumnUsage::Explain)));
-        self.check_touches(&touches, &explained, true)
+        self.check_touches(&touches, &explained, notify)
     }
 
     fn check_touches(
@@ -170,15 +176,18 @@ impl<T: Queryable> ScalarPresenter for ProjectedColumns<'_, '_, T> {
     }
 }
 
-/// An owned grant of row and column access. The combined predicate serves
-/// detached checks and initial binding. Its parts retain identity across narrowing.
-pub struct Permit<T: Queryable> {
+/// A grant independent of the caller's lifetime, suitable for a stored boundary.
+pub type Permit<T> = Grant<'static, T>;
+
+/// Row and column access. A context may be borrowed for a request or owned
+/// for a stored permit. Narrowing preserves the identity of each restriction.
+pub struct Grant<'g, T: Queryable> {
     pub(super) parts: Vec<Arc<Rule<T>>>,
     pub(super) scope: Rule<T>,
-    pub(super) columns: Columns<'static, T>,
+    pub(super) columns: Columns<'g, T>,
 }
 
-impl<T: Queryable> Clone for Permit<T> {
+impl<T: Queryable> Clone for Grant<'_, T> {
     fn clone(&self) -> Self {
         Self {
             parts: self.parts.clone(),
@@ -188,13 +197,33 @@ impl<T: Queryable> Clone for Permit<T> {
     }
 }
 
-impl<T: Queryable> ScalarPresenter for Permit<T> {
+impl<T: Queryable> ScalarPresenter for Grant<'_, T> {
     fn replacement(&self, column: Option<&ColumnDef>, value: &Scalar) -> Option<String> {
         self.columns.replacement(column, value)
     }
 }
 
-impl<T: Queryable> Permit<T> {
+impl<Ctx: Sync> Guard<Ctx> {
+    /// Bind the guard to a borrowed request context.
+    pub fn on<'g, T: Queryable>(&self, context: &'g Ctx) -> Grant<'g, T> {
+        let mut grant = Grant::unrestricted();
+        grant.columns.0.push(Arc::new(StoredGuard { guard: self.clone(), context }));
+        grant
+    }
+}
+
+impl<T: Queryable> From<Rule<T>> for Grant<'_, T> {
+    fn from(rule: Rule<T>) -> Self {
+        let mut grant = Self::unrestricted();
+        if !rule.is_identity() {
+            grant.parts.push(Arc::new(rule.clone()));
+            grant.scope = rule;
+        }
+        grant
+    }
+}
+
+impl<'g, T: Queryable> Grant<'g, T> {
     pub fn unrestricted() -> Self {
         Self {
             parts: Vec::new(),
@@ -203,20 +232,11 @@ impl<T: Queryable> Permit<T> {
         }
     }
 
-    pub fn from_filter(filter: Rule<T>) -> Self {
-        let mut permit = Self::unrestricted();
-        if !filter.is_identity() {
-            permit.parts.push(Arc::new(filter.clone()));
-            permit.scope = filter;
-        }
-        permit
-    }
-
     pub fn new<Ctx>(filter: Rule<T>, guard: Guard<Ctx>, context: Ctx) -> Self
     where
         Ctx: Send + Sync + 'static,
     {
-        let mut access = Self::from_filter(filter);
+        let mut access = Self::from(filter);
         access
             .columns
             .0
@@ -231,29 +251,16 @@ impl<T: Queryable> Permit<T> {
         Self::new(Rule::empty(), guard, context)
     }
 
-    /// Narrow a grant without changing the identity of its existing checks.
-    pub fn and_filter(&self, extra: &Rule<T>) -> Self {
+    /// Intersect both grants, keeping each shared restriction once.
+    pub fn and(&self, extra: &Self) -> Self {
         let mut narrowed = self.clone();
-        if !extra.is_identity() {
-            narrowed.scope = narrowed.scope.then(extra);
-            narrowed.parts.push(Arc::new(extra.clone()));
+        for part in &extra.parts {
+            if !narrowed.parts.iter().any(|p| Arc::ptr_eq(p, part)) {
+                narrowed.scope = narrowed.scope.then(part.as_ref());
+                narrowed.parts.push(part.clone());
+            }
         }
-        narrowed
-    }
-
-    /// Combines this grant with `extra`, intersecting both sealed row scopes and keeping all
-    /// column guards and veils from both grants.
-    pub fn and_permit(&self, extra: &Self) -> Self {
-        let mut narrowed = self.clone();
-        if !extra.scope.is_identity() {
-            narrowed.scope = if narrowed.scope.is_identity() {
-                extra.scope.clone()
-            } else {
-                narrowed.scope.then(&extra.scope)
-            };
-            narrowed.parts.extend(extra.parts.iter().cloned());
-        }
-        narrowed.columns.0.extend(extra.columns.0.iter().cloned());
+        narrowed.columns.extend(&extra.columns);
         narrowed
     }
 
@@ -272,30 +279,12 @@ impl<T: Queryable> Permit<T> {
         self.columns.check_access(plan, true)
     }
 
-    /// Check a detached row question without recording an execution.
-    pub fn validate_rows(&self, plan: &LogicalPlan<T>) -> Result<(), Denied> {
-        self.columns.check_access(plan, false)
-    }
-
-    pub fn is_column_allowed(&self, column: &ColumnDef, usage: ColumnUsage) -> bool {
-        self.columns.allows(column, usage)
-    }
-
-    /// Whether any bound guard contributor masks or redacts `column`.
-    pub fn veils_column(&self, column: &ColumnDef) -> bool {
-        self.columns.veils(column)
-    }
-
-    /// Check one column use without a plan, keeping the guard's reason for a refusal.
-    pub fn check_column(&self, column: &ColumnDef, usage: ColumnUsage) -> Result<(), Denied> {
-        self.columns.check_column(column, usage)
-    }
-
     pub fn present(&self, column: &ColumnDef, value: &Scalar) -> String {
         self.scalar(Some(column), value)
     }
 
-    pub fn presenter(&self) -> &Columns<'static, T> {
+    /// Column access and presentation under this grant.
+    pub fn columns(&self) -> &Columns<'g, T> {
         &self.columns
     }
 

@@ -28,20 +28,6 @@ impl<T: Queryable> ColumnAccess for Columns<'_, T> {
     }
 }
 
-impl<T: Queryable> ColumnAccess for Permit<T> {
-    fn check(&self, col: &ColumnDef, usage: ColumnUsage) -> Result<(), Denied> {
-        self.check_column(col, usage)
-    }
-
-    fn allows(&self, col: &ColumnDef, usage: ColumnUsage) -> bool {
-        self.is_column_allowed(col, usage)
-    }
-
-    fn veils(&self, col: &ColumnDef) -> bool {
-        self.veils_column(col)
-    }
-}
-
 pub(crate) fn lookup_column(
     schema: &'static Schema,
     path: &str,

@@ -47,7 +47,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }))?;
 
     // The caller sees tenant 42 only, whatever the request asks for.
-    let permit = Permit::from_filter(Ticket::rule(|t| t.tenant_id == 42));
+    let permit = Permit::from(Ticket::rule(|t| t.tenant_id == 42));
     let limits = WireLimits { default_take: 10, max_take: 50 };
     let rows = request.execute_sync(&tickets, Some(&permit), limits)?;
 
@@ -60,7 +60,7 @@ Even an unfiltered request stays restricted to tenant 42.
 
 ## Column grants and veiling
 
-`Permit::from_filter` restricts rows while leaving columns readable. To refuse private columns or veil sensitive values before they reach JSON or schema discovery, pair the row filter with a `GuardContributor` in `Permit::new`:
+`Permit::from(rule)` restricts rows while leaving columns readable. To refuse private columns or veil sensitive values before they reach JSON or schema discovery, pair the row filter with a `GuardContributor` in `Permit::new`:
 
 ```rust
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Permit, Veil};

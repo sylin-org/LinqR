@@ -46,8 +46,11 @@ struct Summary {
     doubled: i64,
 }
 
-#[derive(Validatable)]
 struct Orders(Vec<Order>);
+
+impl AsRef<[Order]> for Orders {
+    fn as_ref(&self) -> &[Order] { &self.0 }
+}
 
 #[relational(table = "shipments")]
 #[derive(Queryable)]
@@ -108,8 +111,8 @@ fn control_flow_and_rules_expand_inside_q() {
 #[test]
 fn rules_projections_and_batches_expand() {
     let policy = Order::policy();
-    assert!(Orders(orders()).validate(&policy).is_ok());
-    assert!(Orders(vec![order(9, 1, Stage::Draft, -5, None)]).validate(&policy).is_err());
+    assert!(policy.validate_batch(Orders(orders())).is_ok());
+    assert!(policy.validate_batch(Orders(vec![order(9, 1, Stage::Draft, -5, None)])).is_err());
 
     let rows = orders();
     let plain = rows.query(|o| o.id <= 2).select(|o| Summary(o.id, o.total * 2)).all().unwrap();
@@ -134,8 +137,8 @@ impl GuardContributor<()> for NoEmail {
 fn guard_notes_scope_rows_and_refuse_a_column() {
     let rows = orders();
     let permit = Permit::new(Order::rule(q!(|o| o.tenant_id == 2)), Guard::allow_unclassified().with(NoEmail), ());
-    assert_eq!(rows.as_slice().permit(&permit).select(|o| o.id).all().unwrap(), [3, 4]);
-    let refused = rows.as_slice().permit(&permit).select(|o| o.email).all();
+    assert_eq!(rows.as_slice().under(&permit).select(|o| o.id).all().unwrap(), [3, 4]);
+    let refused = rows.as_slice().under(&permit).select(|o| o.email).all();
     assert!(matches!(refused, Err(GuardedError::Denied(ref denied)) if denied.field == "email"));
 }
 
@@ -182,6 +185,6 @@ fn a_name_reserved_in_2024_stays_usable() {
         [Reading { gen: 40 }, Reading { gen: -3 }]
     );
     assert_eq!(rows.select(|t| Reading(t.gen)).all().unwrap().len(), 2);
-    assert!((&rows[1]).validate(&Turbine::policy()).is_err());
+    assert!(Turbine::policy().validate(&rows[1]).is_err());
     assert_eq!(Turbine::schema().columns.iter().map(column_name).collect::<Vec<_>>(), ["id", "generation"]);
 }

@@ -9,7 +9,7 @@
 //! ```
 //! use linqr::prelude::*;
 //! use linqr_cedar::cedar_policy::{Authorizer, Context, Entities, PolicySet, Request};
-//! use linqr_cedar::{emit_when, lift_authorization};
+//! use linqr_cedar::{when, authorized};
 //!
 //! #[derive(Queryable)]
 //! struct Ticket {
@@ -21,7 +21,7 @@
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     // LinqR to Cedar: a filter becomes a `when` clause.
 //!     let urgent = Ticket::rule(|t| t.open && t.points >= 8);
-//!     let clause = emit_when(&urgent)?;
+//!     let clause = when(&urgent)?;
 //!     let policies: PolicySet = format!("permit (principal, action, resource) {clause};").parse()?;
 //!
 //!     // Cedar to LinqR: with the resource unknown, what Cedar leaves undecided becomes a filter.
@@ -31,7 +31,7 @@
 //!         .context(Context::empty())
 //!         .build();
 //!     let partial = Authorizer::new().is_authorized_partial(&request, &policies, &Entities::empty());
-//!     let allowed: Rule<Ticket> = lift_authorization(&partial)?;
+//!     let allowed: Rule<Ticket> = authorized(&partial)?;
 //!
 //!     let tickets = vec![
 //!         Ticket { id: 41, open: true, points: 3 },
@@ -51,8 +51,8 @@ mod emit;
 mod lift;
 
 pub use cedar_policy;
-pub use emit::{emit_when, CedarEmitRefusal};
-pub use lift::{lift_authorization, lift_permit, lift_permit_with_guard, CedarLiftRefusal};
+pub use emit::{when, CedarEmitRefusal};
+pub use lift::{authorized, CedarLiftRefusal};
 
 use linqr::ir::{CmpOp, ValueKind};
 
@@ -179,7 +179,7 @@ mod tests {
 
         for filter in &filters {
             let expected: Vec<i64> = filter.on(&rows).select(|p| p.id).all().unwrap();
-            let clause = emit_when(filter).unwrap();
+            let clause = when(filter).unwrap();
             let cedar: PolicySet =
                 format!("permit (principal, action, resource) {clause};")
                     .parse()
@@ -192,7 +192,7 @@ mod tests {
                 &cedar,
                 &Entities::empty(),
             );
-            let lifted = lift_authorization::<Item>(&partial).unwrap();
+            let lifted = authorized::<Item>(&partial).unwrap();
             let actual: Vec<i64> = lifted.on(&rows).select(|p| p.id).all().unwrap();
             assert_eq!(actual, expected);
         }
@@ -208,7 +208,7 @@ mod tests {
             &opt_cedar,
             &Entities::empty(),
         );
-        let lifted = lift_authorization::<Item>(&partial).unwrap();
+        let lifted = authorized::<Item>(&partial).unwrap();
         let actual: Vec<i64> = lifted.on(&rows).select(|p| p.id).all().unwrap();
         assert_eq!(actual, vec![1]);
 
@@ -225,7 +225,7 @@ mod tests {
                 &Entities::empty(),
             );
             assert_eq!(
-                lift_authorization::<Item>(&partial).unwrap_err(),
+                authorized::<Item>(&partial).unwrap_err(),
                 CedarLiftRefusal::UnsupportedExpression,
                 "pattern {bad_pattern} must be refused"
             );
@@ -235,12 +235,12 @@ mod tests {
     #[test]
     fn emission_preserves_capture_errors() {
         let tick = std::cell::Cell::new(0);
-        let plan = Item::plan().query(|item| {
+        let plan = Item::rule(|item| {
             tick.set(tick.get() + 1);
             item.id >= tick.get() && item.note.is_some()
         });
         assert_eq!(
-            emit_when(&plan),
+            when(&plan),
             Err(CedarEmitRefusal::Capture(CaptureError::ReplayDrift))
         );
     }
@@ -249,19 +249,19 @@ mod tests {
     fn decimal_columns_and_literals_refuse_cleanly_without_affecting_other_columns() {
         // 1. Emit refusals for Decimal fields (comparisons, nullable checks, in-set, arithmetic):
         assert_eq!(
-            emit_when(&Item::rule(|p| p.price == Decimal::new(10, 0))),
+            when(&Item::rule(|p| p.price == Decimal::new(10, 0))),
             Err(CedarEmitRefusal::UnsupportedAttribute("price".into()))
         );
         assert_eq!(
-            emit_when(&Item::rule(q!(|p| p.price >= Decimal::new(1050, 2)))),
+            when(&Item::rule(q!(|p| p.price >= Decimal::new(1050, 2)))),
             Err(CedarEmitRefusal::UnsupportedAttribute("price".into()))
         );
         assert_eq!(
-            emit_when(&Item::rule(|p| p.discount.is_some())),
+            when(&Item::rule(|p| p.discount.is_some())),
             Err(CedarEmitRefusal::UnsupportedAttribute("discount".into()))
         );
         assert_eq!(
-            emit_when(&Item::rule(|p| p.price.is_in([
+            when(&Item::rule(|p| p.price.is_in([
                 Decimal::new(10, 0),
                 Decimal::new(20, 0)
             ]))),
@@ -284,7 +284,7 @@ mod tests {
                 &cedar,
                 &Entities::empty(),
             );
-            let err = lift_authorization::<Item>(&partial).unwrap_err();
+            let err = authorized::<Item>(&partial).unwrap_err();
             assert!(
                 matches!(err, CedarLiftRefusal::UnsupportedAttribute(ref p) if p == "price" || p == "discount"),
                 "expected UnsupportedAttribute for `{cond}`, got {err:?}"
@@ -292,7 +292,7 @@ mod tests {
         }
 
         // 3. Supported columns on an entity that also carries Decimal fields still emit & lift cleanly:
-        let clause = emit_when(&Item::rule(|p| p.id >= 2 && p.label.contains("plain"))).unwrap();
+        let clause = when(&Item::rule(|p| p.id >= 2 && p.label.contains("plain"))).unwrap();
         let cedar: PolicySet = format!("permit (principal, action, resource) {clause};")
             .parse()
             .unwrap();
@@ -301,11 +301,11 @@ mod tests {
             &cedar,
             &Entities::empty(),
         );
-        assert!(lift_authorization::<Item>(&partial).is_ok());
+        assert!(authorized::<Item>(&partial).is_ok());
     }
 
     #[test]
-    fn lift_permit_combines_cedar_row_scope_and_column_guard() {
+    fn authorized_rows_compose_with_a_column_guard() {
         use linqr::entity::ColumnDef;
         use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError};
 
@@ -351,10 +351,10 @@ mod tests {
             &Entities::empty(),
         );
 
-        let row_only = lift_permit::<Item>(&partial).unwrap();
+        let row_only = authorized::<Item>(&partial).unwrap();
         assert_eq!(
             (&rows)
-                .permit(&row_only)
+                .under(&row_only)
                 .select(|p| p.id)
                 .all()
                 .unwrap(),
@@ -362,10 +362,10 @@ mod tests {
         );
 
         let guard = Guard::allow_unclassified().with(DenyNote);
-        let guarded = lift_permit_with_guard::<Item, _>(&partial, guard, ()).unwrap();
+        let guarded = Permit::new(row_only, guard, ());
         assert_eq!(
             (&rows)
-                .permit(&guarded)
+                .under(&guarded)
                 .query(|p| p.id == 2 || p.id == 3)
                 .select(|p| p.id)
                 .all()
@@ -373,7 +373,7 @@ mod tests {
             Vec::<i64>::new()
         );
         let denied = (&rows)
-            .permit(&guarded)
+            .under(&guarded)
             .select(|p| p.note)
             .all()
             .unwrap_err();
@@ -384,17 +384,17 @@ mod tests {
     }
 
     #[test]
-    fn emit_when_refuses_unsupported_string_transforms_and_suffix() {
+    fn when_refuses_unsupported_string_transforms_and_suffix() {
         assert_eq!(
-            emit_when(&Item::rule(|p| p.label.ends_with("x"))),
+            when(&Item::rule(|p| p.label.ends_with("x"))),
             Err(CedarEmitRefusal::UnsupportedExpression)
         );
         assert_eq!(
-            emit_when(&Item::rule(|p| p.label.to_lowercase() == "plain")),
+            when(&Item::rule(|p| p.label.to_lowercase() == "plain")),
             Err(CedarEmitRefusal::UnsupportedExpression)
         );
         assert_eq!(
-            emit_when(&Item::rule(|p| p.label.to_uppercase() == "PLAIN")),
+            when(&Item::rule(|p| p.label.to_uppercase() == "PLAIN")),
             Err(CedarEmitRefusal::UnsupportedExpression)
         );
     }

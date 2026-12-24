@@ -44,15 +44,15 @@ In the remaining tables, `open` stands for `tickets.query(|t| t.open)` and each 
 | `select` | Project a field, tuple, computed value, or `#[derive(Projection)]` struct. | `open.select(\|t\| (t.id, t.points))` |
 | `select_fields` | Project a runtime-chosen list of column paths into `ScalarRow`s. | `Ticket::plan().select_fields(&["id", "title"])?` |
 | `distinct` | Deduplicate rows or projected values. | `open.select(\|t\| t.owner).distinct()` |
-| `scoped` / `scoped_filter` / `scoped_permit` | Seal a mandatory row filter ahead of caller stages on a base source (including join inputs). | `table.scoped(\|t\| t.tenant_id == tenant)` |
-| `permit` | Attach a sealed row filter and column rules at a base single-entity source boundary. | `table.permit(&permit)` |
-| `guarded` | Attach a column guard with borrowed context at a base single-entity source boundary. | `tickets.guarded(&guard, &ctx)` |
+| `scoped` / `under` | Seal a mandatory row rule ahead of caller stages, including on a join input. | `table.under(&tenant)` |
+| `under` with a grant | Enforce a row scope and column checks. Borrow a request context with `guard.on(&ctx)`. | `table.under(&permit)` |
+| `under` on a question | Review a question without reading rows. The reviewed question retains the permit. | `let checked = question.under(&permit)?; checked.on(&tickets)?` |
 
 ## Execute a terminal
 
 A terminal on a collection or a synchronous store returns a `Result` directly. For async sources, await the terminal. Use `all` for a vector of rows, `collect` for a chosen collection and `rows` for a cursor. A detached terminal builds a reusable question.
 
-Tables and collections are queried by borrow, so `table.query(..)` does not consume them. Handles created with `scoped`, `permit`, or `guarded` are values; borrow them (`(&tenant).query(..)`) when reusing them across queries.
+Tables and collections are queried by borrow, so `table.query(..)` does not consume them. Handles created with `scoped` or `under` are values. Borrow them (`(&tenant).query(..)`) when reusing them across queries.
 
 | Terminal | What it returns | Example |
 | --- | --- | --- |
@@ -67,6 +67,9 @@ Tables and collections are queried by borrow, so `table.query(..)` does not cons
 | `sum` / `avg` / `min` / `max` | Checked single-measure reductions (associative `i128`/`u128` for integer `sum`). | `open.sum(\|t\| t.points)?` |
 | `summarize` | Fold multiple measures (`count`, `sum`, `min`, `max`, `avg`) in one pass or server query. | `open.summarize(\|g\| (g.count(), g.sum(\|t\| t.points)))?` |
 | `seek_after(cursor, n)` | Return `SeekPage<Out>`. The next cursor encodes order keys and requires unmasked fields. | `ranked.seek_after(cursor.as_ref(), 20).await?` |
+| `passing` / `failing` | Select rows meeting all required checks or failing at least one. | `policy.failing().on(&tickets).count()?` |
+| `validate` / `validate_batch` | Accept the original input or return it with violations or an evaluation error. | `policy.validate(ticket)?` |
+| `triage` | Split a batch into accepted and rejected rows with rejection indices. | `policy.triage(&tickets)?` |
 | `audit(&policy)` | Explain rows violating any rule (`Must` or `Warn`), pushed down to the source. Narrow with `policy.only(RuleSeverity::Must)`. | `tickets.audit(&policy)?` |
 | `ask(&question)` | Ask any source a saved detached `Question`. | `table.ask(&workload).await?` |
 | `into_source` / `retain_matching` | Move owned rows from `Vec`/`VecDeque` or filter collections in place. | `tickets.retain_matching(\|t\| t.open)?` |
@@ -98,7 +101,7 @@ On vectors whose elements implement `Ord`, call `LinqSource::max(&tickets, |t| t
 | `verify` | Verify live SQLite or PostgreSQL table schema, nullability, unique keys, and `COLLATE "C"` (`SchemaDrift`). | `table.verify().await?` or `db.verify::<Ticket>().run()?` |
 | `with` / `without` | Keep each parent once if the relationship holds / fails. Reuse `lines.on(&items)` with `at_least(n)`, `every(rule.test())` or `sum(value).above(n)`. | `orders.with(items.on(\|o, i\| o.id == i.order_id))` |
 | `#[rules]` with `#[must]` and `#[should]` | Collect required (`Must`) and advisory (`Warn`) checks; slice with `policy.only(severity)`. | `let policy = Ticket::policy();` |
-| `Verify` (`feature = "verify"`) | Prove `is_satisfiable`, `is_subset_of`, `is_disjoint`, `compare`, materialize concrete `T` counterexamples, and `policy.audit_rules()`. | `critical.is_subset_of(&urgent)` |
+| `Rule` (`feature = "verify"`) | Prove `is_satisfiable`, `implies`, `is_disjoint`, `compare`, materialize concrete `T` counterexamples, and `policy.audit_rules()`. | `critical.implies(&urgent)` |
 | `Router<T>` (`feature = "router"`) | Find matching subscriptions for an event or a change to a row. | `router.route(&event)` or `router.route_cdc(Some(&old), Some(&new))` |
 | `sql::advise_indexes` | Suggest indexes from logical plans with the `linqr-store` feature `sql`. | `advise_indexes(IndexDialect::Postgres, [&*plan])` |
 

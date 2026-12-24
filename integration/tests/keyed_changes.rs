@@ -149,17 +149,17 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
     let expected = vec![(42u64, 8i64), (43u64, 13i64)];
 
     let mem_closure = canonical_sorted_pairs(
-        plan_closure.on(&(&tickets).permit(&tenant1_permit))
+        plan_closure.on(&(&tickets).under(&tenant1_permit))
             .all()
             .unwrap(),
     );
     let mem_q = canonical_sorted_pairs(
-        plan_q.on(&(&tickets).permit(&tenant1_permit))
+        plan_q.on(&(&tickets).under(&tenant1_permit))
             .all()
             .unwrap(),
     );
     let sql_closure = canonical_sorted_pairs(
-        plan_closure.on(&(&sql_table).permit(&tenant1_permit))
+        plan_closure.on(&(&sql_table).under(&tenant1_permit))
             .all()
             .unwrap(),
     );
@@ -215,7 +215,7 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
 
     assert!(
         (&tickets)
-            .permit(&tenant1_permit)
+            .under(&tenant1_permit)
             .select(|t| (t.id, t.secret_note))
             .all()
             .is_err()
@@ -335,7 +335,7 @@ async fn revocation_mid_subscription_and_zero_reads_on_refused_queries() {
         let rev = rev_c.clone();
         let prep = prep_c.clone();
         async move {
-            let tenant = Permit::from_filter(Ticket::rule(|t| t.tenant_id == 1));
+            let tenant = Permit::from(Ticket::rule(|t| t.tenant_id == 1));
             let rows_owned = {
                 let idx = step.load(Ordering::SeqCst);
                 snaps.lock().unwrap()[idx].clone()
@@ -345,13 +345,13 @@ async fn revocation_mid_subscription_and_zero_reads_on_refused_queries() {
             let keyed_rows = if rev.load(Ordering::SeqCst) {
                 let deny_points = Guard::allow_unclassified().with(DenyColumn("points"));
                 let bound = prep
-                    .bind((&rows_owned).permit(&tenant).guarded(&deny_points, &()))
+                    .bind((&rows_owned).under(&tenant).under(&deny_points.on(&())))
                     .map_err(WireExecError::Wire)?;
                 reads.fetch_add(1, Ordering::SeqCst);
                 bound.run()?
             } else {
                 let bound = prep
-                    .bind((&rows_owned).permit(&tenant))
+                    .bind((&rows_owned).under(&tenant))
                     .map_err(WireExecError::Wire)?;
                 reads.fetch_add(1, Ordering::SeqCst);
                 bound.run()?
@@ -636,7 +636,7 @@ async fn deterministic_revocation_races_mid_pending_read_and_in_hand_delivery() 
 
     impl linqr::ScopeExt for BarrierAsyncProvider {
         type Scoped = Self;
-        fn scoped_filter(self, filter: &linqr::Rule<Ticket>) -> Self {
+        fn seal(self, filter: &linqr::Rule<Ticket>) -> Self {
             linqr::scoped::NarrowScope::narrow(self, filter)
         }
     }
@@ -678,7 +678,7 @@ async fn deterministic_revocation_races_mid_pending_read_and_in_hand_delivery() 
                     None
                 };
                 self.completions.fetch_add(1, Ordering::SeqCst);
-                let scoped = (&self.rows).scoped_filter(&self.scope);
+                let scoped = (&self.rows).under(&self.scope);
                 (&scoped).exec_fetch(&plan, fetch)
             })
         }
@@ -686,7 +686,7 @@ async fn deterministic_revocation_races_mid_pending_read_and_in_hand_delivery() 
         fn count_async(self, plan: LogicalPlan<Ticket>) -> Self::CountFuture {
             Box::pin(async move {
                 self.entries.fetch_add(1, Ordering::SeqCst);
-                let scoped = (&self.rows).scoped_filter(&self.scope);
+                let scoped = (&self.rows).under(&self.scope);
                 (&scoped).exec_count(&plan)
             })
         }
@@ -697,7 +697,7 @@ async fn deterministic_revocation_races_mid_pending_read_and_in_hand_delivery() 
         ) -> Self::AggregateFuture<Out> {
             Box::pin(async move {
                 self.entries.fetch_add(1, Ordering::SeqCst);
-                let scoped = (&self.rows).scoped_filter(&self.scope);
+                let scoped = (&self.rows).under(&self.scope);
                 (&scoped).exec_aggregate(&question)
             })
         }
@@ -949,7 +949,7 @@ proptest! {
             .unwrap();
 
         rt.block_on(async move {
-            let permit = Permit::from_filter(Ticket::rule(|t| t.tenant_id == 1));
+            let permit = Permit::from(Ticket::rule(|t| t.tenant_id == 1));
             let codec = build_codec();
             let text_cmd = format!("tickets where open = true and points >= {threshold} select id, points");
             let decoded = codec.decode(&text_cmd).unwrap();
@@ -994,7 +994,7 @@ proptest! {
                 history
                     .iter()
                     .map(|snap| {
-                        typed_plan.on(&snap.permit(&permit))
+                        typed_plan.on(&snap.under(&permit))
                             .take(max_rows.saturating_add(1))
                             .all()
                             .map(CompleteSnapshot::new)
@@ -1166,7 +1166,7 @@ async fn m4_shared_sample_hub_reduces_reads_isolates_grants_and_tears_down_on_la
     .unwrap();
 
     // Subscriber A: tenant 1, assignee unveiled.
-    let permit_a = Permit::from_filter(Ticket::rule(|t| t.tenant_id == 1));
+    let permit_a = Permit::from(Ticket::rule(|t| t.tenant_id == 1));
     let sel_a = Arc::new(wq.compile_keyed_selection(Some(&permit_a), 16).unwrap());
     // Subscriber B: tenant 2, assignee veiled (`redacted`).
     let guard_b = Guard::allow_unclassified().with(DenySecretVeilAssignee);

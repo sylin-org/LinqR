@@ -736,7 +736,7 @@ impl<'a, D, T: Queryable, Access> Dataset<'a, D, T, Access> {
 impl<'a, D: DriverBase, T: Queryable, A: ScopableAccess> ScopeExt for &Dataset<'a, D, T, A> {
     type Scoped = ScopedDataset<'a, D, T>;
 
-    fn scoped_filter(self, filter: &Rule<T>) -> Self::Scoped {
+    fn seal(self, filter: &Rule<T>) -> Self::Scoped {
         ScopedDataset::bind(self.input.clone()).narrow(filter)
     }
 }
@@ -1702,7 +1702,7 @@ mod tests {
     }
 
     #[test]
-    fn db_table_scoped_permit_and_rows_work_sync_and_async() {
+    fn db_table_row_scope_and_rows_work_sync_and_async() {
         let driver = MockSyncDriver::new(
             1,
             vec![
@@ -1744,14 +1744,14 @@ mod tests {
         assert!(last.has_filter);
         assert!(last.params.contains(&Scalar::I64(7)));
 
-        // `.permit(&permit)` checks column access before hitting the driver and pushes row scope
+        // `.under(&permit)` checks column access before hitting the driver and pushes row scope
         let guard = Guard::allow_unclassified().with(DenySecret);
         let permit = Permit::new(Order::rule(|o| o.tenant == 9), guard, false);
-        let denied = orders.permit(&permit).all();
+        let denied = orders.under(&permit).all();
         assert!(matches!(denied, Err(GuardedError::Denied(_))));
 
         let permitted = orders
-            .permit(&permit)
+            .under(&permit)
             .query(|o| o.id > 0)
             .select(|o| (o.id, o.tenant)).all()
             .unwrap();
@@ -1915,9 +1915,9 @@ mod tests {
 
         let guard = Guard::allow_unclassified().with(DenyClassified);
 
-        // 1. Boundary `.guarded(..)` / `.permit(..)` on base datasets refuses classified columns
+        // 1. Boundary `.under(..)` on base datasets refuses classified columns
         //    before hitting the driver, and seals mandatory predicates once per distinct grant.
-        let denied_line = lines.guarded(&guard, &()).query(|l| l.unit_cost > 0).count();
+        let denied_line = lines.under(&guard.on(&())).query(|l| l.unit_cost > 0).count();
         assert!(matches!(
             denied_line,
             Err(GuardedError::Denied(ref d)) if d.field == "unit_cost" && d.usage == ColumnUsage::Filter
@@ -1925,8 +1925,8 @@ mod tests {
         assert!(driver.calls().is_empty());
 
         let order_permit = Permit::new(Order::rule(|o| o.tenant == 42), guard.clone(), ());
-        let narrowed = order_permit.and_filter(&Order::rule(|o| o.id >= 5));
-        let permitted = orders.permit(&order_permit).permit(&narrowed);
+        let narrowed = order_permit.and(&Permit::from(Order::rule(|o| o.id >= 5)));
+        let permitted = orders.under(&order_permit).under(&narrowed);
         let ids: Vec<i64> = (&permitted).select(|o| o.id).all().unwrap();
         assert_eq!(ids, vec![10]);
         let call = driver.calls().pop().unwrap();
@@ -1937,13 +1937,13 @@ mod tests {
         );
         assert!(call.params.contains(&Scalar::I64(5)));
 
-        // 2. Multi-relation joins and semi-joins compose row-scoped datasets natively (`scoped` / `scoped_permit`).
+        // 2. Multi-relation joins and semi-joins compose row-scoped datasets natively (`scoped` / `row_scope`).
         let driver2 = MockSyncDriver::new(
             1,
             vec![vec![Scalar::I64(10), Scalar::Str("sku-1".into())]],
         );
         let db2 = Db::new(driver2.clone());
-        let s_orders = db2.table::<Order>().scoped_permit(&narrowed);
+        let s_orders = db2.table::<Order>().under(&Order::rule(|o| o.tenant == 42 && o.id >= 5));
         let s_lines = db2.table::<CostLine>().scoped(|l| l.id > 0);
         let joined = (&s_orders)
             .join(s_lines.on(|o, l| o.id == l.order_id))

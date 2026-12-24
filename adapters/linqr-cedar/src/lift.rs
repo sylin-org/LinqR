@@ -5,7 +5,6 @@ use cedar_policy::{
 };
 use cedar_policy_core::est::Clause;
 use linqr::entity::{Schema, SymVal};
-use linqr::guard::{Guard, Permit};
 use linqr::ir::{
     CmpOp, ExprNode, FieldId, PredicateBuilder, PredicateExpr, Scalar, ValueKind, ValueType,
 };
@@ -74,7 +73,7 @@ impl std::error::Error for CedarLiftRefusal {}
 /// Optional (`Option<T>`) attributes in the schema must be guarded in Cedar by `resource has attr`
 /// (in a conjunction) or `!(resource has attr)` (in a disjunction); unguarded reads of optional
 /// attributes are refused because Cedar skips a policy on `AttrDoesNotExist`.
-pub fn lift_authorization<T: Queryable>(
+pub fn authorized<T: Queryable>(
     response: &PartialResponse,
 ) -> Result<Rule<T>, CedarLiftRefusal> {
     if response.definitely_errored().next().is_some() {
@@ -148,28 +147,6 @@ fn lift<'id, T: Queryable>(
     }
     let permitted = cx.arena.intern(ExprNode::Not(forbids));
     Ok(cx.arena.mk_and(permits, permitted))
-}
-
-/// Lifts the allow decision for a Cedar partial-evaluation response into a unified [`Permit<T>`]
-/// enforcing the lifted row filter with no column restrictions.
-pub fn lift_permit<T: Queryable>(
-    response: &PartialResponse,
-) -> Result<Permit<T>, CedarLiftRefusal> {
-    Ok(Permit::from_filter(lift_authorization::<T>(response)?))
-}
-
-/// Lifts the allow decision for a Cedar partial-evaluation response and pairs the resulting row
-/// filter with a column [`Guard`] and `context` into a unified [`Permit<T>`].
-pub fn lift_permit_with_guard<T, Ctx>(
-    response: &PartialResponse,
-    guard: Guard<Ctx>,
-    context: Ctx,
-) -> Result<Permit<T>, CedarLiftRefusal>
-where
-    T: Queryable,
-    Ctx: Send + Sync + 'static,
-{
-    Ok(Permit::new(lift_authorization::<T>(response)?, guard, context))
 }
 
 struct Lift<'a, 'id> {

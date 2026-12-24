@@ -26,7 +26,7 @@ where
     where
         Mon: Observe<Self::Item>,
     {
-        match source.split_restricted(|cols| cols.check_question(question.plan(), question.terminal())) {
+        match source.split_restricted(|cols| cols.check_question(question, true)) {
             Ok(inner) => Op::answer_sync(question, inner, monitor).map_err(GuardedError::Source),
             Err(denied) => {
                 let err = GuardedError::Denied(denied);
@@ -55,7 +55,7 @@ where
         Mon: Observe<Self::Item>,
     {
         let q = binding.question();
-        let split = source.split_restricted(|cols| cols.check_question(q.plan(), q.terminal()));
+        let split = source.split_restricted(|cols| cols.check_question(q, true));
         match split {
             Ok(inner) => PrecheckedFuture::Running(
                 Op::answer_async(binding, inner, monitor),

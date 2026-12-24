@@ -87,7 +87,7 @@ impl<T: Queryable, Out, M> Plan<T, Out, M> {
     where
         M: WholeRowMode,
     {
-        let violations = Plan::<T>::from_logical(self.logical).then(&policy.any_violating_filter());
+        let violations = Plan::<T>::from_logical(self.logical).then(&policy.audit_filter());
         Question::new(violations.logical, AuditOp::new(policy.clone()))
     }
 

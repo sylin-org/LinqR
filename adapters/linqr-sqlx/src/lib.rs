@@ -16,7 +16,7 @@
 //!
 //! ```
 //! use linqr::prelude::*;
-//! use linqr_sqlx::{compile_postgres_where, push_postgres, Postgres};
+//! use linqr_sqlx::{Postgres, PushFilter};
 //! use sqlx::{PgPool, QueryBuilder};
 //!
 //! #[derive(Queryable)]
@@ -36,9 +36,8 @@
 //!     let count = unassigned.on(&tickets).count().await?;
 //!
 //!     // Or add the same rule to a statement of your own.
-//!     let predicate = compile_postgres_where(&unassigned)?;
-//!     let mut query = QueryBuilder::new("SELECT id FROM tickets WHERE ");
-//!     push_postgres(&mut query, &predicate);
+//!     let mut query = QueryBuilder::<sqlx::Postgres>::new("SELECT id FROM tickets WHERE ");
+//!     query.push_filter(&unassigned)?;
 //!     let ids: Vec<i64> = query.build_query_scalar().fetch_all(pool).await?;
 //!
 //!     Ok((count, ids))
@@ -332,6 +331,26 @@ pub fn compile_sqlite<T: Queryable, Out, Mode>(
         values,
         artifact.outputs.clone(),
     ))
+}
+
+/// Append a bound predicate to a caller-owned SQLx statement. The builder selects
+/// the dialect. Compilation finishes before the statement is modified.
+pub trait PushFilter {
+    fn push_filter<T: Queryable>(&mut self, rule: &linqr::Rule<T>) -> Result<&mut Self, StorageError>;
+}
+
+impl PushFilter for QueryBuilder<SqlxSqliteBackend> {
+    fn push_filter<T: Queryable>(&mut self, rule: &linqr::Rule<T>) -> Result<&mut Self, StorageError> {
+        push_sqlite(self, &compile_sqlite_where(rule)?);
+        Ok(self)
+    }
+}
+
+impl PushFilter for QueryBuilder<SqlxPostgres> {
+    fn push_filter<T: Queryable>(&mut self, rule: &linqr::Rule<T>) -> Result<&mut Self, StorageError> {
+        push_postgres(self, &compile_postgres_where(rule)?);
+        Ok(self)
+    }
 }
 
 /// Compiles a filter-only plan into an unqualified SQLite `WHERE` predicate fragment.

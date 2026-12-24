@@ -218,7 +218,7 @@ impl GuardContributor<bool> for DenySecret {
 }
 
 #[test]
-fn jsondoc_db_collection_exec_rows_monitor_scoped_permit_and_seek(
+fn jsondoc_db_collection_exec_rows_monitor_row_scope_and_seek(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let items = vec![
         Item {
@@ -296,12 +296,12 @@ fn jsondoc_db_collection_exec_rows_monitor_scoped_permit_and_seek(
     let scoped_ids: Vec<u64> = scoped.take(1).select(|i| i.id).all()?;
     assert_eq!(scoped_ids, vec![4]);
 
-    // `.permit(&permit)` enforces column denial and pushes row scope.
+    // `.under(&permit)` enforces column denial and pushes row scope.
     let guard = Guard::allow_unclassified().with(DenySecret);
     let permit = Permit::new(Item::rule(|i| i.tenant_id == 7), guard, false);
-    assert!(matches!(col.permit(&permit).all(), Err(GuardedError::Denied(_))));
+    assert!(matches!(col.under(&permit).all(), Err(GuardedError::Denied(_))));
     let permitted: Vec<(u64, String)> = col
-        .permit(&permit)
+        .under(&permit)
         .query(|i| i.id >= 2)
         .order_by(|i| i.id)
         .select(|i| (i.id, i.label)).all()

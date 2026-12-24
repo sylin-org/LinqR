@@ -115,6 +115,8 @@ fn required_violations<T: Queryable>(
     policy: &Policy<T>,
     row: &T,
 ) -> impl Iterator<Item = Violation> + use<T> {
+    // A validation decision preserves the input and first error. Forms also
+    // need the failing columns, including when a calculation overflowed.
     policy
         .explain(row)
         .into_iter()
@@ -122,6 +124,9 @@ fn required_violations<T: Queryable>(
 }
 
 fn rule_message(violation: &Violation) -> String {
+    if let Some(error) = &violation.error {
+        return format!("{} ({})", error, violation.code);
+    }
     if violation.description.is_empty() {
         violation.code.clone()
     } else {

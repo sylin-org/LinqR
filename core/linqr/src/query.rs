@@ -670,6 +670,11 @@ impl<T: Queryable> Rule<T> {
         self | T::rule(f)
     }
 
+    /// Match the rows that fail this rule, preserving evaluation errors.
+    pub fn failing(&self) -> Self {
+        !self
+    }
+
     /// Rows accepted by this filter and rejected by `other`.
     pub fn except(&self, other: &Self) -> Self {
         self & !other

@@ -1083,8 +1083,8 @@ mod tests {
 
         let guard = Guard::allow_unclassified().with(DenySecret);
         let permit_a = Permit::new(Item::rule(|i| i.tenant == 1), guard, ());
-        let permit_b = Permit::from_filter(Item::rule(|i| i.divisor >= 0));
-        let narrowed = permit_a.and_permit(&permit_b);
+        let permit_b = Permit::from(Item::rule(|i| i.divisor >= 0));
+        let narrowed = permit_a.and(&permit_b);
 
         let mut router = Router::<Item>::new();
         // Denied column is refused before registering anything.

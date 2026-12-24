@@ -60,7 +60,7 @@ async fn main() -> anyhow::Result<()> {
     for minimum in [100, 150] {
         let policy = eligibility(minimum)?;
         let intake = policy.triage(&invoices)?;
-        let eligible = policy.compliant_plan();
+        let eligible = policy.passing();
         let ids = eligible.select(|i| i.id);
         let local: Vec<i64> = ids.on(&invoices).all()?;
         let mut arrivals = Vec::new();

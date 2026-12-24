@@ -1,9 +1,9 @@
 use linqr::entity::ColumnDef;
 use linqr::guard::{
-    guard, AccessDecision, ColumnUsage, Guard, GuardContributor, GuardSourceExt, GuardedError,
+    guard, AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError,
     Mask, Permit, Redact,
 };
-use linqr::policy::{Policy, RuleSeverity};
+use linqr::policy::Policy;
 use linqr::prelude::*;
 use linqr_sqlite::Sqlite;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -48,17 +48,12 @@ impl GuardContributor<Context> for Access {
 
 #[test]
 fn contributors_check_usage_and_share_one_presenter_with_rules() -> anyhow::Result<()> {
-    let policy = Policy::new().with_rule(
-        "prefix",
-        RuleSeverity::Must,
-        "Known prefix",
-        Record::plan().query(|row| row.phone.starts_with("5557773333")),
-    )?;
+    let policy = Policy::<Record>::new().must("prefix", "Known prefix", |row| row.phone.starts_with("5557773333"))?;
     let row = Record {
         id: 9,
         phone: "5551236789".into(),
     };
-    let filtered = policy.compliant_plan().select(|row| row.id);
+    let filtered = policy.passing().select(|row| row.id);
     let sorted = Record::plan()
         .order_by(q!(|row| row.phone))
         .select(|row| row.id);
@@ -68,19 +63,19 @@ fn contributors_check_usage_and_share_one_presenter_with_rules() -> anyhow::Resu
     };
     let denied = Guard::allow_unclassified().with(Access);
     assert_eq!(
-        denied.check(&filtered, &context).unwrap_err().usage,
+        denied.on(&context).check(&filtered).unwrap_err().usage,
         ColumnUsage::Filter
     );
     assert_eq!(
-        denied.check(&sorted, &context).unwrap_err().usage,
+        denied.on(&context).check(&sorted).unwrap_err().usage,
         ColumnUsage::Sort
     );
     assert_eq!(
-        denied.check(&Record::plan(), &context).unwrap_err().usage,
+        denied.on(&context).check(&Record::plan()).unwrap_err().usage,
         ColumnUsage::Project
     );
     assert_eq!(context.audited.load(Ordering::Relaxed), 0);
-    let denied_report = policy.explain_with(&row, &denied.presenter(&context));
+    let denied_report = policy.explain_with(&row, &denied.on::<Record>(&context));
     assert_eq!(denied_report[0].clauses[0].actual[0].1, "[REDACTED]");
 
     let context = Context {
@@ -88,21 +83,21 @@ fn contributors_check_usage_and_share_one_presenter_with_rules() -> anyhow::Resu
         audited: AtomicUsize::new(0),
     };
     let masked = Guard::allow_unclassified().with(Access).with(Mask);
-    masked.check(&filtered, &context)?;
+    masked.on(&context).check(&filtered)?;
     assert_eq!(context.audited.load(Ordering::Relaxed), 1);
     assert!(filtered
-        .describe_presented(&masked.presenter(&context))
+        .describe_presented(&masked.on::<Record>(&context))
         .contains("***-3333"));
-    let masked_report = policy.explain_with(&row, &masked.presenter(&context));
+    let masked_report = policy.explain_with(&row, &masked.on::<Record>(&context));
     assert_eq!(masked_report[0].clauses[0].actual[0].1, "***-6789");
 
     let redacted = Guard::allow_unclassified().with(Access).with(Redact);
     assert!(filtered
-        .describe_presented(&redacted.presenter(&context))
+        .describe_presented(&redacted.on::<Record>(&context))
         .contains("[REDACTED]"));
     let permitted = Guard::allow_unclassified().with(Access);
     assert!(
-        policy.explain_with(&row, &permitted.presenter(&context))[0].clauses[0].actual[0]
+        policy.explain_with(&row, &permitted.on::<Record>(&context))[0].clauses[0].actual[0]
             .1
             .contains("5551236789")
     );
@@ -134,19 +129,19 @@ async fn guarded_and_permitted_flows_allow_unreferenced_scalar_aggregates_and_en
 
     // 1. In-memory guarded source:
     assert_eq!(
-        rows.guarded(&guard, &low_privilege)
+        rows.under(&guard.on(&low_privilege))
             .query(|r| r.id >= 2)
             .count()
             .unwrap(),
         2
     );
     assert!(rows
-        .guarded(&guard, &low_privilege)
+        .under(&guard.on(&low_privilege))
         .query(|r| r.id == 3)
         .exists()
         .unwrap());
     assert_eq!(
-        rows.guarded(&guard, &low_privilege)
+        rows.under(&guard.on(&low_privilege))
             .query(|r| r.id >= 2)
             .select(|r| r.id)
             .all()
@@ -154,7 +149,7 @@ async fn guarded_and_permitted_flows_allow_unreferenced_scalar_aggregates_and_en
         vec![2, 3]
     );
     let err = rows
-        .guarded(&guard, &low_privilege)
+        .under(&guard.on(&low_privilege))
         .query(|r| r.id >= 2)
         .all()
         .err()
@@ -178,11 +173,11 @@ async fn guarded_and_permitted_flows_allow_unreferenced_scalar_aggregates_and_en
         },
     );
     assert_eq!(
-        table.permit(&permit).query(|r| r.id >= 1).count().await.unwrap(),
+        table.under(&permit).query(|r| r.id >= 1).count().await.unwrap(),
         2
     );
     let ids: Vec<i64> = table
-        .permit(&permit)
+        .under(&permit)
         .order_by(|r| r.id)
         .select(|r| r.id)
         .all()
@@ -190,7 +185,7 @@ async fn guarded_and_permitted_flows_allow_unreferenced_scalar_aggregates_and_en
         .unwrap();
     assert_eq!(ids, vec![1, 2]);
     let whole_err: Result<Vec<Record>, _> = table
-        .permit(&permit)
+        .under(&permit)
         .query(|r| r.id == 1)
         .all()
         .await;
@@ -220,7 +215,7 @@ async fn a_served_page_can_be_followed_on_a_key_that_refuses_a_filter() -> anyho
     let (mut seen, mut cursor) = (Vec::new(), None);
     loop {
         let page = rows
-            .guarded(&guard, &())
+            .under(&guard.on(&()))
             .order_by(|r| r.id)
             .select(|r| r.id)
             .seek_after(cursor.as_ref(), 2)?;
@@ -232,10 +227,10 @@ async fn a_served_page_can_be_followed_on_a_key_that_refuses_a_filter() -> anyho
     }
     assert_eq!(seen, [1, 2, 3]);
 
-    let first = rows.guarded(&guard, &()).order_by(|r| r.id).select(|r| r.id).seek_after(None, 1)?;
+    let first = rows.under(&guard.on(&())).order_by(|r| r.id).select(|r| r.id).seek_after(None, 1)?;
     // This filter is the very comparison the cursor makes, and it is the caller's.
     let filtered = rows
-        .guarded(&guard, &())
+        .under(&guard.on(&()))
         .query(|r| r.id > 1)
         .order_by(|r| r.id)
         .select(|r| r.id)
@@ -256,7 +251,7 @@ async fn a_served_page_can_be_followed_on_a_key_that_refuses_a_filter() -> anyho
     let (mut seen, mut cursor) = (Vec::new(), None);
     loop {
         let page = table
-            .permit(&permit)
+            .under(&permit)
             .order_by(|r| r.id)
             .select(|r| r.id)
             .seek_after(cursor.as_ref(), 1)
@@ -269,7 +264,7 @@ async fn a_served_page_can_be_followed_on_a_key_that_refuses_a_filter() -> anyho
     }
     assert_eq!(seen, [1, 2]);
     let filtered = table
-        .permit(&permit)
+        .under(&permit)
         .query(|r| r.id > 1)
         .order_by(|r| r.id)
         .select(|r| r.id)

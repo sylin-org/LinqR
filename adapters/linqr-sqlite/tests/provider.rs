@@ -148,18 +148,18 @@ async fn sync_and_async_scope_permit_seek_and_cache() -> anyhow::Result<()> {
     let top_two: Vec<Product> = tenant_42.order_by(|p| p.id).take(2).all().await?;
     assert_eq!(top_two.iter().map(|p| p.id).collect::<Vec<_>>(), vec![3, 4]);
 
-    // 2. `.permit(&permit)` enforces column access & mandatory row scope.
+    // 2. `.under(&permit)` enforces column access & mandatory row scope.
     let permit = Permit::new(
         Product::rule(|p| p.tenant_id == 42),
         Guard::allow_unclassified().with(DenyDiscount),
         (),
     );
     assert!(matches!(
-        products_tbl.permit(&permit).all().await,
+        products_tbl.under(&permit).all().await,
         Err(GuardedError::Denied(_))
     ));
     let permitted_ids: Vec<u64> = products_tbl
-        .permit(&permit)
+        .under(&permit)
         .order_by(|p| p.id)
         .select(|p| p.id).all().await?;
     assert_eq!(permitted_ids, vec![3, 4]);
@@ -399,12 +399,12 @@ async fn relational_attributes_joins_left_joins_and_self_joins() -> Result<(), S
 
     // Both contributions are necessary to select Bo. Rebinding the same base
     // for a self-join must leave the other leaf independent.
-    let paris = Permit::from_filter(Person::rule(|p| p.home.city == "Paris"));
-    let bo = paris.and_filter(&Person::rule(|p| p.id > 1));
-    let layered_permit = people.permit(&paris).permit(&bo);
+    let paris = Permit::from(Person::rule(|p| p.home.city == "Paris"));
+    let bo = paris.and(&Permit::from(Person::rule(|p| p.id > 1)));
+    let layered_permit = people.under(&paris).under(&bo);
     assert_eq!((&layered_permit).count().await.unwrap(), 1);
-    let city = people.scoped_permit(&paris);
-    let selected = city.scoped_permit(&bo);
+    let city = people.under(&Person::rule(|p| p.home.city == "Paris"));
+    let selected = city.under(&Person::rule(|p| p.id > 1));
     assert_eq!((&selected).count().await?, 1);
     let pairs = (&selected)
         .join(city.on(|a, b| a.home.city == b.home.city))

@@ -1,9 +1,9 @@
-use linqr::policy::{Policy, RuleSeverity};
+use linqr::policy::Policy;
 use linqr::prelude::*;
 use linqr_cedar::cedar_policy::{
     Authorizer, Context, Decision, Entities, EntityUid, PolicySet, Request,
 };
-use linqr_cedar::{emit_when, lift_authorization, lift_permit, CedarEmitRefusal, CedarLiftRefusal};
+use linqr_cedar::{when, authorized, CedarEmitRefusal, CedarLiftRefusal};
 use linqr_live::mongo as live;
 use linqr_sqlite::Sqlite;
 use serde_json::{json, Value};
@@ -120,11 +120,11 @@ async fn cedar_partial_authorization_matches_vec_sqlite_and_live_mongodb() -> an
     assert_eq!(expected, [1, 6]);
     let response = Authorizer::new().is_authorized_partial(&request(), &policies, &entities);
     assert_eq!(response.decision(), None);
-    let plan = lift_authorization::<Record>(&response)?;
-    let permit = lift_permit::<Record>(&response)?;
+    let plan = authorized::<Record>(&response)?;
+    let permit = Permit::from(plan.clone());
 
     let local: Vec<i64> = rows
-        .permit(&permit)
+        .under(&permit)
         .order_by(|p| p.id)
         .select(|p| p.id)
         .all()?;
@@ -177,7 +177,7 @@ fn unsupported_residuals_refuse_to_lift() {
                 .parse()
                 .unwrap();
         let response = authorizer.is_authorized_partial(&request(), &policies, &Entities::empty());
-        assert_eq!(lift_authorization::<Record>(&response).unwrap_err(), reason);
+        assert_eq!(authorized::<Record>(&response).unwrap_err(), reason);
     }
 }
 
@@ -195,7 +195,7 @@ fn an_oversized_residual_returns_a_refusal() {
     let response =
         Authorizer::new().is_authorized_partial(&request(), &policies, &Entities::empty());
     assert_eq!(
-        lift_authorization::<Record>(&response).unwrap_err(),
+        authorized::<Record>(&response).unwrap_err(),
         CedarLiftRefusal::ExpressionLimit,
     );
 }
@@ -212,35 +212,16 @@ fn a_policy_when_clause_preserves_rule_selection_and_string_literals() -> anyhow
             }
         }
     }
-    let policy = Policy::new()
-        .with_rule(
-            "range",
-            RuleSeverity::Must,
-            "Eligible score and tenant",
-            Record::plan().query(q!(|p| p.tenant == tenant && p.details.score >= 0)),
-        )?
-        .with_rule(
-            "open",
-            RuleSeverity::Must,
-            "Open to review",
-            Record::plan().query(|p| p.open),
-        )?
-        .with_rule(
-            "hold",
-            RuleSeverity::Warn,
-            "Flag holds during review",
-            Record::plan().query(|p| !p.hold),
-        )?;
-    let plan = policy.compliant_plan();
-    let clause = emit_when(&plan)?;
+    let policy = Policy::<Record>::new()
+        .must("range", "Eligible score and tenant", q!(|p| p.tenant == tenant && p.details.score >= 0))?
+        .must("open", "Open to review", |p| p.open)?
+        .warn("hold", "Flag holds during review", |p| !p.hold)?;
+    let plan = policy.passing();
+    let clause = when(&plan)?;
     let cedar: PolicySet = format!("permit (principal, action, resource) {clause};").parse()?;
     let expected: Vec<i64> = plan.on(&rows).select(|p| p.id).all()?;
     assert_eq!(expected.len(), 3);
     assert_eq!(allowed_ids(&cedar, &entities(&rows), &rows), expected);
-    assert_eq!(
-        emit_when(&plan.take(0)),
-        Err(CedarEmitRefusal::FilterPlanRequired)
-    );
     Ok(())
 }
 
@@ -375,15 +356,15 @@ async fn cedar_round_trips_enums_unsigned_ints_sets_and_guarded_optionals_across
     }));
 
     let expected: Vec<i64> = (&rows)
-        .scoped_filter(&filter)
+        .under(&filter)
         .order_by(|p| p.id)
         .select(|p| p.id)
         .all()?;
     assert_eq!(expected, [1, 3]);
 
-    let when_clause = emit_when(&filter)?;
-    let also_require_some = emit_when(&RichRecord::rule(|p| p.note.is_some()))?;
-    let forbid_none = emit_when(&RichRecord::rule(|p| p.note.is_none()))?;
+    let when_clause = when(&filter)?;
+    let also_require_some = when(&RichRecord::rule(|p| p.note.is_some()))?;
+    let forbid_none = when(&RichRecord::rule(|p| p.note.is_none()))?;
     assert!(forbid_none.to_string().contains("has"));
 
     let cedar: PolicySet = format!("permit (principal, action, resource) {when_clause};").parse()?;
@@ -398,10 +379,10 @@ async fn cedar_round_trips_enums_unsigned_ints_sets_and_guarded_optionals_across
     assert_eq!(allowed_rich_ids(&strict_cedar, &entities, &rows), [3]);
 
     let partial = Authorizer::new().is_authorized_partial(&request(), &cedar, &Entities::empty());
-    let lifted: Rule<RichRecord> = lift_authorization::<RichRecord>(&partial)?;
+    let lifted: Rule<RichRecord> = authorized::<RichRecord>(&partial)?;
 
     let vec_ids: Vec<i64> = (&rows)
-        .scoped_filter(&lifted)
+        .under(&lifted)
         .order_by(|p| p.id)
         .select(|p| p.id)
         .all()?;
@@ -410,7 +391,7 @@ async fn cedar_round_trips_enums_unsigned_ints_sets_and_guarded_optionals_across
     let sqlite_db = Sqlite::in_memory()?;
     let sqlite_table = sqlite_db.create_table::<RichRecord>()?;
     sqlite_db.insert(&rows)?;
-    let sql_ids: Vec<i64> = (&sqlite_table.scoped_filter(&lifted))
+    let sql_ids: Vec<i64> = (&sqlite_table.under(&lifted))
         .order_by(|p| p.id)
         .select(|p| p.id)
         .all()
@@ -419,7 +400,7 @@ async fn cedar_round_trips_enums_unsigned_ints_sets_and_guarded_optionals_across
 
     if let Some(db) = live::database() {
         let mongo = live::Scratch::seeded(db, &rows)?;
-        let mongo_ids: Vec<i64> = (&mongo.0.scoped_filter(&lifted))
+        let mongo_ids: Vec<i64> = (&mongo.0.under(&lifted))
             .order_by(|p| p.id)
             .select(|p| p.id)
             .all()?;
@@ -427,15 +408,15 @@ async fn cedar_round_trips_enums_unsigned_ints_sets_and_guarded_optionals_across
     }
 
     assert_eq!(
-        emit_when(&RichRecord::rule(q!(|p| p.ratio == 0.5))),
+        when(&RichRecord::rule(q!(|p| p.ratio == 0.5))),
         Err(CedarEmitRefusal::UnsupportedAttribute("ratio".into())),
     );
     assert_eq!(
-        emit_when(&RichRecord::rule(q!(|p| p.stage < Stage::Closed))),
+        when(&RichRecord::rule(q!(|p| p.stage < Stage::Closed))),
         Err(CedarEmitRefusal::IncompatibleComparison),
     );
     assert_eq!(
-        emit_when(&RichRecord::rule(q!(|p| p.quota == u64::MAX))),
+        when(&RichRecord::rule(q!(|p| p.quota == u64::MAX))),
         Err(CedarEmitRefusal::IncompatibleComparison),
     );
 
@@ -457,7 +438,7 @@ async fn cedar_round_trips_enums_unsigned_ints_sets_and_guarded_optionals_across
             format!("permit (principal, action, resource) when {{ {cond} }};").parse()?;
         let resp = Authorizer::new().is_authorized_partial(&request(), &bad, &Entities::empty());
         assert_eq!(
-            lift_authorization::<RichRecord>(&resp).unwrap_err(),
+            authorized::<RichRecord>(&resp).unwrap_err(),
             expected_err
         );
     }
@@ -471,7 +452,7 @@ fn nested_presence_is_a_resource_rooted_path() -> anyhow::Result<()> {
     struct Address { city: Option<String> }
     #[derive(Queryable)]
     struct Customer { id: i64, address: Address }
-    let emitted = emit_when(&Customer::rule(|c| c.address.city.is_some()))?;
+    let emitted = when(&Customer::rule(|c| c.address.city.is_some()))?;
     let _: PolicySet = format!("permit(principal, action, resource) {emitted};").parse()?;
     assert!(emitted.to_string().contains("resource has address.city"), "{emitted}");
 
@@ -524,13 +505,13 @@ fn nested_presence_is_a_resource_rooted_path() -> anyhow::Result<()> {
         (Customer::rule(|c| c.address.city == Some("Oslo")), vec![1]),
         (Customer::rule(|c| c.address.city != Some("Oslo") && c.id > 2), vec![3, 4]),
     ] {
-        let clause = emit_when(&question)?;
+        let clause = when(&question)?;
         let cedar: PolicySet = format!("permit (principal, action, resource) {clause};").parse()?;
         let local: Vec<i64> = question.on(&rows).select(|c| c.id).all()?;
         assert_eq!(local, expected, "{clause}");
         assert_eq!(decided(&cedar), expected, "{clause}");
         let partial = Authorizer::new().is_authorized_partial(&request(), &cedar, &Entities::empty());
-        let lifted = lift_authorization::<Customer>(&partial)?;
+        let lifted = authorized::<Customer>(&partial)?;
         let lifted_ids: Vec<i64> = lifted.on(&rows).select(|c| c.id).all()?;
         assert_eq!(lifted_ids, expected, "{clause}");
     }
@@ -542,7 +523,7 @@ fn nested_presence_is_a_resource_rooted_path() -> anyhow::Result<()> {
     let partial =
         Authorizer::new().is_authorized_partial(&request(), &partial_path, &Entities::empty());
     assert_eq!(
-        lift_authorization::<Customer>(&partial).unwrap_err(),
+        authorized::<Customer>(&partial).unwrap_err(),
         CedarLiftRefusal::UnsupportedExpression
     );
     Ok(())

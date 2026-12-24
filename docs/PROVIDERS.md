@@ -234,7 +234,7 @@ relationship filters (`with` / `without`), composite-key inner joins,
 To run a multi-relation query on SQLite, PostgreSQL, JsonDoc, MongoDB, Parquet, Redb or Qdrant, obtain the
 input `Dataset` handles (`table`, `collection`, or `dataset`) from one `Db` binding (`Sqlite`,
 `Postgres`, `JsonDoc`, `MongoSync`, `Mongo`, `Parquet`, `Redb`, or `Qdrant`). Each side's mandatory
-`.scoped(..)` or `.scoped_permit(..)` filter and pre-join stages apply before matching, and
+`.scoped(..)` or `.under(&rule)` filter and pre-join stages apply before matching, and
 cross-database handle combinations are refused before sending a command (use `.seam()` /
 `.seam_async()` for explicit cross-source joins).
 

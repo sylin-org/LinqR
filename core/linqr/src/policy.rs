@@ -7,13 +7,13 @@
 use crate::entity::{ColumnDef, Schema};
 use crate::ir::{eval_expr, ExprId, ExprNode, Rule, LogicalStage, PlanArena, Scalar};
 use crate::query::IntoFilter;
-use crate::{CaptureError, EvalError, Plan, PlanAlgebraError, Queryable};
-use std::collections::VecDeque;
+use crate::{CaptureError, EvalError, PlanAlgebraError, Queryable};
+use std::borrow::Borrow;
 use std::marker::PhantomData;
 use std::sync::OnceLock;
 
 pub use crate::ScalarPresenter;
-pub use linqr_macros::{rules, Validatable};
+pub use linqr_macros::rules;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuleSeverity {
@@ -76,10 +76,6 @@ impl<S> std::error::Error for Rejected<S> {
     }
 }
 
-pub trait Validate<T: Queryable>: Sized {
-    fn validate(self, policy: &Policy<T>) -> Result<Self, Rejected<Self>>;
-}
-
 #[derive(Clone)]
 pub(crate) struct RuleEntry {
     pub(crate) code: String,
@@ -91,7 +87,6 @@ pub(crate) struct RuleEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleError {
     Capture(CaptureError),
-    ExpectedFilterOnly,
     DuplicateCode,
     DuplicatePredicate,
 }
@@ -99,7 +94,6 @@ impl std::fmt::Display for RuleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Capture(error) => return std::fmt::Display::fmt(error, f),
-            Self::ExpectedFilterOnly => "policy rules require filter-only plans",
             Self::DuplicateCode => "a rule with this code already exists",
             Self::DuplicatePredicate => "a rule with this predicate already exists",
         })
@@ -118,9 +112,8 @@ impl std::error::Error for RuleError {
 pub struct Policy<T: Queryable> {
     arena: PlanArena,
     entries: Vec<RuleEntry>,
-    compliant: OnceLock<Rule<T>>,
-    violating: OnceLock<Rule<T>>,
-    any_violating: OnceLock<Rule<T>>,
+    passing: OnceLock<Rule<T>>,
+    failing: OnceLock<Rule<T>>,
     _entity: PhantomData<fn() -> T>,
 }
 
@@ -129,9 +122,8 @@ impl<T: Queryable> Clone for Policy<T> {
         Self {
             arena: self.arena.clone(),
             entries: self.entries.clone(),
-            compliant: self.compliant.clone(),
-            violating: self.violating.clone(),
-            any_violating: self.any_violating.clone(),
+            passing: self.passing.clone(),
+            failing: self.failing.clone(),
             _entity: PhantomData,
         }
     }
@@ -153,8 +145,8 @@ impl<T: Queryable> PolicyExt for T {}
 
 pub mod prelude {
     pub use super::{
-        rules, Clause, Policy, PolicyExt, Rejected, RuleBatch, RuleError, RuleSeverity, Triage,
-        Validatable, Validate, Violation,
+        rules, Clause, Policy, PolicyExt, Rejected, RuleError, RuleSeverity, Triage,
+        Violation,
     };
 }
 
@@ -176,9 +168,8 @@ impl<T: Queryable> Policy<T> {
         Self {
             arena: PlanArena::for_schema(T::schema()),
             entries: Vec::new(),
-            compliant: OnceLock::new(),
-            violating: OnceLock::new(),
-            any_violating: OnceLock::new(),
+            passing: OnceLock::new(),
+            failing: OnceLock::new(),
             _entity: PhantomData,
         }
     }
@@ -199,17 +190,6 @@ impl<T: Queryable> Policy<T> {
     #[cfg(feature = "verify")]
     pub(crate) fn entries(&self) -> &[RuleEntry] {
         &self.entries
-    }
-
-    pub fn with_rule<M>(
-        mut self,
-        code: impl Into<String>,
-        severity: RuleSeverity,
-        description: impl Into<String>,
-        plan: Plan<T, T, M>,
-    ) -> Result<Self, RuleError> {
-        self.add_rule(code, severity, description, plan)?;
-        Ok(self)
     }
 
     /// Appends a required rule directly from an inline or `q!` predicate closure.
@@ -240,86 +220,43 @@ impl<T: Queryable> Policy<T> {
         self.with_rule(code, RuleSeverity::Warn, description, T::rule(predicate))
     }
 
-    pub fn add_rule<M>(
-        &mut self,
+    fn with_rule(
+        mut self,
         code: impl Into<String>,
         severity: RuleSeverity,
         description: impl Into<String>,
-        plan: Plan<T, T, M>,
-    ) -> Result<(), RuleError> {
-        let prepared = plan.prepare().map_err(RuleError::Capture)?;
-        if !plan.is_filter_only() {
-            return Err(RuleError::ExpectedFilterOnly);
-        }
-        let code = code.into();
-        if self.entries.iter().any(|rule| rule.code == code) {
+        rule: Rule<T>,
+    ) -> Result<Self, RuleError> {
+        let prepared = rule.prepare().map_err(RuleError::Capture)?;
+        let expr = prepared.import_predicate(&mut self.arena, 0);
+        self.insert(RuleEntry { code: code.into(), severity, description: description.into(), expr })?;
+        Ok(self)
+    }
+
+    fn insert(&mut self, entry: RuleEntry) -> Result<(), RuleError> {
+        if self.entries.iter().any(|r| r.code == entry.code) {
             return Err(RuleError::DuplicateCode);
         }
-        // Check canonical duplicate inside a scratch clone only on failure, or intern directly:
-        let mut candidate_arena = self.arena.clone();
-        let candidate = prepared.import_predicate(&mut candidate_arena, 0);
-        if let Some(error) = candidate_arena.capture_error() {
+        if let Some(error) = self.arena.capture_error() {
             return Err(RuleError::Capture(error));
         }
-        if self
-            .entries
-            .iter()
-            .any(|rule| candidate_arena.cmp_canonical(rule.expr, candidate).is_eq())
-        {
+        if self.entries.iter().any(|r| self.arena.cmp_canonical(r.expr, entry.expr).is_eq()) {
             return Err(RuleError::DuplicatePredicate);
         }
-        self.arena = candidate_arena;
-        self.entries.push(RuleEntry {
-            code,
-            severity,
-            description: description.into(),
-            expr: candidate,
-        });
-        if severity == RuleSeverity::Must {
-            self.compliant = OnceLock::new();
-            self.violating = OnceLock::new();
+        if entry.severity == RuleSeverity::Must {
+            self.passing.take();
+            self.failing.take();
         }
-        self.any_violating = OnceLock::new();
+        self.entries.push(entry);
         Ok(())
     }
 
-    /// Atomically merges every rule from `other` into `self` on the shared arena.
-    /// If any rule conflicts by code or canonical predicate, `self` is left unchanged.
-    pub fn merge(&mut self, other: &Policy<T>) -> Result<(), RuleError> {
-        let mut candidate_arena = self.arena.clone();
-        let mut combined_entries = self.entries.clone();
-        for incoming in &other.entries {
-            if combined_entries.iter().any(|r| r.code == incoming.code) {
-                return Err(RuleError::DuplicateCode);
-            }
-            let mapped = candidate_arena.import_expr(&other.arena, incoming.expr);
-            if let Some(error) = candidate_arena.capture_error() {
-                return Err(RuleError::Capture(error));
-            }
-            if combined_entries
-                .iter()
-                .any(|r| candidate_arena.cmp_canonical(r.expr, mapped).is_eq())
-            {
-                return Err(RuleError::DuplicatePredicate);
-            }
-            combined_entries.push(RuleEntry {
-                code: incoming.code.clone(),
-                severity: incoming.severity,
-                description: incoming.description.clone(),
-                expr: mapped,
-            });
+    /// Combine two policies in declaration order. Duplicate codes and predicates are refused.
+    pub fn and(mut self, other: &Self) -> Result<Self, RuleError> {
+        for entry in &other.entries {
+            let expr = self.arena.import_expr(&other.arena, entry.expr);
+            self.insert(RuleEntry { expr, ..entry.clone() })?;
         }
-        self.arena = candidate_arena;
-        self.entries = combined_entries;
-        self.compliant = OnceLock::new();
-        self.violating = OnceLock::new();
-        self.any_violating = OnceLock::new();
-        Ok(())
-    }
-
-    /// Builder form of [`Policy::merge`].
-    pub fn with_policy(mut self, other: &Policy<T>) -> Result<Self, RuleError> {
-        self.merge(other)?;
         Ok(self)
     }
 
@@ -343,9 +280,8 @@ impl<T: Queryable> Policy<T> {
         Self {
             arena,
             entries,
-            compliant: OnceLock::new(),
-            violating: OnceLock::new(),
-            any_violating: OnceLock::new(),
+            passing: OnceLock::new(),
+            failing: OnceLock::new(),
             _entity: PhantomData,
         }
     }
@@ -368,60 +304,24 @@ impl<T: Queryable> Policy<T> {
         result
     }
 
-    fn compliant(&self) -> &Rule<T> {
-        self.compliant.get_or_init(|| {
-            Self::build_conjunction(
-                &self.arena,
-                self.entries
-                    .iter()
-                    .filter(|rule| rule.severity == RuleSeverity::Must)
-                    .map(|rule| rule.expr),
-            )
-        })
+    /// Rows that satisfy every required rule. Warnings never reject a submission.
+    pub fn passing(&self) -> Rule<T> {
+        self.passing.get_or_init(|| {
+            Self::build_conjunction(&self.arena, self.entries.iter()
+                .filter(|r| r.severity == RuleSeverity::Must).map(|r| r.expr))
+        }).clone()
     }
 
-    fn violating(&self) -> &Rule<T> {
-        self.violating
-            .get_or_init(|| !self.compliant())
+    /// Rows that fail at least one required rule.
+    pub fn failing(&self) -> Rule<T> {
+        self.failing.get_or_init(|| self.passing().failing()).clone()
     }
 
-    fn any_violating(&self) -> &Rule<T> {
-        self.any_violating.get_or_init(|| {
-            if self.entries.iter().all(|rule| rule.severity == RuleSeverity::Must) {
-                return self.violating().clone();
-            }
-            !Self::build_conjunction(&self.arena, self.entries.iter().map(|rule| rule.expr))
-        })
-    }
-
-    /// Statically filter-only [`Rule<T>`] selecting rows that satisfy every `Must` rule.
-    pub fn compliant_filter(&self) -> Rule<T> {
-        self.compliant().clone()
-    }
-
-    /// Statically filter-only [`Rule<T>`] selecting rows that violate at least one `Must` rule.
-    pub fn violating_filter(&self) -> Rule<T> {
-        self.violating().clone()
-    }
-
-    /// Statically filter-only [`Rule<T>`] selecting rows that violate at least one rule of any
-    /// severity (`Must` or `Warn`).
-    pub fn any_violating_filter(&self) -> Rule<T> {
-        self.any_violating().clone()
-    }
-
-    pub fn compliant_plan(&self) -> Plan<T> {
-        self.compliant_filter().into_plan()
-    }
-
-    pub fn violating_plan(&self) -> Plan<T> {
-        self.violating_filter().into_plan()
-    }
-
-    /// Detached [`Plan<T>`] selecting rows that violate at least one rule of any severity
-    /// (`Must` or `Warn`).
-    pub fn any_violating_plan(&self) -> Plan<T> {
-        self.any_violating_filter().into_plan()
+    pub(crate) fn audit_filter(&self) -> Rule<T> {
+        if self.entries.iter().all(|r| r.severity == RuleSeverity::Must) {
+            return self.failing();
+        }
+        Self::build_conjunction(&self.arena, self.entries.iter().map(|r| r.expr)).failing()
     }
 
     /// Visits every column the rules read. An explanation holds the value of each one.
@@ -437,19 +337,21 @@ impl<T: Queryable> Policy<T> {
     }
 
     pub fn explain_with(&self, row: &T, presenter: &impl ScalarPresenter) -> Vec<Violation> {
-        self.explain_at(row, None, presenter)
+        self.explain_at(row, None, presenter, false).collect()
     }
 
-    fn explain_at(
-        &self,
-        row: &T,
+    fn explain_at<'a>(
+        &'a self,
+        row: &'a T,
         index: Option<usize>,
-        presenter: &impl ScalarPresenter,
-    ) -> Vec<Violation> {
+        presenter: &'a impl ScalarPresenter,
+        required_only: bool,
+    ) -> impl Iterator<Item = Violation> + 'a {
         let schema = T::schema();
         self.entries
             .iter()
-            .filter_map(|rule| {
+            .filter(move |rule| !required_only || rule.severity == RuleSeverity::Must)
+            .filter_map(move |rule| {
                 let mut clauses = Vec::new();
                 let evaluated = trace(&self.arena, schema, rule.expr, row, presenter, &mut clauses);
                 if evaluated == Ok(true) {
@@ -464,21 +366,25 @@ impl<T: Queryable> Policy<T> {
                     error: evaluated.err(),
                 })
             })
-            .collect()
     }
 
-    /// Selects every row violating any rule in this policy (`Must` or `Warn`) with the same
-    /// filter as a source audit. An evaluation error aborts selection. Only selected rows receive
-    /// diagnostic explanations. Narrow first with [`Policy::only`] to audit a single severity.
-    pub fn audit_slice<'a>(
-        &self,
-        rows: &'a [T],
-    ) -> Result<Vec<(usize, &'a T, Vec<Violation>)>, EvalError> {
-        let mut results = Vec::new();
-        self.visit_failures(self.any_violating(), rows, |index, violations| {
-            results.push((index, &rows[index], violations));
-        })?;
-        Ok(results)
+    /// Return the original submission on either acceptance or rejection.
+    pub fn validate<V: Borrow<T>>(&self, value: V) -> Result<V, Rejected<V>> {
+        let result = self.required_failures(std::slice::from_ref(value.borrow()), false);
+        decision(value, result)
+    }
+
+    /// Validate a whole submission, retaining its original batch type and row indices.
+    pub fn validate_batch<B: AsRef<[T]>>(&self, batch: B) -> Result<B, Rejected<B>> {
+        let result = self.required_failures(batch.as_ref(), true);
+        decision(batch, result)
+    }
+
+    pub(crate) fn audit_rows(&self, rows: Vec<T>) -> Result<Vec<(T, Vec<Violation>)>, EvalError> {
+        rows.into_iter().map(|row| {
+            let violations = checked(self.explain_at(&row, None, &FieldLabels, false))?;
+            Ok((row, violations))
+        }).collect()
     }
 
     pub fn triage<'a>(&self, rows: &'a [T]) -> Result<Triage<'a, T>, EvalError> {
@@ -488,7 +394,7 @@ impl<T: Queryable> Policy<T> {
             violations: Vec::new(),
         };
         let mut start = 0;
-        self.visit_failures(self.violating(), rows, |index, violations| {
+        self.visit_failures(rows, true, |index, violations| {
             output.accepted.extend(&rows[start..index]);
             output.rejected.push((index, &rows[index]));
             output.violations.extend(violations);
@@ -498,9 +404,9 @@ impl<T: Queryable> Policy<T> {
         Ok(output)
     }
 
-    fn required_failures(&self, rows: &[T]) -> Result<Vec<Violation>, EvalError> {
+    fn required_failures(&self, rows: &[T], indexed: bool) -> Result<Vec<Violation>, EvalError> {
         let mut failures = Vec::new();
-        self.visit_failures(self.violating(), rows, |_, violations| {
+        self.visit_failures(rows, indexed, |_, violations| {
             failures.extend(violations)
         })?;
         Ok(failures)
@@ -508,10 +414,11 @@ impl<T: Queryable> Policy<T> {
 
     fn visit_failures(
         &self,
-        filter: &Rule<T>,
         rows: &[T],
+        indexed: bool,
         mut visit: impl FnMut(usize, Vec<Violation>),
     ) -> Result<(), EvalError> {
+        let filter = self.failing();
         let blocks = match filter.selection_masks(rows) {
             Ok(blocks) => blocks,
             Err(PlanAlgebraError::Capture(cap)) => return Err(EvalError::Capture(cap)),
@@ -522,7 +429,8 @@ impl<T: Queryable> Policy<T> {
             while rest != 0 {
                 let index = start + rest.trailing_zeros() as usize;
                 rest &= rest - 1;
-                visit(index, self.explain_at(&rows[index], Some(index), &FieldLabels));
+                let failures = self.explain_at(&rows[index], indexed.then_some(index), &FieldLabels, true);
+                visit(index, checked(failures)?);
             }
         }
         Ok(())
@@ -605,82 +513,11 @@ fn decision<S>(value: S, result: Result<Vec<Violation>, EvalError>) -> Result<S,
     }
 }
 
-pub trait RuleBatch<T: Queryable>: AsRef<[T]> + Sized {
-    fn validate_batch(self, policy: &Policy<T>) -> Result<Self, Rejected<Self>> {
-        let violations = policy.required_failures(self.as_ref());
-        decision(self, violations)
-    }
-}
-impl<T: Queryable, S: AsRef<[T]>> RuleBatch<T> for S {}
-
-impl<T: Queryable> Validate<T> for T {
-    fn validate(self, policy: &Policy<T>) -> Result<Self, Rejected<Self>> {
-        let mut failures = policy.required_failures(std::slice::from_ref(&self));
-        for violation in failures.iter_mut().flatten() {
-            violation.index = None;
-        }
-        decision(self, failures)
-    }
-}
-
-impl<T: Queryable> Validate<T> for &T {
-    fn validate(self, policy: &Policy<T>) -> Result<Self, Rejected<Self>> {
-        let mut failures = policy.required_failures(std::slice::from_ref(self));
-        for violation in failures.iter_mut().flatten() {
-            violation.index = None;
-        }
-        decision(self, failures)
-    }
-}
-
-macro_rules! validate_slice {
-    ($($source:ty),+ $(,)?) => {$(
-        impl<T: Queryable> Validate<T> for $source {
-            fn validate(self, policy: &Policy<T>) -> Result<Self, Rejected<Self>> {
-                let failures = policy.required_failures(self.as_ref());
-                decision(self, failures)
-            }
-        }
-    )+};
-}
-validate_slice!(&[T], Vec<T>, &Vec<T>);
-
-impl<T: Queryable, const N: usize> Validate<T> for [T; N] {
-    fn validate(self, policy: &Policy<T>) -> Result<Self, Rejected<Self>> {
-        let failures = policy.required_failures(&self);
-        decision(self, failures)
-    }
-}
-impl<T: Queryable, const N: usize> Validate<T> for &[T; N] {
-    fn validate(self, policy: &Policy<T>) -> Result<Self, Rejected<Self>> {
-        let failures = policy.required_failures(self.as_slice());
-        decision(self, failures)
-    }
-}
-
-impl<T: Queryable> Validate<T> for VecDeque<T> {
-    fn validate(self, policy: &Policy<T>) -> Result<Self, Rejected<Self>> {
-        let (front, back) = self.as_slices();
-        let failures = deque_failures(policy, front, back);
-        decision(self, failures)
-    }
-}
-impl<T: Queryable> Validate<T> for &VecDeque<T> {
-    fn validate(self, policy: &Policy<T>) -> Result<Self, Rejected<Self>> {
-        let (front, back) = self.as_slices();
-        decision(self, deque_failures(policy, front, back))
-    }
-}
-fn deque_failures<T: Queryable>(policy: &Policy<T>, front: &[T], back: &[T]) -> Result<Vec<Violation>, EvalError> {
-    let mut failures = policy.required_failures(front)?;
-    failures.extend(
-        policy
-            .required_failures(back)?
-            .into_iter()
-            .map(|mut failure| {
-                failure.index = failure.index.map(|index| front.len() + index);
-                failure
-            }),
-    );
-    Ok(failures)
+// The selection can short-circuit on the first failed rule. A later diagnostic
+// can still fail to evaluate. Never return a partial decision as an answer.
+fn checked(violations: impl Iterator<Item = Violation>) -> Result<Vec<Violation>, EvalError> {
+    violations.map(|mut violation| match violation.error.take() {
+        Some(error) => Err(error),
+        None => Ok(violation),
+    }).collect()
 }

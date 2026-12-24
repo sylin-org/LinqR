@@ -1,7 +1,7 @@
 # linqr-macros
 
 Procedural macros for [`linqr`](https://crates.io/crates/linqr): the
-`Queryable`, `Projection` and `Validatable` derives, `q!`,
+`Queryable` and `Projection` derives, `q!`,
 `#[rules]` and `#[guard]`.
 
 Depend on `linqr` and import its prelude. `linqr` re-exports every macro in
