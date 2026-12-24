@@ -7,7 +7,7 @@ Use when an application asks several questions over the same rows. Start with `l
 | If the caller changes... | Save | Bind |
 | --- | --- | --- |
 | The answer (count, list, audit) | `Ticket::rule(...)` | `rule.on(source)` |
-| The source of an ordered or projected list | `Ticket::plan()` followed by stages | `plan.on(source)` |
+| The source of an ordered or projected list | `Ticket::rule(...).into_plan()` followed by stages | `plan.on(source)` |
 | The source of a total or summary | A terminal on a detached rule or plan | `source.ask(&question)` |
 
 For a one-off list, `tickets.query(|t| t.open).all()?` suffices. Save
@@ -66,7 +66,8 @@ fn main() -> Result<(), linqr::EvalError> {
     let workload = open.summarize(|g| (g.count(), g.sum(|t| t.points)));
 
     // Apply the tenant scope before any caller stages.
-    let tenant = (&tickets).scoped(|t| t.tenant_id == 42);
+    let tenant_rule = Ticket::rule(|t| t.tenant_id == 42);
+    let tenant = tickets.under(&tenant_rule);
     assert_eq!((&tenant).ask(&workload)?, (3, 24));
 
     let summaries = unassigned.on(&tenant)

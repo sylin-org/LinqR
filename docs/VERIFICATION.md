@@ -9,39 +9,64 @@ agree with ordinary Rust. Translating a plan must preserve its results and
 observable errors. A database adapter must match that behavior for every
 [capability it claims](PROVIDERS.md#conformance-matrix).
 
-Run these commands from the repository root. Point `LINQR_TEST_POSTGRES_URI`
-and `LINQR_TEST_MONGODB_URI` at isolated test instances. For vector tests,
-set `LINQR_TEST_QDRANT_URI` to the HTTP endpoint of a disposable Qdrant
-server and `LINQR_TEST_PGVECTOR_URI` to a PostgreSQL database with the
-`vector` extension available. Set `LINQR_REQUIRE_PGVECTOR=1` to fail the
-SQLx reachability test if the pgvector URI is missing.
+Run the checks from the repository root. For live tests, set `LINQR_TEST_POSTGRES_URI`,
+`LINQR_TEST_MONGODB_URI`, `LINQR_TEST_PGVECTOR_URI` and `LINQR_TEST_QDRANT_URI`
+to disposable services. The pgvector database must allow the `vector` extension.
+The final block requires all four endpoints. An ordinary workspace run can skip unavailable servers.
 
 ```sh
 cargo tree -p linqr -e normal
 cargo tree -p linqr-store -e normal --all-features
+cargo tree -p linqr-sqlx -e normal
+cargo tree -p linqr-mongodb -e normal
 cargo check --locked -p linqr --no-default-features
 cargo check --locked -p linqr-store --no-default-features
 cargo check --locked -p linqr-store --all-features
+cargo check --locked -p linqr-sqlx --no-default-features --features postgres
+cargo check --locked -p linqr-sqlx --no-default-features --features sqlite
+cargo check --locked -p linqr-mongodb --no-default-features
+cargo check --locked -p linqr-qdrant --no-default-features
+
 cargo test --locked --workspace
 cargo test --locked -p linqr --all-features --tests
-LINQR_REQUIRE_LIVE_DATABASES=1 PROPTEST_CASES=20000 cargo test --locked --release -p linqr-integration --test algebra
-cargo build --locked --workspace --all-targets
+cargo test --locked -p linqr-store --no-default-features --lib --test native_input
+cargo test --locked --doc -p linqr
+cargo test --locked -p linqr-doc-tests
+cargo test --locked -p linqr-doc-tests --doc
+RUSTFLAGS=-Dwarnings cargo build --locked --workspace --all-targets
 cargo clippy --locked --workspace --all-targets -- -D clippy::suspicious
 RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace --no-deps
 RUSTDOCFLAGS=-Dwarnings cargo doc --locked -p linqr -p linqr-store --all-features --no-deps
-cargo test --locked -p linqr-mongodb --test live -- --include-ignored
-cargo test --locked -p linqr-sqlx --tests -- --include-ignored
-cargo test --locked -p linqr-qdrant --tests -- --include-ignored
+python -B .github/check_rust_versions.py
+python -B .github/render_wiki.py target/wiki
+python -B .github/check_packages.py --allow-dirty
 cargo audit
 cargo audit --file examples/tickets/Cargo.lock
 cargo audit --file examples/eligibility/Cargo.lock
 cargo audit --file examples/review_queue/Cargo.lock
 cargo audit --file examples/artifact_watch/Cargo.lock
-python -B .github/check_rust_versions.py
+
+for example in tickets eligibility review_queue artifact_watch; do
+    manifest="examples/$example/Cargo.toml"
+    RUSTFLAGS=-Dwarnings cargo check --locked --manifest-path "$manifest" --all-targets
+    cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D clippy::suspicious
+done
+RUSTFLAGS=-Dwarnings cargo check --locked --manifest-path examples/tickets/Cargo.toml --all-targets --all-features
+cargo clippy --locked --manifest-path examples/tickets/Cargo.toml --all-targets --all-features -- -D clippy::suspicious
+cargo run --locked --manifest-path examples/tickets/Cargo.toml
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --example rule_change --features rule-change
 cargo run --locked --manifest-path examples/review_queue/Cargo.toml
+cargo run --locked --manifest-path examples/review_queue/Cargo.toml --example follow
 cargo test --locked --manifest-path examples/artifact_watch/Cargo.toml
+cargo run --locked -p linqr-integration --example live_total
+cargo bench --locked -p linqr-integration --bench keyed_subscriptions -- --validate
+
+export LINQR_REQUIRE_PGVECTOR=1 LINQR_REQUIRE_QDRANT=1
+LINQR_REQUIRE_LIVE_DATABASES=1 PROPTEST_CASES=20000 cargo test --release --locked -p linqr-integration --test algebra
+cargo test --locked -p linqr-mongodb --test live -- --include-ignored
+cargo test --locked -p linqr-sqlx --tests -- --include-ignored
+cargo test --locked -p linqr-qdrant --tests -- --include-ignored
 cargo run --locked --release --manifest-path examples/eligibility/Cargo.toml
 ```
 
@@ -72,7 +97,7 @@ report a vulnerability in LinqR, see the [security policy](../SECURITY.md).
 | A plain count reads no fields and existence stops at the first match. Competing filter and output errors check the order of evaluation with and without sorting and after grouping. | [Read counters](../storage/linqr-store/src/plan/eval.rs), [terminal tests](../storage/linqr-store/src/plan/mod.rs) |
 | All 720 permutations of six identities must match a stable two-key sort with ties. A failed second key leaves the input unchanged. Sorting 65,536 wide candidates by rank, skipping three and sorting by bucket must read 65,536 ranks, 65,533 buckets and just three projected payloads. | [Permutation checks](../core/linqr/src/ir/eval.rs), [read counters](../storage/linqr-store/src/plan/eval.rs) |
 | A sorted window excludes a duplicate membership key, takes five rows, groups them and projects a repeated key slot. Two groups of equal size must keep their first encounter order. | [Membership and grouping](../storage/linqr-store/src/plan/mod.rs) |
-| Grouped and mixed projections check the original string, byte and row buffer addresses. Tests cover repeated destinations, a computed length between two uses of a field, an unused non-finite cell and competing projection failures. A two-match federated join must transfer the original left payload to its last match. | [Projection tests](../core/linqr/src/ir/eval.rs), [federated join checks](../core/linqr/src/seam.rs) |
+| Grouped and mixed projections check the original string, byte and row buffer addresses. Tests cover repeated destinations, a computed length between two uses of a field, an unused non-finite cell and competing projection failures. A two-match federated join must transfer the original left payload to its last match. | [Projection tests](../core/linqr/src/ir/eval.rs), [federated join checks](../core/linqr/src/seam/step.rs) |
 | A cursor filters 1,000 candidates to 100 rows, then chooses one of two fields. The four read counters must be 1,000, 100, 50 and 50. Projecting one field twice must issue two reads. A null in a required Arrow column tests both skipped and reached reads within one batch. | [Field counters](../storage/linqr-store/src/plan/eval.rs), [Arrow checks](../adapters/linqr-parquet/tests/provider.rs) |
 | A 2,048 × 2,048 join on one shared key skips 2,047 pairs and takes three across a left-row boundary. Each input must report 2,048 key reads and three payload reads. Separate tests check right-before-left key errors, nested membership slots, null extension through another join and invalid Arrow payloads. | [Join tests](../storage/linqr-store/src/plan/mod.rs), [Arrow checks](../adapters/linqr-parquet/tests/provider.rs) |
 | Three inputs of 1,024 rows share one key. Joining A to B and B to C, then skipping 1,023 and taking three, requires 1,024, 2,048 and 1,024 key reads respectively and three payload reads per input. A four-way join adds a sibling on A and rejects one B row. Its intermediate predicate runs 1,024 times and only 1,023 B rows supply the later key. A separate four-way case compares ordered results, counts, pages, summaries and grouped results with nested loops for all 4,096 subsets of twelve input rows. | [Branch read counts, error order and composite keys](../storage/linqr-store/src/plan/mod.rs) |
@@ -91,22 +116,21 @@ report a vulnerability in LinqR, see the [security policy](../SECURITY.md).
 | Federated field pruning, checked projections for bounded counts and sums, duplicate and composite keys, signed zero, predicate short-circuiting, and windowed right inputs | [`integration/tests/seam.rs`](../integration/tests/seam.rs), [`core/linqr/tests/join_api.rs`](../core/linqr/tests/join_api.rs) |
 | Federated joins and semi-joins stop after the last window row even if a filter rejects it. Tests cover chunk boundaries, sorting and grouping. | [`integration/tests/seam.rs`](../integration/tests/seam.rs) |
 | Dynamic `ScalarRow`, backward column pruning, `seek_after`, composite & `left_join`, `Rel<A, B>` | `core/linqr/tests/join_api.rs`, `storage/linqr-store/tests/*`, `adapters/linqr-wire/tests/wire.rs` |
-| 43 capabilities and 28 deliberately altered drivers across managed SQLite, SQLx SQLite, PostgreSQL 19, PostgreSQL + `pgvector`, JsonDoc, MongoDB 9.0, Parquet, Redb and Qdrant | `storage/linqr-conformance/tests/kit.rs`, adapter test suites |
+| 43 capabilities, cursor contracts and mutation checks across managed SQLite, SQLx SQLite, PostgreSQL 17 with and without `pgvector` queries, JsonDoc, MongoDB 9.0 (sync and async), Parquet, redb and Qdrant | `storage/linqr-conformance/tests/kit.rs`, adapter test suites |
 | A `linqr-wire` request of any JSON shape and a cursor of any bytes stay inside the `WireLimits` and the `Permit`, compared with a reference answer written in plain Rust | `adapters/linqr-wire/tests/properties.rs` |
 | A caller's expression that can fail never runs on a row a mandatory scope hides: 30 query shapes under three scopes across Vec, SQLite, JsonDoc, PostgreSQL and MongoDB | `integration/tests/scope_oracle.rs`, `adapters/linqr-sqlite/tests/checked_stages.rs` |
 | Results and first errors for all 6,174 sequences of one to three stages from 18 operations across Vec, SQLite, JsonDoc and single-branch sync and async federated reads (`all`, `count`, `exists` and cursors) | `integration/tests/algebra/stage_sequences.rs` |
-| Independent Rust expectations and multi-oracle property tests across Vec, SQLite, JsonDoc, PostgreSQL and MongoDB | `integration/tests/algebra.rs`, `integration/tests/algebra/observable.rs`, `integration/tests/algebra/composed.rs` |
+| Independent Rust expectations and multi-oracle property tests across Vec, SQLite, JsonDoc, Parquet, redb, PostgreSQL, MongoDB and Qdrant | `integration/tests/algebra.rs`, `integration/tests/algebra/observable.rs`, `integration/tests/algebra/composed.rs` |
 | File selection, live membership and startup | `adapters/linqr-fs/tests/files.rs` |
 
-The live PostgreSQL suites require `LINQR_TEST_POSTGRES_URI`. MongoDB discovery
-uses `LINQR_TEST_MONGODB_URI` or a local server on port 27017. An ordinary test run
-can skip unavailable servers. Use `LINQR_REQUIRE_LIVE_DATABASES=1` for the algebra
-suite and `--include-ignored` for the adapter suites to require live evidence.
-
-Randomized product queries, nested records, grouped measures and joins run on
-both live engines. PostgreSQL reuses temporary tables per input and session.
-MongoDB reuses collections within a suite. Each generated case replaces their
-contents. Run the [SQLx checks](../adapters/linqr-sqlx/tests/live_pg.rs) to measure
+PostgreSQL reuses temporary tables per session. MongoDB reuses collections
+within each suite. The product, nested, grouped and join properties also
+run on Parquet and redb. Qdrant uses a private collection for nearest
+neighbors, cosine errors and optional vectors. Absent explicit URIs, the
+suite probes local MongoDB on port 27017 and Qdrant on port 6333.
+`LINQR_REQUIRE_LIVE_DATABASES=1` requires PostgreSQL, MongoDB and Qdrant
+for the complete algebra run. Use `--include-ignored` for adapter
+reachability checks. Run the [SQLx checks](../adapters/linqr-sqlx/tests/live_pg.rs) to measure
 nested decimal SQL size separately from query execution.
 
 ### Documentation tests
@@ -175,7 +199,7 @@ streaming selection with buffered execution.
   Saved windows retain their key requirements across rebinding and composition.
 - `adapters/linqr-stream/tests/feed.rs` checks that a refused mandatory filter on
   an already scoped feed fails before polling for input.
-- `adapters/linqr-sqlite/src/driver.rs` checks the 32-row batch bound over 128
+- `adapters/linqr-sqlite/src/driver/mod.rs` checks the 32-row batch bound over 128
   and 100,000 rows, worker reuse and prompt cancellation of a queued job.
   `checked_stages.rs` interleaves readers and nested queries at 1, 2, 31, 32,
   33, 34, 64, 65 and 97 rows. SQLite may use additional memory for sorting or window functions.

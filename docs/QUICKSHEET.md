@@ -45,7 +45,7 @@ In the remaining tables, `open` stands for `tickets.query(|t| t.open)` and each 
 | `order_by` | Stable sort (`asc()` default, `desc()` per key; a second `.order_by` becomes primary, so pass a tuple `(a, b)` for primary-then-secondary). | `open.order_by(\|t\| (t.points.desc(), t.id))` |
 | `skip` / `take` / `skip_opt` / `take_opt` | Apply offset and limit windows in stage order. | `open.skip(10).take(5)` |
 | `select` | Project a field, tuple, computed value, or `#[derive(Projection)]` struct. | `open.select(\|t\| (t.id, t.points))` |
-| `select_fields` | Project a runtime-chosen list of column paths into `ScalarRow`s. | `Ticket::plan().select_fields(&["id", "title"])?` |
+| `select_fields` | Import `linqr_wire::SelectFields` to present permitted paths as JSON. A trusted plan takes `&[FieldId]` for `ScalarRow` output. | `table.under(&permit).select_fields(&["id", "title"])?.all()?` |
 | `distinct` | Deduplicate rows or projected values. | `open.select(\|t\| t.owner).distinct()` |
 | `scoped` / `under` | Seal a mandatory row rule ahead of caller stages, including on a join input. | `table.under(&tenant)` |
 | `under` with a grant | Enforce a row scope and column checks. Borrow a request context with `guard.on(&ctx)`. | `table.under(&permit)` |
@@ -84,7 +84,6 @@ On vectors whose elements implement `Ord`, call `LinqSource::max(&tickets, |t| t
 | Operator | What it does | Example |
 | --- | --- | --- |
 | `rows()` | Start a lazy traversal. Request an exact selected total only when needed. | `let mut cursor = plan.on(&table).with_total().rows();` |
-| `for_each` / `try_for_each` | Consume one row at a time. A failed handler cancels the traversal. | `plan.on(&table).on_progress(render).try_for_each(save).await?` |
 | `next` / `pull` | Read one item or up to `n`. [Resume after a timeout](QUERY.md#reading-rows-and-pages). | `while let Some(page) = cursor.pull(20).await? { process(page); }` |
 | `pages(n)` | Choose a positive batch size before reading. | `let mut pages = plan.on(&table).pages(20)?;` |
 | `for_each` / `try_for_each` | Handle rows and receive the completed `RunReport`. A fallible callback stops on its first error. | `query.for_each(async \|row\| show(row)).await?` or `query.try_for_each(save).await?` |

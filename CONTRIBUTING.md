@@ -10,33 +10,64 @@ Keep logs, probes, and disposable datasets inside a dedicated subdirectory of `t
 
 ## Running verification locally
 
-Run these checks from the repository root (point `LINQR_TEST_POSTGRES_URI` and `LINQR_TEST_MONGODB_URI` at disposable test instances for the live database suites):
+Run the checks from the repository root. For live tests, set `LINQR_TEST_POSTGRES_URI`,
+`LINQR_TEST_MONGODB_URI`, `LINQR_TEST_PGVECTOR_URI` and `LINQR_TEST_QDRANT_URI`
+to disposable services. The pgvector database must allow the `vector` extension.
+The final block requires all four endpoints. An ordinary workspace run can skip unavailable servers.
 
 ```sh
 cargo tree -p linqr -e normal
 cargo tree -p linqr-store -e normal --all-features
+cargo tree -p linqr-sqlx -e normal
+cargo tree -p linqr-mongodb -e normal
 cargo check --locked -p linqr --no-default-features
 cargo check --locked -p linqr-store --no-default-features
 cargo check --locked -p linqr-store --all-features
+cargo check --locked -p linqr-sqlx --no-default-features --features postgres
+cargo check --locked -p linqr-sqlx --no-default-features --features sqlite
+cargo check --locked -p linqr-mongodb --no-default-features
+cargo check --locked -p linqr-qdrant --no-default-features
+
 cargo test --locked --workspace
 cargo test --locked -p linqr --all-features --tests
-LINQR_REQUIRE_LIVE_DATABASES=1 PROPTEST_CASES=20000 cargo test --locked --release -p linqr-integration --test algebra
-cargo build --locked --workspace --all-targets
+cargo test --locked -p linqr-store --no-default-features --lib --test native_input
+cargo test --locked --doc -p linqr
+cargo test --locked -p linqr-doc-tests
+cargo test --locked -p linqr-doc-tests --doc
+RUSTFLAGS=-Dwarnings cargo build --locked --workspace --all-targets
 cargo clippy --locked --workspace --all-targets -- -D clippy::suspicious
 RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace --no-deps
 RUSTDOCFLAGS=-Dwarnings cargo doc --locked -p linqr -p linqr-store --all-features --no-deps
-cargo test --locked -p linqr-mongodb --test live -- --include-ignored
-cargo test --locked -p linqr-sqlx --tests -- --include-ignored
+python -B .github/check_rust_versions.py
+python -B .github/render_wiki.py target/wiki
+python -B .github/check_packages.py --allow-dirty
 cargo audit
 cargo audit --file examples/tickets/Cargo.lock
 cargo audit --file examples/eligibility/Cargo.lock
 cargo audit --file examples/review_queue/Cargo.lock
 cargo audit --file examples/artifact_watch/Cargo.lock
-python -B .github/check_rust_versions.py
+
+for example in tickets eligibility review_queue artifact_watch; do
+    manifest="examples/$example/Cargo.toml"
+    RUSTFLAGS=-Dwarnings cargo check --locked --manifest-path "$manifest" --all-targets
+    cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D clippy::suspicious
+done
+RUSTFLAGS=-Dwarnings cargo check --locked --manifest-path examples/tickets/Cargo.toml --all-targets --all-features
+cargo clippy --locked --manifest-path examples/tickets/Cargo.toml --all-targets --all-features -- -D clippy::suspicious
+cargo run --locked --manifest-path examples/tickets/Cargo.toml
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --example rule_change --features rule-change
 cargo run --locked --manifest-path examples/review_queue/Cargo.toml
+cargo run --locked --manifest-path examples/review_queue/Cargo.toml --example follow
 cargo test --locked --manifest-path examples/artifact_watch/Cargo.toml
+cargo run --locked -p linqr-integration --example live_total
+cargo bench --locked -p linqr-integration --bench keyed_subscriptions -- --validate
+
+export LINQR_REQUIRE_PGVECTOR=1 LINQR_REQUIRE_QDRANT=1
+LINQR_REQUIRE_LIVE_DATABASES=1 PROPTEST_CASES=20000 cargo test --release --locked -p linqr-integration --test algebra
+cargo test --locked -p linqr-mongodb --test live -- --include-ignored
+cargo test --locked -p linqr-sqlx --tests -- --include-ignored
+cargo test --locked -p linqr-qdrant --tests -- --include-ignored
 cargo run --locked --release --manifest-path examples/eligibility/Cargo.toml
 ```
 

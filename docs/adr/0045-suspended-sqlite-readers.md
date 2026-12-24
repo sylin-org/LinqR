@@ -36,5 +36,5 @@ returns an error if a reader still holds a statement.
 
 The [cursor tests](../../adapters/linqr-sqlite/tests/checked_stages.rs)
 alternate delivery modes and interleave a second reader, a count and an
-explanation. The [driver tests](../../adapters/linqr-sqlite/src/driver.rs)
+explanation. The [driver tests](../../adapters/linqr-sqlite/src/driver/mod.rs)
 check worker creation, cancellation and batch size.

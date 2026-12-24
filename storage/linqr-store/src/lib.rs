@@ -1,11 +1,12 @@
-//! Zero-dependency storage engine, value-free [`PhysicalTemplate`] DAG lowering, universal
-//! [`Db`] / [`Dataset`] driver shell, and SQL / document compilers for LinqR database adapters.
+//! Lower LinqR questions to a value-free [`PhysicalTemplate`] and run them through
+//! [`Db`] and [`Dataset`]. The five optional compiler families are `sql`, `doc`,
+//! `columnar`, `kv` and `vector`.
 //!
-//! `linqr-store` depends only on `linqr` (and optional `linqr-store-macros` for `#[relational]` /
-//! `#[sql]`). Concrete drivers (`linqr-sqlite`, `linqr-sqlx`, `linqr-mongodb`, `linqr-jsondoc`)
-//! implement [`SyncDriver`] or [`AsyncDriver`] and inherit the full LinqR query surface,
-//! multi-relation joins, mandatory row scopes, stateless keyset
-//! pagination, and [`Monitor`](linqr::Monitor) lifecycle instrumentation automatically.
+//! `linqr-sqlite`, `linqr-sqlx`, `linqr-mongodb` and `linqr-jsondoc` implement
+//! [`SyncDriver`] or [`AsyncDriver`]. `linqr-parquet`, `linqr-redb` and
+//! `linqr-qdrant` implement [`InputDriver`] to share query execution over native rows.
+//! Drivers inherit joins, mandatory row scopes, keyset pagination and [`Monitor`](linqr::Monitor).
+//! The only dependencies are `linqr` and optional `linqr-store-macros`.
 
 pub mod cache;
 pub mod driver;

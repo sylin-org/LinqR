@@ -10,7 +10,7 @@ Rules for contributors and coding agents. Read [README.md](README.md) and
 intent for engines: `linqr-store` (`linqr-store-macros`) and `linqr-conformance`. `adapters/`
 holds one crate per database, live source, or boundary bridge (`linqr-sqlite`, `linqr-sqlx`,
 `linqr-jsondoc`, `linqr-mongodb`, `linqr-stream`, `linqr-fs`, `linqr-cedar`, `linqr-garde`,
-`linqr-wire`). Database adapters depend on `linqr-store` and `linqr`. A stream source or wire
+`linqr-wire`, `linqr-parquet`, `linqr-redb`, `linqr-qdrant`, `linqr-codec`). Database adapters depend on `linqr-store` and `linqr`. A stream source or wire
 bridge can use `linqr` directly. The core is what the project is measured by.
 
 - **The core speaks only LinqR.** It describes what is asked for and what that means, verifies
@@ -80,7 +80,7 @@ bridge can use `linqr` directly. The core is what the project is measured by.
 6. **Every operator and every adapter is verified three ways.** A new expression node, stage or
    adapter needs: a conformance capability with a case that a sabotaged adapter fails; coverage in
    the multi-oracle property tests (`integration/tests/algebra.rs`); and agreement of both
-   frontends. An adapter is certified with `linqr_conformance::certify` in its own tests.
+   frontends. Certify each adapter with `linqr_conformance::certify` or `certify_async`.
 
 ## Semantics that must not drift
 
@@ -160,35 +160,68 @@ bridge can use `linqr` directly. The core is what the project is measured by.
 
 ## Before you finish
 
-```sh
-cargo test --workspace
-cargo test --locked -p linqr --all-features --tests
-LINQR_REQUIRE_LIVE_DATABASES=1 PROPTEST_CASES=20000 cargo test --release --locked -p linqr-integration --test algebra
-cargo build --workspace --all-targets      # zero warnings
-cargo test -p linqr-mongodb --test live -- --include-ignored
-cargo test -p linqr-sqlx --tests -- --include-ignored
+Run the checks from the repository root. For live tests, set `LINQR_TEST_POSTGRES_URI`,
+`LINQR_TEST_MONGODB_URI`, `LINQR_TEST_PGVECTOR_URI` and `LINQR_TEST_QDRANT_URI`
+to disposable services. The pgvector database must allow the `vector` extension.
+The final block requires all four endpoints. An ordinary workspace run can skip unavailable servers.
 
-# CI also refuses a change that fails any of these.
+```sh
+cargo tree -p linqr -e normal
+cargo tree -p linqr-store -e normal --all-features
+cargo tree -p linqr-sqlx -e normal
+cargo tree -p linqr-mongodb -e normal
+cargo check --locked -p linqr --no-default-features
+cargo check --locked -p linqr-store --no-default-features
+cargo check --locked -p linqr-store --all-features
+cargo check --locked -p linqr-sqlx --no-default-features --features postgres
+cargo check --locked -p linqr-sqlx --no-default-features --features sqlite
+cargo check --locked -p linqr-mongodb --no-default-features
+cargo check --locked -p linqr-qdrant --no-default-features
+
+cargo test --locked --workspace
+cargo test --locked -p linqr --all-features --tests
+cargo test --locked -p linqr-store --no-default-features --lib --test native_input
+cargo test --locked --doc -p linqr
+cargo test --locked -p linqr-doc-tests
+cargo test --locked -p linqr-doc-tests --doc
+RUSTFLAGS=-Dwarnings cargo build --locked --workspace --all-targets
 cargo clippy --locked --workspace --all-targets -- -D clippy::suspicious
 RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace --no-deps
 RUSTDOCFLAGS=-Dwarnings cargo doc --locked -p linqr -p linqr-store --all-features --no-deps
-python -B .github/check_rust_versions.py                # every package on the Rust version its manifest declares
-python -B .github/check_packages.py --allow-dirty       # every crate packages and builds alone
-cargo audit                                             # no known vulnerability in a locked dependency
+python -B .github/check_rust_versions.py
+python -B .github/render_wiki.py target/wiki
+python -B .github/check_packages.py --allow-dirty
+cargo audit
 cargo audit --file examples/tickets/Cargo.lock
 cargo audit --file examples/eligibility/Cargo.lock
+cargo audit --file examples/review_queue/Cargo.lock
+cargo audit --file examples/artifact_watch/Cargo.lock
 
-# The standalone examples are separate workspaces. `cargo test --workspace` does not build them.
+for example in tickets eligibility review_queue artifact_watch; do
+    manifest="examples/$example/Cargo.toml"
+    RUSTFLAGS=-Dwarnings cargo check --locked --manifest-path "$manifest" --all-targets
+    cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D clippy::suspicious
+done
+RUSTFLAGS=-Dwarnings cargo check --locked --manifest-path examples/tickets/Cargo.toml --all-targets --all-features
+cargo clippy --locked --manifest-path examples/tickets/Cargo.toml --all-targets --all-features -- -D clippy::suspicious
+cargo run --locked --manifest-path examples/tickets/Cargo.toml
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --example rule_change --features rule-change
+cargo run --locked --manifest-path examples/review_queue/Cargo.toml
+cargo run --locked --manifest-path examples/review_queue/Cargo.toml --example follow
+cargo test --locked --manifest-path examples/artifact_watch/Cargo.toml
+cargo run --locked -p linqr-integration --example live_total
+cargo bench --locked -p linqr-integration --bench keyed_subscriptions -- --validate
+
+export LINQR_REQUIRE_PGVECTOR=1 LINQR_REQUIRE_QDRANT=1
+LINQR_REQUIRE_LIVE_DATABASES=1 PROPTEST_CASES=20000 cargo test --release --locked -p linqr-integration --test algebra
+cargo test --locked -p linqr-mongodb --test live -- --include-ignored
+cargo test --locked -p linqr-sqlx --tests -- --include-ignored
+cargo test --locked -p linqr-qdrant --tests -- --include-ignored
 cargo run --locked --release --manifest-path examples/eligibility/Cargo.toml
 ```
 
-The live MongoDB tests look for a server at `LINQR_TEST_MONGODB_URI`, then at `127.0.0.1:27017`.
-Set `LINQR_TEST_POSTGRES_URI` for PostgreSQL. Use disposable databases. Normal workspace
-tests can skip absent servers. The live adapter commands require them, and the eligibility
-example requires PostgreSQL. Reuse the private fixtures in `integration/live` across cases.
-The [workflow](.github/workflows/ci.yml) is the full list.
+See the [workflow](.github/workflows/ci.yml) for the CI jobs and service setup.
 
 Keep `integration/tests/algebra.proptest-regressions` under version control and never edit it by
 hand. After an intentional diagnostic change, re-record with `TRYBUILD=overwrite` and read the

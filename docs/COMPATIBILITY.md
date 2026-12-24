@@ -2,7 +2,7 @@
 
 Start with the `linqr` crate to run queries, domain policies, and guards on Rust collections. The [standalone ticket example](../examples/tickets/Cargo.toml) depends only on `linqr` by default; its `sqlite` feature adds the SQLite adapter and an async runtime.
 
-The core, storage tier, and most adapters require Rust 1.89 or later. Adapters built on external drivers inherit those drivers' minimums: `linqr-fs` requires 1.91 (`notify`), `linqr-sqlx` requires 1.94 (`sqlx`), and `linqr-mongodb` requires 1.94.1 (`mongodb`). CI verifies each workspace crate on the MSRV declared in its manifest. The crates use Rust 2024, and downstream crates on either the 2021 or 2024 edition are tested against the macros.
+The core, storage tier, and most adapters require Rust 1.89 or later. Adapters built on external drivers inherit those drivers' minimums: `linqr-fs` requires 1.91 (`notify`), `linqr-sqlx` requires 1.94 (`sqlx`), and `linqr-mongodb` requires 1.94.1 (`mongodb`). CI checks the declared minimum for each workspace crate and all four standalone examples. The crates use Rust 2024, and downstream crates on either the 2021 or 2024 edition are tested against the macros.
 
 LinqR is dual-licensed under [MIT](../LICENSE-MIT) or [Apache-2.0](../LICENSE-APACHE). Each adapter pins the matching core release so Cargo keeps engine and adapters aligned; commit your application's `Cargo.lock`.
 
@@ -41,7 +41,7 @@ Start with `linqr` from crates.io (see [Run your first query](wiki/Run-the-examp
 ## What to pin
 
 - Rust: use stable Rust. The [workspace CI job](../.github/workflows/ci.yml) pins 1.100.1 for stable compiler diagnostic snapshots on Windows and Linux, while the live database job tracks stable and the MSRV job checks each package's declared `rust-version`. Different dependency resolutions or extra features may require a newer compiler.
-- Databases: live CI tests target PostgreSQL 19 and standalone MongoDB 9.0, and `linqr-sqlite` uses bundled SQLite. Generated SQL and aggregation pipelines avoid engine-preview-only syntax, but always run your application's query suite against your deployed engine version, indexes, collation, and data distribution; see the [adapter matrix](PROVIDERS.md#conformance-matrix) for tested capabilities and known limits.
+- Databases: live CI tests target PostgreSQL 17 with `pgvector`, standalone MongoDB 9.0 and Qdrant, and `linqr-sqlite` uses bundled SQLite. Generated SQL and aggregation pipelines avoid engine-preview-only syntax, but always run your application's query suite against your deployed engine version, indexes, collation, and data distribution; see the [adapter matrix](PROVIDERS.md#conformance-matrix) for tested capabilities and known limits.
 - Application boundaries: stick to the public query surface in the [operator cheat sheet](QUICKSHEET.md). Keep expression nodes, physical templates, parameter slots, and compiled artifacts within a single process and build; use `linqr-wire` when external clients or agents submit JSON queries against a guarded schema.
 
 ## Upgrading

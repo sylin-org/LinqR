@@ -28,6 +28,7 @@ The records below link each milestone to its implementation or measurements.
 | M10.6 | Ask once, follow changes or count arrivals | Implemented | [Time](#m106--time) |
 | M10.7 | Discover, compile and present permitted requests | Implemented | [Requests](#m107--requests) |
 | M10.8 | Bounded local joins, mapped schema checks, SQL rules and shared provider execution | Implemented | [Providers](#m108--providers), [source guide](PROVIDERS.md) |
+| M10.9 | Permission-aware discovery, parsing and keyed updates | Implemented | [Integration](#m109--integration), [review queue](../examples/review_queue/examples/follow.rs) |
 
 <a id="m5-give-time-an-explicit-meaning"></a>
 
@@ -237,7 +238,7 @@ instead of keeping a live traversal. `explain()` predicts access while
 [Cursor tests](../core/linqr/src/rows.rs) cover interrupted batches and errors.
 [Feed tests](../adapters/linqr-stream/tests/feed.rs) count upstream polls,
 repeated deliveries and cancellation. [Driver tests](../storage/linqr-store/src/driver.rs)
-check denied opens and explicit totals. [Federated joins](../core/linqr/src/seam.rs)
+check denied opens and explicit totals. [Federated joins](../core/linqr/src/seam/mod.rs)
 reuse the same bounded pull for branch reads.
 
 ### M10.6 — Time
@@ -320,7 +321,7 @@ that may send rows to a local join. Use the ordinary relationship after that.
 | `let p = compile_postgres_where(&rule)?; push_postgres(&mut sql, &p);` | `sql.push_filter(&rule)?;` | A SQLx builder supplies the dialect and bind position. A window cannot become a predicate. For standalone headless SQLite use `SqliteStatement::predicate(&rule)?`. |
 | `orders.seam_async().join(tiers.seam_async().on(by_tier))` | `let (o, t) = locally((&orders, &tiers), 500); o.join(t.on(by_tier))` | D6. Declare movement once for two to six inputs, including scoped or windowed branches. The same inputs support pairs and membership. Any deferred input makes the answer deferred. |
 | `req.prepare_inputs(invalid)?` inside a native reader | Read `req.template` in `inputs`. Use `req.prepare_inputs::<Self>()?` in explanations. | D9. The store checks bindings before acquisition. The driver can classify invalid parameters. |
-| Six physical execution methods per synchronous test target | `StoreFixture::seed` and `linqr_conformance::certify(&fixture)` | D10. A fixture returns the mapped dataset for a schema and slot. The kit supplies request binding and checks aggregate cardinality. Custom runners still implement `ConformanceTarget`. |
+| Six physical execution methods per synchronous test target | `StoreFixture::seed` and `linqr_conformance::certify(&fixture)` | D10. A fixture returns the mapped dataset for a schema and slot. The kit supplies request binding and checks aggregate cardinality. Use `AsyncStoreFixture` and `certify_async` for an asynchronous driver. |
 
 The [local join limit](PROVIDERS.md#joining-different-sources) counts source
 rows across the execution. A repeated probe spends budget again. Results
@@ -342,6 +343,23 @@ and the two buffered cursor types are gone. Ask a mapped source for rows,
 or use `FusedCursor::buffered` for an already completed batch.
 See [adapter contracts](ADAPTERS.md), [cross-source tests](../integration/tests/seam.rs)
 and [live SQL binding tests](../adapters/linqr-sqlx/tests/transaction.rs).
+
+### M10.9 — Integration
+
+The [review queue](../examples/review_queue/examples/follow.rs) uses one
+permission check to decide what a caller can discover. The grant still
+authorizes each request. A keyed selection keeps the same fields, identity
+and capacity across the initial answer, updates and recovery.
+
+| Caller goal | API | What to check |
+| --- | --- | --- |
+| Offer only visible fields | `Codec::builder().build_allowed(...)` | Parser errors, suggestions and help expose the same fields. Rebuild when permissions change. |
+| Accept a relational question | `codec.parse_for("tickets", text)?` or `cache.parse_hot("tickets", text, epoch)?` | Reject host clauses even after a permissive cache hit. Use `decode` for host extensions. |
+| Describe an authorized watch | `let watch = permit.keyed(capacity);` then `watch.describe_tool_with(name, description)` | The tool and `watch.compile(&request.query)?` use the same budget and grants. Explicit selections include every key. |
+| Present one subscriber’s edit | `subscription.present_change(before, after)` | A hidden edit produces no visible delta. A gap requires a fresh complete snapshot. |
+
+See the [command example](../examples/review_queue/src/main.rs) for host clauses
+and the [artifact watcher](../examples/artifact_watch/README.md) for subscription tests.
 
 ### M10.0 — Consumer design
 
@@ -497,7 +515,7 @@ before relying on a particular first row.
 | A6 | Are all items ready? | `orders.with(lines.on(&items).every(\|i\| i.ready)).all()?` | An empty set satisfies every. Also require `with(lines.on(&items))` for nonempty orders. |
 | A7 | No measurements | `samples.summarize(\|g\| (g.min(read), g.max(read), g.avg(read)))?` | Three absent values on empty input. No fabricated zero. |
 | A8 | Keep rows or move them | `let rows = open.on(&tickets).all()?;` | Borrowed tickets stay borrowed. `open.on(tickets.into_source()).all()?` moves owned matches. |
-| A9 | Edit this collection | `tickets.retain_matching(&open)?;` | An explicit mutation. The caller keeps the same collection. On error leave it unchanged. |
+| A9 | Edit this collection | `tickets.retain_matching(open.test())?;` | An explicit mutation. The caller keeps the same collection. On error leave it unchanged. |
 | A10 | Collect a set | `queue.select(\|t\| t.owner).collect::<BTreeSet<_>>()?` | The caller chooses the destination and its ordering. Choose a map for the last value per key in the requested order, or groups to retain all members. |
 | A11 | Keep the unmatched left row | `orders.left_join(lines.on(&items)).select(\|o, i\| (o.id, i.item_value)).all()?` | One absent right side for a parent with no items. A present zero is distinct. |
 | A12 | Reuse a two-source question | `let missing = paid_rule.without(&lines).select(\|o\| o.id).all();` | `(&orders, &items).ask(&missing)?` binds both roles. Keep per-role scopes separate even in a self-join. |
@@ -615,7 +633,7 @@ boundary so both ends can move together.
 | [M10.6 · Time](#m106--time) · implemented | 16, 19, L1–L9 | Replay repeated arrivals, replacements with equal totals, hidden edits, deletes, gaps and recovery. Compare emitted batches and read counts with complete recomputation. |
 | [M10.7 · Requests](#m107--requests) · implemented | W1–W9 | Submit the same request through console, JSON and tool discovery. Vary one forbidden clause, permission, key or limit at a time. Refuse invalid requests before reading. Detect overflow during execution without publishing partial state. |
 | [M10.8 · Providers](#m108--providers) · implemented | 14, 15, 17, D1–D10 | Compare local, SQLite, SQLx/PostgreSQL, MongoDB, JSON documents, redb, Parquet and Qdrant where supported. Test actual bindings, first errors, read counts and deliberate refusals. |
-| M10.9 · Integration | All cases, especially W5–W9 and L6–L9 | Rebuild the [review queue](../examples/review_queue/examples/follow.rs) from an empty consumer. Remove remaining duplicate names, repeated checks and row conversions. Verify cold-start setup as well as steady-state reads. |
+| [M10.9 · Integration](#m109--integration) · implemented | All cases, especially W5–W9 and L6–L9 | Exercise discovery, cached parsing, bounded subscriptions and recovery in the [review queue](../examples/review_queue/examples/follow.rs). |
 
 **Review each slice twice.** Give a human and an agent the call site with its
 inputs, hiding the answer column. Ask what qualifies, what comes back, when
@@ -682,7 +700,7 @@ See [M8](#m8--thin-adapters) for the comparison of planned and observed work.
 
 | Area | Next check |
 | --- | --- |
-| Live databases | Run required live Qdrant and `pgvector` cases in CI with explicit service checks, separating skipped tests from verified results. Extend standalone server runs to additional PostgreSQL/MongoDB versions, deployment topologies, and collations. |
+| Live databases | CI requires live Qdrant, PostgreSQL with `pgvector` and MongoDB. Extend coverage to other server versions, deployment topologies and collations. |
 | Resource limits | Vary group size, document width, and connection budgets. Cancel reads while waiting for a connection or refill and confirm subsequent reads succeed. |
 | Optimizations | Test proposed caches against updates and changed parameter bindings. Cross-run totals require an immutable snapshot or an explicit version contract. |
 | Portability | Reuse the same datasets across execution modes, comparing values, ordering, and first observable error. |

@@ -106,7 +106,7 @@ Use `plan.on(source)` to bind a [saved plan](QUERY.md#rules-plans-and-questions)
 | MongoDB | `linqr-mongodb` | `1.94.1` / `tokio` | `MongoSync::db(&db)` runs synchronously; `Mongo::db(&db)` and `Mongo::connect(..)` use the async driver (`.await?`). |
 | Apache Parquet | `linqr-parquet` | `1.89` / none | `Parquet::in_memory()` and `Parquet::open_dir(path)` query Parquet files and Arrow `RecordBatch`es in process with `ProjectionMask` column pruning and sound row-group statistics skipping. |
 | redb | `linqr-redb` | `1.89` / none | `Redb::in_memory()` and `Redb::open(path)` query single-file or in-memory pure-Rust key-value tables with B-tree `PointGet`, `MultiPointGet`, and `KeyRange` pushdown. |
-| Qdrant | `linqr-qdrant` | `1.89` / none (`tls` enabled by default) | `Qdrant::connect(url)` queries live Qdrant collections over REST with pre-filtered `/points/query` pushdown, `SearchMode::Exact` default, and opt-in `SearchMode::Approximate { hnsw_ef }`. |
+| Qdrant | `linqr-qdrant` | `1.89` / none (`tls` enabled by default) | `Qdrant::connect(url)` queries live Qdrant collections over REST with pre-filtered `/points/query` pushdown, `QdrantSearchMode::Exact` default, and opt-in `QdrantSearchMode::Approximate { hnsw_ef }`. |
 
 ### Streams, files, and wire/policy bridges
 
@@ -128,6 +128,11 @@ such as `istarts_with` and `iends_with`.
 Each request enforces a row limit, allows each sort field at most once, caps filter nesting at 64 levels, and limits total values across all `in` lists to 1,024. Grouping by a veiled column is refused. Comparisons and `in` lists bind numbers at the field's float width and reject out-of-range values.
 
 ## Use an existing connection
+
+`linqr-sqlx` enables `postgres` and `sqlite` by default. For one backend, disable
+default features and enable only that backend. For async-only MongoDB, disable
+the default `sync` feature of `linqr-mongodb`. Its upstream driver still enables
+Tokio macros.
 
 Your application owns schema changes, transactions, and writes. Wrap a PostgreSQL pool with `Postgres::pool(pool)` or an active transaction with `Postgres::tx(&mut tx)`, calling `table::<Ticket>()` for the mapped name or `table_named::<Ticket>("backlog")` for an existing table. Use `Sqlite::open(path)` for file-backed managed SQLite, `SqlxSqlite` for a caller-owned SQLx SQLite pool or transaction, and `Mongo::db` or `MongoSync::db` for an existing [MongoDB handle](#mongodb-execution).
 
@@ -215,9 +220,12 @@ key predicates directly into B-tree `PointGet`, `MultiPointGet`, and `KeyRange` 
 
 Qdrant (`linqr-qdrant`) stores columns as Qdrant point payloads with named `Euclid`, `Cosine`, and
 `Dot` vectors per `Vector<N>` column. `linqr_store::vector` pushes infallible metadata pre-filters
-and Top-K vector rankings directly to `/points/query` (`SearchMode::Exact` by default, or opt-in
-`SearchMode::Approximate { hnsw_ef }`), falling back to pre-filtered `/points/scroll` for arbitrary
-relational, grouped, and joined queries.
+and Top-K vector rankings directly to `/points/query` (`QdrantSearchMode::Exact` by default, or opt-in
+`QdrantSearchMode::Approximate { hnsw_ef }`), falling back to pre-filtered `/points/scroll` for arbitrary
+relational, grouped, and joined queries. The adapter uses lossless payload
+fields for unsigned and floating-point equality. Ordering comparisons for
+those types stay in LinqR. Use `Qdrant::connect_with_timeout` to set a
+request deadline. HTTPS support is enabled by default.
 
 A document store holds what any writer put there. On JsonDoc and MongoDB, a comparison is
 false for a document that lacks the compared field, holds null in it, or holds an enum name
@@ -251,7 +259,7 @@ them open, and the planner keeps its choice of index.
 
 Member lists (`g.rows()`, `Groups<K, _>`) and borrowed `.pairs()` require in-memory
 collections. `Feed` filters, projects, skips and takes in arrival order. It supports
-one, count, existence, bounded cardinality, `rows()` / `pages(n)` pulls and single-pass
+`first()`, `count()`, `exists()`, bounded cardinality, `rows()` / `pages(n)` pulls and single-pass
 whole-stream aggregates with constant accumulator space. It refuses sorting, grouping, distinct
 and joins before polling upstream with `FeedError::UnsupportedSort`, `UnsupportedGroup`,
 `UnsupportedDistinct` or `UnsupportedJoin`. `Feed::replay(rows)` builds a feed that delivers
@@ -379,9 +387,9 @@ the full distinct suite includes checked expressions.
 
 The [verification guide](VERIFICATION.md) lists the server versions and commands.
 JsonDoc, Parquet and Redb run in process. PostgreSQL, PostgreSQL + `pgvector`,
-MongoDB and Qdrant measure execution against live servers. (`TextPattern` covers glob pattern matching such as `f.path.matches("**/*.rs")`, which SQL and document adapters refuse while `linqr-fs`, `linqr-parquet`, `linqr-redb`, and `linqr-qdrant` evaluate directly.)
+MongoDB (sync and async) and Qdrant measure execution against live servers. (`TextPattern` covers glob pattern matching such as `f.path.matches("**/*.rs")`, which SQL and document adapters refuse while `linqr-fs`, `linqr-parquet`, `linqr-redb`, and `linqr-qdrant` evaluate directly.)
 
-| Capability | Mandatory | Managed SQLite | SQLx SQLite | PostgreSQL 19 | PostgreSQL + `pgvector` | `linqr-jsondoc` | `linqr-mongodb` (live) | `linqr-parquet` | `linqr-redb` | `linqr-qdrant` (live) |
+| Capability | Mandatory | Managed SQLite | SQLx SQLite | PostgreSQL | PostgreSQL + `pgvector` | `linqr-jsondoc` | `linqr-mongodb` (live) | `linqr-parquet` | `linqr-redb` | `linqr-qdrant` (live) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `BasicFilter` | yes | verified | verified | verified | verified | verified | verified | verified | verified | verified |
 | `NullableTwoValuedEq` | yes | verified | verified | verified | verified | verified | verified | verified | verified | verified |

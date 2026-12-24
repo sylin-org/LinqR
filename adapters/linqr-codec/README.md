@@ -74,13 +74,20 @@ Ask for `tickets orderby id take 10 page` to receive the first page. Continue wi
 
 Use `source.ask(&question)` to obtain the requested answer (for example, `tickets where open = true count` returns `WireResponse::Count`). For private columns or veiled values, pass a `Permit::new(...)` with column grants (see [`linqr-wire`'s column-grant example](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-wire/README.md#column-grants-and-veiling)) and expose only permitted fields in help and diagnostics.
 
+Use `build_allowed` to restrict field discovery, parsing and typo suggestions
+to the same set of fields. Apply the caller’s permit when compiling the
+request. If the host already knows the entity, use `parse_for` or
+`parse_tokens_for`. The cache offers `parse_hot` for a known entity and
+`parse_command_hot` for a complete command. Both reject host clauses.
+Change the cache epoch and rebuild the field list when authority changes.
+
 ## Supported syntax
 
 `Codec` checks field names and literal types, reports UTF-8 byte spans, enforces the same nesting depth (64) and `in`-list value cap (1,024) as `linqr-wire`, and suggests nearby field names on typos. Use `Codec::describe` for grammar discovery and `Codec::encode` to format a parsed command back to text.
 
 | Category | Accepted tokens |
 | --- | --- |
-| Clauses | `where`, `orderby` (`order_by`, `sortby`, `sort_by`), `select` (`fields`), `distinct`, `skip`, `take`, `count`, `exists` |
+| Clauses | `where`, `orderby` (`order_by`, `sortby`, `sort_by`), `select` (`fields`), `distinct`, `skip` (`offset`), `take` (`limit`, `top`), `page`, `cursor`, `count`, `exists` |
 | Comparisons | `=` / `==` / `eq`, `!=` / `<>` / `ne`, `<` / `lt`, `<=` / `le` / `lte`, `>` / `gt`, `>=` / `ge` / `gte`, `in (...)` |
 | Text & null checks | `contains` / `~` / `like`, `starts_with`, `ends_with`, `icontains` / `ilike`, `istarts_with`, `iends_with`, `ieq`, `is null` / `is_null`, `is not null` / `is_not_null` |
 | Combinators | `and`, `or`, `not`, parentheses `(...)` |
