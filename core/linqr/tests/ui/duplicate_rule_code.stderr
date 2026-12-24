@@ -1,0 +1,5 @@
+error: duplicate rule code `DUP`
+  --> tests/ui/duplicate_rule_code.rs:15:14
+   |
+15 |     #[should("DUP")]
+   |              ^^^^^

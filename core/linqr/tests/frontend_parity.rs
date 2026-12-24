@@ -1141,3 +1141,22 @@ fn a_derived_policy_keeps_the_original_rules_and_refuses_duplicates() {
     assert!(stricter.failing().on(&sample).exists().unwrap());
     assert!(!stricter.passing().on(&sample).exists().unwrap());
 }
+
+#[test]
+fn block_local_binding_does_not_escape_to_the_other_branch() {
+    #[derive(Queryable)]
+    struct Ticket { open: bool, points: i64 }
+    let x = 3_i64;
+    let rule = Ticket::rule(q!(|t| if t.open {
+        let x = t.points;
+        x > 5
+    } else {
+        t.points > x
+    }));
+    for open in [true, false] {
+        for points in [3, 4, 5, 6] {
+            let row = Ticket { open, points };
+            assert_eq!(rule.matches(&row).unwrap(), points > if open { 5 } else { x });
+        }
+    }
+}

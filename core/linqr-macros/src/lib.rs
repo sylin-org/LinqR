@@ -180,9 +180,6 @@ fn expand(entity: Option<&syn::Type>, closure: &ExprClosure) -> Result<Ts> {
         });
     }
 
-    if closure.inputs.len() > 1 && entity.is_none() {
-        return Err(bad());
-    }
     let mut names = Vec::new();
     let mut types = Vec::new();
     for argument in closure.inputs.iter().skip(1) {
@@ -969,6 +966,15 @@ impl Cx {
         if stmts.is_empty() {
             return self.tr(tail);
         }
+        let locals = self.locals.borrow().len();
+        let bound = self.bound.borrow().len();
+        let result = self.tr_let_block(stmts, tail);
+        self.locals.borrow_mut().truncate(locals);
+        self.bound.borrow_mut().truncate(bound);
+        result
+    }
+
+    fn tr_let_block(&self, stmts: &[Stmt], tail: &Expr) -> Result<Tr> {
         let mut lets = Vec::new();
         for st in stmts {
             let Stmt::Local(local) = st else {

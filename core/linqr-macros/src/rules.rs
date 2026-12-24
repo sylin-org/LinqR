@@ -110,6 +110,7 @@ fn expand_impl(mut item: ItemImpl) -> syn::Result<Tokens> {
     let proxy = format_ident!("{}Proxy", segment.ident);
     let mut methods = Vec::new();
     let mut declared_invariants = Vec::new();
+    let mut codes = std::collections::HashSet::new();
 
     for member in &mut item.items {
         let ImplItem::Fn(method) = member else {
@@ -172,6 +173,9 @@ fn expand_impl(mut item: ItemImpl) -> syn::Result<Tokens> {
                 }
                 let spec: RuleSpec = attr.parse_args()?;
                 let code = spec.code;
+                if !codes.insert(code.value()) {
+                    return Err(Error::new(code.span(), format!("duplicate rule code `{}`", code.value())));
+                }
                 let desc = spec
                     .description
                     .map(|d| d.value())
