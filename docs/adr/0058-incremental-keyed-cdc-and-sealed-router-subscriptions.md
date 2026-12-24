@@ -4,14 +4,14 @@
 
 [ADR 0057](0057-complete-wire-validation-and-keyed-snapshot-reconciliation.md) established complete
 wire request validation, reusable prepared answers, and M2 full-refresh keyed snapshot
-reconciliation (`KeyedChanges`, `watch_keyed_snapshots`, `watch_keyed_on`).
+reconciliation (`Changes`, `KeyedView::follow`, `changes(capacity)?`).
 
 Measuring the M2 full-refresh baseline in
 [`integration/benches/keyed_subscriptions.rs`](../../integration/benches/keyed_subscriptions.rs)
 at 1, 10, and 50 subscriptions over 1,000 and 100,000 rows (~5% matching selectivity) revealed
 three distinct bottlenecks:
 
-1. **Snapshot map rebuilds:** `KeyedChanges` allocated a fresh `BTreeMap` and executed `O(M log M)`
+1. **Snapshot map rebuilds:** `Changes` allocated a fresh `BTreeMap` and executed `O(M log M)`
    lookups on every refresh—even when zero or a handful of rows changed.
 2. **Per-subscription acquisition:** Independent full-refresh subscriptions performed `N` full source
    reads (and `N` SQLite queries or full collection clones) per refresh tick.
@@ -23,9 +23,9 @@ three distinct bottlenecks:
 
 ### 1. In-place linear-time keyed reconciliation (`linqr-stream`)
 
-- `reconcile_keyed` replaces its two `O(M log M)` map-lookup passes with a single `O(M)` two-pointer
+- `KeyedView::refresh` uses a single `O(M)` two-pointer
   merge over both ascending maps.
-- `KeyedChanges::poll_next` validates capacity and duplicate keys on a sorted incoming slice before
+- `KeyedView::refresh` validates capacity and duplicate keys on a sorted incoming slice before
   mutating state, suppresses unchanged refreshes with zero `BTreeMap` allocations, and mutates the
   retained `BTreeMap` in place on sparse changes (rebuilding only on dense changes).
 
@@ -45,13 +45,12 @@ three distinct bottlenecks:
 
 ### 3. Per-subscription incremental CDC state with explicit gap reporting (`linqr-stream`)
 
-- `KeyedCdcState<K, V>` (`KeyedCdcOp`, `KeyedCdcOutcome::{Unchanged, Batch, HistoryLost}`)
+- `KeyedView<K, V>` (`KeyedEdit`, `KeyedChange`)
   maintains one subscription's visible keyed map across trusted, ordered `(before, after)` CDC
-  batches and complete answers. `KeyedChanges` uses the same state for snapshot streams.
-  The standalone `reconcile_keyed` and retained state validate and merge complete
-  answers the same way. The standalone call returns a new map. Retained state can
-  move just the changed rows into the existing map. CDC stages only touched keys.
-  `apply_snapshot` reconciles a complete answer against the current view. A tagged answer
+  batches and complete answers. `Changes` uses the same state for snapshot streams.
+  A sparse refresh moves just the changed rows into the existing map.
+  CDC stages only touched keys.
+  `refresh` reconciles a complete answer against the current view. A tagged answer
   establishes the revision for further CDC even when the visible result is unchanged.
   An untagged answer preserves the lower bound for future snapshots and suspends CDC.
   A change of authority requires a new state and a fresh authorized baseline.
@@ -64,9 +63,9 @@ three distinct bottlenecks:
 - Duplicate keys and `max_rows` overflows fail atomically before mutating committed state and clear
   incremental state.
 - Any CDC revision gap (`observed > previous + 1`) or missing revisioned baseline discards incremental
-  state and returns `KeyedCdcOutcome::HistoryLost { expected, observed }` explicitly so the host
-  requests a fresh complete baseline via `reset_baseline`.
-- Stale revisions (`observed < previous`) fail with `KeyedError::StaleRevision` and clear state.
+  state and returns `KeyedError::HistoryLost { expected, observed }` explicitly so the host
+  requests a fresh complete baseline via `reset`.
+- Repeated or older log revisions (`observed <= previous`) fail with `KeyedError::StaleRevision` and clear state.
 
 ### 4. Host-owned shared immutable samples; ordered windows and aggregate retractions deferred
 

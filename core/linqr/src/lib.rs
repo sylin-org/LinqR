@@ -117,7 +117,7 @@ pub mod prelude {
     pub use crate::inspect::ExplainSource;
     pub use crate::ir::{
         CaptureError, Delta, EvalError, Rule, OrderState, Plan, Predicate, Projected, Scalar,
-        ScalarRow, SortDir, Transition, WholeRow,
+        ScalarRow, SortDir, WholeRow,
     };
     pub use crate::join::{
         AskInputs, IndexRelationships, Join, LeftJoin, On, Rel, With,
@@ -148,7 +148,7 @@ pub use exec::{
 };
 pub use ir::{
     AggregateOp, CaptureError, Delta, EvalError, Rule, GroupSlot, GroupSpec, Plan, Predicate,
-    Projected, ScalarRow, SortDir, Transition, VectorData, VectorMetric, WholeRow,
+    Projected, ScalarRow, SortDir, VectorData, VectorMetric, WholeRow,
 };
 pub use join::{Join, LeftJoin, On, Rel, With};
 pub use linqr_macros::{guard, q, rules, Projection, Queryable};

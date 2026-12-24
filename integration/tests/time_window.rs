@@ -163,7 +163,7 @@ fn m5_live_replay_and_fresh_bounded_collection_query_agree_at_every_tick() {
 
             // 1. Replay through Feed::replay.
             let (replay_ticks, replay_err) = rt.block_on(async {
-                let mut s = Feed::replay(inputs.clone()).sliding_window_count(&filter, window, 128);
+                let mut s = Feed::replay(inputs.clone()).window(window, 128).ask(&filter.count());
                 let mut ok = Vec::new();
                 let mut err = None;
                 while let Some(res) = s.next().await {
@@ -197,7 +197,7 @@ fn m5_live_replay_and_fresh_bounded_collection_query_agree_at_every_tick() {
                     idx += 1;
                     std::task::Poll::Ready(Some(item))
                 });
-                let mut s = Feed::new(live_stream).sliding_window_count(&filter, window, 128);
+                let mut s = Feed::new(live_stream).window(window, 128).ask(&filter.count());
                 let mut ok = Vec::new();
                 let mut err = None;
                 while let Some(res) = s.next().await {

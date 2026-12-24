@@ -219,7 +219,7 @@ async fn scoped_summaries_keep_their_original_expressions() -> anyhow::Result<()
         );
         let answers: Vec<_> = feed()
             .under(&scope)
-            .changes(&question)
+            .running().ask(&question)
             .try_collect()
             .await?;
         assert_eq!(answers, prefixes);
@@ -242,6 +242,7 @@ fn lookup_uses_the_computed_key_over_a_same_typed_column() -> anyhow::Result<()>
     impl linqr::HasKey for Label {
         type Key = i64;
         const KEY_FIELDS: &'static [FieldId] = &[FieldId(1)];
+        fn key(&self) -> i64 { self.id }
     }
 
     let rows = tickets();
@@ -556,6 +557,7 @@ fn composed_seek_uses_the_source_key_and_inherited_order() -> anyhow::Result<()>
     impl linqr::HasKey for View {
         type Key = i64;
         const KEY_FIELDS: &'static [FieldId] = &[FieldId(1)];
+        fn key(&self) -> i64 { self.id }
     }
     let mut rows = tickets();
     rows[1].points = 10;

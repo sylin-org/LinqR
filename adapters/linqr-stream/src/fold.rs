@@ -214,3 +214,39 @@ impl<T: Queryable, Out: FromRow> RollingQuestion<T> for Measures<Out> {
         MeasureFold::owned(question)
     }
 }
+
+/// A single pass through a feed, yielding only changed prefix answers.
+pub struct Running<S: RowStream>
+where
+    S::Item: Queryable,
+{
+    pub(super) stream: S,
+    pub(super) scope: Option<Rule<S::Item>>,
+}
+
+impl<S: RowStream> LinqSource for Running<S>
+where
+    S::Item: Queryable,
+{
+    type Entity = S::Item;
+    type Family = Self;
+}
+
+impl<S, Q, K> linqr::exec::Answer<Running<S>, Q, Running<S>> for ()
+where
+    S: RowStream,
+    S::Item: Queryable,
+    Q: linqr::exec::Binding<Entity = S::Item, Op = K>,
+    K: RollingQuestion<S::Item> + Clone,
+    K::Value: PartialEq + Clone,
+{
+    type Output = Changes<FeedFold<S, K::Reducer>, Option<K::Value>>;
+
+    fn answer(self, input: Running<S>, question: Q) -> Self::Output {
+        Changes::new(start_question(
+            input.stream,
+            input.scope.as_ref(),
+            question.detach(),
+        ))
+    }
+}

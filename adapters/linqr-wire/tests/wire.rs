@@ -1706,7 +1706,6 @@ fn m0_exhaustive_delivery_validation_never_drops_a_field() {
 #[test]
 fn m1_reusable_prepared_answer_and_keyed_selection_enforce_current_authority_and_overflow() {
     use linqr::ir::Scalar;
-    use linqr_wire::KeyedRow;
 
     #[derive(Queryable, Clone)]
     struct Ticket {
@@ -1795,14 +1794,8 @@ fn m1_reusable_prepared_answer_and_keyed_selection_enforce_current_authority_and
     assert_eq!(
         got_a,
         vec![
-            KeyedRow {
-                key: vec![Scalar::U64(1), Scalar::U64(42)],
-                value: json!({ "id": 42, "points": 8, "tenant_id": 1 }),
-            },
-            KeyedRow {
-                key: vec![Scalar::U64(1), Scalar::U64(43)],
-                value: json!({ "id": 43, "points": 13, "tenant_id": 1 }),
-            },
+            (vec![Scalar::U64(1), Scalar::U64(42)], json!({ "id": 42, "points": 8, "tenant_id": 1 })),
+            (vec![Scalar::U64(1), Scalar::U64(43)], json!({ "id": 43, "points": 13, "tenant_id": 1 })),
         ]
     );
 

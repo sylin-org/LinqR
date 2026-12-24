@@ -32,9 +32,9 @@ Jump straight to: [Architecture](docs/ARCHITECTURE.md) · [Providers & conforman
 | --- | --- | --- |
 | In-memory collections, policies, guards, rule diffs, `Router` | `query`, `Rule`, `Policy`, `Permit`, `verify`, `Router` | `linqr` |
 | SQLite, PostgreSQL (`sqlx` + `pgvector`), MongoDB, Parquet, Redb, Qdrant | `Table` / `Collection` / `Dataset`, `.seam()` | `linqr-sqlite`, `linqr-sqlx`, `linqr-mongodb`, `linqr-parquet`, `linqr-redb`, `linqr-qdrant` |
-| Append-only arrival streams & running counts | `Feed::new`, `.rows()`, `.changes(&q)` | `linqr-stream` |
-| Signal-driven refresh & keyed snapshot diffs | `watch_on`, `watch_keyed_on`, `watch_keyed_snapshots` | `linqr-stream` |
-| Ordered change data capture (CDC) | `Router`, [`KeyedCdcState`](docs/wiki/Watch-a-queue.md#following-a-versioned-change-log) | `linqr` with `router`, `linqr-stream` |
+| Append-only arrival streams & running counts | `Feed::new`, `.rows()`, `.running().ask(&q)` | `linqr-stream` |
+| Signal-driven refresh & keyed snapshot diffs | `follow(signals)`, `changes(capacity)?`, `KeyedView::follow` | `linqr-stream` |
+| Ordered change data capture (CDC) | `Router`, [`KeyedView`](docs/wiki/Watch-a-queue.md#following-a-versioned-change-log) | `linqr` with `router`, `linqr-stream` |
 | Guarded JSON / MCP / operator text consoles | `WireQuery`, `Permit`, `WireLimits`, `Codec` | `linqr-wire`, `linqr-codec` |
 
 ---
@@ -194,7 +194,7 @@ use futures_util::TryStreamExt;
 use linqr_stream::Feed;
 
 let reviews = waiting.count();
-let mut updates = Feed::new(incoming).changes(&reviews);
+let mut updates = Feed::new(incoming).running().ask(&reviews);
 
 while let Some(count) = updates.try_next().await? {
     println!("  Count is now {count}");
@@ -214,15 +214,15 @@ Ticket 42 already has an owner and ticket 44 is closed, so neither changes the c
 
 ## Checking how a row changed
 
-When Jo picks up ticket 41, the arrival count above stays at 2 even though only ticket 43 is still waiting. Passing both versions of ticket 41 to `classify` reports whether the edit moved the row into or out of the filter:
+When Jo picks up ticket 41, the arrival count above stays at 2 even though only ticket 43 is still waiting. Passing both versions of ticket 41 to `change` reports whether the edit moved the row into or out of the filter:
 
 <!-- example: readme_transition -->
 ```rust
-let change = waiting.classify(Some(&before), Some(&after))?;
-// result: Transition::Exited
+let change = waiting.change(Some(&before), Some(&after))?;
+// result: Some(Delta::Exited(&before))
 ```
 
-If you only receive an external notification that a table changed, [`watch_on`](docs/wiki/Watch-a-queue.md#you-only-know-that-something-changed) re-runs the count on each signal, and [`watch_keyed_on`](adapters/linqr-stream/README.md#tracking-mutable-state) diffs matching rows by key.
+If you only receive an external notification that a table changed, [`follow`](docs/wiki/Watch-a-queue.md#you-only-know-that-something-changed) re-runs the count on each signal, and [`changes(capacity)?`](adapters/linqr-stream/README.md#tracking-mutable-state) diffs matching rows by key.
 
 ## Comparing two rules
 

@@ -8,7 +8,7 @@ Consider a [saved question](QUERY.md#rules-plans-and-questions) that sums points
 | --- | --- | --- |
 | `Vec<Ticket>` | The collection executor filters rows and accumulates the total in one pass. | A scalar total or an evaluation error. |
 | SQLite table | The adapter compiles and binds a SQL statement. SQLite filters and aggregates inside the database. | A scalar or a `StorageError`, which can carry the evaluation error. |
-| `Feed<Ticket>` | The stream adapter folds matching arrivals into the running total. | With `changes`, the first answer and each subsequent change. |
+| `Feed<Ticket>` | The stream adapter folds matching arrivals into the running total. | With `running()`, the first answer and each subsequent change. |
 
 ## Execution paths
 
@@ -48,13 +48,20 @@ Start with the smallest interface the caller needs.
 | Observation | Mechanism | State and lifetime |
 | --- | --- | --- |
 | Progress of a single run | `Monitor`, `Observe` | One execution, through finish, error or cancellation |
-| Running answer over arrivals | [`Feed::changes`](../adapters/linqr-stream/README.md) | A fold over the accepted prefix of one feed |
-| Current answer after invalidation | [`watch_on`](SCENARIOS.md#19-render-a-total-and-follow-updates) | Initial run plus one serialized refresh per signal, suppressing consecutive equal answers |
-| Keyed snapshots and ordered changes | [`KeyedChanges`, `watch_keyed_on`, `watch_keyed_snapshots`, `KeyedCdcState`](../adapters/linqr-stream/src/keyed.rs) | One visible map per subscription, bounded by `max_rows`. An initial `Baseline` precedes atomic batches (exits first, then entries and modifications in key order). Watches coalesce pending invalidations. Hosts can [alternate complete answers and CDC](../adapters/linqr-stream/README.md#continuing-a-change-log-with-a-complete-answer). A CDC gap reports `HistoryLost`. |
-| Explicit-time sliding window counts | [`Feed::sliding_window_count`](../adapters/linqr-stream/src/window.rs) | Caller-supplied UTC `Timestamp` arrivals and monotonic ticks over `(t - window, t]`, identical across `Feed::new` and `Feed::replay`, refusing late arrivals, clock regression, budget overflow, and missing final ticks |
-| Membership of an edited entity | `Rule::classify` / `transition` | The caller supplies the previous and current versions |
+| Running answer over arrivals | [`Feed::running`](../adapters/linqr-stream/README.md) | A fold over the accepted prefix of one feed |
+| Current answer after invalidation | [`follow`](SCENARIOS.md#19-render-a-total-and-follow-updates) | Initial run plus one serialized refresh per signal, suppressing consecutive equal answers |
+| Keyed snapshots and ordered changes | [`Changes`, `changes(capacity)?`, `KeyedView::follow`, `KeyedView`](../adapters/linqr-stream/src/keyed.rs) | One visible map per subscription, bounded by `max_rows`. An initial `Baseline` precedes atomic batches (exits first, then entries and modifications in key order). Watches coalesce pending invalidations. Hosts can [alternate complete answers and CDC](../adapters/linqr-stream/README.md#continuing-a-change-log-with-a-complete-answer). A CDC gap reports `HistoryLost`. |
+| Explicit-time sliding window counts | [`Feed::window`](../adapters/linqr-stream/src/window.rs) | Caller-supplied UTC `Timestamp` arrivals and monotonic ticks over `(t - window, t]`, identical across `Feed::new` and `Feed::replay`, refusing late arrivals, clock regression, budget overflow, and missing final ticks |
+| Membership of an edited entity | `Rule::change` | The caller supplies the previous and current versions |
 | Many filters over the same change | [`Router::route_cdc`](../core/linqr/src/router.rs) | The router indexes standing filters and checks candidate matches |
 | Membership of a directory | [`Entries` and filesystem changes](SCENARIOS.md#16-which-rust-files-change) | The adapter maintains an inventory keyed by relative path |
+
+`running()`, `window(duration, capacity)` and `follow(signals)` supply the
+population and timing. The standard terminals build the same question on
+each source. `Changes` owns the input, delivery limit, poll budget and
+comparison state. A scalar keeps its previous value. A `KeyedView` keeps
+the permitted map. Explicit ticks yield a count even when the count stays
+equal, since the tick itself is part of the answer.
 
 These operations have different meanings for the same edit. Suppose an open
 ticket changes only in a field hidden from a listener. A monitored query
@@ -76,7 +83,7 @@ row scope and projection before passing visible values to `linqr-stream`.
 The stream adapter owns the visible map, revision checks and ordered deltas.
 A complete answer proves that absent keys have left. A change batch says
 nothing about untouched keys. Both inputs can continue one subscription,
-but a missing log revision requires recovery. [Host policy measurements](VERIFICATION.md#host-policy-m64)
+and a missing log revision requires recovery. [Host policy measurements](VERIFICATION.md#host-policy-m64)
 show how source costs affect that choice.
 
 ### Crate boundaries
@@ -103,7 +110,7 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | `adapters/linqr-parquet` | adapter | pure-Rust Apache Parquet and Arrow `RecordBatch` adapter (`Parquet::in_memory`, `Parquet::open_dir`) over `linqr_store::columnar` with `ProjectionMask` and row-group pruning |
 | `adapters/linqr-redb` | adapter | pure-Rust embedded single-file and in-memory `redb` key-value adapter (`Redb::in_memory`, `Redb::open`) over `linqr_store::kv` with B-tree key pushdown |
 | `adapters/linqr-qdrant` | adapter | pure-Rust Qdrant REST vector adapter (`Qdrant::connect`) over `linqr_store::vector` with pre-filtered `/points/query`, `SearchMode::Exact` default, and opt-in HNSW `SearchMode::Approximate` |
-| `adapters/linqr-stream` | stream source | `Feed<S>` (`RowStream`), single-pass $O(1)$ aggregates, `Rows` / `Pages` cursors, `changes` live totals, `watch_on` invalidation refresh, `KeyedChanges` / `reconcile_keyed` / `watch_keyed_on` / `watch_keyed_snapshots` / `KeyedCdcState`, and explicit-time `Feed::sliding_window_count` |
+| `adapters/linqr-stream` | stream source | `Feed<S>` (`RowStream`), single-pass $O(1)$ aggregates, `Rows` / `Pages` cursors, `running()` live totals, `follow` invalidation refresh, `KeyedView::snapshots` / `changes(capacity)?` / `KeyedView::follow` / `KeyedView`, and explicit-time `Feed::window` |
 | `adapters/linqr-fs` | filesystem source | `Entries` directory traversal and `notify`-backed `.changes()` live membership feed |
 | `adapters/linqr-garde` | bridge | `validate_garde(&Policy<T>)` mapping structural `&ColumnDef` clause metadata onto `garde` field paths |
 | `adapters/linqr-cedar` | bridge | structured Cedar `when` emission and partial-evaluation `Rule<T>` lifting |
@@ -121,7 +128,7 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | `entity` | `Queryable`, `QueryableEnum`, `HasKey` (1..=8 `#[linqr(key)]` fields or `id`), `Field`, `OptionalField`, `ColumnType`, `FromRow`, `RowAccess`, `Schema`, `ColumnDef`, `ProxyOf` |
 | `capture`, `explicit`, `expression` | unadorned-closure probe driver & MDD reducer, `q!` single- and multi-row AST lowering, typed `Ex<T>` operators |
 | `ir` | `#[non_exhaustive]` `Scalar`, `ScalarRow`, `PlanArena`, `ExprNode`, `Plan`, `LogicalStage`, backward `needed_fields`, reference evaluator |
-| `query`, `seek` | `Query`, `LinqSource`, `Rule<T>` (`&`, `\|`, `!`, `matches`, `classify`, `transition`), `IntoFilter` / `IntoOrder` / `IntoSelect`, stateless keyset `Cursor` / `SeekPage` (`seek_after`) |
+| `query`, `seek` | `Query`, `LinqSource`, `Rule<T>` (`&`, `\|`, `!`, `matches`, `change`), `IntoFilter` / `IntoOrder` / `IntoSelect`, stateless keyset `Cursor` / `SeekPage` (`seek_after`) |
 | `exec`, `rows`, `monitor` | source-directed terminal answers, pull-based `Rows` / `Pages`, `Monitor` / `Observe` / `RunFacts` / `Progress` / `RunReport` |
 | `group`, `join`, `seam` | `GroupBy` (`group_by`), `Summary` measures for `summarize`, server-pushed `GroupSpec`, `Rel<A, B>`, `join` and `left_join` for pairs, `with` and `without` for parent rows, explicit cross-source `Seam` / `AsyncSeam` (`.seam()` / `.seam_async()`) |
 | `collections` | 64-row bitmask scans, prefix first-hit seeking, associative `i128`/`u128` `.sum()`, zero-copy borrows and `retain_matching` |

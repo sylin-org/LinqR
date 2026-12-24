@@ -139,14 +139,14 @@ let stored = table.ask(&reviews).await?;
 
 ## Refreshing a saved query on change signals
 
-If your application emits a signal whenever a ticket changes, `watch_on` re-runs the saved question on each signal and suppresses unchanged values ([full recipe](SCENARIOS.md#19-render-a-total-and-follow-updates)):
+If your application emits a signal whenever a ticket changes, `follow` re-runs the saved question on each signal and suppresses unchanged values ([full recipe](SCENARIOS.md#19-render-a-total-and-follow-updates)):
 
 <!-- example: net_watch -->
 ```rust
 use futures_util::TryStreamExt;
-use linqr_stream::WatchOnExt;
+use linqr_stream::Follow;
 
-let mut counts = table.watch_on(&reviews, signals);
+let mut counts = table.follow(signals).ask(&reviews);
 while let Some(n) = counts.try_next().await? {
     show_badge(n);
 }
@@ -156,15 +156,15 @@ The stream emits 2 initially, emits 1 after Jo picks up ticket 41, and stays qui
 
 ## Classifying a single row edit
 
-When an update carries both the old and new versions of a row, `classify` reports whether the edit moved the row into or out of a rule:
+When an update carries both the old and new versions of a row, `change` reports whether the edit moved the row into or out of a rule:
 
 <!-- example: net_exit -->
 ```rust
-let change = waiting.classify(Some(&before), Some(&after))?;
-// result: Transition::Exited
+let change = waiting.change(Some(&before), Some(&after))?;
+// result: Some(Delta::Exited(&before))
 ```
 
-Giving ticket 41 an owner removes it from `waiting`. Swapping `before` and `after` returns `Transition::Entered`.
+Giving ticket 41 an owner removes it from `waiting`. Swapping `before` and `after` returns `Some(Delta::Entered(_))`.
 
 ## Diffing two rules
 
@@ -237,7 +237,7 @@ Evaluated against the four tickets, this returns `Count(2)`.
 
 | Capability | `Enumerable` / `AsyncEnumerable` | `Queryable` / EF Core | LinqR |
 | --- | --- | --- | --- |
-| Filter & Boolean algebra | `Where` | `Where` | `query`, `unless`, `when`, `when_some`, plus `Rule<T>` `and`, `or`, `&`, `\|`, `!` and single-row `matches` / `classify` / `transition`. |
+| Filter & Boolean algebra | `Where` | `Where` | `query`, `unless`, `when`, `when_some`, plus `Rule<T>` `and`, `or`, `&`, `\|`, `!` and single-row `matches` / `change`. |
 | Set membership (`IN`) & case-insensitive text | `ids.Contains(t.Id)`, `OrdinalIgnoreCase` | SQL `IN (...)`, `ILike` | `t.id.is_in(&ids)`, plus `ieq`, `icontains`, `istarts_with`, `iends_with`. |
 | Project fields, calculations or dynamic subsets | `Select` | Scalar, tuple and record projections | `select` into fields, tuples, computed scalars, `#[derive(Projection)]` structs (replacing anonymous types), or runtime `ScalarRow` (`select_fields`). |
 | Sort, windows & keyset seek | `OrderBy`, `ThenBy`, `Skip`, `Take` | Basic paging | `order_by(\|t\| (t.a, t.b.desc()))` (see multi-sort warning below), `skip`, `take`, `top(n, ..)`, `bottom(n, ..)`, and stateless keyset `.seek_after(cursor, limit)`. |

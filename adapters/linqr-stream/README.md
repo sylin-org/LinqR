@@ -1,6 +1,8 @@
 # linqr-stream
 
-Streaming and watch adapter for [`linqr`](https://crates.io/crates/linqr): fold arrival streams into running answers with `Feed`, refresh saved questions on invalidation signals with `watch_on`, reconcile keyed snapshots with `watch_keyed_on` / `watch_keyed_snapshots`, and evaluate explicit-time sliding windows.
+Ask the same question over time with [`linqr`](https://crates.io/crates/linqr).
+A feed accumulates arrivals. A table answers again when signaled. A keyed
+view shows which visible rows changed, even when the total stays equal.
 
 ```sh
 cargo add linqr linqr-stream
@@ -8,18 +10,18 @@ cargo add linqr linqr-stream
 
 Minimum supported Rust version: `1.89` (no async runtime dependency; works with any `futures_core::Stream`).
 
-## Choosing a streaming primitive
+## Choosing what to follow
 
 | Input shape | Question | Primitive |
 | --- | --- | --- |
 | Append-only stream of arrivals | Filter/project items as they arrive | `Feed::new(stream).query(...).rows()` |
-| Append-only stream of arrivals | Running count/sum/min/max/avg | `Feed::new(stream).changes(&question)` |
-| Append-only stream with explicit UTC timestamps | Rolling count over `(t - window, t]` | `Feed::sliding_window_count` |
-| Mutable table/source + invalidation signals | Current scalar answer, deduped | `source.watch_on(&question, signals)` |
-| Mutable source or snapshots + signals | Entered / modified / exited row deltas | `watch_keyed_on` / `watch_keyed_snapshots` / `KeyedChanges` |
-| Single before/after row pair (or many rules) | Per-edit membership transition | `filter.classify` / `Router::route_cdc` (in `linqr` with `router` for routing) |
-| Complete reads interleaved with ordered changes | Continue one view across input changes | [`KeyedCdcState::apply_snapshot`](#continuing-a-change-log-with-a-complete-answer) |
-| Ordered change log with consecutive revisions | Maintain a keyed view from a baseline and atomic updates | [`KeyedCdcState`](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Watch-a-queue.md#following-a-versioned-change-log) |
+| Append-only stream of arrivals | Running count/sum/min/max/avg | `Feed::new(stream).running().ask(&question)` |
+| Append-only stream with explicit UTC timestamps | Rolling count over `(t - window, t]` | `feed.window(duration, capacity).ask(&count)` |
+| Mutable table/source + invalidation signals | Current scalar answer, deduped | `source.follow(signals).ask(&question)` |
+| Mutable source or snapshots + signals | Entered / modified / exited row deltas | `changes(capacity)?` / `KeyedView::follow` / `KeyedView::snapshots` |
+| Single before/after row pair (or many rules) | Per-edit membership transition | `filter.change(before, after)?` / `Router::route_cdc` (in `linqr` with `router` for routing) |
+| Complete reads interleaved with ordered changes | Continue one view across input changes | [`KeyedView::refresh`](#continuing-a-change-log-with-a-complete-answer) |
+| Ordered change log with consecutive revisions | Maintain a keyed view from a baseline and atomic updates | [`KeyedView`](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Watch-a-queue.md#following-a-versioned-change-log) |
 
 ## Replaying an arrival stream
 
@@ -48,7 +50,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ticket { id: 44, open: false, assignee: None },
     ]);
 
-    let answers = feed.changes(&reviews).await?;
+    let answers = feed.running().ask(&reviews).await?;
     assert_eq!(answers, [1, 2]);
     Ok(())
 }
@@ -60,13 +62,15 @@ Tickets 41 and 43 each move the count, and awaiting a finite replay collects bot
 
 An arrival count only grows. When rows can also be edited or deleted (for example, when Jo picks up ticket 41):
 
-- Use `table.watch_on(&reviews, signals)` to refresh a saved scalar question after each invalidation signal (suppressing consecutive equal answers).
-- Use `watch_keyed_on` (for a cloneable source) or `watch_keyed_snapshots` (when each refresh builds a fresh snapshot or transaction) to receive an initial `KeyedChange::Baseline` followed by atomic `KeyedChange::Batch` deltas (`Delta::Exited`, `Delta::Entered`, `Delta::Modified`):
+Use `table.follow(signals).ask(&reviews)` for the current count. A replacement
+can leave that count unchanged. To see the exit and entry, follow the rows
+with `changes(capacity)?`. The entity supplies its declared key. For a tuple
+such as `(id, points)`, use `changes_by(capacity, |row| row.0)?`.
 
 ```rust
 use futures_util::stream;
 use linqr::prelude::*;
-use linqr_stream::{watch_keyed_on, KeyedChange};
+use linqr_stream::{Follow, Track, KeyedChange};
 
 #[derive(Queryable, Clone, Debug, PartialEq)]
 struct Ticket {
@@ -78,9 +82,8 @@ struct Ticket {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rows = vec![Ticket { id: 42, open: true }];
-    let plan = Ticket::rule(|t| t.open);
-    let changes = watch_keyed_on(&rows, &plan, |row: &&Ticket| row.id, stream::empty::<()>(), 16)
-        .await?;
+    let signals = stream::empty::<()>();
+    let changes = (&rows).follow(signals).query(|t| t.open).changes(16)?.await?;
     assert_eq!(changes, vec![KeyedChange::Baseline(vec![(42, &rows[0])])]);
     Ok(())
 }
@@ -91,27 +94,26 @@ See [Watch a queue](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Watch
 ## Continuing a change log with a complete answer
 
 If a source can supply both a complete answer and ordered changes, keep one
-`KeyedCdcState` per subscription. The host chooses which input to supply.
+`KeyedView` per subscription. The host chooses which input to supply.
 Both must describe the same authorized projection on the same revision timeline.
 
 ```rust
-use linqr_stream::{CompleteSnapshot, KeyedCdcOp, KeyedCdcOutcome, KeyedCdcState};
+use linqr_stream::{CompleteSnapshot, KeyedEdit, KeyedView};
 use std::collections::BTreeMap;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut state = KeyedCdcState::new(16);
+    let mut state = KeyedView::new(16);
     let mut visible = BTreeMap::new();
     let start = CompleteSnapshot::with_revision(vec![(41, 3), (43, 13)], 10);
-    state.reset_baseline(start)?.apply(&mut visible);
+    state.reset(start)?.apply(&mut visible);
 
     // A complete read at 15 covers the intervening revisions.
     let current = CompleteSnapshot::with_revision(vec![(43, 21)], 15);
-    if let Some(change) = state.apply_snapshot(current)? {
+    if let Some(change) = state.refresh(current)? {
         assert!(change.is_batch());
         change.apply(&mut visible);
     }
-    let update = state.apply_cdc_batch(16, [KeyedCdcOp::Entered(45, 8)])?;
-    let KeyedCdcOutcome::Batch(batch) = update else {
+    let Some(batch) = state.advance(16, [KeyedEdit::Entered(45, 8)])? else {
         panic!("expected ticket 45 to enter");
     };
     batch.apply(&mut visible);
@@ -120,20 +122,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`apply_snapshot` returns a baseline when no view is installed, then a batch or
+`refresh` returns a baseline when no view is installed, then a batch or
 `None` for an unchanged answer. An unchanged tagged read still advances the
 revision. Supply every matching row, since missing keys count as exits.
 This gives the latest state and skips intermediate transitions.
 
 An untagged read keeps the previous revision as a lower bound for snapshots
 but cannot serve as a starting point for CDC. On `HistoryLost`, read a fresh
-complete answer and use `reset_baseline` to replace the listener's view.
+complete answer and use `reset` to replace the listener's view.
 If permissions, query or projection change, discard both state and visible
 rows and start a fresh authorized subscription.
 
+Log revisions must advance by exactly one. Repeated or older revisions fail
+with `StaleRevision`. A complete snapshot can repeat or skip revisions.
+Both `refresh` and `advance` return `Ok(None)` for an unchanged visible answer.
+
+For a fresh transaction or grant check on every read, use
+`KeyedView::new(capacity).follow(signals, read_snapshot)`. The async factory
+must return every permitted pair in a `CompleteSnapshot`. For a stream
+of already acquired snapshots use `KeyedView::new(capacity).snapshots(input)`.
+
 ## Awaiting a finite stream
 
-`Changes`, `KeyedChanges` and `SlidingWindowCount` can each be read one item at a
+`Changes` and `SlidingWindowCount` can each be read one item at a
 time or awaited. Awaiting uses `CollectStream` to return the delivered items
 in order, stopping at the first error. Use `.take(n)` to bound deliveries on
 an open watch. An unchanged refresh does not count toward that limit.
@@ -141,9 +152,10 @@ an open watch. An unchanged refresh does not count toward that limit.
 ## Operational behavior
 
 - Supported feed stages: `Feed` evaluates filters, projections, windows, and whole-stream aggregates in arrival order with constant accumulator memory, stopping when upstream closes, a `take` window fills, or the consumer drops the reader. It refuses sorting, grouping, `distinct`, and joins before polling upstream.
-- All three watches run at most one refresh at a time. Scalar `watch_on` performs an initial read and one read per signal, even when a read yields `Poll::Pending`. It suppresses consecutive equal answers after reading.
-- While a read is pending, `watch_keyed_on` and `watch_keyed_snapshots` combine the signals they drain into one follow-up refresh. With three queued signals, an immediately ready source can still perform four reads including the baseline.
-- Capacity and error semantics: `watch_keyed_on` refuses plans containing `order_by`, `skip`, `take`, or `group_by` upfront (`KeyedError::UnsupportedPlan`) and probes `max_rows + 1` rows so overflow fails with `KeyedError::CapacityExceeded` rather than silently truncating and emitting false exits. Source failures surface as `KeyedError::Source(_)` and terminate the reconciliation stream without emitting partial batches; a new subscription starts from a fresh baseline.
+- Each subscription has at most one active read. A scalar question with `follow` performs an initial read and one read per signal, even when a read yields `Poll::Pending`. It suppresses consecutive equal answers after reading.
+- While a read is pending, `changes(capacity)?` and `KeyedView::follow` combine the signals they drain into one follow-up refresh. With three queued signals, an immediately ready source can still perform four reads including the baseline.
+- `changes(capacity)?` rejects `order_by`, `skip`, `take` and `group_by` at construction. It probes one row past capacity. Overflow fails with `KeyedError::CapacityExceeded`. A failed read ends the stream with `KeyedError::Source(_)` and emits no partial changes.
+- `window(duration, capacity)` consumes `TimedInput` arrivals and ticks. The count covers matching arrivals in `(tick − duration, tick]`. A tick can expire rows without a new arrival. Replays use the supplied times. A backward clock, a missing final tick or too many active matches ends the stream with an error.
 
 ## Documentation
 

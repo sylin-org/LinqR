@@ -8,7 +8,7 @@
 //! Indexing is 100% sound with respect to LinqR's two-valued null and checked-arithmetic semantics:
 //! selective equality, `InSet`, nullness, range (`<`, `<=`, `>`, `>=`), and string prefix
 //! (`starts_with`) guards narrow candidates before exact [`Rule::matches`] /
-//! [`Rule::transition`] verification, while unindexable or fallible predicates fall back cleanly
+//! [`Rule::change`] verification, while unindexable or fallible predicates fall back cleanly
 //! to the candidate baseline.
 
 use crate::ir::{CmpOp, Delta, EvalError, ExprId, ExprNode, FieldId, Rule, KnownExpr, LogicalStage, PlanArena, Scalar};
@@ -371,7 +371,7 @@ impl<T: Queryable> Router<T> {
         self.candidates(before.into_iter().chain(after), &mut candidates);
         let mut out = Vec::new();
         for id in candidates {
-            if let Some(delta) = self.subs[&id].filter.transition(before, after)? {
+            if let Some(delta) = self.subs[&id].filter.change(before, after)? {
                 out.push((id, delta));
             }
         }

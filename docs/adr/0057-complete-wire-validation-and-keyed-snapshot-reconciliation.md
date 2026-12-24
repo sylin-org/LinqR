@@ -21,8 +21,8 @@ well as consumers following a live review queue or inventory (`linqr-stream`), e
    needed a completeness-checked reusable selection that keeps declared `HasKey` columns visible
    and unmasked, detects cap overflow instead of truncating, and re-checks current source grants
    on every refresh.
-3. **Keyed set membership changes.** `Feed::changes` folds append-only arrivals and cannot undo
-   prior arrivals; `watch_on` with `Changes` compares whole answers so an unchanged count hides
+3. **Keyed set membership changes.** `Feed::running` folds append-only arrivals and cannot undo
+   prior arrivals; `follow` with `Changes` compares whole answers so an unchanged count hides
    a simultaneous exit and entry. Consumers following a complete keyed inventory needed exact
    exits, entries, and modifications over visible projected columns without pulling JSON, wire
    types, clocks, or task spawning into `linqr-stream` or adding new traits/dependencies to
@@ -90,39 +90,30 @@ well as consumers following a live review queue or inventory (`linqr-stream`), e
 
 ### 3. Complete Keyed Snapshot Reconciliation (`linqr-stream`)
 
-- `watch_on`, `watch_keyed_on` and `watch_keyed_snapshots` share the
-  [`refresh_on` stream](../../adapters/linqr-stream/src/changes.rs). The pinned subscription
-  holds the active read across polls without a separate allocation per refresh.
-  `RefreshPolicy` determines when to read again.
-  - `RefreshPolicy::EverySignal` (`watch_on`): runs one initial read on first poll plus one
-    serialized read per signal item—even when an active read yields `Poll::Pending`—while
-    `Changes` still suppresses consecutive equal answers.
-  - `RefreshPolicy::CoalescePending` (`watch_keyed_on`, `watch_keyed_snapshots`): treats signals
-    as current-state invalidations. Refreshes remain strictly serialized; when an active read
-    yields `Poll::Pending`, ready signals arriving during that read coalesce (bounded per poll,
-    zero unbounded internal buffering) into a single pending-dirty flag guaranteeing a follow-up
-    read once the active read finishes, even if `signals` closes mid-read. Hosts must register
-    their invalidation source before baseline acquisition.
+- [`follow`](../../adapters/linqr-stream/src/changes.rs) reads on first poll.
+  Whole answers run one serialized read per signal. `Changes` suppresses
+  consecutive equal answers after the read.
+- A keyed view needs the latest complete answer. While a read is pending,
+  ready invalidations coalesce into one follow-up, even if the signal stream
+  closes mid-read. Register invalidations before acquiring the baseline.
 - `CompleteSnapshot<K, V>` is the host's authoritative completeness assertion within its scope
   (partial reads cannot establish deletions). Its optional `revision` is a nondecreasing monotonic
   hint: regressions (`5 -> 4`) are refused with `KeyedError::StaleRevision`, equal revisions with
   changed values (`5 -> 5`) and forward gaps (`5 -> 8`) are accepted as complete current state
   (not intermediate event history), and mixed tagged/untagged sequences retain the last accepted
   revision so later regressions are still refused.
-- `validate_keyed_snapshot` and `reconcile_keyed` return `KeyedError<Infallible>` (no dummy source
-  error type parameter), validating capacity and key uniqueness before comparing visible values
-  via `transition` and emitting `linqr::ir::Delta<(K, V)>` in deterministic order: all `Exited`
-  entries first in ascending key order, then `Entered` and `Modified` entries in ascending key
-  order.
-- `KeyedChanges<S, K, V>` is a pull-based `Stream` and `IntoFuture` emitting one initial
+- `KeyedView::refresh` validates capacity and key uniqueness before comparing
+  visible values. It emits exits in key order, then entries and modifications
+  together in key order. An unchanged answer yields `Ok(None)`.
+- `Changes<S, KeyedView<K, V>>` is a pull-based `Stream` and `IntoFuture` emitting one initial
   `KeyedChange::Baseline` (including empty) followed by atomic non-empty `KeyedChange::Batch`
   updates. Unchanged refreshes are suppressed after validation; duplicate keys, capacity
   overflow, stale monotonic revisions, or source failures terminate with a single `KeyedError`
   and emit zero partial changes or false exits. Poll-budget fairness and zero-poll `take(0)`
   match `Changes`.
-- `watch_keyed_on` refuses plans containing `order_by`, `skip`, `take`, or `group_by` stages
+- `changes(capacity)?` refuses plans containing `order_by`, `skip`, `take`, or `group_by` stages
   before polling upstream, and probes `max_rows + 1` rows to detect overflow. Owned one-shot
-  sources and per-refresh authority binding use `watch_keyed_snapshots`.
+  sources and per-refresh authority binding use `KeyedView::follow`.
 - `adapters/linqr-fs/src/scan.rs` remains separate because its `notify`-backed directory
   reconciler performs partial-subtree recovery scans that must not delete entries outside a
   changed subtree.
@@ -160,7 +151,7 @@ well as consumers following a live review queue or inventory (`linqr-stream`), e
 - `adapters/linqr-stream/tests/keyed.rs`: roadmap worked trace, empty baselines, composite keys,
   key changes, duplicate keys, capacity and revision semantics (`5 -> 4`, `5 -> 5`, `5 -> 8`,
   tagged -> untagged -> tagged), scalar `EverySignal` vs. keyed `CoalescePending` scheduling
-  and read-count verification, `watch_keyed_on` stage refusals, `take(0)`, poll-budget fairness,
+  and read-count verification, `changes(capacity)?` stage refusals, `take(0)`, poll-budget fairness,
   mid-read signal retention/coalescing, and drop cancellation.
 - `integration/tests/keyed_changes.rs`: 4-surface equivalence across in-memory and SQLite,
   mid-subscription revocation and deterministic barrier revocation races (running async provider

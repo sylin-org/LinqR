@@ -329,7 +329,7 @@ and `--warmup` leave the validation schedule unchanged.
 - Balanced steady-state fixture (`--workload steady`): `Ticket { id, tenant, open, points, category, assignee, secret_note }` at `1,000` and `100,000` rows. Per 1,000 rows per tenant: 40 open rows with `points >= 12`, 10 open rows spread across `8..=11` (stable threshold band giving 50, 47, 44, 42, and 40 matches per 1,000 rows at thresholds `8..=12`), and 450 closed rows. Every refresh rotates disjoint cohorts while keeping every subscriber's matched cardinality constant:
   - Write mix (per tenant): 60% visible deltas split equally across entries (20%), modifications (20%), and exits (20%), plus 40% hidden-only writes (`secret_note` and unselected/constantly-veiled `assignee`) on matching rows.
   - Per-refresh counts: sparse writes 10 total rows (1 entry, 1 modification, 1 exit, 2 hidden-only per tenant = 3 visible deltas/subscriber). Dense writes 10% (100 rows at 1k -> 10/10/10/20 per tenant; 10,000 rows at 100k -> 1,000/1,000/1,000/2,000 per tenant).
-- Validation (`--validate`) compares the ordered wire deltas and reconstructed maps from full refresh, shared acquisition, and `Router` + `KeyedCdcState` against an independent Rust map on each validation tick. The ten profiles cover both tenants and all thresholds `8..=12`. At 1k rows the validator runs 15 sparse and 50 dense ticks. At 100k it runs seven sparse and three dense ticks. Fresh authorized `KeyedSelection` queries cross-check each 1k tick and the final tick of each 100k run. The typed smoke checks exercise two subscribers at 1k rows and check the batch mix and cardinality. SQLite runs in the measurement sweep. A 50-tick 1k dense run verifies closed-pool wraparound (50 key re-entries), and a negative check confirms a skewed `0/3/0` batch with the right total delta count (3) and unchanged cardinality (50) is rejected.
+- Validation (`--validate`) compares the ordered wire deltas and reconstructed maps from full refresh, shared acquisition, and `Router` + `KeyedView` against an independent Rust map on each validation tick. The ten profiles cover both tenants and all thresholds `8..=12`. At 1k rows the validator runs 15 sparse and 50 dense ticks. At 100k it runs seven sparse and three dense ticks. Fresh authorized `KeyedSelection` queries cross-check each 1k tick and the final tick of each 100k run. The typed smoke checks exercise two subscribers at 1k rows and check the batch mix and cardinality. SQLite runs in the measurement sweep. A 50-tick 1k dense run verifies closed-pool wraparound (50 key re-entries), and a negative check confirms a skewed `0/3/0` batch with the right total delta count (3) and unchanged cardinality (50) is rejected.
 - Measurement boundaries: fixture mutations, synchronized warm-up (`1` tick default), oracle checks, and final reference checks all run outside timed intervals. A separate memory pass tracks net and peak heap allocations from the end of fixture setup and stops tracking before constructing reference maps (and pauses tracking around slow-reader burst snapshot setup/drop). CDC consumes already-available before/after pairs; update latency covers the entire subscriber group; at 7 or 15 measured samples, nearest-rank p95 equals the maximum observed latency (`max upd`), so treat maxima as workload-specific observations rather than stable tail estimates.
 
 For the in-memory wire comparison, `wire-full` clones the entire input per subscriber. `wire-shared` filters by tenant once per revision and shares that tenant's immutable sample. Each subscriber still applies its own authorized query. The timing difference includes the cost of copying rows and the reduction in rows scanned. It does not isolate the effect of sharing alone.
@@ -442,13 +442,13 @@ growth runs also exercise modifications and exits).
 
 ### Recorded regressions and strategy selection
 
-- Sparse steady-state churn: given ready before/after pairs, `Router` + `KeyedCdcState` keeps its large advantage under balanced churn at 100k x 50 subscribers: `437x` faster median on typed (`44.72 ms -> 102.3 µs`, `-22.6%` peak memory) and `1,344 to 1,408x` faster median on wire (`688 to 696 ms -> 489 to 518 µs`, `-9.6 to -10.2 MiB` lower peak).
+- Sparse steady-state churn: given ready before/after pairs, `Router` + `KeyedView` keeps its large advantage under balanced churn at 100k x 50 subscribers: `437x` faster median on typed (`44.72 ms -> 102.3 µs`, `-22.6%` peak memory) and `1,344 to 1,408x` faster median on wire (`688 to 696 ms -> 489 to 518 µs`, `-9.6 to -10.2 MiB` lower peak).
 - Dense steady-state churn (regression for CDC): when 10% of 100k rows mutate per tick at 5% selectivity (4,000 matching-row touches per tenant, including 2,000 hidden-only writes), CDC regresses behind full refresh and shared acquisition:
   - `typed-cdc` is `2.09x` slower than `typed-full` (`122.85 ms` vs `58.84 ms`) with `+56.2%` higher peak memory (`61.87 MiB` vs `39.60 MiB`).
   - `wire-cdc` is `1.62 to 4.70x` slower than `wire-shared` (`969.70 to 2213.48 ms` vs `470.70 to 600.07 ms`, and slower than unshared `wire-full` on identical grants) with `+54.3 to +61.7 MiB` higher peak memory (`424.92 to 456.06 MiB` vs `370.61 to 394.36 MiB`), because every matched `before`/`after` modification and hidden-only pair is presented twice (`8,000` presentations/sub vs `5,000` live rows in `wire-shared`) and staged into a `BTreeMap`.
 - Shared acquisition trade-off: sharing one per-tenant immutable sample adds `+5.7 MiB` retained per active tenant (`+5.7 MiB` identical / `+11.5 MiB` distinct across two tenants on 100k rows, reclaimed immediately on last-subscriber drop). On 1k SQLite it loses at 1 subscriber (`237.4 µs` vs `77.2 µs` pushed-down `WHERE`), breaks even around 10 subscribers (`671.2 µs` vs `683.7 µs`), and wins at 50 subscribers (`2.87 ms` vs `3.70 ms`, `50x` fewer queries). On 100k in-memory wire subscriptions it cuts TTFA by `1.6 to 1.9x`, cuts sparse latency by `2.7 to 2.9x`, and is the fastest strategy for dense steady-state updates (`1.55 to 2.20x` faster than unshared full refresh).
 - Startup baseline TTFA: routing 100k rows per row through `Router::route_into` is `3.8x` slower than `typed-full`'s vectorized scan (`286.67 ms` vs `75.06 ms`), and `wire-shared` (`433 to 562 ms`) beats both `wire-cdc` (`699 to 854 ms`) and `wire-full` (`840 to 950 ms`). Build initial baselines via vectorized collection scans or shared acquisition rather than per-row `Router`.
-- Slow-reader coalescing: under 5 bursts of 32 signals arriving while refreshes yield `Pending`, `RefreshPolicy::CoalescePending` drops `90.6%` of redundant intermediate refreshes (`7,250` of `8,000` signals across 50 subscribers) while keeping retained memory flat (`291.85 MiB` at 50 subs) and converging to the exact final snapshot.
+- Slow-reader coalescing: under 5 bursts of 32 signals arriving while refreshes yield `Pending`, keyed invalidation coalescing drops `90.6%` of redundant intermediate refreshes (`7,250` of `8,000` signals across 50 subscribers) while keeping retained memory flat (`291.85 MiB` at 50 subs) and converging to the exact final snapshot.
 
 ## Mixed subscription traces (M6.2)
 
@@ -479,9 +479,9 @@ for all strategies. Compare strategies within a run.
 | --- | --- |
 | Borrow | Bind each authorized selection to the same borrowed slice and reconcile the complete answer. |
 | Tenant | Copy one sample per active tenant, then run the same authorized selections and reconciliation. |
-| CDC | Route the supplied row pairs and update `KeyedCdcState`. Use the key-only control from the [wire study](#wire-ablation-study) on this infallible fixture. |
+| CDC | Route the supplied row pairs and update `KeyedView`. Use the key-only control from the [wire study](#wire-ablation-study) on this infallible fixture. |
 | Switch | Start with CDC. Use CDC when the current source write count is smaller than the previous visible row count per subscriber. Otherwise use Borrow. Rebuild the visible map on a switch. |
-| Unified | Make the same choice as Switch. Keep one `KeyedCdcState` and feed complete answers to `apply_snapshot`. |
+| Unified | Make the same choice as Switch. Keep one `KeyedView` and feed complete answers to `refresh`. |
 
 The host makes one decision for the group using the current batch length and
 the first subscriber's last delivered cardinality. All subscribers have equal
@@ -529,7 +529,7 @@ both orders. Smaller inputs give a clear counterexample to the host rule.
 
 The only decision that differs between Switch and Unified is how to carry
 state across a change of input. Switch rebuilds the comparison map from the
-listener's map. Unified calls `apply_snapshot` or `apply_cdc_batch` on the same
+listener's map. Unified calls `refresh` or `advance` on the same
 state. Both still pay for validation, delivery and application to a separate
 listener map. A dense snapshot can rebuild the map during reconciliation.
 Unified removes the extra copy on a switch.

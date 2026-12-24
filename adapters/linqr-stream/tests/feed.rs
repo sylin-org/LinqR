@@ -1,7 +1,7 @@
 use futures_channel::mpsc;
 use futures_util::{stream, task::noop_waker_ref, FutureExt, StreamExt, TryStreamExt};
 use linqr::prelude::*;
-use linqr_stream::{watch_on, Feed, FeedError, WatchOnExt};
+use linqr_stream::{Feed, FeedError, Follow};
 use std::future::{Future, IntoFuture};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1200,7 +1200,7 @@ fn watch_owns_its_question_and_accepts_a_pinned_signal_stream() {
         polls.fetch_add(1, Ordering::Relaxed);
         rx.await.unwrap()
     });
-    let mut answers = (&items).watch_on(&Event::plan().count(), signals);
+    let mut answers = (&items).follow(signals).count();
     assert_send(&answers);
     assert_eq!(answers.next().now_or_never(), Some(Some(Ok(1))));
     assert_eq!(polls.load(Ordering::Relaxed), 0);
@@ -1214,7 +1214,7 @@ fn watch_owns_its_question_and_accepts_a_pinned_signal_stream() {
 }
 
 #[tokio::test]
-async fn rolling_changes_and_signal_driven_watch_on_deliver_distinct_answers() {
+async fn rolling_changes_and_signal_driven_follow_deliver_distinct_answers() {
     let items = vec![
         Event {
             id: 1,
@@ -1234,21 +1234,21 @@ async fn rolling_changes_and_signal_driven_watch_on_deliver_distinct_answers() {
 
     // 1. Rolling answers from a single pass through a Feed:
     let rolling: Vec<usize> = Feed::new(stream::iter(items.clone()))
-        .changes(&count_q)
+        .running().ask(&count_q)
         .try_collect()
         .await
         .unwrap();
     assert_eq!(rolling, vec![1, 2]);
 
     // Awaiting the changes of a replayed feed collects the same answers, with no stream import.
-    assert_eq!(Feed::replay(items.clone()).changes(&count_q).await, Ok(rolling.clone()));
-    assert_eq!(Feed::replay(items.clone()).changes(&count_q).take(1).await, Ok(vec![1]));
+    assert_eq!(Feed::replay(items.clone()).running().ask(&count_q).await, Ok(rolling.clone()));
+    assert_eq!(Feed::replay(items.clone()).running().ask(&count_q).take(1).await, Ok(vec![1]));
     let failing = Event::plan().sum(|e| e.id - 2);
-    assert!(Feed::replay(items.clone()).changes(&failing).await.is_err());
+    assert!(Feed::replay(items.clone()).running().ask(&failing).await.is_err());
 
-    // 2. Signal-driven `watch_on` only re-evaluates on initial subscription + explicit signal:
+    // 2. Signal-driven `follow` only re-evaluates on initial subscription + explicit signal:
     let (mut sig_tx, sig_rx) = mpsc::channel::<()>(4);
-    let mut watched = watch_on(&items, &count_q, sig_rx);
+    let mut watched = (&items).follow(sig_rx).ask(&count_q);
     assert_eq!(watched.next().await, Some(Ok(2)));
     // Still pending until an explicit invalidation signal arrives:
     assert!(watched.next().now_or_never().is_none());
@@ -1258,10 +1258,10 @@ async fn rolling_changes_and_signal_driven_watch_on_deliver_distinct_answers() {
     drop(sig_tx);
     assert_eq!(watched.next().await, None);
 
-    // 3. `WatchOnExt::watch_on` on a cloneable sync source with pre-queued signals:
+    // 3. `Follow::follow` on a cloneable sync source with pre-queued signals:
     let all_q = Event::plan().query(|e| e.visible).all();
     let answers: Vec<Vec<&Event>> = (&items)
-        .watch_on(&all_q, stream::iter([(), ()]))
+        .follow(stream::iter([(), ()])).ask(&all_q)
         .try_collect()
         .await
         .unwrap();

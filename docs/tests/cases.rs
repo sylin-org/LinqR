@@ -89,11 +89,11 @@ mod readme {
             ..before
         };
         example!(net_exit);
-        assert_eq!(change, Transition::Exited);
-        assert_eq!(
-            waiting.classify(Some(&after), Some(&before))?,
-            Transition::Entered
-        );
+        assert!(matches!(change, Some(Delta::Exited(_))));
+        assert!(matches!(
+            waiting.change(Some(&after), Some(&before))?,
+            Some(Delta::Entered(row)) if std::ptr::eq(row, &before)
+        ));
 
         example!(net_diff);
         assert_eq!(proposed.on(&tickets).count()?, count);
@@ -271,9 +271,9 @@ mod readme {
         example!(readme_transition);
         answers(
             "readme_transition",
-            &[&format!("result: Transition::{change:?}")],
+            &["result: Some(Delta::Exited(&before))"],
         );
-        assert_eq!(change, Transition::Exited);
+        assert!(matches!(change, Some(Delta::Exited(_))));
 
         example!(readme_proposed);
         answers("readme_proposed", &[&format!("result: {count}")]);

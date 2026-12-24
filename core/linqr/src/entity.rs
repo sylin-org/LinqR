@@ -1319,6 +1319,9 @@ tuple_primary_key!(K1, K2, K3, K4, K5, K6, K7, K8);
 pub trait HasKey: Queryable {
     type Key: PrimaryKey;
     const KEY_FIELDS: &'static [FieldId];
+
+    /// The declared identity of this row, in key field order.
+    fn key(&self) -> Self::Key;
 }
 
 /// Helpers the derive output calls.

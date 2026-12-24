@@ -3,7 +3,7 @@ use linqr::prelude::*;
 use linqr::rows::{AsyncCursor, RowSource};
 use linqr_jsondoc::JsonDoc;
 use linqr_sqlite::Sqlite;
-use linqr_stream::{Changes, Feed, WatchOnExt};
+use linqr_stream::{Changes, Feed, Follow, KeyedChange, Track};
 use std::convert::Infallible;
 use std::future::{Future, Ready};
 use std::pin::Pin;
@@ -102,17 +102,17 @@ async fn detached_questions_reuse_native_terminals() -> anyhow::Result<()> {
 async fn running_answers_use_one_fold_and_a_local_baseline() -> anyhow::Result<()> {
     let cost = Ticket::plan().query(|t| t.open).sum(|t| t.points);
     let seen: Vec<i64> = Feed::new(stream::iter(tickets()))
-        .changes(&cost)
+        .running().ask(&cost)
         .try_collect()
         .await?;
     assert_eq!(seen, [0, 8, 11]);
 
     let scoped = Feed::new(stream::iter(tickets())).scoped(|t| t.id >= 2);
-    assert_eq!(scoped.changes(&cost).try_collect::<Vec<_>>().await?, [0, 3]);
+    assert_eq!(scoped.running().ask(&cost).try_collect::<Vec<_>>().await?, [0, 3]);
     let empty = Feed::new(stream::empty::<Ticket>());
-    assert_eq!(empty.changes(&cost).try_collect::<Vec<_>>().await?, [0]);
+    assert_eq!(empty.running().ask(&cost).try_collect::<Vec<_>>().await?, [0]);
     let q = Ticket::plan().sum(|t| t.points / t.id);
-    let mut broken = Feed::new(stream::iter(tickets())).changes(&q);
+    let mut broken = Feed::new(stream::iter(tickets())).running().ask(&q);
     assert!(broken.next().await.unwrap().is_err());
     assert!(broken.next().await.is_none());
     let input = [
@@ -129,6 +129,65 @@ async fn running_answers_use_one_fold_and_a_local_baseline() -> anyhow::Result<(
 }
 
 #[tokio::test]
+async fn one_question_over_arrivals_and_replacements() -> anyhow::Result<()> {
+    let open = Ticket::rule(|t| t.open);
+    let cost = open.sum(|t| t.points);
+    let edit = |id, points| Ticket { id, points, open: true };
+    let arrivals = || Feed::replay([edit(1, 8), edit(1, 8), edit(2, 13)]);
+    assert_eq!(arrivals().running().ask(&cost).await?, [8, 16, 29]);
+    assert_eq!(arrivals().running().query(open.test()).count().await?, [1, 2, 3]);
+
+    let db = Sqlite::in_memory()?;
+    let table = db.create_table::<Ticket>()?;
+    let first = [edit(1, 8), edit(2, 13)];
+    let replacement = [edit(3, 8), edit(2, 13)];
+    let last = [edit(2, 13)];
+    let edits = std::cell::Cell::new(0);
+    let signals = || stream::iter([replacement.as_slice(), &last]).map(|rows| {
+        db.driver().replace_rows(rows).unwrap();
+        edits.set(edits.get() + 1);
+    });
+
+    db.insert(&first)?;
+    let totals = (&table).follow(signals()).query(open.test()).sum(|t| t.points);
+    assert_eq!(edits.get(), 0);
+    assert_eq!(totals.await?, [21, 13]);
+    assert_eq!(edits.get(), 2);
+    assert_eq!(table.ask(&cost).await?, 13);
+
+    db.driver().replace_rows(&first)?;
+    // Wait for each delivery before the next write. A burst of invalidations
+    // during a pending read may coalesce and skip the intermediate snapshot.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let signals = stream::poll_fn(move |cx| rx.poll_recv(cx));
+    let mut watch = (&table)
+        .follow(signals)
+        .query(open.test())
+        .select(|t| (t.id, t.points))
+        .changes_by(2, |t| t.0)?;
+    let mut changes = vec![watch.try_next().await?.unwrap()];
+    for rows in [replacement.as_slice(), &last] {
+        db.driver().replace_rows(rows)?;
+        tx.send(())?;
+        changes.push(watch.try_next().await?.unwrap());
+    }
+    drop(tx);
+    assert!(watch.try_next().await?.is_none());
+    assert_eq!(changes, [
+        KeyedChange::Baseline(vec![(1, (1, 8)), (2, (2, 13))]),
+        KeyedChange::Batch(vec![Delta::Exited((1, (1, 8))), Delta::Entered((3, (3, 8)))]),
+        KeyedChange::Batch(vec![Delta::Exited((3, (3, 8)))]),
+    ]);
+    let mut visible = std::collections::BTreeMap::new();
+    for (rows, change) in [first.as_slice(), &replacement, &last].into_iter().zip(changes) {
+        change.apply(&mut visible);
+        let expected = open.on(rows).order_by(|t| t.id).select(|t| (t.id, t.points)).all()?;
+        assert_eq!(visible.values().copied().collect::<Vec<_>>(), expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_refresh_uses_the_same_bound_question_and_releases_the_reader() -> anyhow::Result<()> {
     let rows = tickets();
     let db = Sqlite::in_memory()?;
@@ -137,7 +196,7 @@ async fn a_refresh_uses_the_same_bound_question_and_releases_the_reader() -> any
     let table = &table_owned;
     let cost = Ticket::plan().query(|t| t.open).sum(|t| t.points);
     let signals = stream::iter([(), ()]);
-    let mut changes = table.watch_on(&cost, signals);
+    let mut changes = table.follow(signals).ask(&cost);
     assert_eq!(changes.next().await.transpose()?, Some(11));
     assert!(changes.next().await.is_none());
     assert_eq!(table.ask(&cost).await?, 11);
@@ -306,7 +365,7 @@ async fn first_render_and_later_updates_share_one_observation() -> anyhow::Resul
     let writable = table.scoped(|t| t.id >= 0);
     let q = Ticket::plan().query(|t| t.open).sum(|t| t.points);
     let signals = stream::iter([(), (), ()]);
-    let mut subscription = (&writable).watch_on(&q, signals);
+    let mut subscription = (&writable).follow(signals).ask(&q);
     assert_eq!(subscription.try_next().await?, Some(0));
     db.insert_one(&Ticket {
         id: 1,
@@ -354,35 +413,35 @@ async fn running_cardinality_obeys_the_same_decisive_bounds() -> anyhow::Result<
     let feed = || Feed::new(stream::iter(tickets()));
     assert_eq!(
         feed()
-            .changes(&open.count())
+            .running().ask(&open.count())
             .try_collect::<Vec<_>>()
             .await?,
         [1, 2, 3, 4]
     );
     assert_eq!(
         feed()
-            .changes(&open.exists())
+            .running().ask(&open.exists())
             .try_collect::<Vec<_>>()
             .await?,
         [true]
     );
     assert_eq!(
         feed()
-            .changes(&open.exactly(1))
+            .running().ask(&open.exactly(1))
             .try_collect::<Vec<_>>()
             .await?,
         [true, false]
     );
     assert_eq!(
         feed()
-            .changes(&open.at_least(2))
+            .running().ask(&open.at_least(2))
             .try_collect::<Vec<_>>()
             .await?,
         [false, true]
     );
     assert_eq!(
         feed()
-            .changes(&open.take(0).exists())
+            .running().ask(&open.take(0).exists())
             .try_collect::<Vec<_>>()
             .await?,
         [false]
@@ -390,7 +449,7 @@ async fn running_cardinality_obeys_the_same_decisive_bounds() -> anyhow::Result<
     let summary = Ticket::plan().summarize(|g| (g.count(), g.sum(|t| t.points)));
     assert_eq!(
         feed()
-            .changes(&summary)
+            .running().ask(&summary)
             .take(2)
             .try_collect::<Vec<_>>()
             .await?,

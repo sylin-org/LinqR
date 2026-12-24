@@ -20,9 +20,12 @@ These snippets follow the [waiting queue](wiki/Home.md) from an in-memory list t
 | Save the count as a question | `let reviews = waiting.count();` |
 | Ask a vector | `let count = tickets.ask(&reviews)?;` |
 | Ask [a database](PROVIDERS.md#try-the-ticket-queries) | `let count = table.ask(&reviews).await?;` |
-| Follow [arrivals](wiki/Follow-a-count.md) | `let updates = feed.changes(&reviews);` |
-| Refresh after [an edit](wiki/Watch-a-queue.md) | `let counts = table.watch_on(&reviews, signals);` |
-| Classify the edit | `let change = waiting.classify(Some(&before), Some(&after))?;` |
+| Follow [arrivals](wiki/Follow-a-count.md) | `let updates = feed.running().ask(&reviews);` |
+| Refresh after [an edit](wiki/Watch-a-queue.md) | `let counts = table.follow(signals).ask(&reviews);` |
+| Follow a keyed selection | `let changes = table.follow(signals).query(waiting.test()).changes(64)?;` |
+| Classify the edit | `let change = waiting.change(Some(&before), Some(&after))?;` |
+
+Import `linqr_stream::{Follow, Track}` for signals and keyed changes.
 
 For an optional assignee, `None` means unassigned, while `Some("")` is still a present value. To [compare two rules](wiki/Test-a-rule.md), use `proposed.except(&current)` on data or `current.compare(&proposed)` with the `verify` feature to look for a counterexample.
 
@@ -84,11 +87,11 @@ On vectors whose elements implement `Ord`, call `LinqSource::max(&tickets, |t| t
 | `for_each` / `try_for_each` | Consume one row at a time. A failed handler cancels the traversal. | `plan.on(&table).on_progress(render).try_for_each(save).await?` |
 | `next` / `pull` | Read one item or up to `n`. [Resume after a timeout](QUERY.md#reading-rows-and-pages). | `while let Some(page) = cursor.pull(20).await? { process(page); }` |
 | `pages(n)` | Choose a positive batch size before reading. | `let mut pages = plan.on(&table).pages(20)?;` |
-| `try_for_each` | Drain a `Rows` cursor through an async closure and return `RunReport`. | `cursor.try_for_each::<StorageError, _>(async \|row\| Ok(())).await?` |
+| `for_each` / `try_for_each` | Handle rows and receive the completed `RunReport`. A fallible callback stops on its first error. | `query.for_each(async \|row\| show(row)).await?` or `query.try_for_each(save).await?` |
 | `position` / `total` / `percent` | Read delivered count, exact output total (when known), and whole percentage synchronously. | `(cursor.position(), cursor.total(), cursor.percent())` |
 | `Monitor::new()` | Build a reusable observer with `on_start`, `on_item`, `on_progress`, `on_percent`, `on_finish`, `on_error`, `on_cancel`. | `Monitor::new().on_percent(\|p\| show_percent(p))` |
 | `observe(mon)` / `measure()` | Return the answer with a report. Use `observe` to attach callbacks too. | `let (rows, report) = open.measure().all()?;` |
-| `feed.changes(&q)` / `watch_on` | Fold a stream's running answer or refresh a saved `Question` on explicit invalidation signals (`linqr-stream`). | `feed.changes(&points)` or `table.watch_on(&points, signals)` |
+| `feed.running().ask(&q)` / `follow` | Fold a stream's running answer or refresh a saved `Question` on explicit invalidation signals (`linqr-stream`). | `feed.running().ask(&points)` or `table.follow(signals).ask(&points)` |
 
 ## Compose rules, joins, policies, proofs, and routers
 
@@ -96,7 +99,7 @@ On vectors whose elements implement `Ord`, call `LinqSource::max(&tickets, |t| t
 | --- | --- | --- |
 | `T::value` | Give a calculation its row type and use it wherever a selector is accepted. | `let points = Ticket::value(\|t\| t.points);` |
 | `except(&other)` | Keep rows accepted by this filter and rejected by the other. | `let newly_eligible = after.except(&before).count();` |
-| `Rule::{matches, classify, transition}` | Evaluate a `Rule<T>` on one row or classify `(before, after)` into a `Delta`. | `active.transition(Some(&old), Some(&new))?` |
+| `Rule::{matches, change}` | Evaluate a `Rule<T>` on one row or classify `(before, after)` into a `Delta`. | `active.change(Some(&old), Some(&new))?` |
 | `join` / `left_join` | Inner and left outer joins within one database (`NullableRow<R>` on the right of `left_join`, multi-row `q!(\|a, b\| ..)` supported). | `orders.join(items.on(\|o, i\| o.id == i.order_id))` |
 | `seam` / `seam_async` | Explicit cross-source federated join across heterogeneous backends with sealed per-branch scopes, column pruning, and batched `IN` pushdown. | `pg_orders.seam_async().join(mongo_tiers.seam_async().on(\|o, t\| o.tier_id == t.id))` |
 | `verify` | Verify live SQLite or PostgreSQL table schema, nullability, unique keys, and `COLLATE "C"` (`SchemaDrift`). | `table.verify().await?` or `db.verify::<Ticket>().run()?` |

@@ -2,8 +2,8 @@
 //! - Four-surface query agreement (unadorned Rust closure, `q!`, `linqr-codec` text, JSON `WireQuery`)
 //! - Permission-aware discovery (`Codec::describe`, `mcp_query_tool_descriptor`, `mcp_keyed_subscription_descriptor`)
 //! - Prepare-once / bind-with-current-authority (`PreparedAnswer` & `KeyedSelection`) with read counters
-//! - Complete keyed snapshot reconciliation (`KeyedChanges` & `watch_keyed_snapshots`) across the worked trace,
-//!   contrasted against scalar `watch_on` count and append-only `Feed::changes`
+//! - Complete keyed snapshot reconciliation (`Changes` & `KeyedView::follow`) across the worked trace,
+//!   contrasted against scalar `follow` count and append-only `Feed::running`
 //! - Deterministic grant revocation mid-subscription and drop cancellation
 //! - Rule comparison (`except` + `verify`), keeping `Unknown` distinct from proofs and audit errors distinct
 //!   from empty violation lists.
@@ -18,7 +18,7 @@ use linqr::query::{AsyncExecutor, Executor, Fetch, LinqSource};
 use linqr::question::{Measures, Question};
 use linqr_codec::Codec;
 use linqr_stream::{
-    watch_keyed_snapshots, watch_on, CompleteSnapshot, Feed, KeyedChange, KeyedError,
+    KeyedView, Follow, CompleteSnapshot, Feed, KeyedChange, KeyedError,
 };
 use linqr_wire::{
     mcp_keyed_subscription_descriptor, mcp_query_tool_descriptor, WireDelivery, WireError,
@@ -83,8 +83,8 @@ impl GuardContributor<()> for RevokePoints {
     }
 }
 
-/// Cloneable snapshot provider backed by the shared live sequence so scalar `watch_on` and
-/// keyed `watch_keyed_snapshots` observe the exact same mutations and count real provider reads.
+/// Cloneable snapshot provider backed by the shared live sequence so scalar `follow` and
+/// keyed `KeyedView::follow` observe the exact same mutations and count real provider reads.
 #[derive(Clone)]
 struct LiveTicketProvider {
     snapshots: Arc<Mutex<Vec<Result<Vec<Ticket>, &'static str>>>>,
@@ -477,7 +477,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .bind(&snap0)?
             .run()?
             .into_iter()
-            .map(|r| (r.value["id"].as_u64().unwrap(), r.value["points"].as_i64().unwrap()))
+            .map(|(_, value)| (value["id"].as_u64().unwrap(), value["points"].as_i64().unwrap()))
             .collect(),
     );
     let json_rows = to_sorted(
@@ -485,7 +485,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .bind(&snap0)?
             .run()?
             .into_iter()
-            .map(|r| (r.value["id"].as_u64().unwrap(), r.value["points"].as_i64().unwrap()))
+            .map(|(_, value)| (value["id"].as_u64().unwrap(), value["points"].as_i64().unwrap()))
             .collect(),
     );
     assert_eq!(closure_rows, vec![(42, 8), (43, 13)]);
@@ -561,14 +561,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err("connection reset mid-snapshot"),
     ]));
 
-    // Contrast 1: Append-only `Feed::changes` folds arrivals monotonically in one pass.
+    // Contrast 1: Append-only `Feed::running` folds arrivals monotonically in one pass.
     let arrival_counts: Vec<usize> = Feed::replay(snap0.clone())
         .scoped(|t| t.tenant_id == 1)
-        .changes(&Ticket::plan().query(|t| t.open && t.points >= 8).count())
+        .running().query(|t| t.open && t.points >= 8).count()
         .await?;
     assert_eq!(arrival_counts, vec![1, 2]);
 
-    // Contrast 2: Scalar `watch_on` driven through the EXACT SAME 4 live snapshots (including the
+    // Contrast 2: Scalar `follow` driven through the EXACT SAME 4 live snapshots (including the
     // 42 -> 41 same-count replacement!). It executes 4 provider reads (1 initial + 3 signals) and
     // emits only `[2]` because the count stays 2 across the replacement and points edit.
     let count_q = Ticket::plan().query(|t| t.open && t.points >= 8).count();
@@ -583,11 +583,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scalar_stream = stream::unfold(scalar_rx, |mut rx| async move {
         rx.recv().await.map(|()| ((), rx))
     });
-    let mut scalar_watch = watch_on(
-        scalar_provider.scoped(|t| t.tenant_id == 1),
-        &count_q,
-        scalar_stream,
-    );
+    let mut scalar_watch = scalar_provider.scoped(|t| t.tenant_id == 1)
+        .follow(scalar_stream).ask(&count_q);
     assert_eq!(scalar_watch.next().await.unwrap()?, 2);
     for next_step in 1..=3 {
         scalar_step.store(next_step, Ordering::SeqCst);
@@ -602,7 +599,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(
         scalar_provider_reads.load(Ordering::SeqCst),
         4,
-        "scalar watch_on executed 4 real provider reads across all 4 live snapshots"
+        "scalar follow executed 4 real provider reads across all 4 live snapshots"
     );
 
     // Keyed reconciliation reuses `keyed_from_codec` (prepared ONCE) and counts real provider reads.
@@ -621,7 +618,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let provider_c = keyed_provider.clone();
     let keyed_c = keyed_shared.clone();
-    let mut sub = watch_keyed_snapshots(sig_stream, 16, move || {
+    let mut sub = KeyedView::new(16).follow(sig_stream, move || {
         let provider = provider_c.clone();
         let keyed = keyed_c.clone();
         async move {
@@ -629,9 +626,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = provider.current().map_err(std::io::Error::other)?;
             let bound = keyed.bind(provider).map_err(std::io::Error::other)?;
             let keyed_rows = bound.run().map_err(std::io::Error::other)?;
-            Ok::<_, std::io::Error>(CompleteSnapshot::new(
-                keyed_rows.into_iter().map(|r| (r.key, r.value)).collect(),
-            ))
+            Ok::<_, std::io::Error>(CompleteSnapshot::new(keyed_rows))
         }
     });
 
@@ -715,7 +710,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rev_flag = revoked.clone();
     let rev_prov_c = revoke_provider.clone();
     let keyed_rev = keyed_shared.clone();
-    let mut rev_sub = watch_keyed_snapshots(rev_stream, 16, move || {
+    let mut rev_sub = KeyedView::new(16).follow(rev_stream, move || {
         let flag = rev_flag.clone();
         let prov = rev_prov_c.clone();
         let keyed = keyed_rev.clone();
@@ -730,9 +725,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 keyed.bind(prov).map_err(WireExecError::Wire)?.run()?
             };
             Ok::<_, WireExecError<linqr::guard::GuardedError<linqr::EvalError>>>(
-                CompleteSnapshot::new(
-                    keyed_rows.into_iter().map(|r| (r.key, r.value)).collect(),
-                ),
+                CompleteSnapshot::new(keyed_rows),
             )
         }
     });
@@ -774,7 +767,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ks = keyed_shared.clone();
     let snaps_race = snapshots.clone();
 
-    let mut race_sub = watch_keyed_snapshots(race_stream, 16, move || {
+    let mut race_sub = KeyedView::new(16).follow(race_stream, move || {
         let idx = cn.fetch_add(1, Ordering::SeqCst);
         let rows = snaps_race.lock().unwrap()[if idx == 0 { 0 } else { 3 }]
             .as_ref()
@@ -794,9 +787,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ks = ks.clone();
         async move {
             let keyed_rows = ks.bind(prov).unwrap().await.unwrap();
-            Ok::<_, ()>(CompleteSnapshot::new(
-                keyed_rows.into_iter().map(|r| (r.key, r.value)).collect(),
-            ))
+            Ok::<_, ()>(CompleteSnapshot::new(keyed_rows))
         }
     });
     let gen1_base = race_sub.next().await.unwrap().unwrap();
@@ -841,14 +832,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         gate: Arc::new(Mutex::new(None)),
     };
     let keyed_gen2 = keyed_shared.clone();
-    let mut sub_gen2 = watch_keyed_snapshots(stream::empty::<()>(), 16, move || {
+    let mut sub_gen2 = KeyedView::new(16).follow(stream::empty::<()>(), move || {
         let p = prov_gen2.clone();
         let k = keyed_gen2.clone();
         async move {
             let rows = k.bind(p).unwrap().await.unwrap();
-            Ok::<_, ()>(CompleteSnapshot::new(
-                rows.into_iter().map(|r| (r.key, r.value)).collect(),
-            ))
+            Ok::<_, ()>(CompleteSnapshot::new(rows))
         }
     });
     let gen2_base = sub_gen2.next().await.unwrap().unwrap();
@@ -874,7 +863,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         rx.recv().await.map(|()| ((), rx))
     });
     let fd = fut_dropped.clone();
-    let mut pending_sub = watch_keyed_snapshots(cancel_stream, 8, move || {
+    let mut pending_sub = KeyedView::new(8).follow(cancel_stream, move || {
         let rec = DropRecorder(fd.clone());
         async move {
             let _keep = rec;

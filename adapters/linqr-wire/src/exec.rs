@@ -982,11 +982,7 @@ impl<T: Queryable> PreparedAnswer<T> {
 
 /// One authorized, presented row together with its exact unmasked key tuple in declared
 /// `HasKey::KEY_FIELDS` order.
-#[derive(Clone, Debug, PartialEq)]
-pub struct KeyedRow {
-    pub key: Vec<Scalar>,
-    pub value: Value,
-}
+pub type KeyedRow = (Vec<Scalar>, Value);
 
 /// A compiled, reusable keyed snapshot selection guaranteed to preserve complete filtered and
 /// projected rows with visible unmasked identity keys and completeness overflow detection.
@@ -1148,7 +1144,7 @@ impl<T: Queryable> KeyedRowPresenter<T> {
         } else {
             scalar_row_to_json(&self.columns, &scalar_row, Some(&veil))
         };
-        Ok(KeyedRow { key, value })
+        Ok((key, value))
     }
 }
 
@@ -1190,7 +1186,7 @@ fn finish_keyed<T: Queryable, E>(
             .map(|&pos| row.as_slice()[pos].clone())
             .collect();
         let value = encode_row(columns, &row, Some(&veil));
-        out.push(KeyedRow { key, value });
+        out.push((key, value));
     }
     Ok(out)
 }

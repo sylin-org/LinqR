@@ -42,14 +42,14 @@ impl Policy {
 
 struct Subscriber {
     selection: KeyedSelection<Ticket>,
-    state: KeyedCdcState<Vec<Scalar>, Value>,
+    state: KeyedView<Vec<Scalar>, Value>,
     view: WireMap,
     ops: Vec<WireOp>,
 }
 
 fn snapshot(selection: &KeyedSelection<Ticket>, input: &[Ticket], rev: u64) -> Snapshot {
     let rows = selection.bind(input).unwrap().run().unwrap();
-    CompleteSnapshot::with_revision(rows.into_iter().map(|r| (r.key, r.value)).collect(), rev)
+    CompleteSnapshot::with_revision(rows, rev)
 }
 
 impl Subscriber {
@@ -62,7 +62,7 @@ impl Subscriber {
                 .collect(),
             previous,
         );
-        let base = self.state.reset_baseline(seed).unwrap();
+        let base = self.state.reset(seed).unwrap();
         assert!(base.is_baseline());
     }
 
@@ -70,14 +70,10 @@ impl Subscriber {
         if !log {
             return self
                 .state
-                .apply_snapshot(snapshot(&self.selection, rows, rev))
+                .refresh(snapshot(&self.selection, rows, rev))
                 .unwrap();
         }
-        match self.state.apply_cdc_batch(rev, self.ops.drain(..)).unwrap() {
-            KeyedCdcOutcome::Batch(change) => Some(change),
-            KeyedCdcOutcome::Unchanged => None,
-            KeyedCdcOutcome::HistoryLost { .. } => panic!("unexpected revision gap"),
-        }
+        self.state.advance(rev, self.ops.drain(..)).unwrap()
     }
 }
 
@@ -181,8 +177,8 @@ fn replay(case: Case, policy: Policy, pass: Pass) -> Cost {
         }
         // Common vectorized startup, including setup of the actual reconciler.
         let initial = snapshot(&selection, initial.as_deref().unwrap_or(source.rows()), 0);
-        let mut state = KeyedCdcState::new(case.rows);
-        let base = state.reset_baseline(initial).unwrap();
+        let mut state = KeyedView::new(case.rows);
+        let base = state.reset(initial).unwrap();
         let mut view = WireMap::new();
         base.apply(&mut view);
         let visible = if p.min_points == 12 { 4 } else { case.percent };
@@ -317,8 +313,8 @@ fn replay(case: Case, policy: Policy, pass: Pass) -> Cost {
                 // history regardless of what the size heuristic recommends.
                 if log {
                     assert_eq!(
-                        sub.state.apply_cdc_batch(rev, []).unwrap(),
-                        KeyedCdcOutcome::HistoryLost {
+                        sub.state.advance(rev, []).unwrap_err(),
+                        KeyedError::HistoryLost {
                             expected: previous + 1,
                             observed: rev
                         }
@@ -326,7 +322,7 @@ fn replay(case: Case, policy: Policy, pass: Pass) -> Cost {
                     assert!(!sub.state.has_baseline());
                 }
                 let fresh = snapshot(&sub.selection, rows, rev);
-                Some(sub.state.reset_baseline(fresh).unwrap())
+                Some(sub.state.reset(fresh).unwrap())
             } else {
                 sub.advance(rows, rev, next_log)
             };

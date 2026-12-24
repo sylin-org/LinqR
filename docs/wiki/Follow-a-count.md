@@ -45,12 +45,12 @@ For paged UIs, you can [pull rows in batches](../SCENARIOS.md#8-pull-the-next-pa
 
 ## Following arrivals
 
-`Feed::replay` sends the four tickets through the query one at a time, and awaiting `changes` collects each distinct value the count moves through:
+`Feed::replay` sends the four tickets through the query one at a time, and awaiting the running count collects each distinct value the count moves through:
 
 <!-- example: wiki_replay -->
 ```rust
 let feed = Feed::replay(tickets);
-let updates = feed.changes(&reviews).await?;
+let updates = feed.running().ask(&reviews).await?;
 // result: [1, 2]
 ```
 
@@ -90,7 +90,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let feed = Feed::replay(tickets);
-    let updates = feed.changes(&reviews).await?;
+    let updates = feed.running().ask(&reviews).await?;
     assert_eq!((local, stored), (2, 2));
     assert_eq!(updates, [1, 2]);
     println!("Vec {local}, SQLite {stored}, feed {updates:?}");
@@ -131,7 +131,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let reviews = waiting.count();
-    let mut updates = Feed::new(incoming).changes(&reviews);
+    let mut updates = Feed::new(incoming).running().ask(&reviews);
     while let Some(count) = updates.try_next().await? {
         println!("  Count is now {count}");
     }

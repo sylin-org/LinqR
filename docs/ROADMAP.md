@@ -12,10 +12,10 @@ The records below link each milestone to its implementation or measurements.
 | --- | --- | --- | --- |
 | M0 | Exhaustive `WireQuery` validation by delivery mode (`WireDelivery`) | Implemented | [ADR 0057](adr/0057-complete-wire-validation-and-keyed-snapshot-reconciliation.md) |
 | M1 | Reusable checked wire selections (`PreparedAnswer`, `KeyedSelection`) | Implemented | [ADR 0057](adr/0057-complete-wire-validation-and-keyed-snapshot-reconciliation.md) |
-| M2 | Complete keyed snapshot reconciliation (`KeyedChanges`, `watch_keyed_on`, `watch_keyed_snapshots`) | Implemented | [ADR 0057](adr/0057-complete-wire-validation-and-keyed-snapshot-reconciliation.md) |
+| M2 | Complete keyed snapshot reconciliation (`KeyedView`, `Track::changes`) | Implemented | [ADR 0057](adr/0057-complete-wire-validation-and-keyed-snapshot-reconciliation.md) |
 | M3 | Standalone embeddable console & rule-review consumer | Implemented | [`examples/review_queue`](../examples/review_queue/) |
-| M4 | Incremental keyed CDC (`KeyedCdcState`), sealed `Router` subscriptions, shared acquisition benchmarks | Implemented | [ADR 0058](adr/0058-incremental-keyed-cdc-and-sealed-router-subscriptions.md), [measurements](VERIFICATION.md#keyed-subscription-measurements-m4) |
-| M5 | Explicit-time sliding window counts (`Feed::sliding_window_count`) with live/replay parity | Implemented | [ADR 0059](adr/0059-explicit-time-sliding-windows-and-replay.md) |
+| M4 | Incremental keyed CDC (`KeyedView`), sealed `Router` subscriptions, shared acquisition benchmarks | Implemented | [ADR 0058](adr/0058-incremental-keyed-cdc-and-sealed-router-subscriptions.md), [measurements](VERIFICATION.md#keyed-subscription-measurements-m4) |
+| M5 | Explicit-time sliding window counts (`Feed::window`) with live/replay parity | Implemented | [ADR 0059](adr/0059-explicit-time-sliding-windows-and-replay.md) |
 | M6 | One visible state for snapshots and ordered changes. The host chooses acquisition. | Implemented | [Mixed traces](VERIFICATION.md#mixed-subscription-traces-m62), [host policy](VERIFICATION.md#host-policy-m64) |
 | M7.1–M7.17 | Demand-driven selection, decoding, join multiplicity, result ownership and borrowed native fields | Implemented | [Execution](ARCHITECTURE.md#ordering-and-selecting-buffered-rows), [allocation checks](VERIFICATION.md#measured-cost-of-capture) |
 | M8 | Shared execution for synchronous native readers and a provider with no compiler features | Implemented | [Decisions and checks](#m8--thin-adapters) |
@@ -238,6 +238,38 @@ repeated deliveries and cancellation. [Driver tests](../storage/linqr-store/src/
 check denied opens and explicit totals. [Federated joins](../core/linqr/src/seam.rs)
 reuse the same bounded pull for branch reads.
 
+### M10.6 — Time
+
+Ask one question about different populations. With `let count = open.count()`,
+`table.ask(&count)` reads once. `feed.running().ask(&count)` counts each matching
+arrival, even a repeated ticket. `table.follow(signals).ask(&count)` reads
+again after each signal. Replacing one open ticket with another keeps that
+count equal. A keyed view delivers the exit and entry together.
+
+| Before | Now | Meaning |
+| --- | --- | --- |
+| `feed.changes(&count)` | `feed.running().ask(&count)` | The same fold answers inline questions such as `feed.running().query(open.test()).count()`. |
+| `feed.sliding_window_count(&open, minute, capacity)` | `feed.window(minute, capacity).ask(&count)` | Explicit ticks count matches in `(t − minute, t]`. Capacity limits retained timestamps. A page cannot define membership. |
+| `table.watch_on(&points, signals)` | `table.follow(signals).ask(&points)` | One initial read plus one serialized read per signal. Suppress equal answers after reading. |
+| `rule.classify(before, after)` or `rule.transition(before, after)` | `rule.change(before, after)?` | Match `Some(Delta::Entered(row))`, `Modified`, `Exited` or `None` directly. The router uses the same operation. |
+| `watch_keyed_on(table, &plan, key, signals, n)` | `plan.on(table.follow(signals)).changes(n)?` | Whole entities use `HasKey::key` in declaration order. Implement it for manual keys. For projections use `changes_by(n, key)`. Incomplete plans fail at construction. |
+| `KeyedChanges::new(input, n)` or `watch_keyed_snapshots(signals, n, read)` | `KeyedView::new(n).snapshots(input)` or `view.follow(signals, read)` | One subscription owns its visible state. Ready invalidations during a pending keyed read coalesce into one follow-up. |
+| `reconcile_keyed`, `validate_keyed_snapshot` and `KeyedCdcState::apply_snapshot` | `view.refresh(snapshot)?` | Validate and reconcile a complete answer. Use `view.reset(snapshot)?` to force replacement. |
+| `state.apply_cdc_batch(rev, ops)` and `KeyedCdcOutcome` | `view.advance(rev, edits)?` | Both inputs return `Option<KeyedChange>` on success. `KeyedEdit` carries the permitted edits. A duplicate log revision is stale. A gap returns `Err(KeyedError::HistoryLost { .. })`. |
+| `rows.into_iter().map(\|r\| (r.key, r.value)).collect()` | `CompleteSnapshot::with_revision(rows, rev)` | The wire result and presenter already produce `(key, visible_value)` pairs. |
+| `linqr_stream::ChangeKind` | `linqr_fs::ChangeKind` | File notifications own this queryable event field. Directory scans retain their subtree recovery semantics. |
+
+Import `Follow` and `Track` from `linqr_stream`. A complete snapshot may repeat
+or skip revisions. A log batch must supply the next revision, including when
+an edit is invisible. After lost history, install a fresh authorized baseline.
+Discard the view when authority changes.
+
+[Arrival and replacement tests](../integration/tests/questions.rs) check
+a constant total against a changed set. [Scheduling tests](../adapters/linqr-stream/tests/keyed.rs)
+count reads and exercise cancellation. [Mixed traces](../integration/tests/keyed_changes.rs)
+compare projected log edits and snapshots with fresh authorized reads.
+[Window tests](../integration/tests/time_window.rs) compare live ticks with replay.
+
 ### M10.0 — Consumer design
 
 The following sketches show proposed calls and return types.
@@ -418,7 +450,7 @@ before relying on a particular first row.
 | E3 | Stop on a write failure | `open.on(&table).try_for_each(save).await?` | Return the first failure. Release the cursor and distinguish cancellation from success. |
 | E4 | Observe without retaining | `open.on(&table).observe(&mut observer).for_each(send).await?` | One lifecycle per execution. Observe progress and the final outcome without collecting rows. |
 | L1 | Count arrivals so far | `feed.running().query(open.test()).count()` | A repeated match increments twice. No rescan or assumed initial table. |
-| L2 | Count the last minute | `feed.window(minute, \|e\| e.at).count()` | At time t include (t − minute, t]. Replay uses the same supplied time. Refuse a backwards clock. |
+| L2 | Count the last minute | `feed.window(minute, capacity).count()` | At time t include (t − minute, t]. Replay uses the same supplied time. Refuse a backwards clock. |
 | L3 | Classify a change | `urgent.change(Some(&old), Some(&new))?` | An edit from 5 to 8 on an open ticket enters. Closing it exits. |
 | L4 | Find interested subscribers | `router.route(&event)?` | Return matching subscriptions. A routed insert is still subject to its checked presentation. |
 | L5 | Observe a complete selection | `table.follow(signals).query(urgent.test()).changes(capacity)?` | Initial keyed baseline, then visible differences after each refresh. Require a stable key and a complete result. |
@@ -460,7 +492,7 @@ before relying on a particular first row.
 
 The sketches above start from the job. Compare them with the
 [public operators](QUICKSHEET.md), [capture rules](QUERY.md#differences-between-the-frontends),
-[stream choices](../adapters/linqr-stream/README.md#choosing-a-streaming-primitive)
+[stream choices](../adapters/linqr-stream/README.md#choosing-what-to-follow)
 and [wire boundary](../adapters/linqr-wire/src/exec.rs) only after predicting
 the result. These are **replacement decisions to test**. No new spelling
 earns a place by being shorter alone.
@@ -515,7 +547,7 @@ boundary so both ends can move together.
 | [M10.3 · Relationships](#m103--relationships) · implemented | 05, 06, 09, 10, 20, A6, A11–A12 | One relationship declaration across pairs, existence, absence and per-parent measures. Check duplicates, unmatched rows, self-joins and empty groups. |
 | [M10.4 · Trust](#m104--trust) · implemented | 12–15, 18, R7–R8, P1–P6 | Check required failures, warnings, witnesses, unknown proofs, hidden fields and denial before reads. Test both bridge directions independently. |
 | [M10.5 · Execution](#m105--execution) · implemented | 07, 08, 17, A13, E1–E4 | Count opens, reads, callback invocations and cancellations. Demonstrate a single consumer and no implicit drain. Distinguish an opaque page token from cursor state. |
-| M10.6 · Time | 16, 19, L1–L9 | Replay repeated arrivals, replacements with equal totals, hidden edits, deletes, gaps and recovery. Compare emitted batches and read counts with complete recomputation. |
+| [M10.6 · Time](#m106--time) · implemented | 16, 19, L1–L9 | Replay repeated arrivals, replacements with equal totals, hidden edits, deletes, gaps and recovery. Compare emitted batches and read counts with complete recomputation. |
 | M10.7 · Requests | W1–W9 | Submit the same request through console, JSON and tool discovery. Vary one forbidden clause, permission, key or limit at a time. Refuse invalid requests before reading. Detect overflow during execution without publishing partial state. |
 | M10.8 · Providers | 14, 15, 17, D1–D10 | Compare local, SQLite, SQLx/PostgreSQL, MongoDB, JSON documents, redb, Parquet and Qdrant where supported. Test actual bindings, first errors, read counts and deliberate refusals. |
 | M10.9 · Integration | All cases, especially W5–W9 and L6–L9 | Rebuild the [review queue](../examples/review_queue/examples/follow.rs) from an empty consumer. Remove remaining duplicate names, repeated checks and row conversions. Verify cold-start setup as well as steady-state reads. |

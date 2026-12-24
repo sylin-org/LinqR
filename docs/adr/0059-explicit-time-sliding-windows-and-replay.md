@@ -20,9 +20,9 @@ against both `Feed::replay` and fresh bounded collection queries.
   - `TimedInput::Tick(at)`
 - Wall-clock scheduling and historical event retention remain the application's responsibility.
 
-### 2. Half-open window `(t - window, t]` on `Feed::sliding_window_count`
+### 2. Half-open window `(t - window, t]` on `Feed::window`
 
-- `Feed<S>::sliding_window_count(&filter, window, max_rows)` returns a pull-based
+- `feed.window(duration, capacity).query(filter.test()).count()` returns a pull-based
   `SlidingWindowCount<S, T>` (`Stream<Item = Result<WindowCount, TimeWindowError>>`, `IntoFuture`,
   `.take(n)`) sharing `Feed`'s `RowStream::poll_open` lifecycle and `PollBudgetGuard` fairness.
 - Both live streams (`Feed::new`) and deterministic replays (`Feed::replay`) execute through the

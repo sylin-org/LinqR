@@ -112,16 +112,7 @@ impl WholeRowMode for WholeRow {}
 /// A statically guaranteed filter-only plan over `T`.
 pub type Rule<T> = Plan<T, T, Predicate>;
 
-/// How a row's membership in a [`Rule`] changed between `before` and `after`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Transition {
-    Unmatched,
-    Entered,
-    Modified,
-    Exited,
-}
-
-/// Change-data-capture transition event classified by [`Rule::transition`].
+/// How a row entered, changed within or left a [`Rule`]. See [`Rule::change`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Delta<R> {
     Entered(R),

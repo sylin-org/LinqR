@@ -72,7 +72,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let impact = added.count();
     let local_count = tickets.ask(&impact)?;
     let stored_count = table.ask(&impact).await?;
-    let arrivals = Feed::replay(tickets.clone()).changes(&impact).await?;
+    let arrivals = Feed::replay(tickets.clone()).running().ask(&impact).await?;
     assert_eq!((local_count, stored_count), (2, 2));
     assert_eq!(arrivals, [1, 2]);
     println!(
@@ -82,7 +82,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let workload = after.sum(|t| t.points);
     let local = tickets.ask(&workload)?;
     let stored = table.ask(&workload).await?;
-    let updates = Feed::replay(tickets).changes(&workload).await?;
+    let updates = Feed::replay(tickets).running().ask(&workload).await?;
     assert_eq!((local, stored), (points, points));
     assert_eq!(updates, expected);
     println!("Vec {local}, SQLite {stored}, feed {updates:?}");

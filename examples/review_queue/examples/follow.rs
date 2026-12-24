@@ -3,7 +3,7 @@
 use linqr::prelude::*;
 use linqr::router::Router;
 use linqr_codec::Codec;
-use linqr_stream::{CompleteSnapshot, KeyedCdcOp, KeyedCdcOutcome, KeyedCdcState};
+use linqr_stream::{CompleteSnapshot, KeyedEdit, KeyedError, KeyedView};
 use linqr_wire::{WireError, mcp_keyed_subscription_descriptor};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -61,8 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("{}", selection.plan().describe());
     let snapshot = |rows: &[Ticket], revision| -> Result<_, Box<dyn std::error::Error>> {
         let answer = selection.bind(rows)?.run()?;
-        let pairs = answer.into_iter().map(|r| (r.key, r.value)).collect();
-        Ok(CompleteSnapshot::with_revision(pairs, revision))
+        Ok(CompleteSnapshot::with_revision(answer, revision))
     };
     let ticket = |id, tenant, points| Ticket {
         id,
@@ -72,10 +71,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         note: "private".into(),
     };
     let mut source = vec![ticket(1, 1, 9), ticket(2, 2, 20), ticket(3, 1, 5)];
-    let mut state = KeyedCdcState::new(selection.max_rows());
+    let mut state = KeyedView::new(selection.max_rows());
     let mut visible = BTreeMap::new();
     state
-        .reset_baseline(snapshot(&source, 1)?)?
+        .reset(snapshot(&source, 1)?)?
         .apply(&mut visible);
     assert_eq!(
         visible.values().collect::<Vec<_>>(),
@@ -88,30 +87,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut inserts = Vec::new();
     for row in [ticket(4, 2, 9), ticket(5, 1, 8)] {
         if router.route(&row)?.contains(&id) {
-            let r = presenter.present_row(&row)?;
-            inserts.push(KeyedCdcOp::Entered(r.key, r.value));
+            let (key, value) = presenter.present_row(&row)?;
+            inserts.push(KeyedEdit::Entered(key, value));
         }
         source.push(row);
     }
-    let KeyedCdcOutcome::Batch(change) = state.apply_cdc_batch(2, inserts)? else {
+    let Some(change) = state.advance(2, inserts)? else {
         panic!()
     };
     change.apply(&mut visible);
     assert_eq!(visible.len(), 2);
 
     source[0].note.clear();
-    assert!(state.apply_snapshot(snapshot(&source, 3)?)?.is_none());
+    assert!(state.refresh(snapshot(&source, 3)?)?.is_none());
     // We missed a close at revision 4. Replace the visible map from the
     // authoritative source before accepting further incremental events.
     source[0].open = false;
     assert!(matches!(
-        state.apply_cdc_batch(5, [])?,
-        KeyedCdcOutcome::HistoryLost {
+        state.advance(5, []).unwrap_err(),
+        KeyedError::HistoryLost {
             expected: 4,
             observed: 5
         }
     ));
-    let reset = state.reset_baseline(snapshot(&source, 5)?)?;
+    let reset = state.reset(snapshot(&source, 5)?)?;
     assert!(reset.is_baseline());
     reset.apply(&mut visible);
     assert_eq!(

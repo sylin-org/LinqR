@@ -1,8 +1,8 @@
 //! M4 measurement harness for keyed snapshot subscriptions.
 //!
-//! Measures full-refresh (`watch_keyed_snapshots`), host-shared immutable sample
+//! Measures full-refresh (`KeyedView::follow`), host-shared immutable sample
 //! acquisition, and incremental CDC (`Router::subscribe_permitted` +
-//! `KeyedSelection::subscribe_router` + `KeyedCdcState`) across two explicit,
+//! `KeyedSelection::subscribe_router` + `KeyedView`) across two explicit,
 //! deterministic workloads:
 //!
 //! - `growth`: preserves the original growing-result fixture (10 rows sparse /
@@ -40,8 +40,8 @@ use linqr::prelude::*;
 use linqr::router::{Router, SubId};
 use linqr_sqlite::Sqlite;
 use linqr_stream::{
-    CompleteSnapshot, KeyedCdcOp, KeyedCdcOutcome, KeyedCdcState, KeyedChange, KeyedChanges,
-    KeyedError, watch_keyed_snapshots,
+    CompleteSnapshot, KeyedEdit, KeyedView, KeyedChange, Changes,
+    KeyedError,
 };
 use linqr_wire::{KeyedRow, KeyedRowPresenter, KeyedSelection, WireQuery};
 use serde_json::{Value, json};
@@ -897,7 +897,7 @@ fn run_typed_full_refresh_once(
         let (tx, rx) = signal_channel();
         let current_ref = Arc::clone(&current);
         let reads_ref = Arc::clone(&reads);
-        let stream = watch_keyed_snapshots(rx, max_rows, move || {
+        let stream = KeyedView::new(max_rows).follow(rx, move || {
             let plan = plan.clone();
             let current_ref = Arc::clone(&current_ref);
             let reads_ref = Arc::clone(&reads_ref);
@@ -1079,7 +1079,7 @@ fn run_sqlite_full_refresh_once(
         let db_ref = Arc::clone(&db);
         let rev_ref = Arc::clone(&rev);
         let reads_ref = Arc::clone(&reads);
-        let stream = watch_keyed_snapshots(rx, max_rows, move || {
+        let stream = KeyedView::new(max_rows).follow(rx, move || {
             let compiled = Arc::clone(&compiled);
             let db_ref = Arc::clone(&db_ref);
             let rev_ref = Arc::clone(&rev_ref);
@@ -1088,9 +1088,8 @@ fn run_sqlite_full_refresh_once(
                 reads_ref.fetch_add(1, Relaxed);
                 let table = db_ref.table::<Ticket>();
                 let keyed_rows: Vec<KeyedRow> = compiled.bind(&table)?.run()?;
-                let pairs = keyed_rows.into_iter().map(|r| (r.key, r.value)).collect();
                 Ok::<_, linqr_wire::WireExecError<GuardedError<linqr_store::StorageError>>>(
-                    CompleteSnapshot::with_revision(pairs, rev_ref.load(Relaxed) as u64),
+                    CompleteSnapshot::with_revision(keyed_rows, rev_ref.load(Relaxed) as u64),
                 )
             }
         });
@@ -1251,7 +1250,7 @@ impl Acquisition {
 }
 
 type WireMap = BTreeMap<Vec<Scalar>, Value>;
-type WireOp = KeyedCdcOp<Vec<Scalar>, Value>;
+type WireOp = KeyedEdit<Vec<Scalar>, Value>;
 type WireSource = Arc<Mutex<(u64, Arc<Vec<Ticket>>)>>;
 type WireUpdate = Result<
     KeyedChange<Vec<Scalar>, Value>,
@@ -1274,7 +1273,7 @@ fn wire_watch(
         0
     };
     let handle = Arc::new(hubs[slot].subscribe());
-    watch_keyed_snapshots(rx, compiled.max_rows(), move || {
+    KeyedView::new(compiled.max_rows()).follow(rx, move || {
         let compiled = Arc::clone(&compiled);
         let current = Arc::clone(&current);
         let reads = Arc::clone(&reads);
@@ -1305,12 +1304,7 @@ fn wire_watch(
                     })
                     .map_err(|e| linqr_wire::WireExecError::Source(GuardedError::Source(e)))?,
             };
-            let pairs = compiled
-                .bind(sample.as_slice())?
-                .run()?
-                .into_iter()
-                .map(|r| (r.key, r.value))
-                .collect();
+            let pairs = compiled.bind(sample.as_slice())?.run()?;
             Ok(CompleteSnapshot::with_revision(pairs, rev))
         }
     })
@@ -1556,7 +1550,7 @@ fn run_sqlite_shared_sample_once(
         let rev_ref = Arc::clone(&rev);
         let reads_ref = Arc::clone(&reads);
         let handle = Arc::new(hub.subscribe());
-        let stream = watch_keyed_snapshots(rx, max_rows, move || {
+        let stream = KeyedView::new(max_rows).follow(rx, move || {
             let compiled = Arc::clone(&compiled);
             let db_ref = Arc::clone(&db_ref);
             let rev_ref = Arc::clone(&rev_ref);
@@ -1584,9 +1578,8 @@ fn run_sqlite_shared_sample_once(
                             panic!("eval error over sampled rows: {e}")
                         }
                     })?;
-                let pairs = keyed_rows.into_iter().map(|r| (r.key, r.value)).collect();
                 Ok::<_, linqr_wire::WireExecError<GuardedError<linqr_store::StorageError>>>(
-                    CompleteSnapshot::with_revision(pairs, r),
+                    CompleteSnapshot::with_revision(keyed_rows, r),
                 )
             }
         });
@@ -1711,7 +1704,7 @@ fn run_sqlite_shared_sample_once(
     }
 }
 
-// --- Incremental CDC via Router + KeyedSelection::subscribe_router + KeyedCdcState ---
+// --- Incremental CDC via Router + KeyedSelection::subscribe_router + KeyedView ---
 
 fn route_membership_pairs<T: Queryable>(
     router: &Router<T>,
@@ -1772,7 +1765,7 @@ fn run_typed_cdc_once(
     let t0 = Instant::now();
     let mut router = Router::<Ticket>::new();
     let mut sub_index: BTreeMap<SubId, usize> = BTreeMap::new();
-    let mut cdc_states: Vec<KeyedCdcState<u64, TypedValue>> = Vec::with_capacity(subs);
+    let mut cdc_states: Vec<KeyedView<u64, TypedValue>> = Vec::with_capacity(subs);
     let mut materialized: Vec<BTreeMap<u64, TypedValue>> = Vec::with_capacity(subs);
     let mut baseline_rows: Vec<Vec<(u64, TypedValue)>> = vec![Vec::new(); subs];
 
@@ -1780,7 +1773,7 @@ fn run_typed_cdc_once(
         let filter = Ticket::rule(|t| t.tenant == 0 && t.open && t.points >= 8);
         let id = router.subscribe(filter).expect("subscribe router");
         sub_index.insert(id, i);
-        cdc_states.push(KeyedCdcState::new(max_rows));
+        cdc_states.push(KeyedView::new(max_rows));
         materialized.push(BTreeMap::new());
         preparations += 1;
     }
@@ -1798,7 +1791,7 @@ fn run_typed_cdc_once(
     let mut baseline_lens = Vec::with_capacity(subs);
     for (i, rows_vec) in baseline_rows.into_iter().enumerate() {
         let base = cdc_states[i]
-            .reset_baseline(CompleteSnapshot::with_revision(rows_vec, 0))
+            .reset(CompleteSnapshot::with_revision(rows_vec, 0))
             .expect("baseline");
         base.apply(&mut materialized[i]);
         baseline_lens.push(materialized[i].len());
@@ -1808,7 +1801,7 @@ fn run_typed_cdc_once(
 
     let mut before_buf = Vec::new();
     let mut after_buf = Vec::new();
-    let mut per_sub_ops: Vec<Vec<KeyedCdcOp<u64, TypedValue>>> = vec![Vec::new(); subs];
+    let mut per_sub_ops: Vec<Vec<KeyedEdit<u64, TypedValue>>> = vec![Vec::new(); subs];
     let mut touched = Vec::new();
     let mut touched_flag = vec![false; subs];
 
@@ -1829,10 +1822,10 @@ fn run_typed_cdc_once(
                     touched.push(idx);
                 }
                 match (before, after) {
-                    (Some(b), None) => per_sub_ops[idx].push(KeyedCdcOp::Exited(b.id)),
+                    (Some(b), None) => per_sub_ops[idx].push(KeyedEdit::Exited(b.id)),
                     (None, Some(a)) => per_sub_ops[idx]
-                        .push(KeyedCdcOp::Entered(a.id, (a.id, a.points, a.category))),
-                    (Some(b), Some(a)) => per_sub_ops[idx].push(KeyedCdcOp::Modified {
+                        .push(KeyedEdit::Entered(a.id, (a.id, a.points, a.category))),
+                    (Some(b), Some(a)) => per_sub_ops[idx].push(KeyedEdit::Modified {
                         before_key: b.id,
                         after_key: a.id,
                         after_value: (a.id, a.points, a.category),
@@ -1843,8 +1836,8 @@ fn run_typed_cdc_once(
         );
         for idx in touched.drain(..) {
             touched_flag[idx] = false;
-            if let KeyedCdcOutcome::Batch(change) = cdc_states[idx]
-                .apply_cdc_batch(step as u64, per_sub_ops[idx].drain(..))
+            if let Some(change) = cdc_states[idx]
+                .advance(step as u64, per_sub_ops[idx].drain(..))
                 .expect("warmup cdc batch")
             {
                 change.apply(&mut materialized[idx]);
@@ -1853,7 +1846,7 @@ fn run_typed_cdc_once(
         for state in &mut cdc_states {
             if state.last_revision() != Some(step as u64) {
                 let _ = state
-                    .apply_cdc_batch(step as u64, std::iter::empty())
+                    .advance(step as u64, std::iter::empty())
                     .unwrap();
             }
         }
@@ -1879,10 +1872,10 @@ fn run_typed_cdc_once(
                     touched.push(idx);
                 }
                 match (before, after) {
-                    (Some(b), None) => per_sub_ops[idx].push(KeyedCdcOp::Exited(b.id)),
+                    (Some(b), None) => per_sub_ops[idx].push(KeyedEdit::Exited(b.id)),
                     (None, Some(a)) => per_sub_ops[idx]
-                        .push(KeyedCdcOp::Entered(a.id, (a.id, a.points, a.category))),
-                    (Some(b), Some(a)) => per_sub_ops[idx].push(KeyedCdcOp::Modified {
+                        .push(KeyedEdit::Entered(a.id, (a.id, a.points, a.category))),
+                    (Some(b), Some(a)) => per_sub_ops[idx].push(KeyedEdit::Modified {
                         before_key: b.id,
                         after_key: a.id,
                         after_value: (a.id, a.points, a.category),
@@ -1894,24 +1887,20 @@ fn run_typed_cdc_once(
         let mut tick_changes = Vec::with_capacity(touched.len());
         for idx in touched.drain(..) {
             touched_flag[idx] = false;
-            match cdc_states[idx]
-                .apply_cdc_batch(step as u64, per_sub_ops[idx].drain(..))
+            if let Some(change) = cdc_states[idx]
+                .advance(step as u64, per_sub_ops[idx].drain(..))
                 .expect("apply cdc batch")
             {
-                KeyedCdcOutcome::Batch(change) => {
-                    change.apply(&mut materialized[idx]);
-                    tick_changes.push((idx, change));
-                }
-                KeyedCdcOutcome::Unchanged => {}
-                KeyedCdcOutcome::HistoryLost { .. } => panic!("unexpected gap in contiguous CDC"),
+                change.apply(&mut materialized[idx]);
+                tick_changes.push((idx, change));
             }
         }
         for state in &mut cdc_states {
             if state.last_revision() != Some(step as u64) {
                 let out = state
-                    .apply_cdc_batch(step as u64, std::iter::empty())
+                    .advance(step as u64, std::iter::empty())
                     .expect("advance revision");
-                assert_eq!(out, KeyedCdcOutcome::Unchanged);
+                assert_eq!(out, None);
             }
         }
         update_latencies.push(u0.elapsed());
@@ -1993,7 +1982,7 @@ fn wire_op(
     // This experiment only covers the infallible Ticket fixture. Router matched the row,
     // and subscribe_router already required every key column to be selected and unveiled.
     let old_key = before.map(|row| match image {
-        BeforeImage::Full => presenter.present_row(row).unwrap().key,
+        BeforeImage::Full => presenter.present_row(row).unwrap().0,
         BeforeImage::KeyOnly => Ticket::schema()
             .key
             .iter()
@@ -2002,12 +1991,12 @@ fn wire_op(
     });
     let new = after.map(|row| presenter.present_row(row).unwrap());
     match (old_key, new) {
-        (Some(key), None) => KeyedCdcOp::Exited(key),
-        (None, Some(row)) => KeyedCdcOp::Entered(row.key, row.value),
-        (Some(before_key), Some(row)) => KeyedCdcOp::Modified {
+        (Some(key), None) => KeyedEdit::Exited(key),
+        (None, Some((key, value))) => KeyedEdit::Entered(key, value),
+        (Some(before_key), Some((after_key, after_value))) => KeyedEdit::Modified {
             before_key,
-            after_key: row.key,
-            after_value: row.value,
+            after_key,
+            after_value,
         },
         (None, None) => unreachable!("the router only emits matches"),
     }
@@ -2035,7 +2024,7 @@ fn run_wire_cdc_once(case: WireCase, image: BeforeImage, measure_memory: bool) -
     let mut router = Router::<Ticket>::new();
     let mut sub_index: BTreeMap<SubId, usize> = BTreeMap::new();
     let mut presenters: Vec<KeyedRowPresenter<Ticket>> = Vec::with_capacity(subs);
-    let mut cdc_states: Vec<KeyedCdcState<Vec<Scalar>, Value>> = Vec::with_capacity(subs);
+    let mut cdc_states: Vec<KeyedView<Vec<Scalar>, Value>> = Vec::with_capacity(subs);
     let mut materialized: Vec<WireMap> = Vec::with_capacity(subs);
     let mut baseline_rows: Vec<Vec<(Vec<Scalar>, Value)>> = vec![Vec::new(); subs];
 
@@ -2056,7 +2045,7 @@ fn run_wire_cdc_once(case: WireCase, image: BeforeImage, measure_memory: bool) -
         }
         sub_index.insert(sid, i);
         presenters.push(presenter);
-        cdc_states.push(KeyedCdcState::new(max_rows));
+        cdc_states.push(KeyedView::new(max_rows));
         materialized.push(BTreeMap::new());
         preparations += 1;
     }
@@ -2068,14 +2057,14 @@ fn run_wire_cdc_once(case: WireCase, image: BeforeImage, measure_memory: bool) -
         for &sid in &hits {
             let idx = sub_index[&sid];
             let kr = presenters[idx].present_row(row).expect("present row");
-            baseline_rows[idx].push((kr.key, kr.value));
+            baseline_rows[idx].push(kr);
         }
     }
     let mut baselines = 0usize;
     let mut baseline_lens = Vec::with_capacity(subs);
     for (i, rows_vec) in baseline_rows.into_iter().enumerate() {
         let base = cdc_states[i]
-            .reset_baseline(CompleteSnapshot::with_revision(rows_vec, 0))
+            .reset(CompleteSnapshot::with_revision(rows_vec, 0))
             .expect("baseline");
         base.apply(&mut materialized[i]);
         baseline_lens.push(materialized[i].len());
@@ -2113,24 +2102,20 @@ fn run_wire_cdc_once(case: WireCase, image: BeforeImage, measure_memory: bool) -
         let mut tick_changes = Vec::with_capacity(touched.len());
         for idx in touched.drain(..) {
             touched_flag[idx] = false;
-            match cdc_states[idx]
-                .apply_cdc_batch(step as u64, per_sub_ops[idx].drain(..))
+            if let Some(change) = cdc_states[idx]
+                .advance(step as u64, per_sub_ops[idx].drain(..))
                 .expect("apply cdc batch")
             {
-                KeyedCdcOutcome::Batch(change) => {
-                    change.apply(&mut materialized[idx]);
-                    tick_changes.push((idx, change));
-                }
-                KeyedCdcOutcome::Unchanged => {}
-                KeyedCdcOutcome::HistoryLost { .. } => panic!("unexpected gap in contiguous CDC"),
+                change.apply(&mut materialized[idx]);
+                tick_changes.push((idx, change));
             }
         }
         for state in &mut cdc_states {
             if state.last_revision() != Some(step as u64) {
                 let out = state
-                    .apply_cdc_batch(step as u64, std::iter::empty())
+                    .advance(step as u64, std::iter::empty())
                     .expect("advance revision");
-                assert_eq!(out, KeyedCdcOutcome::Unchanged);
+                assert_eq!(out, None);
             }
         }
         if step <= warmup {
@@ -2172,7 +2157,6 @@ fn run_wire_cdc_once(case: WireCase, image: BeforeImage, measure_memory: bool) -
             .run()
             .unwrap()
             .into_iter()
-            .map(|r| (r.key, r.value))
             .collect();
         assert_eq!(
             materialized[check_idx], expected,
@@ -2233,7 +2217,7 @@ fn run_slow_reader_once(
 
     let t0 = Instant::now();
     let mut senders = Vec::with_capacity(subs);
-    let mut streams: Vec<KeyedChanges<_, Vec<Scalar>, Value>> = Vec::with_capacity(subs);
+    let mut streams: Vec<Changes<_, KeyedView<Vec<Scalar>, Value>>> = Vec::with_capacity(subs);
     let mut states: Vec<WireMap> = Vec::with_capacity(subs);
 
     for i in 0..subs {
@@ -2248,7 +2232,7 @@ fn run_slow_reader_once(
         let (tx, rx) = signal_channel();
         let current_ref = Arc::clone(&current);
         let reads_ref = Arc::clone(&reads);
-        let stream = watch_keyed_snapshots(rx, max_rows, move || {
+        let stream = KeyedView::new(max_rows).follow(rx, move || {
             let compiled = Arc::clone(&compiled);
             let current_ref = Arc::clone(&current_ref);
             let reads_ref = Arc::clone(&reads_ref);
@@ -2261,9 +2245,8 @@ fn run_slow_reader_once(
                         (g.0, Arc::clone(&g.1))
                     };
                     let keyed_rows: Vec<KeyedRow> = compiled.bind(sample.as_slice())?.run()?;
-                    let pairs = keyed_rows.into_iter().map(|r| (r.key, r.value)).collect();
                     Ok::<_, linqr_wire::WireExecError<GuardedError<EvalError>>>(
-                        CompleteSnapshot::with_revision(pairs, rev),
+                        CompleteSnapshot::with_revision(keyed_rows, rev),
                     )
                 }),
             }
@@ -2374,7 +2357,6 @@ fn run_slow_reader_once(
     let expected_rows = expected_sel.bind(driver.rows()).unwrap().run().unwrap();
     let expected_map: BTreeMap<_, _> = expected_rows
         .into_iter()
-        .map(|r| (r.key, r.value))
         .collect();
     assert_eq!(
         states[0], expected_map,
@@ -2581,7 +2563,7 @@ fn run_steady_validation() {
 
     // 3. Validate both sizes (1k and 100k) and both densities (Sparse and Dense) across all 10
     //    grant profiles, comparing independent Rust map oracle, fresh KeyedSelection queries,
-    //    full-refresh KeyedChanges, shared-sample KeyedChanges, and Router+KeyedCdcState!
+    //    full-refresh Changes, shared-sample Changes, and Router+KeyedView!
     for &(rows, density, ticks) in &[
         (1_000usize, Density::Sparse, 15usize),
         (1_000usize, Density::Dense, 50usize), // 50 ticks wraps 40-row eligible 12.5x AND wraps 450-row closed pool!
@@ -2604,7 +2586,7 @@ fn run_steady_validation() {
         let mut sub_index: BTreeMap<SubId, usize> = BTreeMap::new();
         let mut selections: Vec<Arc<KeyedSelection<Ticket>>> = Vec::with_capacity(profiles.len());
         let mut presenters: Vec<KeyedRowPresenter<Ticket>> = Vec::with_capacity(profiles.len());
-        let mut cdc_states: Vec<KeyedCdcState<Vec<Scalar>, Value>> =
+        let mut cdc_states: Vec<KeyedView<Vec<Scalar>, Value>> =
             Vec::with_capacity(profiles.len());
         let mut cdc_maps: Vec<WireMap> = Vec::with_capacity(profiles.len());
 
@@ -2621,7 +2603,7 @@ fn run_steady_validation() {
             sub_index.insert(sid, i);
             selections.push(Arc::clone(&sel));
             presenters.push(presenter);
-            cdc_states.push(KeyedCdcState::new(rows));
+            cdc_states.push(KeyedView::new(rows));
             cdc_maps.push(BTreeMap::new());
 
             let mut variants = Vec::new();
@@ -2660,12 +2642,9 @@ fn run_steady_validation() {
                 .bind(driver.rows())
                 .unwrap()
                 .run()
-                .unwrap()
-                .into_iter()
-                .map(|r| (r.key, r.value))
-                .collect();
+                .unwrap();
             let base = cdc_states[i]
-                .reset_baseline(CompleteSnapshot::with_revision(fresh, 0))
+                .reset(CompleteSnapshot::with_revision(fresh, 0))
                 .unwrap();
             base.apply(&mut cdc_maps[i]);
             assert_eq!(cdc_maps[i], oracle_maps[i]);
@@ -2748,8 +2727,8 @@ fn run_steady_validation() {
                 }
 
                 // Check CDC batch matches oracle byte-for-byte.
-                let KeyedCdcOutcome::Batch(cdc_change) = cdc_states[i]
-                    .apply_cdc_batch(step as u64, per_sub_ops[i].drain(..))
+                let Some(cdc_change) = cdc_states[i]
+                    .advance(step as u64, per_sub_ops[i].drain(..))
                     .unwrap()
                 else {
                     panic!("expected CDC Batch");
@@ -2789,7 +2768,6 @@ fn run_steady_validation() {
                         .run()
                         .unwrap()
                         .into_iter()
-                        .map(|r| (r.key, r.value))
                         .collect();
                     assert_eq!(fresh, next_oracle);
                 }

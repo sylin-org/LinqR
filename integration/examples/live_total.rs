@@ -3,7 +3,7 @@
 use futures_util::{stream, TryStreamExt};
 use linqr::prelude::*;
 use linqr_sqlite::Sqlite;
-use linqr_stream::WatchOnExt;
+use linqr_stream::Follow;
 
 #[derive(Queryable)]
 struct Ticket {
@@ -22,7 +22,7 @@ async fn main() -> anyhow::Result<()> {
     // Simulate two invalidations and one redundant notification. In a service, subscribe
     // to the writer's channel before opening the first read.
     let signals = stream::iter([(), (), ()]);
-    let mut answers = (&scoped).watch_on(&points, signals);
+    let mut answers = (&scoped).follow(signals).ask(&points);
     let first = answers.try_next().await?.expect("initial answer");
     println!("<output>{first}</output>");
     assert_eq!(first, 0);

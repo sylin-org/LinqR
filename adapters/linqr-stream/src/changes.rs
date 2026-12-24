@@ -1,66 +1,43 @@
 //! Successive answers, independent of transport and of the population being observed.
 use futures_core::Stream;
-use futures_util::TryFutureExt;
-use linqr::exec::{AllOp, ExecAsync};
+use linqr::exec::{Answer, Binding, ExecAsync};
 use linqr::prelude::*;
-use linqr::query::StagedMode;
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChangeKind {
-    Added,
-    Updated,
-    Removed,
-}
-
-/// Presence is separate from value. In particular `Some(&None)` is an answer.
-pub fn transition<T: PartialEq>(old: Option<&T>, new: Option<&T>) -> Option<ChangeKind> {
-    match (old, new) {
-        (None, Some(_)) => Some(ChangeKind::Added),
-        (Some(_), None) => Some(ChangeKind::Removed),
-        (Some(a), Some(b)) if a != b => Some(ChangeKind::Updated),
-        _ => None,
-    }
-}
-
-// Snapshot and scalar watches count deliveries, not input polls. Only the
-// comparison and the error conversion differ between them.
-pub(crate) struct Deliveries<S> {
-    input: Option<Pin<Box<S>>>,
+/// Successive answers. The input and its comparison state share one lifetime.
+/// Dropping the subscription cancels a pending read and releases the state.
+pub struct Changes<S, State> {
+    active: Option<(Pin<Box<S>>, State)>,
     remaining: Option<usize>,
 }
 
-impl<S: Stream> Deliveries<S> {
-    pub(crate) fn new(input: Option<S>) -> Self {
+impl<S, State> Unpin for Changes<S, State> {}
+
+impl<S: Stream, State> Changes<S, State> {
+    pub(crate) fn with_state(input: S, state: State) -> Self {
         Self {
-            input: input.map(Box::pin),
+            active: Some((Box::pin(input), state)),
             remaining: None,
         }
     }
 
-    pub(crate) fn limit(&mut self, n: usize) {
+    /// Bound deliveries, including the first answer. Zero never polls upstream.
+    pub fn take(mut self, n: usize) -> Self {
         self.remaining = Some(self.remaining.map_or(n, |old| old.min(n)));
-    }
-
-    pub(crate) fn closed(&self) -> bool {
-        self.input.is_none()
-    }
-
-    pub(crate) fn exhausted(&self) -> bool {
-        self.remaining == Some(0)
+        self
     }
 
     pub(crate) fn poll<T, E>(
         &mut self,
         cx: &mut Context<'_>,
-        mut compare: impl FnMut(S::Item, bool) -> Result<Option<T>, E>,
+        mut compare: impl FnMut(&mut State, S::Item, bool) -> Result<Option<T>, E>,
     ) -> Poll<Option<Result<T, E>>> {
-        if self.exhausted() {
-            self.input = None;
+        if self.remaining == Some(0) {
+            self.active = None;
         }
-        let Some(input) = &mut self.input else {
+        let Some((input, state)) = &mut self.active else {
             return Poll::Ready(None);
         };
         let _budget = super::PollBudgetGuard::enter();
@@ -68,10 +45,10 @@ impl<S: Stream> Deliveries<S> {
             let item =
                 std::task::ready!(super::poll_budgeted(cx, |cx| input.as_mut().poll_next(cx)));
             let Some(item) = item else {
-                self.input = None;
+                self.active = None;
                 return Poll::Ready(None);
             };
-            let result = match compare(item, self.remaining == Some(1)) {
+            let result = match compare(state, item, self.remaining == Some(1)) {
                 Ok(None) => continue,
                 Ok(Some(value)) => {
                     if let Some(left) = &mut self.remaining {
@@ -81,73 +58,50 @@ impl<S: Stream> Deliveries<S> {
                 }
                 Err(err) => Err(err),
             };
-            if result.is_err() || self.exhausted() {
-                self.input = None;
+            if result.is_err() || self.remaining == Some(0) {
+                self.active = None;
             }
             return Poll::Ready(Some(result));
         }
     }
 }
 
-/// A fallible stream of complete answers. State belongs to this subscription.
-/// Dropping it drops the upstream, including a pending read or refresh.
-pub struct Changes<S, T> {
-    deliveries: Deliveries<S>,
-    previous: Option<T>,
-}
-
-impl<S, T> Unpin for Changes<S, T> {}
-
-impl<S, T, E> Changes<S, T>
+impl<S, T, E> Changes<S, Option<T>>
 where
     S: Stream<Item = Result<T, E>>,
     T: Clone + PartialEq,
 {
+    /// Deliver the first answer, then suppress consecutive equal values.
     pub fn new(input: S) -> Self {
-        Self {
-            deliveries: Deliveries::new(Some(input)),
-            previous: None,
-        }
-    }
-
-    /// Bound deliveries, including the first answer. Zero never polls upstream.
-    pub fn take(mut self, n: usize) -> Self {
-        self.deliveries.limit(n);
-        self
+        Self::with_state(input, None)
     }
 }
 
-impl<S, T, E> Stream for Changes<S, T>
+impl<S, T, E> Stream for Changes<S, Option<T>>
 where
     S: Stream<Item = Result<T, E>>,
     T: Clone + PartialEq,
 {
     type Item = Result<T, E>;
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        let result = this.deliveries.poll(cx, |item, last| {
+        self.get_mut().poll(cx, |previous, item, last| {
             let value = item?;
-            if transition(this.previous.as_ref(), Some(&value)).is_none() {
+            if previous.as_ref() == Some(&value) {
                 return Ok(None);
             }
             if !last {
-                this.previous = Some(value.clone());
+                *previous = Some(value.clone());
             }
             Ok(Some(value))
-        });
-        if this.deliveries.closed() {
-            this.previous = None;
-        }
-        result
+        })
     }
 }
 
 /// Awaiting the changes of a finite input collects every answer in order. An input that never
 /// ends never completes: read it as a stream instead.
-impl<S, T, E> IntoFuture for Changes<S, T>
+impl<S, State, T, E> IntoFuture for Changes<S, State>
 where
-    S: Stream<Item = Result<T, E>>,
-    T: Clone + PartialEq,
+    Self: Stream<Item = Result<T, E>>,
 {
     type Output = Result<Vec<T>, E>;
     type IntoFuture = crate::CollectStream<Self, T>;
@@ -157,23 +111,10 @@ where
     }
 }
 
-/// Scheduling policy for [`refresh_on`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RefreshPolicy {
-    /// Run one initial read plus one serialized read for every signal item yielded by `signals`,
-    /// regardless of whether the active read completes immediately or yields `Poll::Pending`.
-    EverySignal,
-    /// Treat signals as current-state invalidations: while an active read is `Poll::Pending`,
-    /// drain ready signals (bounded per poll for fairness) into a single `dirty` flag so at least
-    /// one follow-up read runs after the active read completes, even if `signals` closes mid-read.
-    CoalescePending,
-}
-
 /// One subscription owns its active read. `unfold` keeps even a pinned, pending
-/// future inside the stream already pinned by `Deliveries`.
+/// future inside the stream already pinned by `Changes`.
 pub(crate) fn refresh_on<Sig, Make, Fut>(
     signals: Sig,
-    policy: RefreshPolicy,
     make: Make,
 ) -> impl Stream<Item = Fut::Output>
 where
@@ -194,9 +135,7 @@ where
             if let Poll::Ready(item) = read.as_mut().poll(cx) {
                 return Poll::Ready(item);
             }
-            if policy == RefreshPolicy::CoalescePending
-                && let Some(input) = &mut signals
-            {
+            if let Some(input) = &mut signals {
                 for _ in 0..super::ROWS_PER_POLL {
                     match input.as_mut().poll_next(cx) {
                         Poll::Ready(Some(_)) => dirty = true,
@@ -216,85 +155,90 @@ where
     })
 }
 
-/// Re-evaluates `question` against `source` once immediately on first poll, then once per signal
-/// yielded by `signals` (serialized, one read per signal even when an active read yields
-/// `Poll::Pending`), suppressing consecutive equal answers via [`Changes`].
-///
-/// Evaluation occurs only on initial subscription and on explicit items from `signals` (never on
-/// a background polling timer). Register the invalidation source before acquiring the baseline so
-/// concurrent writes are not missed.
-pub fn watch_on<S, K, Signals, T, E>(
-    source: S,
-    question: &Question<S::Entity, K>,
-    signals: Signals,
-) -> Changes<impl Stream<Item = Result<T, E>> + use<S, K, Signals, T, E>, T>
+/// Repeat a question on first poll and whenever a signal arrives.
+/// Register the signal stream before reading the initial answer.
+pub trait Follow: LinqSource + Clone {
+    /// Whole answers read once per signal. Keyed views can coalesce pending invalidations.
+    fn follow<Sig: Stream>(self, signals: Sig) -> Following<Self, Sig> {
+        Following {
+            source: self,
+            signals,
+        }
+    }
+}
+
+impl<S: LinqSource + Clone> Follow for S {}
+
+/// A source whose answers can change after explicit invalidation.
+pub struct Following<S, Sig> {
+    pub(crate) source: S,
+    pub(crate) signals: Sig,
+}
+
+impl<S: LinqSource, Sig> LinqSource for Following<S, Sig> {
+    type Entity = S::Entity;
+    type Family = Self;
+}
+
+impl<S, Sig, Q, K> Answer<Following<S, Sig>, Q, Following<S, Sig>> for ()
 where
     S: LinqSource + Clone,
+    Sig: Stream,
+    Q: Binding<Entity = S::Entity, Op = K>,
     K: Clone,
-    Question<S::Entity, K>: ExecAsync<S, Output = T, Error = E>,
-    Signals: Stream,
-    T: Clone + PartialEq,
+    Question<S::Entity, K>: ExecAsync<S, Output: Clone + PartialEq>,
 {
-    let question = question.clone();
-    Changes::new(refresh_on(
-        signals,
-        RefreshPolicy::EverySignal,
-        move || {
-            question
-                .clone()
-                .exec_async(source.clone(), ())
-                .map_ok(|(answer, _)| answer)
-        },
-    ))
-}
+    type Output = Changes<
+        Reads<S, Sig, Question<S::Entity, K>>,
+        Option<<Question<S::Entity, K> as ExecAsync<S>>::Output>,
+    >;
 
-/// Extension trait adding [`watch_on`](WatchOnExt::watch_on) and
-/// [`watch_keyed_on`](WatchOnExt::watch_keyed_on) to any cloneable [`LinqSource`].
-pub trait WatchOnExt: LinqSource + Clone {
-    fn watch_on<K, Signals, T, E>(
-        self,
-        question: &Question<Self::Entity, K>,
-        signals: Signals,
-    ) -> Changes<impl Stream<Item = Result<T, E>> + use<Self, K, Signals, T, E>, T>
-    where
-        K: Clone,
-        Question<Self::Entity, K>: ExecAsync<Self, Output = T, Error = E>,
-        Signals: Stream,
-        T: Clone + PartialEq,
-    {
-        watch_on(self, question, signals)
-    }
-
-    /// Re-evaluates a complete keyed filter/projection plan on initial subscription and explicit
-    /// invalidation signals, emitting [`crate::KeyedChange::Baseline`] followed by atomic
-    /// [`crate::KeyedChange::Batch`] diffs.
-    fn watch_keyed_on<Out, M, Row, K, KeyFn, Signals, E>(
-        self,
-        plan: &Plan<Self::Entity, Out, M>,
-        key_fn: KeyFn,
-        signals: Signals,
-        max_rows: usize,
-    ) -> crate::KeyedChanges<
-        impl Stream<Item = Result<crate::CompleteSnapshot<K, Row>, E>>
-            + use<Self, Out, M, Row, K, KeyFn, Signals, E>,
-        K,
-        Row,
-    >
-    where
-        Out: FromRow,
-        M: StagedMode + Clone,
-        M::Staged: Clone,
-        Question<Self::Entity, AllOp<Out, M::Staged>>: ExecAsync<Self, Output = Vec<Row>, Error = E>,
-        Row: PartialEq + Clone,
-        K: Ord + Clone,
-        KeyFn: Fn(&Row) -> K + Clone,
-        Signals: Stream,
-    {
-        crate::watch_keyed_on(self, plan, key_fn, signals, max_rows)
+    fn answer(self, input: Following<S, Sig>, question: Q) -> Self::Output {
+        Changes::new(Reads {
+            source: input.source,
+            signals: Box::pin(input.signals),
+            question: question.detach(),
+            initial: true,
+            active: None,
+        })
     }
 }
 
-impl<S: LinqSource + Clone> WatchOnExt for S {}
+/// Whole answers serialize one read per signal, including signals queued mid-read.
+pub struct Reads<S: LinqSource, Sig, Q: ExecAsync<S>> {
+    source: S,
+    signals: Pin<Box<Sig>>,
+    question: Q,
+    initial: bool,
+    active: Option<Q::Fut>,
+}
+
+impl<S: LinqSource, Sig, Q: ExecAsync<S>> Unpin for Reads<S, Sig, Q> {}
+
+impl<S, Sig, Q> Stream for Reads<S, Sig, Q>
+where
+    S: LinqSource + Clone,
+    Sig: Stream,
+    Q: ExecAsync<S> + Clone,
+{
+    type Item = Result<Q::Output, Q::Error>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.active.is_none() {
+            if !this.initial && std::task::ready!(this.signals.as_mut().poll_next(cx)).is_none() {
+                return Poll::Ready(None);
+            }
+            this.initial = false;
+        }
+        let read = this
+            .active
+            .get_or_insert_with(|| this.question.clone().exec_async(this.source.clone(), ()));
+        let result = std::task::ready!(Pin::new(read).poll(cx));
+        this.active = None;
+        Poll::Ready(Some(result.map(|(value, _)| value)))
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -302,8 +246,8 @@ mod tests {
     use linqr::prelude::*;
     use std::future::{Future, IntoFuture};
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll, Waker};
 
     #[derive(Queryable, Clone, Debug, PartialEq)]
@@ -337,7 +281,7 @@ mod tests {
 
     #[test]
     fn collecting_all_three_streams_yields_and_resumes_at_the_same_boundary() {
-        use crate::{Changes, CompleteSnapshot, Feed, KeyedChanges, ROWS_PER_POLL, TimedInput};
+        use crate::{Changes, CompleteSnapshot, Feed, KeyedView, ROWS_PER_POLL, TimedInput};
         use futures_util::stream;
         use linqr::value::Timestamp;
         use std::time::Duration;
@@ -358,11 +302,16 @@ mod tests {
         let snapshots = inputs
             .clone()
             .map(|i| Ok::<_, ()>(CompleteSnapshot::new(vec![(1, i)])));
-        check(KeyedChanges::new(stream::iter(snapshots), 1).into_future());
+        check(
+            KeyedView::new(1)
+                .snapshots(stream::iter(snapshots))
+                .into_future(),
+        );
         let ticks = inputs.map(|i| TimedInput::tick(Timestamp::from_micros(i as i64)));
         check(
             Feed::new(stream::iter(ticks))
-                .sliding_window_count(&Tick::rule(|t| t.id >= 0), Duration::from_secs(1), 1)
+                .window(Duration::from_secs(1), 1)
+                .ask(&Tick::rule(|t| t.id >= 0).count())
                 .into_future(),
         );
     }

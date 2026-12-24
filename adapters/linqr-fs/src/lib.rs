@@ -79,7 +79,12 @@ pub struct FileEntry {
     pub readonly: bool,
 }
 
-pub use linqr_stream::ChangeKind;
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    Added,
+    Updated,
+    Removed,
+}
 
 /// Added and updated rows carry the current entry. A removal carries the last match.
 #[derive(Queryable, Clone, Debug, PartialEq, Eq)]
@@ -309,7 +314,7 @@ pub trait Changes {
 }
 
 /// Existing matches arrive as `Delta::Entered`. Subsequent OS events classify transitions
-/// with [`Rule::classify`] / [`Rule::transition`] into [`Delta::Entered`],
+/// with [`Rule::change`] into [`Delta::Entered`],
 /// [`Delta::Modified`], and [`Delta::Exited`].
 pub trait Deltas {
     fn deltas(self) -> DeltaStream;

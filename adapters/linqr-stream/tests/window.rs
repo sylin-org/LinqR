@@ -1,11 +1,11 @@
 use futures_channel::mpsc;
-use futures_util::{stream, Stream, StreamExt};
+use futures_util::{Stream, StreamExt, stream};
 use linqr::prelude::*;
 use linqr::value::Timestamp;
 use linqr_stream::{Feed, FeedError, TimeWindowError, TimedInput, WindowCount};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -41,27 +41,40 @@ async fn preceding_minute_boundaries_equal_timestamps_and_tick_only_expiry() {
 
     let inputs = vec![
         // Exact boundary test around t = 100s: window is (40.000000s, 100.000000s].
-        TimedInput::arrival(ts(40), ev(1, true, 8)),                  // exact t - 60s -> expires at t=100s
-        TimedInput::arrival(ts_us(40_000_001), ev(2, true, 10)),      // t - 60s + 1us -> included at t=100s
-        TimedInput::arrival(ts_us(40_000_001), ev(3, false, 99)),     // same ts, non-qualifying
-        TimedInput::arrival(ts_us(40_000_001), ev(4, true, 12)),      // same ts, qualifying
-        TimedInput::tick(ts(50)),                                     // ( -10s, 50s ]: ids 1, 2, 4 -> 3
-        TimedInput::arrival(ts(100), ev(5, true, 8)),                 // exact right boundary t=100s -> included
-        TimedInput::tick(ts(100)),                                    // ( 40s, 100s ]: ids 2, 4, 5 -> 3 (id 1 expired!)
-        TimedInput::tick(ts_us(100_000_001)),                         // ( 40.000001s, 100.000001s ]: ids 2, 4 expired -> 1
-        TimedInput::tick(ts(160)),                                    // ( 100s, 160s ]: id 5 expired without arrival -> 0
+        TimedInput::arrival(ts(40), ev(1, true, 8)), // exact t - 60s -> expires at t=100s
+        TimedInput::arrival(ts_us(40_000_001), ev(2, true, 10)), // t - 60s + 1us -> included at t=100s
+        TimedInput::arrival(ts_us(40_000_001), ev(3, false, 99)), // same ts, non-qualifying
+        TimedInput::arrival(ts_us(40_000_001), ev(4, true, 12)), // same ts, qualifying
+        TimedInput::tick(ts(50)),                                // ( -10s, 50s ]: ids 1, 2, 4 -> 3
+        TimedInput::arrival(ts(100), ev(5, true, 8)), // exact right boundary t=100s -> included
+        TimedInput::tick(ts(100)), // ( 40s, 100s ]: ids 2, 4, 5 -> 3 (id 1 expired!)
+        TimedInput::tick(ts_us(100_000_001)), // ( 40.000001s, 100.000001s ]: ids 2, 4 expired -> 1
+        TimedInput::tick(ts(160)), // ( 100s, 160s ]: id 5 expired without arrival -> 0
     ];
 
     let expected = vec![
-        WindowCount { at: ts(50), count: 3 },
-        WindowCount { at: ts(100), count: 3 },
-        WindowCount { at: ts_us(100_000_001), count: 1 },
-        WindowCount { at: ts(160), count: 0 },
+        WindowCount {
+            at: ts(50),
+            count: 3,
+        },
+        WindowCount {
+            at: ts(100),
+            count: 3,
+        },
+        WindowCount {
+            at: ts_us(100_000_001),
+            count: 1,
+        },
+        WindowCount {
+            at: ts(160),
+            count: 0,
+        },
     ];
 
     // 1. Replay through Feed::replay.
     let replayed = Feed::replay(inputs.clone())
-        .sliding_window_count(&filter, one_min, 16)
+        .window(one_min, 16)
+        .ask(&filter.count())
         .await
         .unwrap();
     assert_eq!(replayed, expected);
@@ -75,7 +88,8 @@ async fn preceding_minute_boundaries_equal_timestamps_and_tick_only_expiry() {
         }
     });
     let live = Feed::new(rx)
-        .sliding_window_count(&filter, one_min, 16)
+        .window(one_min, 16)
+        .ask(&filter.count())
         .await
         .unwrap();
     feeder.await.unwrap();
@@ -94,8 +108,15 @@ async fn refuses_late_arrivals_clock_regression_capacity_and_missing_final_tick(
         TimedInput::arrival(ts(19), ev(2, true, 8)),
         TimedInput::tick(ts(30)),
     ])
-    .sliding_window_count(&filter, one_min, 16);
-    assert_eq!(s.next().await, Some(Ok(WindowCount { at: ts(20), count: 1 })));
+    .window(one_min, 16)
+    .ask(&filter.count());
+    assert_eq!(
+        s.next().await,
+        Some(Ok(WindowCount {
+            at: ts(20),
+            count: 1
+        }))
+    );
     assert_eq!(
         s.next().await,
         Some(Err(TimeWindowError::LateArrival {
@@ -111,8 +132,15 @@ async fn refuses_late_arrivals_clock_regression_capacity_and_missing_final_tick(
         TimedInput::arrival(ts(20), ev(1, true, 8)),
         TimedInput::tick(ts(25)),
     ])
-    .sliding_window_count(&filter, one_min, 16);
-    assert_eq!(s_eq.next().await, Some(Ok(WindowCount { at: ts(20), count: 0 })));
+    .window(one_min, 16)
+    .ask(&filter.count());
+    assert_eq!(
+        s_eq.next().await,
+        Some(Ok(WindowCount {
+            at: ts(20),
+            count: 0
+        }))
+    );
     assert_eq!(
         s_eq.next().await,
         Some(Err(TimeWindowError::LateArrival {
@@ -129,7 +157,8 @@ async fn refuses_late_arrivals_clock_regression_capacity_and_missing_final_tick(
         TimedInput::arrival(ts(25), ev(2, true, 8)),
         TimedInput::tick(ts(40)),
     ])
-    .sliding_window_count(&filter, one_min, 16)
+    .window(one_min, 16)
+    .ask(&filter.count())
     .await;
     assert_eq!(
         err,
@@ -141,7 +170,8 @@ async fn refuses_late_arrivals_clock_regression_capacity_and_missing_final_tick(
 
     // 4. Tick clock regression behind previous tick.
     let err = Feed::replay(vec![TimedInput::tick(ts(50)), TimedInput::tick(ts(49))])
-        .sliding_window_count(&filter, one_min, 16)
+        .window(one_min, 16)
+        .ask(&filter.count())
         .await;
     assert_eq!(
         err,
@@ -156,7 +186,8 @@ async fn refuses_late_arrivals_clock_regression_capacity_and_missing_final_tick(
         TimedInput::arrival(ts(50), ev(1, true, 8)),
         TimedInput::tick(ts(49)),
     ])
-    .sliding_window_count(&filter, one_min, 16)
+    .window(one_min, 16)
+    .ask(&filter.count())
     .await;
     assert_eq!(
         err,
@@ -172,18 +203,25 @@ async fn refuses_late_arrivals_clock_regression_capacity_and_missing_final_tick(
         TimedInput::arrival(ts(10), ev(1, true, 8)),
         TimedInput::arrival(ts(20), ev(2, false, 8)), // non-qualifying
         TimedInput::arrival(ts(30), ev(3, true, 8)),
-        TimedInput::tick(ts(30)), // 2 active (at cap)
+        TimedInput::tick(ts(30)),                    // 2 active (at cap)
         TimedInput::arrival(ts(70), ev(4, true, 8)), // ts(10) expired -> active is [30, 70] (len 2)
         TimedInput::tick(ts(70)),
     ])
-    .sliding_window_count(&filter, one_min, 2)
+    .window(one_min, 2)
+    .ask(&filter.count())
     .await
     .unwrap();
     assert_eq!(
         ok_budget,
         vec![
-            WindowCount { at: ts(30), count: 2 },
-            WindowCount { at: ts(70), count: 2 },
+            WindowCount {
+                at: ts(30),
+                count: 2
+            },
+            WindowCount {
+                at: ts(70),
+                count: 2
+            },
         ]
     );
 
@@ -193,20 +231,26 @@ async fn refuses_late_arrivals_clock_regression_capacity_and_missing_final_tick(
         TimedInput::arrival(ts(30), ev(3, true, 8)),
         TimedInput::tick(ts(30)),
     ])
-    .sliding_window_count(&filter, one_min, 2)
+    .window(one_min, 2)
+    .ask(&filter.count())
     .await;
-    assert_eq!(overflow, Err(TimeWindowError::CapacityExceeded { max_rows: 2 }));
+    assert_eq!(
+        overflow,
+        Err(TimeWindowError::CapacityExceeded { max_rows: 2 })
+    );
 
     // 7. Missing explicit final tick: empty stream, arrivals with no tick, or trailing arrival after tick.
     assert_eq!(
         Feed::replay(Vec::<TimedInput<Event>>::new())
-            .sliding_window_count(&filter, one_min, 16)
+            .window(one_min, 16)
+            .ask(&filter.count())
             .await,
         Err(TimeWindowError::MissingFinalTick { last_arrival: None })
     );
     assert_eq!(
         Feed::replay(vec![TimedInput::arrival(ts(10), ev(1, true, 8))])
-            .sliding_window_count(&filter, one_min, 16)
+            .window(one_min, 16)
+            .ask(&filter.count())
             .await,
         Err(TimeWindowError::MissingFinalTick {
             last_arrival: Some(ts(10)),
@@ -217,10 +261,14 @@ async fn refuses_late_arrivals_clock_regression_capacity_and_missing_final_tick(
         TimedInput::tick(ts(10)),
         TimedInput::arrival(ts(20), ev(2, true, 8)),
     ])
-    .sliding_window_count(&filter, one_min, 16);
+    .window(one_min, 16)
+    .ask(&filter.count());
     assert_eq!(
         trailing.next().await,
-        Some(Ok(WindowCount { at: ts(10), count: 1 }))
+        Some(Ok(WindowCount {
+            at: ts(10),
+            count: 1
+        }))
     );
     assert_eq!(
         trailing.next().await,
@@ -244,26 +292,42 @@ async fn startup_refusals_take_zero_input_order_errors_fairness_and_cancellation
 
     let valid_filter = Event::rule(|e| e.open);
 
+    // A bounded prefix would silently count a different population.
+    assert_eq!(
+        Feed::new(counted())
+            .window(Duration::from_secs(1), 16)
+            .take(1)
+            .count()
+            .next()
+            .await,
+        Some(Err(TimeWindowError::ExpectedRule))
+    );
+
     // Zero duration & sub-microsecond duration fail with zero upstream polls.
     assert_eq!(
         Feed::new(counted())
-            .sliding_window_count(&valid_filter, Duration::ZERO, 16)
+            .window(Duration::ZERO, 16)
+            .ask(&valid_filter.count())
             .next()
             .await,
         Some(Err(TimeWindowError::InvalidWindow(Duration::ZERO)))
     );
     assert_eq!(
         Feed::new(counted())
-            .sliding_window_count(&valid_filter, Duration::from_nanos(500), 16)
+            .window(Duration::from_nanos(500), 16)
+            .ask(&valid_filter.count())
             .next()
             .await,
-        Some(Err(TimeWindowError::InvalidWindow(Duration::from_nanos(500))))
+        Some(Err(TimeWindowError::InvalidWindow(Duration::from_nanos(
+            500
+        ))))
     );
 
     // take(0) completes immediately without polling upstream.
     assert_eq!(
         Feed::new(counted())
-            .sliding_window_count(&valid_filter, Duration::from_secs(60), 16)
+            .window(Duration::from_secs(60), 16)
+            .ask(&valid_filter.count())
             .take(0)
             .next()
             .await,
@@ -294,7 +358,8 @@ async fn startup_refusals_take_zero_input_order_errors_fairness_and_cancellation
         ),
         TimedInput::tick(ts(10)),
     ])
-    .sliding_window_count(&div_filter, Duration::from_secs(60), 16)
+    .window(Duration::from_secs(60), 16)
+    .ask(&div_filter.count())
     .await;
     assert_eq!(
         err,
@@ -308,7 +373,9 @@ async fn startup_refusals_take_zero_input_order_errors_fairness_and_cancellation
         .map(|i| TimedInput::arrival(ts_us(1_000_000 + i), ev(i as u64, true, 8)))
         .collect();
     many.push(TimedInput::tick(ts_us(2_000_000)));
-    let mut fair = Feed::replay(many).sliding_window_count(&valid_filter, Duration::from_secs(60), 200);
+    let mut fair = Feed::replay(many)
+        .window(Duration::from_secs(60), 200)
+        .ask(&valid_filter.count());
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
     assert!(
@@ -325,7 +392,9 @@ async fn startup_refusals_take_zero_input_order_errors_fairness_and_cancellation
 
     // Dropping a live sliding window immediately disconnects the sender channel.
     let (tx, rx) = mpsc::unbounded::<TimedInput<Event>>();
-    let win = Feed::new(rx).sliding_window_count(&valid_filter, Duration::from_secs(60), 16);
+    let win = Feed::new(rx)
+        .window(Duration::from_secs(60), 16)
+        .ask(&valid_filter.count());
     drop(win);
     assert!(tx.unbounded_send(TimedInput::tick(ts(1))).is_err());
 }

@@ -49,7 +49,7 @@ fn main() -> Result<(), linqr::EvalError> {
 
 ## Classifying row updates and comparing rules
 
-When Jo picks up ticket 41, `waiting.classify(Some(&before), Some(&after))?` returns `Transition::Exited` ([watch a queue](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Watch-a-queue.md)).
+When Jo picks up ticket 41, `waiting.change(Some(&before), Some(&after))?` returns `Some(Delta::Exited(&before))` ([watch a queue](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Watch-a-queue.md)).
 
 If the team proposes switching the queue rule to open tickets worth at least 8 points, the count stays at 2 while the matching IDs change to 42 and 43; `except` and the optional `verify` feature [compare two filters directly](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Test-a-rule.md).
 

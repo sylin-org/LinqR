@@ -39,9 +39,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let before = &volumes[0];
     let after = Volume { free_bytes: Some(GIB - 1), ..*before };
-    assert_eq!(low.classify(Some(before), Some(&after))?, Transition::Entered);
+    assert!(matches!(low.change(Some(before), Some(&after))?, Some(Delta::Entered(_))));
     let lower = Volume { free_bytes: Some(0), ..after };
-    assert_eq!(low.classify(Some(&after), Some(&lower))?, Transition::Modified);
+    assert!(matches!(low.change(Some(&after), Some(&lower))?, Some(Delta::Modified { .. })));
     Ok(())
 }
 ```
@@ -54,7 +54,7 @@ remain an error, since an empty inventory could remove every volume.
 ## Handling subsequent observations
 
 - Report every low reading: pass normalized rows into a [feed](arrivals.md).
-- Alert once on threshold crossing: retain the prior observation per identity and act on `Transition::Entered`. Because a missing reading followed by a low reading also enters the filter, require `before.free_bytes.is_some_and(|n| n >= GIB)` as well when you only want measured drops.
+- Alert once on threshold crossing: retain the prior observation per identity and act on `Some(Delta::Entered(_))`. Because a missing reading followed by a low reading also enters the filter, require `before.free_bytes.is_some_and(|n| n >= GIB)` as well when you only want measured drops.
 - Track added and removed devices: compare [complete snapshots](snapshots.md), including host in the key for fleets (and an incarnation identifier such as process start time when tracking PIDs).
 - Expose a platform CLI: let a [codec](console.md) describe available fields, distinguishing a supported field whose current reading is `None` from a capability the platform lacks.
 

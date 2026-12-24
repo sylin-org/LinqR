@@ -741,14 +741,14 @@ pub(crate) fn validate_keyed_snapshot_delivery(wire: &WireQuery) -> Result<(), W
         return Err(refuse_op(
             "terminal",
             WireDelivery::KeyedSnapshot,
-            Some("watch_on for scalar refreshes, or answer_sync"),
+            Some("follow(signals) for scalar refreshes, or answer_sync"),
         ));
     }
     if summarize.is_some() {
         return Err(refuse_op(
             "summarize",
             WireDelivery::KeyedSnapshot,
-            Some("watch_on for summary refreshes, or answer_sync"),
+            Some("follow(signals) for summary refreshes, or answer_sync"),
         ));
     }
     if group_by.is_some() {

@@ -6,7 +6,7 @@ Use when an API cursor, event subscription, or sensor supplies a stream of new o
 
 - Single handler: capture a rule before polling and run `rule.on(Feed::new(incoming)).try_for_each(handler).await?`. The async handler receives an owned row and returns a `Result` whose error type converts from `FeedError`, completing before the next item is polled.
 - Multiple independent handlers: apply the shared condition once, register each branch with `Router`, route each item once, and run every matching handler (one item may trigger multiple handlers).
-- Running total: save `let total = rule.count();` and read `feed.changes(&total)` with `try_next().await?`. Remember that editing an earlier item cannot subtract from an arrival count.
+- Running total: save `let total = rule.count();` and read `feed.running().ask(&total)` with `try_next().await?`. Remember that editing an earlier item cannot subtract from an arrival count.
 
 ## Route one observation to two teams
 

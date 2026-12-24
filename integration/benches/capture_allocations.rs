@@ -1,6 +1,7 @@
 //! Allocation counts live in their own single-threaded executable so the
 //! timed `frontends` benchmark never pays for the counter.
 use linqr::prelude::*;
+use linqr_stream::Follow;
 use linqr_conformance::fixture::Product;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
@@ -188,7 +189,7 @@ fn main() {
     use std::future::IntoFuture;
     let subscriptions = |signals| {
         count(|_| {
-            let answers = linqr_stream::watch_on(&tickets, &search, stream::iter(0..signals))
+            let answers = (&tickets).follow(stream::iter(0..signals)).ask(&search)
                 .into_future()
                 .now_or_never()
                 .unwrap()

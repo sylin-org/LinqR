@@ -5,9 +5,8 @@
 //! closes, a `take` window fills or the consumer drops the reader. Sorting,
 //! grouping, distinct rows and joins are refused before the first poll.
 //!
-//! Use `feed.changes(&question)` to fold arrivals into a running answer.
-//! [`watch_on`] / [`WatchOnExt`] lets any cloneable source refresh a saved
-//! [`Question`] only when an explicit invalidation stream yields a signal.
+//! Use `feed.running().ask(&question)` to fold arrivals into a running answer.
+//! [`Follow::follow`] repeats a question on a cloneable source after each signal.
 //!
 //! ```
 //! use futures_core::Stream;
@@ -32,16 +31,13 @@
 #[doc = include_str!("../README.md")]
 struct Readme;
 
+pub use fold::Running;
 mod changes;
-pub use changes::{transition, watch_on, ChangeKind, Changes, WatchOnExt};
+pub use changes::{Changes, Follow, Following};
 mod keyed;
-pub use keyed::{
-    reconcile_keyed, validate_keyed_snapshot, watch_keyed_on, watch_keyed_snapshots,
-    CompleteSnapshot, KeyedCdcOp, KeyedCdcOutcome, KeyedCdcState, KeyedChange,
-    KeyedChanges, KeyedError,
-};
+pub use keyed::{CompleteSnapshot, KeyedChange, KeyedEdit, KeyedError, KeyedView, Track};
 mod window;
-pub use window::{SlidingWindowCount, TimeWindowError, TimedInput, WindowCount};
+pub use window::{SlidingWindowCount, TimeWindowError, TimedInput, Window, WindowCount};
 use futures_core::Stream;
 use linqr::exec::AsyncAdapter;
 use linqr::ir::{Rule, LogicalPlan};
@@ -658,17 +654,10 @@ macro_rules! impl_feed_sources {
         where
             S::Item: Queryable,
         {
-            /// Observe rolling answers to `question` from a single pass through the input stream.
-            pub fn changes<K>(
-                self,
-                question: &Question<S::Item, K>,
-            ) -> Changes<FeedFold<S, K::Reducer>, K::Value>
-            where
-                K: RollingQuestion<S::Item> + Clone,
-                K::Value: PartialEq + Clone,
-            {
+            /// Ask for successive answers as matching arrivals accumulate.
+            pub fn running(self) -> Running<S> {
                 let (stream, scope) = ($scope_opt)(self);
-                Changes::new(fold::start_question(stream, scope.as_ref(), question.clone()))
+                Running { stream, scope }
             }
         }
     };

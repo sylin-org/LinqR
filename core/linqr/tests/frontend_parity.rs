@@ -234,7 +234,7 @@ fn named_rules_and_boolean_algebra_compose_cleanly() {
 }
 
 // ============================================================================
-// 3. Rule::matches & Rule::transition (A7 / S4) without PartialEq on entity
+// 3. Rule::matches & Rule::change (A7 / S4) without PartialEq on entity
 // ============================================================================
 
 // Intentionally does NOT derive PartialEq: transition compares column scalars.
@@ -260,30 +260,30 @@ fn filter_matches_and_transition_classify_deltas_without_partial_eq() {
     assert_eq!(urgent.matches(&hot_1), Ok(true));
 
     // Unmatched -> None
-    assert!(matches!(urgent.transition(Some(&cold), Some(&cold_2)), Ok(None)));
+    assert!(matches!(urgent.change(Some(&cold), Some(&cold_2)), Ok(None)));
     // Unchanged -> None
-    assert!(matches!(urgent.transition(Some(&hot_1), Some(&hot_same)), Ok(None)));
+    assert!(matches!(urgent.change(Some(&hot_1), Some(&hot_same)), Ok(None)));
     // Entered
     assert!(matches!(
-        urgent.transition(Some(&cold), Some(&hot_1)),
+        urgent.change(Some(&cold), Some(&hot_1)),
         Ok(Some(Delta::Entered(r))) if r.id == 1 && r.severity == 5
     ));
     assert!(matches!(
-        urgent.transition(None::<&AlertRow>, Some(&hot_1)),
+        urgent.change(None::<&AlertRow>, Some(&hot_1)),
         Ok(Some(Delta::Entered(r))) if r.id == 1
     ));
     // Modified
     assert!(matches!(
-        urgent.transition(Some(&hot_1), Some(&hot_2)),
+        urgent.change(Some(&hot_1), Some(&hot_2)),
         Ok(Some(Delta::Modified { before, after })) if before.severity == 5 && after.severity == 9
     ));
     // Exited
     assert!(matches!(
-        urgent.transition(Some(&hot_2), Some(&cold)),
+        urgent.change(Some(&hot_2), Some(&cold)),
         Ok(Some(Delta::Exited(r))) if r.severity == 9
     ));
     assert!(matches!(
-        urgent.transition(Some(&hot_2), None::<&AlertRow>),
+        urgent.change(Some(&hot_2), None::<&AlertRow>),
         Ok(Some(Delta::Exited(r))) if r.id == 1
     ));
 }

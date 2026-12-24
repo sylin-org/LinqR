@@ -68,7 +68,7 @@ A filter can select rows from a `Vec`, compile to a database predicate, test a s
 - SQLx keeps the pool and transaction; `linqr-sqlx` runs a query on either or appends a compiled predicate to a `QueryBuilder`.
 - Cedar keeps the policy; `linqr-cedar` writes a filter as a `when` clause and lifts a supported partial authorization response into a filter the database can run.
 - Garde keeps validation; `linqr-garde` invokes a LinqR policy as a custom rule.
-- `Feed` folds arrivals into a running answer, `watch_on` re-queries on a signal, and `Router<T>` finds standing filters affected by an event.
+- `Feed` folds arrivals into a running answer, `follow` re-queries on a signal, and `Router<T>` finds standing filters affected by an event.
 
 ## Exposing a query syntax
 

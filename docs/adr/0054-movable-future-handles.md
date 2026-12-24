@@ -30,7 +30,7 @@ item-level exception for [Session](../../adapters/linqr-sqlite/src/driver/sessio
 
 An adapter with an inline `!Unpin` future needs a movable handle. Boxing it
 may cost an allocation. Existing driver boxes suffice, and cursor waits can
-borrow state without allocating. The stream composition behind `watch_on` is
+borrow state without allocating. The stream composition behind `follow` is
 opaque. Callers can consume it through `Changes` without naming its type.
 
 SQLite's private session transfers suspended statements between exclusive

@@ -128,9 +128,9 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
     }
     let entity = name.to_string();
 
-    let mut explicit_keys: Vec<(Ts, &Type)> = Vec::new();
+    let mut explicit_keys: Vec<(Ts, &Type, &syn::Ident)> = Vec::new();
     let mut key_asserts: Vec<Ts> = Vec::new();
-    let mut id_field: Option<(Ts, &Type)> = None;
+    let mut id_field: Option<(Ts, &Type, &syn::Ident)> = None;
 
     let mut proxy_fields = Vec::new();
     let mut accessors = Vec::new();
@@ -193,10 +193,10 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
                     );
                 });
             }
-            explicit_keys.push((lo.clone(), fty));
+            explicit_keys.push((lo.clone(), fty, fname));
         }
         if fname == "id" {
-            id_field = Some((lo.clone(), fty));
+            id_field = Some((lo.clone(), fty, fname));
         }
         if !force_val {
             from_row.push(quote! { #fname: #fld::try_field_from_row(__it)?, });
@@ -373,7 +373,7 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
     }
 
     // A struct without a key is a value struct (usable nested, or as a keyless root).
-    let chosen_keys: Vec<(Ts, &Type)> = if !explicit_keys.is_empty() {
+    let chosen_keys: Vec<(Ts, &Type, &syn::Ident)> = if !explicit_keys.is_empty() {
         explicit_keys
     } else if let Some(id) = id_field {
         vec![id]
@@ -382,7 +382,7 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
     };
     let key_fids: Vec<Ts> = chosen_keys
         .iter()
-        .map(|(off, _)| quote! { #root::ir::FieldId((#off) as u16) })
+        .map(|(off, _, _)| quote! { #root::ir::FieldId((#off) as u16) })
         .collect();
     let key = quote! { &[#(#key_fids),*] };
     let has_key = (!projection && !chosen_keys.is_empty()).then(|| {
@@ -390,13 +390,17 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
             let kty = chosen_keys[0].1;
             quote! { #kty }
         } else {
-            let ktys: Vec<&Type> = chosen_keys.iter().map(|(_, ty)| *ty).collect();
+            let ktys: Vec<&Type> = chosen_keys.iter().map(|(_, ty, _)| *ty).collect();
             quote! { (#(#ktys,)*) }
         };
+        let fields = chosen_keys.iter().map(|(_, _, field)| {
+            quote! { #root::entity::ColumnType::dup(&self.#field) }
+        });
         quote! {
             impl #root::entity::HasKey for #name {
                 type Key = #key_ty;
                 const KEY_FIELDS: &'static [#root::ir::FieldId] = <#name as #q>::KEY;
+                fn key(&self) -> Self::Key { (#(#fields),*) }
             }
         }
     });

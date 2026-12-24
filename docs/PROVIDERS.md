@@ -44,7 +44,7 @@ Ask the feed to follow the count as the tickets arrive.
 
 <!-- example: ticket_changes -->
 ```rust
-let updates = feed.changes(&reviews);
+let updates = feed.running().ask(&reviews);
 ```
 
 Await the answers of this finite feed. Tickets 41 and 43 qualify, so the count
@@ -56,7 +56,7 @@ changes twice. For an unbounded feed,
 assert_eq!(updates.await?, [1, 2]);
 ```
 
-A running sum must stay within the output type at every observed prefix. On `[i64::MAX, 1, -1]`, a final `sum()` fits in `i64` because the accumulator uses `i128`, whereas `changes` returns `ArithmeticOverflow` on the second arrival as soon as the prefix exceeds `i64::MAX`.
+A running sum must stay within the output type at every observed prefix. On `[i64::MAX, 1, -1]`, a final `sum()` fits in `i64` because the accumulator uses `i128`, whereas `running().sum(...)` returns `ArithmeticOverflow` on the second arrival as soon as the prefix exceeds `i64::MAX`.
 
 ## What reaches the database?
 
@@ -107,7 +107,7 @@ Use `plan.on(source)` to bind a [saved plan](QUERY.md#rules-plans-and-questions)
 
 | Source / boundary | Dependency | MSRV / runtime | Role |
 | --- | --- | --- | --- |
-| Live streams & watches | `linqr-stream` | `1.89` / none | `Feed` folds arrivals; `watch_on` refreshes scalars on signals; `watch_keyed_on` / `watch_keyed_snapshots` reconcile keyed deltas. |
+| Live streams & watches | `linqr-stream` | `1.89` / none | `Feed` folds arrivals; `follow` refreshes scalars on signals; `changes(capacity)?` / `KeyedView::follow` reconcile keyed deltas. |
 | Filesystem | `linqr-fs` | `1.91` / `tokio` | [List entries or follow live changes](SCENARIOS.md#16-which-rust-files-change) from a directory. |
 | JSON queries & MCP | `linqr-wire` | `1.89` / none | [Check fields, permits, veiling, and limits](../adapters/linqr-wire/README.md) and emit JSON Schema / MCP tool descriptors. |
 | Text console & codecs | `linqr-codec` | `1.89` / none | [Decode console commands](../adapters/linqr-codec/README.md) into `WireQuery` + host clauses, and encode rows to JSON/NDJSON/CBOR/Protobuf. |
@@ -251,10 +251,10 @@ one, count, existence, bounded cardinality, `rows()` / `pages(n)` pulls and sing
 whole-stream aggregates with constant accumulator space. It refuses sorting, grouping, distinct
 and joins before polling upstream with `FeedError::UnsupportedSort`, `UnsupportedGroup`,
 `UnsupportedDistinct` or `UnsupportedJoin`. `Feed::replay(rows)` builds a feed that delivers
-rows already in memory and then ends. `changes` is a stream, and awaiting it on a feed that
+rows already in memory and then ends. A running answer is a stream, and awaiting it on a feed that
 ends collects every answer in order.
 
-A running count over arrivals can only grow. To track the current matching count in a table that also allows updates or deletions, use [`watch_on`](SCENARIOS.md#19-render-a-total-and-follow-updates), which evaluates the question on the first poll and after each signal while suppressing unchanged answers. Because a refresh can miss a change that reverses between signals, use `Rule::transition` with before/after row pairs when every edit matters.
+A running count over arrivals can only grow. To track the current matching count in a table that also allows updates or deletions, use [`follow`](SCENARIOS.md#19-render-a-total-and-follow-updates), which evaluates the question on the first poll and after each signal while suppressing unchanged answers. Because a refresh can miss a change that reverses between signals, use `Rule::change` with before/after row pairs when every edit matters.
 
 ### MongoDB execution
 

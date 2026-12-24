@@ -722,18 +722,8 @@ impl<T: Queryable> Rule<T> {
         Ok(true)
     }
 
-    /// Classifies how a row's membership in this filter changed between `before` and `after`.
-    pub fn classify(&self, before: Option<&T>, after: Option<&T>) -> Result<Transition, EvalError> {
-        Ok(match self.transition(before, after)? {
-            None => Transition::Unmatched,
-            Some(Delta::Entered(_)) => Transition::Entered,
-            Some(Delta::Modified { .. }) => Transition::Modified,
-            Some(Delta::Exited(_)) => Transition::Exited,
-        })
-    }
-
     /// Produces a [`Delta`] event for a row change, or `None` when the row is unchanged or unmatched.
-    pub fn transition<R: std::borrow::Borrow<T>>(
+    pub fn change<R: std::borrow::Borrow<T>>(
         &self,
         before: Option<R>,
         after: Option<R>,

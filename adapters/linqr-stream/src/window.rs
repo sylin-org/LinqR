@@ -12,7 +12,7 @@ use crate::{Feed, FeedError, PollBudgetGuard, RowStream};
 use futures_core::Stream;
 use linqr::ir::Rule;
 use linqr::value::Timestamp;
-use linqr::Queryable;
+use linqr::{LinqSource, Queryable};
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::IntoFuture;
@@ -70,6 +70,8 @@ pub enum TimeWindowError {
     CapacityExceeded { max_rows: usize },
     /// The input ended without an explicit final evaluation tick covering all arrivals.
     MissingFinalTick { last_arrival: Option<Timestamp> },
+    /// A tick counts matching arrivals. A page or projection cannot define membership.
+    ExpectedRule,
     /// Upstream feed I/O or predicate evaluation failed.
     Feed(FeedError),
 }
@@ -88,10 +90,9 @@ impl fmt::Display for TimeWindowError {
                 f,
                 "late arrival at {arrival} is at or behind completed tick {completed_tick}"
             ),
-            Self::ClockRegression { previous, observed } => write!(
-                f,
-                "explicit clock regressed from {previous} to {observed}"
-            ),
+            Self::ClockRegression { previous, observed } => {
+                write!(f, "explicit clock regressed from {previous} to {observed}")
+            }
             Self::CapacityExceeded { max_rows } => write!(
                 f,
                 "active sliding window state exceeded row budget of {max_rows}"
@@ -105,6 +106,7 @@ impl fmt::Display for TimeWindowError {
             Self::MissingFinalTick { last_arrival: None } => {
                 f.write_str("input ended without an explicit final tick")
             }
+            Self::ExpectedRule => f.write_str("window counts require a filter-only question"),
             Self::Feed(err) => err.fmt(f),
         }
     }
@@ -114,7 +116,8 @@ impl std::error::Error for TimeWindowError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Feed(err) => Some(err),
-            Self::InvalidWindow(_)
+            Self::ExpectedRule
+            | Self::InvalidWindow(_)
             | Self::LateArrival { .. }
             | Self::ClockRegression { .. }
             | Self::CapacityExceeded { .. }
@@ -127,7 +130,8 @@ fn validate_window_micros(window: Duration) -> Result<i64, TimeWindowError> {
     if window.is_zero() || window.subsec_nanos() % 1_000 != 0 {
         return Err(TimeWindowError::InvalidWindow(window));
     }
-    let micros = i64::try_from(window.as_micros()).map_err(|_| TimeWindowError::InvalidWindow(window))?;
+    let micros =
+        i64::try_from(window.as_micros()).map_err(|_| TimeWindowError::InvalidWindow(window))?;
     if micros <= 0 {
         return Err(TimeWindowError::InvalidWindow(window));
     }
@@ -139,7 +143,7 @@ where
     S: RowStream<Item = TimedInput<T>>,
     T: Queryable,
 {
-    /// Counts qualifying arrivals matching `filter` inside the half-open explicit-time window
+    /// Count matching arrivals inside the half-open explicit-time window
     /// `(t - window, t]` at each monotonic evaluation tick `t`.
     ///
     /// Equal timestamps are processed in input order. Ticks may expire rows without any new
@@ -167,7 +171,7 @@ where
     ///     TimedInput::tick(t(70)), // 10s <= 70s - 60s, expires without an arrival
     /// ];
     /// let counts = Feed::replay(inputs)
-    ///     .sliding_window_count(&filter, Duration::from_secs(60), 16)
+    ///     .window(Duration::from_secs(60), 16).query(filter.test()).count()
     ///     .await?;
     /// assert_eq!(
     ///     counts,
@@ -179,37 +183,57 @@ where
     /// # Ok(())
     /// # }
     /// ```
-    pub fn sliding_window_count(
-        self,
-        filter: &Rule<T>,
-        window: Duration,
-        max_rows: usize,
-    ) -> SlidingWindowCount<S, T> {
-        let mut startup_error = None;
-        let window_micros = match validate_window_micros(window) {
-            Ok(us) => us,
-            Err(err) => {
-                startup_error = Some(err);
-                0
-            }
-        };
-        if startup_error.is_none() {
-            if let Err(err) = filter.validate() {
-                startup_error = Some(TimeWindowError::Feed(FeedError::from(err)));
-            }
+    pub fn window(self, duration: Duration, capacity: usize) -> Window<S, T> {
+        Window {
+            stream: self.stream,
+            duration,
+            capacity,
+            entity: std::marker::PhantomData,
         }
-        let stream = if startup_error.is_some() {
-            None
-        } else {
-            Some(Box::pin(self.stream))
+    }
+}
+
+/// A bounded history evaluated at caller-supplied ticks.
+pub struct Window<S, T> {
+    stream: S,
+    duration: Duration,
+    capacity: usize,
+    entity: std::marker::PhantomData<fn() -> T>,
+}
+
+impl<S, T: Queryable> LinqSource for Window<S, T> {
+    type Entity = T;
+    type Family = Self;
+}
+
+impl<S, T, Q> linqr::exec::Answer<Window<S, T>, Q, Window<S, T>> for ()
+where
+    S: RowStream<Item = TimedInput<T>>,
+    T: Queryable,
+    Q: linqr::exec::Binding<Entity = T, Op = linqr::question::RowCount>,
+{
+    type Output = SlidingWindowCount<S, T>;
+
+    fn answer(self, input: Window<S, T>, question: Q) -> Self::Output {
+        let setup = validate_window_micros(input.duration).and_then(|duration| {
+            let filter = Rule::try_from(question.question().plan().clone().into_count_input())
+                .map_err(|_| TimeWindowError::ExpectedRule)?;
+            filter
+                .validate()
+                .map_err(FeedError::from)
+                .map_err(TimeWindowError::Feed)?;
+            Ok((duration, filter))
+        });
+        let (stream, window_micros, startup_error) = match setup {
+            Ok((us, filter)) => (Some((Box::pin(input.stream), filter)), us, None),
+            Err(e) => (None, 0, Some(e)),
         };
         SlidingWindowCount {
             stream,
             opened: false,
             startup_error,
-            filter: filter.clone(),
             window_micros,
-            max_rows,
+            max_rows: input.capacity,
             active: VecDeque::new(),
             last_arrival: None,
             last_tick: None,
@@ -225,10 +249,9 @@ where
 /// State belongs solely to this stream. Dropping it immediately releases the upstream stream and
 /// the bounded active-timestamp queue.
 pub struct SlidingWindowCount<S, T: Queryable> {
-    stream: Option<Pin<Box<S>>>,
+    stream: Option<(Pin<Box<S>>, Rule<T>)>,
     opened: bool,
     startup_error: Option<TimeWindowError>,
-    filter: Rule<T>,
     window_micros: i64,
     max_rows: usize,
     active: VecDeque<Timestamp>,
@@ -283,7 +306,7 @@ where
             this.close_state();
             return Poll::Ready(Some(Err(err)));
         }
-        let Some(stream) = &mut this.stream else {
+        let Some((stream, _)) = &mut this.stream else {
             return Poll::Ready(None);
         };
         if !this.opened {
@@ -298,7 +321,7 @@ where
 
         let _budget = PollBudgetGuard::enter();
         loop {
-            let Some(stream) = &mut this.stream else {
+            let Some((stream, filter)) = &mut this.stream else {
                 return Poll::Ready(None);
             };
             let polled =
@@ -343,25 +366,26 @@ where
 
                     // Monotonic ticks can never evaluate at t < at, so entries with
                     // entry_at <= at - window can never enter any future (t - window, t].
+                    let matched = filter.matches(&row);
                     this.expire_through(at);
 
-                    match this.filter.matches(&row) {
+                    match matched {
                         Ok(true) => {
                             if this.active.len() >= this.max_rows {
                                 let max_rows = this.max_rows;
                                 this.close_state();
-                                return Poll::Ready(Some(Err(
-                                    TimeWindowError::CapacityExceeded { max_rows },
-                                )));
+                                return Poll::Ready(Some(Err(TimeWindowError::CapacityExceeded {
+                                    max_rows,
+                                })));
                             }
                             this.active.push_back(at);
                         }
                         Ok(false) => {}
                         Err(err) => {
                             this.close_state();
-                            return Poll::Ready(Some(Err(TimeWindowError::Feed(
-                                FeedError::from(err),
-                            ))));
+                            return Poll::Ready(Some(Err(TimeWindowError::Feed(FeedError::from(
+                                err,
+                            )))));
                         }
                     }
                 }

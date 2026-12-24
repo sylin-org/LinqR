@@ -567,7 +567,7 @@ fn local_pipeline() -> Result<(), Box<dyn std::error::Error>> {
 fn polling() -> Result<(), Box<dyn std::error::Error>> {
     use futures_util::{stream, FutureExt};
     use linqr_sqlite::Sqlite;
-    use linqr_stream::watch_on;
+    use linqr_stream::Follow;
     use std::future::IntoFuture;
 
     let data = tickets(100_000);
@@ -590,7 +590,7 @@ fn polling() -> Result<(), Box<dyn std::error::Error>> {
         black_box(&data).ask(&sum).unwrap()
     });
     measure("Watch initial + 32 signals", 2_000, 1, || {
-        let answers = watch_on(black_box(&tiny), &search, stream::iter(0..32))
+        let answers = black_box(&tiny).follow(stream::iter(0..32)).ask(&search)
             .into_future()
             .now_or_never()
             .unwrap()

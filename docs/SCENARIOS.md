@@ -26,13 +26,13 @@ question on a table as the application signals edits.
 <!-- example: rule_question_answers -->
 ```rust
 use futures_util::TryStreamExt;
-use linqr_stream::WatchOnExt;
+use linqr_stream::Follow;
 
 let urgent = Ticket::rule(|t| t.open && t.points >= 8);
 let count = urgent.count();
 
 let now = tickets.ask(&count)?;
-let mut updates = db.watch_on(&count, signals);
+let mut updates = db.follow(signals).ask(&count);
 let first = updates.try_next().await?;
 ```
 
@@ -343,10 +343,8 @@ rust.on(&fs.files(root))
     .query(|f| f.size > 0)
     .changes()
     .take(10)
-    .try_for_each::<linqr_stream::FeedError, _>(async |c| {
-        println!("{:?} {}", c.kind, c.file.path);
-        Ok(())
-    }).await?;
+    .for_each(async |c| println!("{:?} {}", c.kind, c.file.path))
+    .await?;
 ```
 
 ## 17. Will this ranked search use an index?
@@ -380,15 +378,17 @@ let violations = db.audit(&rules).await?;
 
 ## 19. Render a total and follow updates
 
-`watch_on` evaluates a saved question on the first poll, re-runs it whenever the application sends a signal, and skips consecutive equal answers (for a running count of arrivals, use a [feed](wiki/Follow-a-count.md) instead):
+`follow` answers on the first poll and again after each signal. If one eight-point
+ticket replaces another, the sum stays equal and the stream stays quiet.
+A saved question works here too, with `db.follow(signals).ask(&points)`.
+For a running count of arrivals, use a [feed](wiki/Follow-a-count.md).
 
 <!-- example: changes -->
 ```rust
 use futures_util::TryStreamExt;
-use linqr_stream::WatchOnExt;
+use linqr_stream::Follow;
 
-let points = Ticket::rule(|t| t.open).sum(|t| t.points);
-let mut answers = db.watch_on(&points, signals);
+let mut answers = db.follow(signals).query(|t| t.open).sum(|t| t.points);
 if let Some(first) = answers.try_next().await? {
     println!("<output>{first}</output>");
 }

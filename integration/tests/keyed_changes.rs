@@ -7,8 +7,7 @@ use linqr::router::{Router, SubId};
 use linqr_codec::Codec;
 use linqr_sqlite::Sqlite;
 use linqr_stream::{
-    CompleteSnapshot, KeyedCdcOp, KeyedCdcOutcome, KeyedCdcState, KeyedChange, KeyedChanges,
-    KeyedError, watch_keyed_snapshots,
+    CompleteSnapshot, KeyedChange, KeyedEdit, KeyedError, KeyedView,
 };
 use linqr_wire::{
     KeyedRowPresenter, WireDelivery, WireError, WireExecError, WireLimits, WireQuery,
@@ -175,10 +174,10 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
     let to_pairs = |rows: Vec<linqr_wire::KeyedRow>| {
         canonical_sorted_pairs(
             rows.into_iter()
-                .map(|r| {
+                .map(|(_, value)| {
                     (
-                        r.value["id"].as_u64().unwrap(),
-                        r.value["points"].as_i64().unwrap(),
+                        value["id"].as_u64().unwrap(),
+                        value["points"].as_i64().unwrap(),
                     )
                 })
                 .collect(),
@@ -328,7 +327,7 @@ async fn revocation_mid_subscription_and_zero_reads_on_refused_queries() {
     let rev_c = revoked.clone();
     let prep_c = prepared.clone();
 
-    let mut sub = watch_keyed_snapshots(sig_stream, 16, move || {
+    let mut sub = KeyedView::new(16).follow(sig_stream, move || {
         let snaps = snaps.clone();
         let step = step_c.clone();
         let reads = reads_c.clone();
@@ -357,12 +356,7 @@ async fn revocation_mid_subscription_and_zero_reads_on_refused_queries() {
                 bound.run()?
             };
             Ok::<_, WireExecError<linqr::guard::GuardedError<linqr::EvalError>>>(
-                CompleteSnapshot::new(
-                    keyed_rows
-                        .into_iter()
-                        .map(|kr| (kr.key, kr.value))
-                        .collect(),
-                ),
+                CompleteSnapshot::new(keyed_rows),
             )
         }
     });
@@ -460,7 +454,7 @@ fn mutation_checks_catch_dropped_operator_false_exit_and_hidden_leak() {
 
     // 2. False-deletion after cap overflow check: `KeyedSelection` with `max_rows = 2` on 3 rows
     //    MUST fail with `SnapshotCapacityExceeded` rather than truncating to 2 rows (which would
-    //    have caused `KeyedChanges` to emit a false `Delta::Exited` for ticket 3!).
+    //    have caused `Changes` to emit a false `Delta::Exited` for ticket 3!).
     let keyed = WireQuery::from_json_value(json!({ "select": ["id", "points"] }))
         .unwrap()
         .compile_keyed_selection::<Ticket>(None, 2)
@@ -483,22 +477,16 @@ fn mutation_checks_catch_dropped_operator_false_exit_and_hidden_leak() {
         .bind(&rows)
         .unwrap()
         .run()
-        .unwrap()
-        .into_iter()
-        .map(|r| (r.key, r.value))
-        .collect();
+        .unwrap();
     let snap2: Vec<(Vec<Scalar>, Value)> = keyed_big
         .bind(&rows_hidden_change)
         .unwrap()
         .run()
-        .unwrap()
-        .into_iter()
-        .map(|r| (r.key, r.value))
-        .collect();
-    let (_, deltas) =
-        linqr_stream::reconcile_keyed(&snap1.into_iter().collect(), snap2, 8).unwrap();
+        .unwrap();
+    let mut view = KeyedView::new(8);
+    view.reset(snap1.into()).unwrap();
     assert!(
-        deltas.is_empty(),
+        view.refresh(snap2.into()).unwrap().is_none(),
         "hidden-field mutation must not emit a batch"
     );
 
@@ -794,7 +782,7 @@ async fn deterministic_revocation_races_mid_pending_read_and_in_hand_delivery() 
     let call_idx = Arc::new(AtomicUsize::new(0));
     let ci = call_idx.clone();
 
-    let mut sub_a = watch_keyed_snapshots(sig_stream, 16, move || {
+    let mut sub_a = KeyedView::new(16).follow(sig_stream, move || {
         let n = ci.fetch_add(1, Ordering::SeqCst);
         let prep = prep_c.clone();
         let provider = BarrierAsyncProvider {
@@ -810,9 +798,7 @@ async fn deterministic_revocation_races_mid_pending_read_and_in_hand_delivery() 
         };
         async move {
             let keyed_rows = prep.bind(provider).unwrap().await.unwrap();
-            Ok::<_, ()>(CompleteSnapshot::new(
-                keyed_rows.into_iter().map(|r| (r.key, r.value)).collect(),
-            ))
+            Ok::<_, ()>(CompleteSnapshot::new(keyed_rows))
         }
     });
 
@@ -859,7 +845,7 @@ async fn deterministic_revocation_races_mid_pending_read_and_in_hand_delivery() 
     let entries_b = provider_entries.clone();
     let comp_b = provider_completions.clone();
     let s0_b = snap0.clone();
-    let mut sub_b = watch_keyed_snapshots(stream::empty::<()>(), 16, move || {
+    let mut sub_b = KeyedView::new(16).follow(stream::empty::<()>(), move || {
         let prep = prep_b.clone();
         let provider = BarrierAsyncProvider {
             rows: s0_b.clone(),
@@ -870,9 +856,7 @@ async fn deterministic_revocation_races_mid_pending_read_and_in_hand_delivery() 
         };
         async move {
             let keyed_rows = prep.bind(provider).unwrap().await.unwrap();
-            Ok::<_, ()>(CompleteSnapshot::new(
-                keyed_rows.into_iter().map(|r| (r.key, r.value)).collect(),
-            ))
+            Ok::<_, ()>(CompleteSnapshot::new(keyed_rows))
         }
     });
     let base_b = sub_b.next().await.unwrap().unwrap();
@@ -981,13 +965,11 @@ proptest! {
                     .iter()
                     .map(|snap| {
                         keyed.bind(snap).map_err(WireExecError::Wire)?.run().map(|rows| {
-                            CompleteSnapshot::new(
-                                rows.into_iter().map(|r| (r.key, r.value)).collect(),
-                            )
+                            CompleteSnapshot::new(rows)
                         })
                     })
                     .collect();
-            let mut wire_stream = KeyedChanges::new(stream::iter(wire_snaps), max_rows);
+            let mut wire_stream = KeyedView::new(max_rows).snapshots(stream::iter(wire_snaps));
 
             // 2. Keyed stream via typed `Plan` with `max_rows + 1` completeness probe.
             let typed_snaps: Vec<Result<CompleteSnapshot<u64, i64>, linqr::guard::GuardedError<linqr::EvalError>>> =
@@ -1000,7 +982,7 @@ proptest! {
                             .map(CompleteSnapshot::new)
                     })
                     .collect();
-            let mut typed_stream = KeyedChanges::new(stream::iter(typed_snaps), max_rows);
+            let mut typed_stream = KeyedView::new(max_rows).snapshots(stream::iter(typed_snaps));
 
             // Compute expected visible deliveries for the entire valid prefix (or all snapshots
             // if none overflow).
@@ -1187,7 +1169,7 @@ async fn m4_shared_sample_hub_reduces_reads_isolates_grants_and_tears_down_on_la
                 std::task::Poll::Pending
             }
         });
-        watch_keyed_snapshots(signals, 16, move || {
+        KeyedView::new(16).follow(signals, move || {
             let sel = Arc::clone(&sel);
             let hub = Arc::clone(&hub);
             let snaps = Arc::clone(&snaps);
@@ -1214,10 +1196,7 @@ async fn m4_shared_sample_hub_reduces_reads_isolates_grants_and_tears_down_on_la
                 };
                 let rows = sel.bind(sample.as_slice())?.run()?;
                 Ok::<_, WireExecError<linqr::guard::GuardedError<EvalError>>>(
-                    CompleteSnapshot::with_revision(
-                        rows.into_iter().map(|r| (r.key, r.value)).collect(),
-                        rev,
-                    ),
+                    CompleteSnapshot::with_revision(rows, rev),
                 )
             }
         })
@@ -1332,16 +1311,13 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
                 snapshots.push(seen.into_values().collect());
             }
 
-            let mut cdc = KeyedCdcState::<Vec<Scalar>, Value>::new(64);
+            let mut cdc = KeyedView::<Vec<Scalar>, Value>::new(64);
             let mut cdc_map: BTreeMap<Vec<Scalar>, Value> = BTreeMap::new();
 
             // Baseline at rev 0.
             let initial_rows = sel.bind(&snapshots[0]).unwrap().run().unwrap();
             let base = cdc
-                .reset_baseline(CompleteSnapshot::with_revision(
-                    initial_rows.into_iter().map(|r| (r.key, r.value)).collect(),
-                    0,
-                ))
+                .reset(CompleteSnapshot::with_revision(initial_rows, 0))
                 .unwrap();
             base.apply(&mut cdc_map);
 
@@ -1361,28 +1337,22 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
                 // First cover CDC -> snapshot -> CDC. Then lose history and resume.
                 if step == 4 {
                     let gap_rev = rev + 3;
-                    let outcome = cdc.apply_cdc_batch(gap_rev, std::iter::empty()).unwrap();
+                    let outcome = cdc.advance(gap_rev, std::iter::empty()).unwrap_err();
                     prop_assert_eq!(
                         &outcome,
-                        &KeyedCdcOutcome::HistoryLost {
+                        &KeyedError::HistoryLost {
                             expected: rev + 1,
                             observed: gap_rev,
                         }
                     );
-                    prop_assert_eq!(mixed.apply_cdc_batch(gap_rev, []).unwrap(), outcome);
+                    prop_assert_eq!(mixed.advance(gap_rev, []).unwrap_err(), outcome);
                     prop_assert!(!cdc.has_baseline() && !mixed.has_baseline());
                     let recovered_rows = sel.bind(snap).unwrap().run().unwrap();
-                    let snapshot = CompleteSnapshot::with_revision(
-                        recovered_rows
-                            .into_iter()
-                            .map(|r| (r.key, r.value))
-                            .collect(),
-                        gap_rev,
-                    );
-                    cdc.reset_baseline(snapshot.clone())
+                    let snapshot = CompleteSnapshot::with_revision(recovered_rows, gap_rev);
+                    cdc.reset(snapshot.clone())
                         .unwrap()
                         .apply(&mut cdc_map);
-                    let replacement = mixed.apply_snapshot(snapshot).unwrap().unwrap();
+                    let replacement = mixed.refresh(snapshot).unwrap().unwrap();
                     prop_assert!(replacement.is_baseline());
                     replacement.apply(&mut mixed_map);
                     rev = gap_rev;
@@ -1413,20 +1383,20 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
                         });
                         match (was_in, now_in) {
                             (true, false) => {
-                                let kr = presenter.present_row(b.unwrap()).unwrap();
-                                ops.push(KeyedCdcOp::Exited(kr.key));
+                                let (key, _) = presenter.present_row(b.unwrap()).unwrap();
+                                ops.push(KeyedEdit::Exited(key));
                             }
                             (false, true) => {
-                                let kr = presenter.present_row(a.unwrap()).unwrap();
-                                ops.push(KeyedCdcOp::Entered(kr.key, kr.value));
+                                let (key, value) = presenter.present_row(a.unwrap()).unwrap();
+                                ops.push(KeyedEdit::Entered(key, value));
                             }
                             (true, true) => {
-                                let kb = presenter.present_row(b.unwrap()).unwrap();
-                                let ka = presenter.present_row(a.unwrap()).unwrap();
-                                ops.push(KeyedCdcOp::Modified {
-                                    before_key: kb.key,
-                                    after_key: ka.key,
-                                    after_value: ka.value,
+                                let (before_key, _) = presenter.present_row(b.unwrap()).unwrap();
+                                let (after_key, after_value) = presenter.present_row(a.unwrap()).unwrap();
+                                ops.push(KeyedEdit::Modified {
+                                    before_key,
+                                    after_key,
+                                    after_value,
                                 });
                             }
                             (false, false) => {}
@@ -1435,28 +1405,20 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
 
                     let observed = if step % 2 == 0 {
                         let rows = sel.bind(snap).unwrap().run().unwrap();
-                        let pairs = rows.into_iter().map(|r| (r.key, r.value)).collect();
                         mixed
-                            .apply_snapshot(CompleteSnapshot::with_revision(pairs, rev))
+                            .refresh(CompleteSnapshot::with_revision(rows, rev))
                             .unwrap()
-                            .map_or(KeyedCdcOutcome::Unchanged, KeyedCdcOutcome::Batch)
                     } else {
-                        mixed.apply_cdc_batch(rev, ops.clone()).unwrap()
+                        mixed.advance(rev, ops.clone()).unwrap()
                     };
-                    let control = cdc.apply_cdc_batch(rev, ops).unwrap();
+                    let control = cdc.advance(rev, ops).unwrap();
                     prop_assert_eq!(&observed, &control);
-                    if let KeyedCdcOutcome::Batch(change) = observed {
+                    if let Some(change) = observed {
                         prop_assert!(!change.is_baseline());
                         change.apply(&mut mixed_map);
                     }
-                    match control {
-                        KeyedCdcOutcome::Batch(change) => change.apply(&mut cdc_map),
-                        KeyedCdcOutcome::Unchanged => {}
-                        KeyedCdcOutcome::HistoryLost { .. } => {
-                            return Err(proptest::test_runner::TestCaseError::fail(
-                                "unexpected HistoryLost on contiguous revision",
-                            ));
-                        }
+                    if let Some(change) = control {
+                        change.apply(&mut cdc_map);
                     }
                 }
 
@@ -1467,7 +1429,6 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
                     .run()
                     .unwrap()
                     .into_iter()
-                    .map(|r| (r.key, r.value))
                     .collect();
                 prop_assert_eq!(&cdc_map, &expected);
                 prop_assert_eq!(&mixed_map, &expected);

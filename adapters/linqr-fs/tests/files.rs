@@ -1,7 +1,7 @@
 use futures_util::StreamExt;
 use linqr_fs::prelude::*;
 use linqr_fs::FeedError;
-use linqr_stream::watch_on;
+use linqr_stream::Follow;
 use std::{fs as disk, time::Duration};
 use tempfile::{tempdir, TempDir};
 use tokio::time::timeout;
@@ -416,12 +416,12 @@ async fn initial_snapshot_and_live_updates_share_one_subscription() {
 }
 
 #[tokio::test]
-async fn notify_deltas_and_watch_on_observe_filesystem_events_without_polling() {
+async fn notify_deltas_and_follow_observe_filesystem_events_without_polling() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     disk::write(root.join("a.rs"), "one").unwrap();
 
-    // 1. Typed `Delta<FileEntry>` stream via `Rule::classify` / `Rule::transition`:
+    // 1. Typed `Delta<FileEntry>` stream via `Rule::change`:
     let mut deltas = fs
         .files(root)
         .matching("**/*.rs")
@@ -457,11 +457,11 @@ async fn notify_deltas_and_watch_on_observe_filesystem_events_without_polling() 
     assert!(matches!(third, Delta::Exited(ref f) if f.path == "a.rs" && f.size == 7));
     assert!(deltas.next().await.is_none());
 
-    // 2. `FsSignals` + `linqr_stream::watch_on` re-evaluates only on `notify` invalidation:
+    // 2. `FsSignals` + `linqr_stream::follow` re-evaluates only on `notify` invalidation:
     let entries = fs.files(root);
     let total_bytes = FileEntry::plan().sum(|f| f.size);
     let signals = entries.signals().unwrap();
-    let mut watched = watch_on(&entries, &total_bytes, signals);
+    let mut watched = (&entries).follow(signals).ask(&total_bytes);
 
     let initial = timeout(Duration::from_secs(5), watched.next())
         .await
