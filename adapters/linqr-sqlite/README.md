@@ -48,7 +48,7 @@ Use `db.blocking().table::<Ticket>()` for direct calls on this connection. The d
 
 Open a database with `Sqlite::in_memory`, `Sqlite::open`, or `Sqlite::from_connection`. Managed connections register SQLite scalar and aggregate functions for checked arithmetic, exact vector distances, and Unicode case folding, so overflow and division by zero return errors instead of silently wrapping or producing `NULL`.
 
-`compile_sqlite` and `compile_sqlite_where` emit SQL for connections this crate does not manage and refuse expressions that depend on those functions.
+`compile_sqlite` and `SqliteStatement::predicate` emit SQL for connections this crate does not manage and refuse expressions that depend on those functions.
 
 ## Documentation
 

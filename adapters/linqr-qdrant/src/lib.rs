@@ -79,7 +79,7 @@ impl fmt::Display for QdrantRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::CrossDatabaseJoin => f.write_str(
-                "all collections in a Qdrant join must belong to the same client; use .seam() to join across sources",
+                "all collections in a Qdrant join must belong to the same client; use locally((left, right), max_rows) to join across sources",
             ),
         }
     }
@@ -582,7 +582,7 @@ impl DriverBase for QdrantDriver {
         mut req: PhysicalRequest<'_>,
         description: String,
     ) -> Self::Explanation {
-        let (plan, hit) = compile_cached_vector(req.prepare_inputs(map_input_err)?);
+        let (plan, hit) = compile_cached_vector(req.prepare_inputs::<Self>()?);
         let mut steps = Vec::new();
         for rel in &plan.relations {
             let (filter, search) = self.access(rel, plan.search.as_ref(), &req.params);
@@ -619,6 +619,10 @@ impl DriverBase for QdrantDriver {
 }
 
 impl InputDriver for QdrantDriver {
+    fn invalid_parameter(error: EvalError) -> StorageError {
+        map_input_err(error)
+    }
+
     fn runtime_error(error: EvalError) -> StorageError {
         match error {
             EvalError::UnsupportedJoin(msg) => StorageError::unsupported(msg),
@@ -630,7 +634,7 @@ impl InputDriver for QdrantDriver {
         &self,
         req: &mut PhysicalRequest<'_>,
     ) -> Result<Vec<InputRows<impl InputRow + 'static>>, StorageError> {
-        let (plan, _) = compile_cached_vector(req.prepare_inputs(map_input_err)?);
+        let (plan, _) = compile_cached_vector(&req.template);
         plan.relations
             .iter()
             .zip(req.relations)

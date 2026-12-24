@@ -82,23 +82,25 @@ pub fn compile_sqlite<T: Queryable, Out, Mode>(
     })
 }
 
-/// Compile a filter-only plan into a predicate for a caller's WHERE clause.
-/// The fragment uses unqualified column names from the entity's relational mapping.
-pub fn compile_sqlite_where<T: Queryable, Out, Mode>(
-    plan: &Plan<T, Out, Mode>,
-) -> Result<SqliteStatement, StorageError> {
-    plan.validate()?;
-    if !plan.is_filter_only() {
-        return Err(StorageError::unsupported(SqliteRefusal::WherePlanShape));
+impl SqliteStatement {
+    /// Emit a rule for a caller-owned WHERE clause using unqualified mapped columns.
+    ///
+    /// ```compile_fail
+    /// use linqr::prelude::*;
+    /// #[derive(Queryable)]
+    /// struct Ticket { id: i64 }
+    /// let first = Ticket::rule(|t| t.id > 0).take(1);
+    /// linqr_sqlite::SqliteStatement::predicate(&first).unwrap();
+    /// ```
+    pub fn predicate<T: Queryable>(rule: &linqr::Rule<T>) -> Result<Self, StorageError> {
+        let (chunks, binds, params) = compile_relational_where(rule, RelationalDialect::SqliteHeadless, |e| {
+            StorageError::unsupported(SqliteRefusal::from(e))
+        })?;
+        Ok(Self {
+            sql: chunks.render(PlaceholderStyle::QuestionNumbered),
+            values: validate_and_bind_params(&binds, &params)?,
+            binds,
+            outputs: Vec::new(),
+        })
     }
-    let (template, params) = lower_to_physical(None, plan, Fetch::All)?;
-    let (chunks, binds) = compile_relational_where(&template, RelationalDialect::SqliteHeadless)
-        .map_err(|reason| StorageError::unsupported(SqliteRefusal::from(reason)))?;
-    let sql = chunks.render(PlaceholderStyle::QuestionNumbered);
-    Ok(SqliteStatement {
-        sql,
-        values: validate_and_bind_params(&binds, &params)?,
-        binds,
-        outputs: Vec::new(),
-    })
 }

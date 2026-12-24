@@ -8,7 +8,7 @@ cargo add linqr linqr-redb
 
 Minimum supported Rust version: `1.89` (synchronous terminals return a `Result`).
 
-Open a single `.redb` file with `Redb::open(path)` or run in memory with `Redb::in_memory()`. Built on `linqr_store::kv`, it pushes leading infallible primary and composite `#[linqr(key)]` (or default `id`) predicates directly into B-tree `PointGet`, `MultiPointGet`, and lexicographic `KeyRange` scans without decoding out-of-range keys. It passes all 43 capabilities in `linqr-conformance` and composes across engines via explicit cross-source [`.seam()`](https://github.com/sylin-org/LinqR/blob/main/docs/QUICKSHEET.md#compose-rules-joins-policies-proofs-and-routers) joins.
+Open a single `.redb` file with `Redb::open(path)` or run in memory with `Redb::in_memory()`. Built on `linqr_store::kv`, it pushes leading infallible primary and composite `#[linqr(key)]` (or default `id`) predicates directly into B-tree `PointGet`, `MultiPointGet`, and lexicographic `KeyRange` scans without decoding out-of-range keys. It passes all 43 capabilities in `linqr-conformance` and composes across engines via explicit cross-source [`locally`](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md#joining-different-sources) joins.
 
 Single-table queries pull entries from one read snapshot. A filter followed by `exists()` stops at the first match. Use `.rows()` to stop a flat scan when you drop the cursor. A sort before a limit still consumes the sort input.
 

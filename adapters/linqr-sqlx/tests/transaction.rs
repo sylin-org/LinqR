@@ -2,7 +2,7 @@ use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Guarded
 use linqr::ir::ColumnDef;
 use linqr::prelude::*;
 use linqr_sqlx::{
-    compile_postgres, compile_postgres_where, compile_sqlite, compile_sqlite_where,
+    compile_postgres, compile_sqlite,
     postgres_cache_stats, push_postgres, push_postgres_with_tables, push_sqlite,
     sqlite_cache_stats, Postgres, PushFilter, SqlxRefusal, SqlxSqlite, StorageError,
 };
@@ -85,9 +85,6 @@ async fn plans_and_policy_predicates_bind_inside_a_caller_transaction() -> anyho
     assert_eq!(rows, [1, 2]);
 
     let policy = Policy::<Record>::new().must("approved-points", "A qualifying record has twenty points", |row| row.points == Some(20))?;
-    let predicate = compile_sqlite_where(&policy.failing())?;
-    assert_eq!(predicate.binds().len(), 1);
-    assert!(predicate.outputs().is_empty());
     let mut builder = QueryBuilder::new("SELECT id FROM records WHERE tenant = ");
     builder.push_bind(42).push(" AND (");
     builder.push_filter(&policy.failing())?.push(") ORDER BY id");
@@ -97,11 +94,9 @@ async fn plans_and_policy_predicates_bind_inside_a_caller_transaction() -> anyho
         .await?;
     assert_eq!(ids, [2, 4]);
 
-    let membership = Record::plan().query(|row| row.points.is_in([None, Some(20)]));
-    let predicate = compile_sqlite_where(&membership)?;
-    assert_eq!(predicate.binds().len(), 1);
+    let membership = Record::rule(|row| row.points.is_in([None, Some(20)]));
     let mut builder = QueryBuilder::new("SELECT id FROM records WHERE ");
-    push_sqlite(&mut builder, &predicate);
+    builder.push_filter(&membership)?;
     builder.push(" ORDER BY id");
     let ids = builder
         .build_query_scalar::<i64>()
@@ -191,14 +186,14 @@ fn postgres_refuses_out_of_range_temporal_binds_before_execution() {
     let invalid_day = Date::from_days(i32::MAX);
     let invalid_instant = Timestamp::from_micros(i64::MIN);
     let date = Event::plan().query(|event| event.due == invalid_day);
-    let timestamp = Event::plan().query(|event| event.created.is_in([invalid_instant]));
+    let timestamp = Event::rule(|event| event.created.is_in([invalid_instant]));
     for (error, reason) in [
         (
             compile_postgres(&date).unwrap_err(),
             SqlxRefusal::PostgresDateRange,
         ),
         (
-            compile_postgres_where(&timestamp).unwrap_err(),
+            QueryBuilder::<sqlx::Postgres>::new("").push_filter(&timestamp).err().unwrap(),
             SqlxRefusal::PostgresTimestampRange,
         ),
     ] {
@@ -209,13 +204,12 @@ fn postgres_refuses_out_of_range_temporal_binds_before_execution() {
 
 #[test]
 fn headless_policy_predicates_refuse_unchecked_sqlite_arithmetic() {
-    let plan = Record::plan().query(q!(|row| row.id + 1 > 0));
-    assert!(matches!(
-        compile_sqlite_where(&plan)
-            .unwrap_err()
-            .reason::<SqlxRefusal>(),
-        Some(SqlxRefusal::UncheckedIntegerArithmetic),
-    ));
+    let plan = Record::rule(q!(|row| row.id + 1 > 0));
+    let mut builder = QueryBuilder::<sqlx::Sqlite>::new("WHERE owner = ");
+    builder.push_bind(42).push(" AND ");
+    let err = builder.push_filter(&plan).err().unwrap();
+    assert_eq!(err.reason::<SqlxRefusal>(), Some(&SqlxRefusal::UncheckedIntegerArithmetic));
+    assert_eq!(builder.sql().as_str(), "WHERE owner = ? AND ");
 }
 
 #[test]
@@ -311,34 +305,20 @@ fn postgres_chunks_render_dollar_binds_and_renumber_inside_caller_query_builder(
     );
 
     let opt_target: Option<i64> = Some(20);
-    let null_safe_eq =
-        compile_postgres_where(&Record::plan().query(q!(|row| row.points == opt_target)))?;
-    assert!(
-        null_safe_eq.sql().contains("IS NOT DISTINCT FROM $1"),
-        "sql={}",
-        null_safe_eq.sql()
-    );
+    let mut predicate = QueryBuilder::<sqlx::Postgres>::new("");
+    predicate.push_filter(&Record::rule(q!(|row| row.points == opt_target)))?;
+    assert!(predicate.sql().as_str().contains("IS NOT DISTINCT FROM $1"));
 
-    // PostgreSQL `BIGINT` arithmetic is natively checked on the server, so `compile_postgres_where`
-    // accepts arithmetic policy predicates and membership `jsonb_array_elements`:
-    let pg_arith_where = compile_postgres_where(&Record::plan().query(q!(|row| row.id + 1 > 0)))?;
-    assert!(
-        pg_arith_where.sql().contains("((\"id\" + $1) > $2)"),
-        "sql={}",
-        pg_arith_where.sql()
-    );
+    // PostgreSQL checks BIGINT arithmetic on the server.
+    let mut arithmetic = QueryBuilder::<sqlx::Postgres>::new("");
+    arithmetic.push_filter(&Record::rule(q!(|row| row.id + 1 > 0)))?;
+    assert!(arithmetic.sql().as_str().contains(r#"(("id" + $1) > $2)"#));
 
-    let pg_in_where =
-        compile_postgres_where(&Record::plan().query(|row| row.points.is_in([None, Some(20)])))?;
-    assert!(
-        pg_in_where.sql().contains("jsonb_array_elements($1::jsonb)"),
-        "sql={}",
-        pg_in_where.sql()
-    );
+    let membership = Record::rule(|row| row.points.is_in([None, Some(20)]));
     let mut where_builder =
         QueryBuilder::<sqlx::Postgres>::new("SELECT id FROM records WHERE tenant = ");
     where_builder.push_bind(42_i64).push(" AND (");
-    push_postgres(&mut where_builder, &pg_in_where);
+    where_builder.push_filter(&membership)?;
     where_builder.push(")");
     // Nullable `InSet` references slot 0 twice, so `QueryBuilder<Postgres>` assigns `$2` and `$3`:
     let where_sql = where_builder.sql();
@@ -402,10 +382,10 @@ fn headless_sqlite_requires_an_exact_float_set_decoder() {
     struct Sample {
         value: f64,
     }
-    let plan = Sample::plan().query(|s| s.value.is_in([1e-250]));
+    let plan = Sample::rule(|s| s.value.is_in([1e-250]));
     for error in [
         compile_sqlite(&plan).unwrap_err(),
-        compile_sqlite_where(&plan).unwrap_err(),
+        QueryBuilder::<sqlx::Sqlite>::new("").push_filter(&plan).err().unwrap(),
     ] {
         assert_eq!(
             error.reason::<SqlxRefusal>(),
@@ -437,9 +417,8 @@ async fn sqlite_decimal_predicates_bind_the_ordered_blob_in_an_existing_table() 
         (Bill::rule(|b| b.amount == amount), 1_i64),
         (Bill::rule(|b| b.amount < amount), 2),
     ] {
-        let predicate = compile_sqlite_where(&query)?;
         let mut sql = QueryBuilder::new("SELECT COUNT(*) FROM bills WHERE ");
-        push_sqlite(&mut sql, &predicate);
+        sql.push_filter(&query)?;
         assert_eq!(
             sql.build_query_scalar::<i64>().fetch_one(&mut db).await?,
             expected
@@ -747,17 +726,17 @@ struct Stock {
 #[test]
 fn every_headless_entry_point_requires_checked_operators_and_unicode_case() {
     for plan in [
-        Stock::plan().query(|s| s.stock - s.reserved < 5),
-        Stock::plan().query(|s| s.price / s.quantity > 0.0),
-        Stock::plan().query(|s| s.name.to_lowercase() == "é"),
-        Stock::plan().query(|s| s.name.to_uppercase() == "É"),
-        Stock::plan().query(|s| s.name.ieq("é")),
-        Stock::plan().query(|s| s.name.icontains("é")),
+        Stock::rule(|s| s.stock - s.reserved < 5),
+        Stock::rule(|s| s.price / s.quantity > 0.0),
+        Stock::rule(|s| s.name.to_lowercase() == "é"),
+        Stock::rule(|s| s.name.to_uppercase() == "É"),
+        Stock::rule(|s| s.name.ieq("é")),
+        Stock::rule(|s| s.name.icontains("é")),
     ] {
         assert!(compile_sqlite(&plan).unwrap_err().is_refusal());
-        assert!(compile_sqlite_where(&plan).unwrap_err().is_refusal());
+        assert!(QueryBuilder::<sqlx::Sqlite>::new("").push_filter(&plan).err().unwrap().is_refusal());
         assert!(linqr_sqlite::compile_sqlite(&plan).err().unwrap().is_refusal());
-        assert!(linqr_sqlite::compile_sqlite_where(&plan).err().unwrap().is_refusal());
+        assert!(linqr_sqlite::SqliteStatement::predicate(&plan).err().unwrap().is_refusal());
     }
 }
 
@@ -769,7 +748,7 @@ async fn keyword_identifiers_and_complete_relation_bindings() -> anyhow::Result<
     writer.insert_named("values", &[Stock {
         index: 7, name: "É".into(), stock: 1, reserved: 2, price: 1., quantity: 0.,
     }])?;
-    let plan = Stock::plan().query(|s| s.index == 7).select(|s| s.index);
+    let plan = Stock::rule(|s| s.index == 7).select(|s| s.index);
     assert_eq!(plan.on(&table).all().await?, [7]);
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(file.path())).await?;
@@ -891,7 +870,7 @@ async fn sqlx_sqlite_refuses_lossy_i64_in_f64_column_and_classifies_covering_ind
 }
 
 #[tokio::test]
-async fn cloned_sqlx_pools_share_database_identity_and_distinct_pools_suggest_seam() -> anyhow::Result<()> {
+async fn cloned_sqlx_pools_share_database_identity_and_distinct_pools_suggest_local_join() -> anyhow::Result<()> {
     #[derive(Queryable, Debug, PartialEq)]
     struct LeftRow {
         id: i64,
@@ -931,7 +910,7 @@ async fn cloned_sqlx_pools_share_database_identity_and_distinct_pools_suggest_se
         .await?;
     assert_eq!(joined, vec![(1, "ok".into())]);
 
-    // Separate pool instances are refused with the `.seam()` hint.
+    // Separate pool instances are refused with the `locally` hint.
     let other_pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
@@ -945,8 +924,8 @@ async fn cloned_sqlx_pools_share_database_identity_and_distinct_pools_suggest_se
         .await
         .unwrap_err();
     assert!(
-        err.to_string().contains("use .seam() to execute across database boundaries"),
-        "expected .seam() hint in error, got: {err}"
+        err.to_string().contains("use locally((left, right), max_rows) to execute across database boundaries"),
+        "expected locally hint in error, got: {err}"
     );
     Ok(())
 }

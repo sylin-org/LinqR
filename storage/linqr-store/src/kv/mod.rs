@@ -6,7 +6,7 @@
 //!
 //! - [`KvAccess::AlwaysEmpty`] — provably zero matching rows (e.g., `ConstBool(false)` or empty `IN`),
 //! - [`KvAccess::PointGet`] — exact primary/composite key lookup (`O(log N)`),
-//! - [`KvAccess::MultiPointGet`] — batched point lookups (e.g., `id.is_in(..)` and `.seam()` probes),
+//! - [`KvAccess::MultiPointGet`] — batched point lookups (e.g., `id.is_in(..)` and `locally` probes),
 //! - [`KvAccess::KeyRange`] — lexicographic key prefix or range scan over an ordered KV B-tree/LSM,
 //! - [`KvAccess::FullScan`] — fallback when no leading infallible key predicate applies.
 

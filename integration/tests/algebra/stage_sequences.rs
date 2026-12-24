@@ -110,14 +110,14 @@ async fn short_stage_sequences_preserve_results_and_first_error() -> anyhow::Res
                         let want = $expected;
                         assert_eq!(p.on(&rows).$terminal(), want, "Vec {p}");
                         assert_eq!(
-                            p.on((&rows).seam())
+                            p.on(locally((&rows, docs), 10).0)
                                 .$terminal()
                                 .map_err(seam_eval),
                             want,
                             "sync seam {p}"
                         );
                         assert_eq!(
-                            p.on((&rows).seam_async())
+                            p.on(locally((&rows, sql), 10).0)
                                 .$terminal()
                                 .await
                                 .map_err(seam_eval),
@@ -157,12 +157,12 @@ async fn short_stage_sequences_preserve_results_and_first_error() -> anyhow::Res
                 );
                 // A single branch isolates post-join stages from join cardinality.
                 assert_eq!(
-                    drain(p.on((&rows).seam()).rows().pull(size)).map_err(seam_eval),
+                    drain(p.on(locally((&rows, docs), 10).0).rows().pull(size)).map_err(seam_eval),
                     expected,
                     "sync seam cursor {p}"
                 );
                 assert_eq!(
-                    drain(p.on((&rows).seam_async()).rows().pull(size).await).map_err(seam_eval),
+                    drain(p.on(locally((&rows, sql), 10).0).rows().pull(size).await).map_err(seam_eval),
                     expected,
                     "async seam cursor {p}"
                 );

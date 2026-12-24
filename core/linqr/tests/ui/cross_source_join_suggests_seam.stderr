@@ -15,7 +15,7 @@ error[E0277]: cannot implicitly join sources from different backends (`linqr::jo
    |                    required by a bound introduced by this call
    |
    = help: the trait `linqr::join::SameBackend<ForeignBackend>` is not implemented for `linqr::join::MemoryJoin<'_>`
-   = note: call .seam() on the left source to execute an explicit cross-source join with column pruning and key pushdown
+   = note: use locally((left, right), max_rows) to execute an explicit cross-source join with column pruning and key pushdown
 help: the following other types implement trait `linqr::Join<D>`
   --> src/join.rs
    |

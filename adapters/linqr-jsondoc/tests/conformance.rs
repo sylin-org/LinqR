@@ -9,128 +9,27 @@ use linqr::Decimal;
 use linqr_conformance::fixture::{LedgerLine, LedgerOrder, Tier};
 use linqr_conformance::*;
 use linqr_jsondoc::*;
-use linqr_store::{decode_rows, PhysicalRequest, PhysicalTemplate, Scalar, StorageError, SyncDriver};
+use linqr_store::{StorageError, SyncDriver};
+
 /// The adapter the conformance kit drives via `JsonDoc` and `SyncDriver`.
 #[derive(Clone)]
-struct JsonDocTarget;
+struct JsonDocTarget(JsonDocDb);
 
-impl ConformanceTarget for JsonDocTarget {
+impl StoreFixture for JsonDocTarget {
     const NAME: &'static str = "linqr-jsondoc";
 
-    fn execute_rows<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<T>, StorageError> {
-        let db = JsonDoc::new();
-        db.insert_named("t0", seed)?;
-        let relations = [String::from("t0")];
-        let rows = db.query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })?;
-        decode_rows(rows)
-    }
-
-    fn execute_count<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<usize, StorageError> {
-        let db = JsonDoc::new();
-        db.insert_named("t0", seed)?;
-        let relations = [String::from("t0")];
-        db.query_count_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
-    }
-
-    fn execute_exists<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<bool, StorageError> {
-        let db = JsonDoc::new();
-        db.insert_named("t0", seed)?;
-        let relations = [String::from("t0")];
-        db.query_exists_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
-    }
-
-    fn execute_aggregate<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<Scalar>, StorageError> {
-        let db = JsonDoc::new();
-        db.insert_named("t0", seed)?;
-        let relations = [String::from("t0")];
-        let mut rows = db.query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })?;
-        Ok(rows.pop().unwrap_or_default())
-    }
-
-    fn execute_projected<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        let db = JsonDoc::new();
-        db.insert_named("t0", seed)?;
-        let relations = [String::from("t0")];
-        db.query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
-    }
-
-    fn execute_multi_projected<L: TckEntity, R: TckEntity>(
-        &self,
-        left_seed: &[L],
-        right_seed: &[R],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        let db = JsonDoc::new();
-        db.insert_named("r0", left_seed)?;
-        let slots = tpl.relation_slots();
-        let mut relations = vec![String::from("r0")];
-        if slots > 1 {
-            db.insert_named("r1", right_seed)?;
-            relations.resize(slots, String::from("r1"));
-        }
-        db.query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
+    fn seed<T: TckEntity>(
+        &self, slot: usize, rows: &[T],
+    ) -> Result<linqr_store::Dataset<'_, impl SyncDriver, T>, StorageError> {
+        let name = format!("r{slot}");
+        self.0.replace_named(&name, rows)?;
+        Ok(self.0.dataset_named(name))
     }
 }
 
 #[test]
 fn jsondoc_is_certified_and_every_mutant_wrapped_around_it_is_caught() {
-    let report = certify(&JsonDocTarget).unwrap_or_else(|why| panic!("{why}"));
+    let report = certify(&JsonDocTarget(JsonDoc::new())).unwrap_or_else(|why| panic!("{why}"));
     let expected: Vec<_> = CapabilityTag::ALL
         .iter()
         .copied()

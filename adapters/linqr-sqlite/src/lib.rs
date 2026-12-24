@@ -8,7 +8,7 @@
 //! [`SqliteCompiler`] lowers a [`PhysicalTemplate`] into SQL and a
 //! binding recipe. Managed connections register `_linqr_*` scalar and aggregate UDFs for checked
 //! arithmetic and full-Unicode case folding; headless SQL compilation ([`compile_sqlite`],
-//! [`compile_sqlite_where`]) refuses expressions that require those functions.
+//! [`SqliteStatement::predicate`]) refuses expressions that require those functions.
 //!
 //! # Example
 //!
@@ -52,7 +52,7 @@ mod emission;
 mod udf;
 
 pub use driver::{SqliteCursor, SqliteDriver};
-pub use emission::{compile_sqlite, compile_sqlite_where, sqlite_emission_cache_stats, SqliteStatement};
+pub use emission::{compile_sqlite, sqlite_emission_cache_stats, SqliteStatement};
 
 pub use linqr_store::sql::{
     bind_relational_params, column_name, compile_relational, compile_relational_where, quote_ident,
@@ -99,7 +99,6 @@ impl Sqlite {
 pub enum SqliteRefusal {
     CheckedSum,
     SummaryShape,
-    WherePlanShape,
     /// SQLite's text functions stop at a NUL character.
     EmbeddedNul { param_index: usize },
     /// SQLite stores NaN as NULL.
@@ -129,7 +128,6 @@ impl std::fmt::Display for SqliteRefusal {
         match self {
             Self::CheckedSum => f.write_str("standalone checked sum is not supported by SQLite"),
             Self::SummaryShape => f.write_str("SQLite summaries require a signed integer total, an accessible rowid, and infallible expressions"),
-            Self::WherePlanShape => f.write_str("a SQLite WHERE predicate requires a filter-only plan"),
             Self::EmbeddedNul { param_index } => write!(f, "value {param_index} is text with a NUL character, which SQLite's text functions stop at"),
             Self::NonFiniteFloat => f.write_str("SQLite stores NaN as NULL, and LinqR has no infinite floats"),
             Self::UnsignedOverflow { value } => write!(f, "{value} does not fit SQLite's signed 64-bit integer"),
@@ -138,7 +136,7 @@ impl std::fmt::Display for SqliteRefusal {
             Self::FloatMembership => f.write_str("headless SQLite cannot decode exact floating-point membership sets"),
             Self::NullableKey => f.write_str("managed SQLite tables require a non-null key"),
             Self::IntegerArithmetic => f.write_str("headless SQLite cannot evaluate checked integer arithmetic"),
-            Self::CrossDatabaseJoin => f.write_str("all tables in a SQLite join must belong to the same database; use .seam() to execute across database boundaries"),
+            Self::CrossDatabaseJoin => f.write_str("all tables in a SQLite join must belong to the same database; use locally((left, right), max_rows) to execute across database boundaries"),
             Self::UnsupportedOperator(op) => write!(f, "SQLite does not support operator `{op}`"),
             Self::UnsupportedColumnType(ty) => write!(f, "SQLite does not support column type `{ty}`"),
             Self::UnsupportedValue(val) => write!(f, "SQLite does not support scalar value `{val}`"),

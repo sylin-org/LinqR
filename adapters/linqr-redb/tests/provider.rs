@@ -1,11 +1,11 @@
-//! Embedded `redb` key-value provider certification, key-pushdown, persistence, and `.seam()` tests.
+//! Embedded `redb` key-value provider certification, key-pushdown, persistence, and `locally` tests.
 
 use linqr::prelude::*;
 use linqr_conformance::*;
 use linqr_parquet::Parquet;
 use linqr_redb::*;
 use linqr_sqlite::Sqlite;
-use linqr_store::{decode_rows, PhysicalRequest, PhysicalTemplate, Scalar, StorageError, SyncDriver};
+use linqr_store::{PhysicalRequest, Scalar, StorageError, SyncDriver};
 use std::collections::HashSet;
 use std::sync::Mutex;
 
@@ -21,122 +21,20 @@ impl RedbTarget {
             created: Mutex::new(HashSet::new()),
         }
     }
+}
 
-    fn prepare_slot<T: TckEntity>(&self, slot: usize, seed: &[T]) -> Result<String, StorageError> {
+impl StoreFixture for RedbTarget {
+    const NAME: &'static str = "linqr-redb";
+
+    fn seed<T: TckEntity>(
+        &self,
+        slot: usize,
+        seed: &[T],
+    ) -> Result<linqr_store::Dataset<'_, impl SyncDriver, T>, StorageError> {
         let name = format!("tck_{}_{slot}", bucket_name(T::schema()));
         self.db.replace_named(&name, seed)?;
         self.created.lock().unwrap().insert(name.clone());
-        Ok(name)
-    }
-}
-
-impl ConformanceTarget for RedbTarget {
-    const NAME: &'static str = "linqr-redb";
-
-    fn execute_rows<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<T>, StorageError> {
-        let bucket = self.prepare_slot(0, seed)?;
-        let relations = [bucket];
-        let raw = self.db.driver().query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })?;
-        decode_rows(raw)
-    }
-
-    fn execute_count<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<usize, StorageError> {
-        let bucket = self.prepare_slot(0, seed)?;
-        let relations = [bucket];
-        self.db.driver().query_count_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
-    }
-
-    fn execute_exists<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<bool, StorageError> {
-        let bucket = self.prepare_slot(0, seed)?;
-        let relations = [bucket];
-        self.db.driver().query_exists_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
-    }
-
-    fn execute_aggregate<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<Scalar>, StorageError> {
-        let bucket = self.prepare_slot(0, seed)?;
-        let relations = [bucket];
-        let mut rows = self.db.driver().query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })?;
-        rows.pop()
-            .ok_or_else(|| StorageError::engine("empty redb aggregate row"))
-    }
-
-    fn execute_projected<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        let bucket = self.prepare_slot(0, seed)?;
-        let relations = [bucket];
-        self.db.driver().query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
-    }
-
-    fn execute_multi_projected<L: TckEntity, R: TckEntity>(
-        &self,
-        left_seed: &[L],
-        right_seed: &[R],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        let left = self.prepare_slot(0, left_seed)?;
-        let right = self.prepare_slot(1, right_seed)?;
-        let slots = tpl.relation_slots();
-        let mut relations = Vec::with_capacity(slots);
-        relations.push(left);
-        for _ in 1..slots {
-            relations.push(right.clone());
-        }
-        self.db.driver().query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
+        Ok(self.db.dataset_named(name))
     }
 }
 
@@ -459,7 +357,7 @@ fn single_file_persistence_and_three_way_redb_parquet_sqlite_seam_join() {
 
     // 2. Feature flags in SQLite.
     let sqlite = Sqlite::in_memory().unwrap();
-    let flags = sqlite.create_table::<Flag>().unwrap();
+    let flags = sqlite.blocking().create_table::<Flag>().unwrap();
     sqlite
         .insert(&[
             Flag { id: 10, account_id: 1, enabled: true },
@@ -482,10 +380,10 @@ fn single_file_persistence_and_three_way_redb_parquet_sqlite_seam_join() {
     let scoped_events = pq.dataset::<Event>().scoped(|e| e.tenant == 7);
 
     // Three-way federated join across KV (redb) + Relational (SQLite) + Columnar (Parquet)!
+    let (scoped_accounts, enabled_flags, scoped_events) = locally((&scoped_accounts, &enabled_flags, &scoped_events), 100);
     let rows: Vec<(String, i64)> = scoped_accounts
-        .seam()
-        .join(enabled_flags.seam().on(|a, f| a.id == f.account_id))
-        .join(scoped_events.seam().on(|a, _f, e| a.id == e.account_id))
+        .join(enabled_flags.on(|a, f| a.id == f.account_id))
+        .join(scoped_events.on(|a, _f, e| a.id == e.account_id))
         .select(|a, _f, e| (a.handle, e.ms))
         .order_by(|r| r.1)
         .all()

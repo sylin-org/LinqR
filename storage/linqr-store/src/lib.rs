@@ -3,7 +3,7 @@
 //!
 //! `linqr-store` depends only on `linqr` (and optional `linqr-store-macros` for `#[relational]` /
 //! `#[sql]`). Concrete drivers (`linqr-sqlite`, `linqr-sqlx`, `linqr-mongodb`, `linqr-jsondoc`)
-//! implement [`SyncDriver`] and/or [`AsyncDriver`] and inherit the full LinqR query surface,
+//! implement [`SyncDriver`] or [`AsyncDriver`] and inherit the full LinqR query surface,
 //! multi-relation joins, mandatory row scopes, stateless keyset
 //! pagination, and [`Monitor`](linqr::Monitor) lifecycle instrumentation automatically.
 
@@ -29,9 +29,9 @@ pub mod vector;
 
 pub use cache::{ArtifactCache, ArtifactCacheStats, PlanCompiler};
 pub use driver::{
-    AsyncDriver, AsyncVerifySchema, Collection, Dataset, Db, DriverBase, Open, PhysicalRequest,
+    AsyncDriver, Collection, Dataset, Db, DriverBase, Open, PhysicalRequest,
     RelatedDataset, ScopedCollection, ScopedDataset, ScopedTable, Sealed, StoreJoin,
-    StoreJoinedSource, SyncDriver, SyncVerifySchema, Table, VerifyExec,
+    StoreJoinedSource, SyncDriver, Table, VerifySchema,
 };
 pub use inspect::*;
 pub use linqr::{AsyncCursor, ReadyCursor, RunFacts, SyncCursor};

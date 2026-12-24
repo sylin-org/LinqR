@@ -228,6 +228,70 @@ pub trait ConformanceTarget {
     }
 }
 
+/// A reusable pair of fixtures on the same synchronous store. Replace the
+/// contents of the requested slot and return its mapped dataset. Distinct
+/// slots must stay independent even when both sides use the same schema.
+pub trait StoreFixture {
+    const NAME: &'static str;
+    fn seed<T: TckEntity>(
+        &self,
+        slot: usize,
+        rows: &[T],
+    ) -> Result<Dataset<'_, impl SyncDriver, T>, StorageError>;
+}
+
+fn request<'a>(tpl: &PhysicalTemplate, params: &[Scalar], relations: &'a [String]) -> PhysicalRequest<'a> {
+    PhysicalRequest {
+        template: tpl.clone(),
+        params: params.to_vec(),
+        relations,
+        exact_output_total: false,
+    }
+}
+
+impl<F: StoreFixture> ConformanceTarget for F {
+    const NAME: &'static str = F::NAME;
+
+    fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, StorageError> {
+        decode_rows(self.execute_projected(seed, tpl, params)?)
+    }
+
+    fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError> {
+        let source = self.seed(0, seed)?;
+        source.driver().query_count_sync(request(tpl, params, &[source.name().to_owned()]))
+    }
+
+    fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, StorageError> {
+        let source = self.seed(0, seed)?;
+        source.driver().query_exists_sync(request(tpl, params, &[source.name().to_owned()]))
+    }
+
+    fn execute_aggregate<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Scalar>, StorageError> {
+        let mut rows = self.execute_projected(seed, tpl, params)?;
+        if rows.len() != 1 {
+            return Err(StorageError::engine("expected one aggregate row"));
+        }
+        Ok(rows.pop().unwrap())
+    }
+
+    fn execute_projected<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Vec<Scalar>>, StorageError> {
+        let source = self.seed(0, seed)?;
+        source.driver().query_rows_sync(request(tpl, params, &[source.name().to_owned()]))
+    }
+
+    fn execute_multi_projected<L: TckEntity, R: TckEntity>(
+        &self, left_seed: &[L], right_seed: &[R], tpl: &PhysicalTemplate, params: &[Scalar],
+    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
+        let left = self.seed(0, left_seed)?;
+        let mut names = vec![left.name().to_owned()];
+        if tpl.relation_slots() > 1 {
+            let right = self.seed(1, right_seed)?;
+            names.resize(tpl.relation_slots(), right.name().to_owned());
+        }
+        left.driver().query_rows_sync(request(tpl, params, &names))
+    }
+}
+
 // --- Mutant 1: `RejectAllDriver` rejects everything (exercises the mandatory baseline) ---
 #[derive(Clone)]
 pub struct RejectAllDriver;

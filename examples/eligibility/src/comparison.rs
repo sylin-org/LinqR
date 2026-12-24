@@ -2,7 +2,6 @@
 //! This module is test instrumentation. Production only needs the policy and its consumers.
 use super::{backfill, Invoice};
 use linqr::policy::Triage;
-use linqr_sqlx::PostgresStatement;
 use sqlx::PgConnection;
 use std::time::{Duration, Instant};
 
@@ -70,10 +69,10 @@ pub async fn measure(
     db: &mut PgConnection,
     batch: i64,
     minimum: i64,
-    predicate: &PostgresStatement,
+    rule: &linqr::Rule<Invoice>,
     expected: &[i64],
-) -> sqlx::Result<()> {
-    let plan = backfill(predicate, batch, true)
+) -> anyhow::Result<()> {
+    let plan = backfill(rule, batch, true)?
         .build_query_scalar::<String>()
         .fetch_all(&mut *db)
         .await?;
@@ -92,7 +91,7 @@ pub async fn measure(
         for index in [pair % 2, 1 - pair % 2] {
             let start = Instant::now();
             let ids = if index == 0 {
-                backfill(predicate, batch, false)
+                backfill(rule, batch, false)?
                     .build_query_scalar::<i64>()
                     .fetch_all(&mut *db)
                     .await?

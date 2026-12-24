@@ -74,7 +74,7 @@ impl std::fmt::Display for ParquetRefusal {
             ParquetRefusal::InvalidParquet(msg) => write!(f, "invalid Parquet data: {msg}"),
             ParquetRefusal::Io(msg) => write!(f, "Parquet I/O error: {msg}"),
             ParquetRefusal::DifferentDatabase => f.write_str(
-                "joining Parquet handles from different store instances; use .seam() to execute across store boundaries",
+                "joining Parquet handles from different store instances; use locally((left, right), max_rows) to execute across store boundaries",
             ),
             ParquetRefusal::UnknownDataset(name) => {
                 write!(f, "unknown Parquet dataset `{name}`")
@@ -687,14 +687,6 @@ fn extract_typed_bounds(
     }
 }
 
-fn invalid_parameter(error: EvalError) -> StorageError {
-    match error {
-        EvalError::NonFiniteFloat => StorageError::value(ParquetRefusal::NonFiniteFloat),
-        EvalError::InvalidValue(e) => StorageError::value(e),
-        other => StorageError::Eval(other),
-    }
-}
-
 impl DriverBase for ParquetDriver {
     type Family = linqr::SyncAdapter;
     type Explanation = Result<ExecutionPlan, StorageError>;
@@ -716,7 +708,7 @@ impl DriverBase for ParquetDriver {
         mut req: PhysicalRequest<'_>,
         description: String,
     ) -> Self::Explanation {
-        let (plan, cache_hit) = compile_cached_columnar(req.prepare_inputs(invalid_parameter)?);
+        let (plan, cache_hit) = compile_cached_columnar(req.prepare_inputs::<Self>()?);
         // Keep step names structural (no column names or predicate operands, preserving sealed
         // mandatory scope privacy).
         let mut steps = Vec::new();
@@ -747,11 +739,19 @@ impl DriverBase for ParquetDriver {
 }
 
 impl InputDriver for ParquetDriver {
+    fn invalid_parameter(error: EvalError) -> StorageError {
+        match error {
+            EvalError::NonFiniteFloat => StorageError::value(ParquetRefusal::NonFiniteFloat),
+            EvalError::InvalidValue(e) => StorageError::value(e),
+            other => StorageError::Eval(other),
+        }
+    }
+
     fn inputs(
         &self,
         req: &mut PhysicalRequest<'_>,
     ) -> Result<Vec<InputRows<impl InputRow + 'static>>, StorageError> {
-        let (plan, _) = compile_cached_columnar(req.prepare_inputs(invalid_parameter)?);
+        let (plan, _) = compile_cached_columnar(&req.template);
         plan.relations
             .iter()
             .zip(req.relations)

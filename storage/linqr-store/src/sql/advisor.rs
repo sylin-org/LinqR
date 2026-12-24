@@ -1,12 +1,12 @@
 //! Static SQL index advisor (`S6`) synthesizing B-tree, covering, and partial indexes from
-//! LinqR [`Plan`], [`Rule`](linqr::Rule), and [`Question`](linqr::Question)
+//! LinqR [`Plan`](linqr::Plan), [`Rule`](linqr::Rule), and [`Question`](linqr::Question)
 //! specifications using classic **ESR** (**Equality, Sort, Range**) ordering.
 
 use crate::sql::chunks::quote_ident;
 use crate::sql::{column_name, table_name};
 use linqr::entity::Schema;
 use linqr::ir::{
-    CmpOp, ExprId, ExprNode, FieldId, LogicalPlan, LogicalStage, Plan, PlanArena, Scalar, SortDir,
+    CmpOp, ExprId, ExprNode, FieldId, LogicalPlan, LogicalStage, PlanArena, Scalar, SortDir,
     ValueKind,
 };
 use linqr::Queryable;
@@ -88,8 +88,9 @@ impl IndexAdvisor {
         }
     }
 
-    /// Inspects a raw [`LogicalPlan`] and records its index candidates and warnings.
-    pub fn observe_logical<T: Queryable>(&mut self, plan: &LogicalPlan<T>) -> &mut Self {
+    /// Learn from a rule, selection or question without executing it.
+    pub fn observe<T: Queryable>(&mut self, input: impl AsRef<LogicalPlan<T>>) -> &mut Self {
+        let plan = input.as_ref();
         if plan.capture_error().is_some() {
             return self;
         }
@@ -153,21 +154,6 @@ impl IndexAdvisor {
             self.candidates.push(candidate);
         }
         self
-    }
-
-    /// Inspects any [`Plan<T, Out, M>`].
-    pub fn observe_plan<T: Queryable, Out, M>(&mut self, plan: &Plan<T, Out, M>) -> &mut Self {
-        self.observe_logical(plan)
-    }
-
-    /// Inspects a detached [`Question`](linqr::Question).
-    pub fn observe_question<T: Queryable, K>(&mut self, question: &linqr::Question<T, K>) -> &mut Self {
-        self.observe_logical(question.plan())
-    }
-
-    /// Inspects a reusable [`Rule`](linqr::Rule).
-    pub fn observe_filter<T: Queryable>(&mut self, filter: &linqr::Rule<T>) -> &mut Self {
-        self.observe_logical(filter)
     }
 
     /// Records a join/foreign-key column on `T`. Non-primary join keys receive an index
@@ -331,16 +317,17 @@ impl IndexAdvisor {
     }
 }
 
-/// Convenience helper advising indexes for a collection of [`LogicalPlan`]s over `T`.
-pub fn advise_indexes<'a, T: Queryable>(
-    dialect: IndexDialect,
-    plans: impl IntoIterator<Item = &'a LogicalPlan<T>>,
-) -> AdviceReport {
-    let mut advisor = IndexAdvisor::new(dialect);
-    for plan in plans {
-        advisor.observe_logical(plan);
+impl IndexDialect {
+    /// Suggest indexes for a workload. No connection is opened or DDL applied.
+    pub fn advise_indexes<T: Queryable>(
+        self, workload: impl IntoIterator<Item = impl AsRef<LogicalPlan<T>>>,
+    ) -> AdviceReport {
+        let mut advisor = IndexAdvisor::new(self);
+        for input in workload {
+            advisor.observe(input);
+        }
+        advisor.finish()
     }
-    advisor.finish()
 }
 
 struct PlanCollector<'a> {
@@ -788,7 +775,7 @@ mod tests {
             .query(|o| o.created_at >= 100 && o.tenant_id == 42 && o.status == "open")
             .order_by(|o| o.total_cents.desc());
 
-        let report = advise_indexes(IndexDialect::Postgres, [&*plan]);
+        let report = IndexDialect::Postgres.advise_indexes([&plan]);
         assert!(report.warnings.is_empty());
         assert_eq!(report.indexes.len(), 1);
         let idx = &report.indexes[0];
@@ -814,7 +801,7 @@ mod tests {
             .query(|o| o.tenant_id == 7)
             .select(|o| (o.status, o.total_cents));
 
-        let pg = advise_indexes(IndexDialect::Postgres, [&*plan]);
+        let pg = IndexDialect::Postgres.advise_indexes([&plan]);
         assert_eq!(pg.indexes.len(), 1);
         assert_eq!(pg.indexes[0].include, vec!["status", "total_cents"]);
         assert_eq!(
@@ -822,7 +809,7 @@ mod tests {
             r#"CREATE INDEX IF NOT EXISTS "idx_orders_tenant_id" ON "orders" ("tenant_id") INCLUDE ("status", "total_cents")"#
         );
 
-        let sqlite = advise_indexes(IndexDialect::Sqlite, [&*plan]);
+        let sqlite = IndexDialect::Sqlite.advise_indexes([&plan]);
         assert_eq!(sqlite.indexes.len(), 1);
         assert!(sqlite.indexes[0].include.is_empty());
         assert_eq!(
@@ -834,7 +821,7 @@ mod tests {
     #[test]
     fn later_sorts_are_primary_in_the_advised_index() {
         let plan = Order::plan().order_by(|o| o.created_at).order_by(|o| o.total_cents.desc());
-        let report = advise_indexes(IndexDialect::Postgres, [&*plan]);
+        let report = IndexDialect::Postgres.advise_indexes([&plan]);
         assert_eq!(report.indexes[0].columns, [
             ("total_cents".to_owned(), SortDir::Desc),
             ("created_at".to_owned(), SortDir::Asc),
@@ -844,7 +831,7 @@ mod tests {
     #[test]
     fn skips_primary_key_only_index() {
         let pk_only = Order::plan().query(|o| o.id == 1);
-        let report = advise_indexes(IndexDialect::Postgres, [&*pk_only]);
+        let report = IndexDialect::Postgres.advise_indexes([&pk_only]);
         assert!(report.indexes.is_empty());
         assert!(report.warnings.is_empty());
     }
@@ -859,7 +846,7 @@ mod tests {
             .order_by(|o| o.created_at.desc())
             .select(|o| o.total_cents);
 
-        let report = advise_indexes(IndexDialect::Postgres, [&*narrow, &*wider]);
+        let report = IndexDialect::Postgres.advise_indexes([narrow.as_ref(), wider.as_ref()]);
         assert_eq!(report.indexes.len(), 1);
         let idx = &report.indexes[0];
         assert_eq!(
@@ -880,9 +867,9 @@ mod tests {
 
         let mut advisor = IndexAdvisor::new(IndexDialect::Postgres);
         advisor
-            .observe_plan(&contains_plan)
-            .observe_plan(&expr_filter)
-            .observe_plan(&expr_sort);
+            .observe(&contains_plan)
+            .observe(&expr_filter)
+            .observe(&expr_sort);
         let report = advisor.finish();
 
         assert!(report.indexes.is_empty());
@@ -903,9 +890,9 @@ mod tests {
 
         let mut advisor = IndexAdvisor::new(IndexDialect::Postgres);
         advisor
-            .observe_filter(&scope)
-            .observe_question(&question)
-            .observe_filter(&filter)
+            .observe(&scope)
+            .observe(&question)
+            .observe(&filter)
             .observe_join_key::<Order>(FieldId(4)); // total_cents (not PK, not covered)
 
         let report = advisor.finish();
@@ -936,7 +923,7 @@ mod tests {
             .order_by(|e| e.embedding.inner_product(&q).desc())
             .take(5);
 
-        let report = advise_indexes(IndexDialect::Postgres, [&*l2, &*cos, &*ip]);
+        let report = IndexDialect::Postgres.advise_indexes([&l2, &cos, &ip]);
         assert!(
             report.warnings.is_empty(),
             "expected no ExpressionSort warnings for pgvector HNSW sorts: {:?}",

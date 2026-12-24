@@ -651,12 +651,10 @@ impl<'a> AsyncDriver<'a> for SqlxSqliteDriver<'a> {
     }
 }
 
-impl<'a> linqr_store::AsyncVerifySchema<'a> for SqlxSqliteDriver<'a> {
-    fn verify_schema_async(
-        self,
-        schema: &'static Schema,
-        relation: String,
-    ) -> BoxFuture<'a, Result<(), StorageError>> {
+impl<'a> linqr_store::VerifySchema for SqlxSqliteDriver<'a> {
+    type Verification = BoxFuture<'a, Result<(), StorageError>>;
+
+    fn verify_schema(self, schema: &'static Schema, relation: String) -> Self::Verification {
         Box::pin(async move {
             use linqr_store::sql::{verify_sqlite_catalog, SqliteColumnInfo};
             let info_sql = "SELECT name, type, \"notnull\", pk FROM pragma_table_xinfo(?1)";

@@ -781,7 +781,7 @@ fn document_artifacts_are_value_free_and_cached_by_template() {
     sql_db.insert(&data).unwrap();
     let sql_rels = [sql_table.name().to_owned()];
     let r1 = decode_rows::<Incident>(
-        sql_db
+        sql_db.blocking()
             .driver()
             .query_rows_sync(PhysicalRequest {
                 template: t1.clone(),
@@ -794,7 +794,7 @@ fn document_artifacts_are_value_free_and_cached_by_template() {
     .unwrap();
     assert_eq!(ids(&r1), vec![6]);
     let r2 = decode_rows::<Incident>(
-        sql_db
+        sql_db.blocking()
             .driver()
             .query_rows_sync(PhysicalRequest {
                 template: t1,

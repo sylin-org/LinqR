@@ -42,12 +42,13 @@ impl InputRow for Record {
 #[derive(Clone)]
 struct Snapshot {
     records: &'static [Record],
+    opens: Arc<AtomicUsize>,
     reads: Arc<AtomicUsize>,
 }
 
 impl Snapshot {
-    fn bind(request: &mut PhysicalRequest<'_>) -> Result<(), StorageError> {
-        let template = request.prepare_inputs(Self::runtime_error)?;
+    fn bind(request: &PhysicalRequest<'_>) -> Result<(), StorageError> {
+        let template = &request.template;
         if template.schema != Ticket::schema()
             || template.is_multi_relation()
             || request.relations != ["tickets"]
@@ -71,7 +72,8 @@ impl DriverBase for Snapshot {
     }
 
     fn explain_request(&self, mut req: PhysicalRequest<'_>, logical: String) -> Self::Explanation {
-        Self::bind(&mut req)?;
+        req.prepare_inputs::<Self>()?;
+        Self::bind(&req)?;
         Ok(req.explain_inputs(
             "snapshot",
             logical,
@@ -91,6 +93,7 @@ impl InputDriver for Snapshot {
         req: &mut PhysicalRequest<'_>,
     ) -> Result<Vec<InputRows<impl InputRow + 'static>>, StorageError> {
         Self::bind(req)?;
+        self.opens.fetch_add(1, Relaxed);
         let reads = self.reads.clone();
         let rows: InputRows<Record> = Box::new(self.records.iter().copied().map(move |r| {
             reads.fetch_add(1, Relaxed);
@@ -111,6 +114,7 @@ fn a_native_snapshot_inherits_the_query_language() -> Result<(), StorageError> {
             Record(4, 1, true, b"later"),
             Record(5, 1, true, b"urgent A"),
         ],
+        opens: Arc::default(),
         reads: reads.clone(),
     });
     let urgent = Ticket::plan().query(|t| t.open && t.title.trim().starts_with("urgent"));
@@ -126,9 +130,11 @@ fn a_native_snapshot_inherits_the_query_language() -> Result<(), StorageError> {
     let missing = db.dataset_named::<Ticket>("missing");
     assert!(urgent.on(&missing).explain().is_err());
     assert!(urgent.on(&missing).count().is_err());
+    assert_eq!(db.driver().opens.load(Relaxed), 0);
     assert_eq!(reads.load(Relaxed), 0);
 
     assert!(urgent.on(&tickets).exists()?);
+    assert_eq!(db.driver().opens.load(Relaxed), 1);
     assert_eq!(reads.swap(0, Relaxed), 2);
     assert_eq!(urgent.on(&tickets).count()?, 2);
     assert_eq!(reads.swap(0, Relaxed), 5);
@@ -156,13 +162,32 @@ fn a_reader_can_inspect_demand_before_acquiring_a_snapshot() {
         relations: &["tickets".into()],
         exact_output_total: false,
     };
-    let prepared = req.prepare_inputs(Snapshot::runtime_error).unwrap();
+    let prepared = req.prepare_inputs::<Snapshot>().unwrap();
     let inputs = prepared.map_inputs(|_, _, filter| filter.is_some());
     assert!(inputs[0].access);
     assert_eq!(inputs[0].demanded_columns, [1, 2]);
     req.params.clear();
-    assert!(Snapshot::bind(&mut req).is_err());
+    assert!(req.prepare_inputs::<Snapshot>().is_err());
     req.params.push(Scalar::U64(2));
     req.relations = &[];
-    assert!(Snapshot::bind(&mut req).is_err());
+    assert!(req.prepare_inputs::<Snapshot>().is_err());
+}
+
+#[test]
+fn a_bad_binding_never_opens_a_reader() {
+    use linqr_store::SyncDriver;
+    let source = Snapshot {
+        records: &[Record(1, 1, true, b"ok")],
+        opens: Arc::default(),
+        reads: Arc::default(),
+    };
+    let question = Ticket::rule(|t| t.tenant == 42).count();
+    let (template, _) = linqr_store::lower_to_physical(None, question.plan(), linqr::Fetch::All).unwrap();
+    let request = PhysicalRequest {
+        template, params: vec![], relations: &["tickets".into()], exact_output_total: false,
+    };
+    assert!(source.query_count_sync(request.clone()).is_err());
+    assert!(source.clone().open_cursor_sync(request).is_err());
+    assert_eq!(source.opens.load(Relaxed), 0);
+    assert_eq!(source.reads.load(Relaxed), 0);
 }

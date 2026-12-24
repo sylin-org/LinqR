@@ -58,7 +58,7 @@ impl std::fmt::Display for RedbRefusal {
             RedbRefusal::CorruptValue(msg) => write!(f, "corrupt redb value: {msg}"),
             RedbRefusal::Storage(msg) => write!(f, "redb storage error: {msg}"),
             RedbRefusal::DifferentDatabase => f.write_str(
-                "joining redb handles from different database instances; use .seam() to execute across database boundaries",
+                "joining redb handles from different database instances; use locally((left, right), max_rows) to execute across database boundaries",
             ),
         }
     }
@@ -236,14 +236,6 @@ fn redb_err(err: impl std::fmt::Display) -> StorageError {
     StorageError::engine(RedbRefusal::Storage(err.to_string()))
 }
 
-fn invalid_parameter(error: EvalError) -> StorageError {
-    match error {
-        EvalError::NonFiniteFloat => StorageError::value(RedbRefusal::NonFiniteFloat),
-        EvalError::InvalidValue(e) => StorageError::value(e),
-        other => StorageError::Eval(other),
-    }
-}
-
 impl DriverBase for RedbDriver {
     type Family = linqr::SyncAdapter;
     type Explanation = Result<ExecutionPlan, StorageError>;
@@ -265,7 +257,7 @@ impl DriverBase for RedbDriver {
         mut req: PhysicalRequest<'_>,
         description: String,
     ) -> Self::Explanation {
-        let (plan, cache_hit) = compile_cached_kv(req.prepare_inputs(invalid_parameter)?);
+        let (plan, cache_hit) = compile_cached_kv(req.prepare_inputs::<Self>()?);
         let mut steps = Vec::new();
         for rel in &plan.relations {
             let (label, kind) = match rel.resolve(&req.params) {
@@ -288,11 +280,19 @@ impl DriverBase for RedbDriver {
 }
 
 impl InputDriver for RedbDriver {
+    fn invalid_parameter(error: EvalError) -> StorageError {
+        match error {
+            EvalError::NonFiniteFloat => StorageError::value(RedbRefusal::NonFiniteFloat),
+            EvalError::InvalidValue(e) => StorageError::value(e),
+            other => StorageError::Eval(other),
+        }
+    }
+
     fn inputs(
         &self,
         req: &mut PhysicalRequest<'_>,
     ) -> Result<Vec<InputRows<impl InputRow + 'static>>, StorageError> {
-        let (plan, _) = compile_cached_kv(req.prepare_inputs(invalid_parameter)?);
+        let (plan, _) = compile_cached_kv(&req.template);
         // Every table and range owns a guard on the same read snapshot.
         let txn = self.inner.db.begin_read().map_err(redb_err)?;
         plan.relations

@@ -36,6 +36,10 @@ impl<T: Queryable> Page<T> {
     }
 }
 
+impl<T: Queryable, K> AsRef<LogicalPlan<T>> for Question<T, K> {
+    fn as_ref(&self) -> &LogicalPlan<T> { self.plan() }
+}
+
 impl<T: Queryable, K: Clone> Clone for Question<T, K> {
     fn clone(&self) -> Self {
         let input = match &self.input {

@@ -101,13 +101,13 @@ On vectors whose elements implement `Ord`, call `LinqSource::max(&tickets, |t| t
 | `except(&other)` | Keep rows accepted by this filter and rejected by the other. | `let newly_eligible = after.except(&before).count();` |
 | `Rule::{matches, change}` | Evaluate a `Rule<T>` on one row or classify `(before, after)` into a `Delta`. | `active.change(Some(&old), Some(&new))?` |
 | `join` / `left_join` | Inner and left outer joins within one database (`NullableRow<R>` on the right of `left_join`, multi-row `q!(\|a, b\| ..)` supported). | `orders.join(items.on(\|o, i\| o.id == i.order_id))` |
-| `seam` / `seam_async` | Explicit cross-source federated join across heterogeneous backends with sealed per-branch scopes, column pruning, and batched `IN` pushdown. | `pg_orders.seam_async().join(mongo_tiers.seam_async().on(\|o, t\| o.tier_id == t.id))` |
-| `verify` | Verify live SQLite or PostgreSQL table schema, nullability, unique keys, and `COLLATE "C"` (`SchemaDrift`). | `table.verify().await?` or `db.verify::<Ticket>().run()?` |
+| `locally` | Join different sources under one input row budget. Each branch keeps its scope. | `let (o, t) = locally((&orders, &tiers), 500); o.join(t.on(\|o, t\| o.tier_id == t.id))` |
+| `verify` | Verify live SQLite or PostgreSQL table schema, nullability, unique keys, and `COLLATE "C"` (`SchemaDrift`). | `table.verify().await?` or `db.blocking().table::<Ticket>().verify()?` |
 | `with` / `without` | Keep each parent once if the relationship holds / fails. Reuse `lines.on(&items)` with `at_least(n)`, `every(rule.test())` or `sum(value).above(n)`. | `orders.with(items.on(\|o, i\| o.id == i.order_id))` |
 | `#[rules]` with `#[must]` and `#[should]` | Collect required (`Must`) and advisory (`Warn`) checks; slice with `policy.only(severity)`. | `let policy = Ticket::policy();` |
 | `Rule` (`feature = "verify"`) | Prove `is_satisfiable`, `implies`, `is_disjoint`, `compare`, materialize concrete `T` counterexamples, and `policy.audit_rules()`. | `critical.implies(&urgent)` |
 | `Router<T>` (`feature = "router"`) | Find matching subscriptions for an event or a change to a row. | `router.route(&event)` or `router.route_cdc(Some(&old), Some(&new))` |
-| `sql::advise_indexes` | Suggest indexes from logical plans with the `linqr-store` feature `sql`. | `advise_indexes(IndexDialect::Postgres, [&*plan])` |
+| `IndexDialect::advise_indexes` | Suggest indexes from logical plans with the `linqr-store` feature `sql`. | `IndexDialect::Postgres.advise_indexes([&plan])` |
 
 ## Defining a rule and asking for index advice
 
@@ -116,7 +116,7 @@ The `policy` feature enables rule collections, and `linqr-store`'s `sql` feature
 <!-- example: policy_and_indexes -->
 ```rust
 use linqr::prelude::*;
-use linqr_store::sql::{advise_indexes, IndexDialect};
+use linqr_store::sql::IndexDialect;
 
 #[derive(Queryable)]
 struct Ticket { id: u64, points: i64 }
@@ -130,5 +130,5 @@ impl Ticket {
 
 let policy = Ticket::policy();
 let plan = Ticket::rule(|t| t.estimated()).order_by(|t| t.id);
-let advice = advise_indexes(IndexDialect::Postgres, [&*plan]);
+let advice = IndexDialect::Postgres.advise_indexes([&plan]);
 ```

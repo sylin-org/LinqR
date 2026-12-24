@@ -105,6 +105,11 @@ pub trait JoinInput: Sized {
     type Spec: BindInput<Self::Handles, Source = Self::Source>;
     type Handles;
     fn into_branch(self) -> (Branch<Self::Row, Self::Spec>, Self::Handles);
+
+    fn into_source_plan(self) -> (Self::Source, Plan<Self::Row>) {
+        let (branch, handles) = self.into_branch();
+        (branch.input.attach(handles), Plan::from_logical(branch.plan))
+    }
 }
 impl<S: JoinSource> JoinInput for S {
     type Row = S::Entity;
@@ -625,7 +630,7 @@ where
 #[diagnostic::on_unimplemented(
     message = "cannot implicitly join sources from different backends (`{Self}` vs `{B}`)",
     label = "this source uses a different execution backend than the left side",
-    note = "call .seam() on the left source to execute an explicit cross-source join with column pruning and key pushdown"
+    note = "use locally((left, right), max_rows) to execute an explicit cross-source join with column pruning and key pushdown"
 )]
 pub trait SameBackend<B> {}
 impl<B> SameBackend<B> for B {}

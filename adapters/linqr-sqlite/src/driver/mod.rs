@@ -48,8 +48,8 @@ impl Drop for SqliteInner {
     }
 }
 
-/// Managed SQLite driver implementing [`DriverBase`], [`SyncDriver`], and
-/// [`AsyncDriver<'static>`] (`AsyncAdapter`).
+/// Managed SQLite uses [`AsyncDriver`] on the worker and [`SyncDriver`]
+/// on a [`blocking`](SqliteDriver::blocking) handle.
 ///
 /// Synchronous `db.blocking()` executions run directly on the guarded connection without a thread hop,
 /// while `.await` executions dispatch work onto a dedicated background `std::thread` owned by
@@ -449,7 +449,7 @@ impl<F: 'static> DriverBase for SqliteDriver<F> {
     }
 }
 
-impl<F: 'static> SyncDriver for SqliteDriver<F> {
+impl SyncDriver for SqliteDriver<linqr::SyncAdapter> {
     type Cursor<'a> = SqliteCursor;
 
     fn query_rows_sync(&self, req: PhysicalRequest<'_>) -> Result<Vec<Vec<Scalar>>, StorageError> {
@@ -576,23 +576,19 @@ impl AsyncDriver<'static> for SqliteDriver {
 }
 
 
-impl<F: 'static> linqr_store::SyncVerifySchema for SqliteDriver<F> {
-    fn verify_schema_sync(
-        &self,
-        schema: &'static Schema,
-        relation: &str,
-    ) -> Result<(), StorageError> {
+impl linqr_store::VerifySchema for SqliteDriver<linqr::SyncAdapter> {
+    type Verification = Result<(), StorageError>;
+
+    fn verify_schema(self, schema: &'static Schema, relation: String) -> Self::Verification {
         let conn = self.lock_conn()?;
-        verify_sqlite_on_conn(&conn, schema, relation)
+        verify_sqlite_on_conn(&conn, schema, &relation)
     }
 }
 
-impl linqr_store::AsyncVerifySchema<'static> for SqliteDriver {
-    fn verify_schema_async(
-        self,
-        schema: &'static Schema,
-        relation: String,
-    ) -> BoxFuture<'static, Result<(), StorageError>> {
+impl linqr_store::VerifySchema for SqliteDriver {
+    type Verification = BoxFuture<'static, Result<(), StorageError>>;
+
+    fn verify_schema(self, schema: &'static Schema, relation: String) -> Self::Verification {
         self.dispatch_async(move |conn| verify_sqlite_on_conn(conn, schema, &relation))
     }
 }

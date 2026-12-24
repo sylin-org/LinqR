@@ -9,8 +9,8 @@ use linqr_conformance::fixture::*;
 use linqr_conformance::*;
 use linqr_sqlite::*;
 use linqr_store::{
-    decode_rows, lower_to_physical, PhysicalRequest, PhysicalTemplate, PlanCompiler,
-    Scalar, StorageError, SyncDriver, Fetch,
+    lower_to_physical, PlanCompiler,
+    StorageError, SyncDriver, Fetch,
 };
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -199,19 +199,27 @@ async fn sync_and_async_scope_permit_seek_and_cache() -> anyhow::Result<()> {
 
 /// Reusable SQLite fixture across all TCK cases & mutants (DDL created once per table slot).
 struct SqliteTarget {
-    db: Db<'static, SqliteDriver>,
+    db: Db<'static, SqliteDriver<linqr::SyncAdapter>>,
     created: Mutex<HashSet<String>>,
 }
 
 impl SqliteTarget {
     fn new() -> Self {
         Self {
-            db: Sqlite::in_memory().expect("in-memory sqlite"),
+            db: Sqlite::in_memory().expect("in-memory sqlite").blocking(),
             created: Mutex::new(HashSet::new()),
         }
     }
+}
 
-    fn prepare_slot<T: TckEntity>(&self, slot: usize, seed: &[T]) -> Result<String, StorageError> {
+impl StoreFixture for SqliteTarget {
+    const NAME: &'static str = "linqr-sqlite";
+
+    fn seed<T: TckEntity>(
+        &self,
+        slot: usize,
+        seed: &[T],
+    ) -> Result<linqr_store::Dataset<'_, impl SyncDriver, T>, StorageError> {
         let name = format!("_tck_{slot}_{}", T::schema().entity.to_lowercase());
         {
             let mut created = self.created.lock().unwrap();
@@ -221,117 +229,7 @@ impl SqliteTarget {
             }
         }
         self.db.replace_rows_named(&name, seed)?;
-        Ok(name)
-    }
-}
-
-impl ConformanceTarget for SqliteTarget {
-    const NAME: &'static str = "linqr-sqlite";
-
-    fn execute_rows<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<T>, StorageError> {
-        let table = self.prepare_slot(0, seed)?;
-        let relations = [table];
-        let raw = self.db.driver().query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })?;
-        decode_rows(raw)
-    }
-
-    fn execute_count<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<usize, StorageError> {
-        let table = self.prepare_slot(0, seed)?;
-        let relations = [table];
-        self.db.driver().query_count_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
-    }
-
-    fn execute_exists<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<bool, StorageError> {
-        let table = self.prepare_slot(0, seed)?;
-        let relations = [table];
-        self.db.driver().query_exists_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
-    }
-
-    fn execute_aggregate<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<Scalar>, StorageError> {
-        let table = self.prepare_slot(0, seed)?;
-        let relations = [table];
-        let mut rows = self.db.driver().query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })?;
-        rows.pop()
-            .ok_or_else(|| StorageError::engine("empty sqlite aggregate row"))
-    }
-
-    fn execute_projected<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        let table = self.prepare_slot(0, seed)?;
-        let relations = [table];
-        self.db.driver().query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
-    }
-
-    fn execute_multi_projected<L: TckEntity, R: TckEntity>(
-        &self,
-        left_seed: &[L],
-        right_seed: &[R],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        let left = self.prepare_slot(0, left_seed)?;
-        let right = self.prepare_slot(1, right_seed)?;
-        let slots = tpl.relation_slots();
-        let mut relations = Vec::with_capacity(slots);
-        relations.push(left);
-        for _ in 1..slots {
-            relations.push(right.clone());
-        }
-        self.db.driver().query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
+        Ok(self.db.dataset_named(name))
     }
 }
 
@@ -550,7 +448,7 @@ fn complex_ends_with_and_nullable_in_set_execute_on_sqlite() -> anyhow::Result<(
 }
 
 #[tokio::test]
-async fn table_and_db_verify_detect_all_sqlite_schema_drifts() -> anyhow::Result<()> {
+async fn mapped_tables_verify_the_live_sqlite_schema() -> anyhow::Result<()> {
     use linqr_store::SchemaDrift;
 
     #[derive(Queryable)]
@@ -560,14 +458,15 @@ async fn table_and_db_verify_detect_all_sqlite_schema_drifts() -> anyhow::Result
         score: i64,
     }
 
-    // 1. Managed create_table passes both sync .run() and async .await.
+    // 1. Managed create_table passes on the worker and on the calling thread.
     let db = Sqlite::in_memory()?;
     let tbl = db.create_table::<Item>()?;
-    tbl.verify().run()?;
-    db.verify::<Item>().await?;
+    tbl.verify().await?;
+    db.blocking().table::<Item>().verify()?;
 
     // 2. Missing table.
-    let err = db.verify_named::<Item>("missing_tbl").run().unwrap_err();
+    let missing = db.table_named::<Item>("missing_tbl");
+    let err = missing.verify().await.unwrap_err();
     assert!(matches!(
         err.reason::<SchemaDrift>(),
         Some(SchemaDrift::MissingTable { table }) if table == "missing_tbl"
@@ -585,23 +484,23 @@ async fn table_and_db_verify_detect_all_sqlite_schema_drifts() -> anyhow::Result
     let raw = Sqlite::from_connection(conn)?;
 
     assert!(matches!(
-        raw.verify_named::<Item>("missing_col").run().unwrap_err().reason::<SchemaDrift>(),
+        raw.blocking().table_named::<Item>("missing_col").verify().unwrap_err().reason::<SchemaDrift>(),
         Some(SchemaDrift::MissingColumn { column, .. }) if column == "score"
     ));
     assert!(matches!(
-        raw.verify_named::<Item>("bad_type").run().unwrap_err().reason::<SchemaDrift>(),
+        raw.blocking().table_named::<Item>("bad_type").verify().unwrap_err().reason::<SchemaDrift>(),
         Some(SchemaDrift::TypeMismatch { column, .. }) if column == "title"
     ));
     assert!(matches!(
-        raw.verify_named::<Item>("bad_null").run().unwrap_err().reason::<SchemaDrift>(),
+        raw.blocking().table_named::<Item>("bad_null").verify().unwrap_err().reason::<SchemaDrift>(),
         Some(SchemaDrift::NullabilityMismatch { column, expected_nullable: false, actual_nullable: true, .. }) if column == "title"
     ));
     assert!(matches!(
-        raw.verify_named::<Item>("bad_coll").run().unwrap_err().reason::<SchemaDrift>(),
+        raw.blocking().table_named::<Item>("bad_coll").verify().unwrap_err().reason::<SchemaDrift>(),
         Some(SchemaDrift::CollationMismatch { column, expected, actual, .. }) if column == "title" && expected == "BINARY" && actual == "NOCASE"
     ));
     assert!(matches!(
-        raw.verify_named::<Item>("no_pk").run().unwrap_err().reason::<SchemaDrift>(),
+        raw.blocking().table_named::<Item>("no_pk").verify().unwrap_err().reason::<SchemaDrift>(),
         Some(SchemaDrift::MissingUniqueKey { columns, .. }) if columns == &["id"]
     ));
     Ok(())

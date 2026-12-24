@@ -59,7 +59,7 @@ pub use linqr_store::{
     StorageError, SyncDriver,
 };
 
-use linqr::{Decimal, Queryable, RunFacts, SyncCursor};
+use linqr::{Decimal, Queryable, RunFacts};
 use linqr_store::{enum_value, PhysicalTemplate, PlanCompiler, Real, Scalar, Schema, ValueKind, ValueType};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -84,7 +84,7 @@ impl std::fmt::Display for JsonDocRefusal {
             JsonDocRefusal::NonFiniteFloat => f.write_str("JSON has no NaN and no infinity"),
             JsonDocRefusal::Shape(e) => write!(f, "{e}"),
             JsonDocRefusal::DifferentDatabase => {
-                f.write_str("joining JsonDoc handles from different database instances; use .seam() to execute across database boundaries")
+                f.write_str("joining JsonDoc handles from different database instances; use locally((left, right), max_rows) to execute across database boundaries")
             }
         }
     }
@@ -305,56 +305,13 @@ fn decode(ty: ValueType, raw: Value) -> Result<Scalar, StorageError> {
     })
 }
 
-pub enum DocOutput {
-    /// Whole documents (no projection stage).
-    Docs(Vec<Value>),
-    /// One list of projected values per document.
-    Rows(Vec<Vec<Value>>),
-    /// One list of aggregate values across the whole pipeline.
-    Aggregate(Vec<Value>),
-    Count(usize),
-    Exists(bool),
-}
-
-pub fn run_pipeline(
-    art: &DocPipeline,
-    docs: &[Value],
-    params: &[Scalar],
-) -> Result<DocOutput, StorageError> {
-    run_pipeline_multi(art, &[docs], params)
-}
-
-pub fn run_pipeline_multi(
-    art: &DocPipeline,
-    relations: &[&[Value]],
-    params: &[Scalar],
-) -> Result<DocOutput, StorageError> {
-    let out_docs = eval::exec_pipeline_docs(art, relations, params)?;
-    let values = |doc: &Value| {
-        art.columns()
-            .map(|(key, _)| doc.get(key).cloned().unwrap_or(Value::Null))
-            .collect()
-    };
-    Ok(match &art.result {
-        DocumentResult::Count => {
-            let count = match out_docs.first() {
-                None => 0,
-                Some(doc) => doc
-                    .get("n")
-                    .and_then(Value::as_u64)
-                    .and_then(|n| usize::try_from(n).ok())
-                    .ok_or_else(|| StorageError::engine("expected a nonnegative document count"))?,
-            };
-            DocOutput::Count(count)
-        }
-        DocumentResult::Exists => DocOutput::Exists(!out_docs.is_empty()),
-        DocumentResult::Aggregate(defaults) => DocOutput::Aggregate(match out_docs.first() {
-            Some(doc) => values(doc),
-            None => defaults.iter().map(bind).collect(),
-        }),
-        DocumentResult::Projected => DocOutput::Rows(out_docs.iter().map(values).collect()),
-        DocumentResult::Documents => DocOutput::Docs(out_docs),
-    })
+fn decode_count(docs: &[Value]) -> Result<usize, StorageError> {
+    match docs.first() {
+        None => Ok(0),
+        Some(doc) => doc.get("n").and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| StorageError::engine("expected a nonnegative document count")),
+    }
 }
 
 fn document_from_scalars(schema: &Schema, scalars: impl IntoIterator<Item = Scalar>) -> Value {
@@ -524,24 +481,13 @@ impl JsonDocDriver {
             .map(|name| map.get(name).cloned().unwrap_or_else(|| Arc::clone(&empty)))
             .collect()
     }
-}
 
-/// Pull cursor yielding decoded [`Scalar`] rows from a compiled [`DocPipeline`].
-pub struct JsonDocCursor {
-    rows: std::vec::IntoIter<Vec<Scalar>>,
-    total: Option<u64>,
-}
-
-impl SyncCursor for JsonDocCursor {
-    type Item = Vec<Scalar>;
-    type Error = StorageError;
-
-    fn output_total(&self) -> Option<u64> {
-        self.total
-    }
-
-    fn next_item(&mut self) -> Result<Option<Self::Item>, Self::Error> {
-        Ok(self.rows.next())
+    fn run(&self, req: PhysicalRequest<'_>) -> Result<(Arc<DocPipeline>, Vec<Value>), StorageError> {
+        let (plan, _) = compile_cached_jsondoc(&req.template).map_err(StorageError::unsupported)?;
+        let owned = self.snapshot_relations(req.relations);
+        let slices: Vec<_> = owned.iter().map(|v| v.as_slice()).collect();
+        let docs = eval::exec_pipeline_docs(&plan, &slices, &req.params)?;
+        Ok((plan, docs))
     }
 }
 
@@ -591,58 +537,33 @@ impl DriverBase for JsonDocDriver {
 }
 
 impl SyncDriver for JsonDocDriver {
-    type Cursor<'a> = JsonDocCursor;
+    type Cursor<'a> = linqr_store::FusedCursor;
 
     fn query_rows_sync(&self, req: PhysicalRequest<'_>) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        let (art, _) = compile_cached_jsondoc(&req.template).map_err(StorageError::unsupported)?;
-        let owned = self.snapshot_relations(req.relations);
-        let slices: Vec<&[Value]> = owned.iter().map(|v| v.as_slice()).collect();
-        match run_pipeline_multi(&art, &slices, &req.params)? {
-            DocOutput::Docs(docs) => docs
-                .iter()
-                .map(|d| document_values_for_schema(req.template.schema, d))
-                .collect(),
-            DocOutput::Rows(rows) => rows
-                .into_iter()
-                .map(|r| {
-                    r.into_iter()
-                        .zip(&art.outputs)
-                        .map(|(v, ty)| decode(*ty, v))
-                        .collect()
-                })
-                .collect(),
-            DocOutput::Aggregate(vals) => {
-                let row: Vec<Scalar> = vals
-                    .into_iter()
-                    .zip(&art.outputs)
-                    .map(|(v, ty)| decode(*ty, v))
-                    .collect::<Result<_, _>>()?;
-                Ok(vec![row])
-            }
-            DocOutput::Count(_) | DocOutput::Exists(_) => Err(StorageError::engine(
-                "expected a row-returning or aggregate pipeline",
-            )),
-        }
+        let schema = req.template.schema;
+        let (plan, docs) = self.run(req)?;
+        plan.decode_rows(
+            docs,
+            |doc| document_values_for_schema(schema, &doc),
+            |doc, key, ty| decode(ty, doc.get_mut(key).map(Value::take).unwrap_or(Value::Null)),
+            decode_count,
+        )
     }
 
     fn query_count_sync(&self, req: PhysicalRequest<'_>) -> Result<usize, StorageError> {
-        let (art, _) = compile_cached_jsondoc(&req.template).map_err(StorageError::unsupported)?;
-        let owned = self.snapshot_relations(req.relations);
-        let slices: Vec<&[Value]> = owned.iter().map(|v| v.as_slice()).collect();
-        match run_pipeline_multi(&art, &slices, &req.params)? {
-            DocOutput::Count(n) => Ok(n),
-            _ => Err(StorageError::engine("expected a count pipeline")),
+        let (plan, docs) = self.run(req)?;
+        if !matches!(plan.result, DocumentResult::Count) {
+            return Err(StorageError::engine("expected a count pipeline"));
         }
+        decode_count(&docs)
     }
 
     fn query_exists_sync(&self, req: PhysicalRequest<'_>) -> Result<bool, StorageError> {
-        let (art, _) = compile_cached_jsondoc(&req.template).map_err(StorageError::unsupported)?;
-        let owned = self.snapshot_relations(req.relations);
-        let slices: Vec<&[Value]> = owned.iter().map(|v| v.as_slice()).collect();
-        match run_pipeline_multi(&art, &slices, &req.params)? {
-            DocOutput::Exists(b) => Ok(b),
-            _ => Err(StorageError::engine("expected an exists pipeline")),
+        let (plan, docs) = self.run(req)?;
+        if !matches!(plan.result, DocumentResult::Exists) {
+            return Err(StorageError::engine("expected an exists pipeline"));
         }
+        Ok(!docs.is_empty())
     }
 
     fn open_cursor_sync<'a>(
@@ -653,18 +574,6 @@ impl SyncDriver for JsonDocDriver {
         Self: 'a,
     {
         let exact = req.exact_output_total;
-        let rows = self.query_rows_sync(req)?;
-        let total = exact.then_some(rows.len() as u64);
-        let facts = match total {
-            Some(n) => RunFacts::unknown().with_output_total(n),
-            None => RunFacts::unknown(),
-        };
-        Ok((
-            facts,
-            JsonDocCursor {
-                rows: rows.into_iter(),
-                total,
-            },
-        ))
+        Ok(linqr_store::FusedCursor::buffered(self.query_rows_sync(req)?, exact))
     }
 }

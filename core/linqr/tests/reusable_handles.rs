@@ -1,7 +1,7 @@
 //! Proves that derived boundary handles (`Scoped`, `Restricted`) over reusable
 //! sources auto-borrow on `.` calls just like `Vec` and `Table`, never consume themselves, and
 //! keep their mandatory row scopes sealed ahead of stage 0 across every terminal, cursor, join,
-//! relationship filter, and `.seam()`.
+//! relationship filter, and `locally`.
 
 use linqr::entity::ColumnDef;
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Permit};
@@ -152,10 +152,10 @@ fn row_scopeted_and_guarded_handles_are_reusable_without_borrows_and_seal_scopes
         .unwrap();
     assert_eq!(joined, vec![(1, 4)]);
 
-    // `.seam()` on reusable `Scoped` handles also leaves both handles intact!
-    let seam_joined: Vec<(u64, i64)> = tenant_invoices
-        .seam()
-        .join(tenant_lines.seam().on(|i, l| i.id == l.invoice_id))
+    // `locally` on reusable `Scoped` handles also leaves both handles intact!
+    let (local_invoices, local_lines) = locally((&tenant_invoices, &tenant_lines), 100);
+    let seam_joined: Vec<(u64, i64)> = local_invoices
+        .join(local_lines.on(|i, l| i.id == l.invoice_id))
         .query(|_i, l| 10 / l.divisor == 5)
         .select(|i, l| (i.id, l.qty))
         .all()

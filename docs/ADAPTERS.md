@@ -9,8 +9,8 @@ A database adapter connects LinqR's logical query plans to a storage engine. For
 | Concern | Reuse |
 | --- | --- |
 | Query composition, source slots, checked arithmetic, terminal execution, `Rows`, `Monitor`, `seek_after` | `linqr`. Keep account rules and credentials outside the expression. |
-| Universal `Db<D>` / `Dataset<D, T>` handles, shape lowering, parameter positions, relation order, `ArtifactCache`, scalar decoding | `linqr-store`. Implement `DriverBase`. Supply native candidates with `InputDriver` or handle execution through `SyncDriver`, `AsyncDriver`, or both. Convert normalized rows through `decode_row` or `decode_rows`. |
-| SQL queries and index DDL advice | `linqr_store::sql` (`default-features = false, features = ["sql"]`). Pass a `RelationalDialect` to `compile_relational`. Use `advise_indexes` with an `IndexDialect` and logical plans. |
+| Universal `Db<D>` / `Dataset<D, T>` handles, shape lowering, parameter positions, relation order, `ArtifactCache`, scalar decoding | `linqr-store`. Implement `DriverBase`. Supply native candidates with `InputDriver` or handle execution through `SyncDriver` or `AsyncDriver`. Convert normalized rows through `decode_row` or `decode_rows`. |
+| SQL queries and index DDL advice | `linqr_store::sql` (`default-features = false, features = ["sql"]`). Pass a `RelationalDialect` to `compile_relational`. Use `IndexDialect::Postgres.advise_indexes([&question])` for offline suggestions. For mixed workloads call `advisor.observe(&rule).observe(&question)`. |
 | Document queries | `linqr_store::doc` (`features = ["doc"]`). Read `DocPipeline::result`, `columns()` and `empty_defaults()`. Never infer the result from the spelling of the last stage. |
 | Columnar, KV, and vector engines | `linqr_store::columnar` (`ProjectionMask` & row-group pruning), `linqr_store::kv` (order-preserving key encoding & B-tree ranges), or `linqr_store::vector` (pre-filtered Top-K search). |
 | Driver behavior | The adapter owns connection identity, scheduling, wire encoding, cursor behavior and execution errors. |
@@ -42,10 +42,10 @@ Report unsupported shapes before execution when the limitation is known during c
 | Piece | First implementation | Reference |
 | --- | --- | --- |
 | Adapter crate | Depend on `linqr` (`default-features = false`) and `linqr-store` (`default-features = false, features = ["sql" | "doc" | "columnar" | "kv" | "vector"]`), plus your engine driver. Add `linqr-conformance` under `[dev-dependencies]` (see out-of-tree note below). | [SQLite](../adapters/linqr-sqlite/Cargo.toml) · [MongoDB](../adapters/linqr-mongodb/Cargo.toml) · [Parquet](../adapters/linqr-parquet/Cargo.toml) · [Redb](../adapters/linqr-redb/Cargo.toml) · [Qdrant](../adapters/linqr-qdrant/Cargo.toml) |
-| Driver implementation | Implement `DriverBase` (`default_relation_name`, `same_database`, `explain_request`, `explain_error`) plus [`InputDriver`](#supplying-native-rows) for shared execution, or `SyncDriver` (`query_rows_sync`, `query_count_sync`, `query_exists_sync`, `open_cursor_sync`) and/or `AsyncDriver`, then wrap it in `linqr_store::Db::new(driver)`. A borrowed `Dataset<D, T>` automatically implements `LinqSource`, `Executor` / `AsyncExecutor`, `JoinSource`, `RowSource`, and `ExplainSource`. | [Store driver shell](../storage/linqr-store/src/driver.rs) |
+| Driver implementation | Implement `DriverBase` (`default_relation_name`, `same_database`, `explain_request`, `explain_error`) plus [`InputDriver`](#supplying-native-rows) for shared execution, or `SyncDriver` (`query_rows_sync`, `query_count_sync`, `query_exists_sync`, `open_cursor_sync`) or `AsyncDriver`, then wrap it in `linqr_store::Db::new(driver)`. A borrowed `Dataset<D, T>` automatically implements `LinqSource`, `Executor` / `AsyncExecutor`, `JoinSource`, `RowSource`, and `ExplainSource`. | [Store driver shell](../storage/linqr-store/src/driver.rs) |
 | Compiler | Implement `PlanCompiler::compile(&PhysicalTemplate) -> Result<Self::Artifact, Self::Error>`. | [Store contract](../storage/linqr-store/src/lib.rs) |
 | Database boundary | Bind this invocation's values and relation names, execute the native command, and decode its result into canonical `Scalar`s. | [SQLite driver](../adapters/linqr-sqlite/src/lib.rs) · [MongoDB driver](../adapters/linqr-mongodb/src/driver.rs) |
-| Tests | Implement `ConformanceTarget` backed by the actual engine with reused table/collection fixtures, then call `linqr_conformance::certify`. | [SQLite target](../adapters/linqr-sqlite/tests/provider.rs) · [PostgreSQL live target](../adapters/linqr-sqlx/tests/live_pg.rs) · [MongoDB live target](../adapters/linqr-mongodb/tests/live.rs) |
+| Tests | Implement `StoreFixture::seed` for a synchronous store or `ConformanceTarget` for a custom runner. Reuse one real relation per schema and input slot. Call `linqr_conformance::certify(&fixture)`. | [SQLite target](../adapters/linqr-sqlite/tests/provider.rs) · [PostgreSQL live target](../adapters/linqr-sqlx/tests/live_pg.rs) · [MongoDB live target](../adapters/linqr-mongodb/tests/live.rs) |
 
 Out-of-tree adapters: `linqr-conformance` is not published to crates.io (`publish = false`). For an external adapter crate, either pin `linqr`, `linqr-store`, and `linqr-conformance` together from the same Git tag/revision of `sylin-org/LinqR` (so Cargo resolves a single `linqr` crate), or keep a small workspace test harness targeting the matching checkout.
 
@@ -116,12 +116,13 @@ existence check reads two records, the count reads all five and the page
 returns one owned title. A scope that reaches the first title gets a decoding
 error. The reader contains no tenant, ordering or predicate logic.
 
-1. Implement `DriverBase` for naming, database identity and explanation. Share
-   your binding checks between explanation and acquisition. Call
-   `request.prepare_inputs(...)` to check binding counts, validate parameters
-   and align enum values. Only the returned template goes into a compiler
-   cache. Resolve access with this request's values and relation names.
+1. Implement `DriverBase` for naming, database identity and explanation.
+   In `explain_request` call `request.prepare_inputs::<Self>()?`. The store
+   runs the same checks before opening inputs. It checks relation and parameter
+   counts, validates values and aligns enum ranks. Override `invalid_parameter`
+   for an engine-specific error. Cache only the template.
 2. Implement [`InputDriver::inputs`](../storage/linqr-store/src/plan/eval.rs).
+   Resolve native access with `request.template` and the current values and names.
    Supply one `InputRows<T>` per relation in slot order. Use
    `RelationPlan::demanded_columns` to restrict retrieval. For field demand
    alone, `template.map_inputs(|_, _, _| ())` works with no compiler features.
@@ -138,6 +139,14 @@ existence checks and cursor totals. It leaves acquisition and storage-specific
 errors to the driver. A source that pushes a window must consume it exactly
 once and preserve all prior filters, ordering and observable failures.
 See [which decisions stay native](ARCHITECTURE.md#native-access-and-local-work).
+
+### Verifying a mapped table
+
+Implement `VerifySchema` on the concrete driver. Its `Verification` is a
+`Result<(), StorageError>` for direct calls or a future of that result for
+deferred calls. The dataset supplies its schema and actual relation name.
+A transaction stays with its driver. A driver without a catalog needs no
+placeholder implementation.
 
 ### Implementing a terminal directly
 

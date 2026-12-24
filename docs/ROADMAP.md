@@ -10,9 +10,9 @@ The records below link each milestone to its implementation or measurements.
 
 | Milestone | Scope | Status | Record |
 | --- | --- | --- | --- |
-| M0 | Exhaustive `WireQuery` validation by delivery mode (`WireDelivery`) | Implemented | [ADR 0057](adr/0057-complete-wire-validation-and-keyed-snapshot-reconciliation.md) |
+| M0 | Exhaustive `WireQuery` validation by answer shape | Implemented | [ADR 0057](adr/0057-complete-wire-validation-and-keyed-snapshot-reconciliation.md) |
 | M1 | Reusable checked wire selections (`PreparedAnswer`, `KeyedSelection`) | Implemented | [ADR 0057](adr/0057-complete-wire-validation-and-keyed-snapshot-reconciliation.md) |
-| M2 | Complete keyed snapshot reconciliation (`KeyedView`, `Track::changes`) | Implemented | [ADR 0057](adr/0057-complete-wire-validation-and-keyed-snapshot-reconciliation.md) |
+| M2 | Complete keyed snapshot reconciliation (`KeyedView`, keyed updates) | Implemented | [ADR 0057](adr/0057-complete-wire-validation-and-keyed-snapshot-reconciliation.md) |
 | M3 | Standalone embeddable console & rule-review consumer | Implemented | [`examples/review_queue`](../examples/review_queue/) |
 | M4 | Incremental keyed CDC (`KeyedView`), sealed `Router` subscriptions, shared acquisition benchmarks | Implemented | [ADR 0058](adr/0058-incremental-keyed-cdc-and-sealed-router-subscriptions.md), [measurements](VERIFICATION.md#keyed-subscription-measurements-m4) |
 | M5 | Explicit-time sliding window counts (`Feed::window`) with live/replay parity | Implemented | [ADR 0059](adr/0059-explicit-time-sliding-windows-and-replay.md) |
@@ -27,6 +27,7 @@ The records below link each milestone to its implementation or measurements.
 | M10.5 | Source-directed pulls, pages, callbacks and progress | Implemented | [Execution](#m105--execution), [read examples](QUERY.md#reading-rows-and-pages) |
 | M10.6 | Ask once, follow changes or count arrivals | Implemented | [Time](#m106--time) |
 | M10.7 | Discover, compile and present permitted requests | Implemented | [Requests](#m107--requests) |
+| M10.8 | Bounded local joins, mapped schema checks, SQL rules and shared provider execution | Implemented | [Providers](#m108--providers), [source guide](PROVIDERS.md) |
 
 <a id="m5-give-time-an-explicit-meaning"></a>
 
@@ -306,6 +307,42 @@ sync and async sources, routed inserts, overflow and cancellation. The [consumer
 example](../examples/review_queue/examples/follow.rs) uses one selection for both
 refresh and insert delivery.
 
+### M10.8 — Providers
+
+**Implemented.** Ask the same question wherever its inputs live. A source
+chooses its timing and owns its storage types. Explicitly name the sources
+that may send rows to a local join. Use the ordinary relationship after that.
+
+| Before | Now | Meaning |
+| --- | --- | --- |
+| `db.verify_named::<Ticket>("backlog").run()?` | `let tickets = db.blocking().table_named::<Ticket>("backlog"); tickets.verify()?;` | D1–D2. Mapping is infallible and does no I/O. Verification checks the mapped name. A worker or SQLx table uses `tickets.verify().await?`. |
+| `advise_indexes(IndexDialect::Postgres, [&*plan])` | `IndexDialect::Postgres.advise_indexes([&question])` | D3. Offline suggestions need a target dialect. Use `advisor.observe(&rule).observe(&question)` for mixed workloads. No database or DDL execution required. |
+| `let p = compile_postgres_where(&rule)?; push_postgres(&mut sql, &p);` | `sql.push_filter(&rule)?;` | A SQLx builder supplies the dialect and bind position. A window cannot become a predicate. For standalone headless SQLite use `SqliteStatement::predicate(&rule)?`. |
+| `orders.seam_async().join(tiers.seam_async().on(by_tier))` | `let (o, t) = locally((&orders, &tiers), 500); o.join(t.on(by_tier))` | D6. Declare movement once for two to six inputs, including scoped or windowed branches. The same inputs support pairs and membership. Any deferred input makes the answer deferred. |
+| `req.prepare_inputs(invalid)?` inside a native reader | Read `req.template` in `inputs`. Use `req.prepare_inputs::<Self>()?` in explanations. | D9. The store checks bindings before acquisition. The driver can classify invalid parameters. |
+| Six physical execution methods per synchronous test target | `StoreFixture::seed` and `linqr_conformance::certify(&fixture)` | D10. A fixture returns the mapped dataset for a schema and slot. The kit supplies request binding and checks aggregate cardinality. Custom runners still implement `ConformanceTarget`. |
+
+The [local join limit](PROVIDERS.md#joining-different-sources) counts source
+rows across the execution. A repeated probe spends budget again. Results
+already delivered by a cursor stand if a later pull fails. Join expansion,
+encoded bytes and work inside an engine are separate costs. A mandatory
+scope stays on its own input. No refusal triggers an automatic local read.
+
+D4, D5, D7 and D8 already use the appropriate mechanisms. Text matching and
+exact vector ordering stay in the question. Approximation requires a source
+choice. A secondary ordering key can rule out native top-k search. An index
+belongs to its caller and replay belongs to the feed. Neither needs a new
+provider endpoint.
+
+Provider authors implement one timing per driver handle. `VerifySchema`
+replaces the two verifier traits and the deferred `VerifyExec` wrapper.
+JSON and BSON use `DocPipeline::decode_rows` for result shape, field order
+and empty aggregates. The JSON-only `DocOutput` and `run_pipeline` helpers
+and the two buffered cursor types are gone. Ask a mapped source for rows,
+or use `FusedCursor::buffered` for an already completed batch.
+See [adapter contracts](ADAPTERS.md), [cross-source tests](../integration/tests/seam.rs)
+and [live SQL binding tests](../adapters/linqr-sqlx/tests/transaction.rs).
+
 ### M10.0 — Consumer design
 
 These original design sketches are acceptance cases. The milestone sections above record the final spellings and explain where the design changed.
@@ -577,7 +614,7 @@ boundary so both ends can move together.
 | [M10.5 · Execution](#m105--execution) · implemented | 07, 08, 17, A13, E1–E4 | Count opens, reads, callback invocations and cancellations. Demonstrate a single consumer and no implicit drain. Distinguish an opaque page token from cursor state. |
 | [M10.6 · Time](#m106--time) · implemented | 16, 19, L1–L9 | Replay repeated arrivals, replacements with equal totals, hidden edits, deletes, gaps and recovery. Compare emitted batches and read counts with complete recomputation. |
 | [M10.7 · Requests](#m107--requests) · implemented | W1–W9 | Submit the same request through console, JSON and tool discovery. Vary one forbidden clause, permission, key or limit at a time. Refuse invalid requests before reading. Detect overflow during execution without publishing partial state. |
-| M10.8 · Providers | 14, 15, 17, D1–D10 | Compare local, SQLite, SQLx/PostgreSQL, MongoDB, JSON documents, redb, Parquet and Qdrant where supported. Test actual bindings, first errors, read counts and deliberate refusals. |
+| [M10.8 · Providers](#m108--providers) · implemented | 14, 15, 17, D1–D10 | Compare local, SQLite, SQLx/PostgreSQL, MongoDB, JSON documents, redb, Parquet and Qdrant where supported. Test actual bindings, first errors, read counts and deliberate refusals. |
 | M10.9 · Integration | All cases, especially W5–W9 and L6–L9 | Rebuild the [review queue](../examples/review_queue/examples/follow.rs) from an empty consumer. Remove remaining duplicate names, repeated checks and row conversions. Verify cold-start setup as well as steady-state reads. |
 
 **Review each slice twice.** Give a human and an agent the call site with its

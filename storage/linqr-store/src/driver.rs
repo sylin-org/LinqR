@@ -1,7 +1,7 @@
 //! Universal database driver shell (`Db`, `Dataset`, `Table`, `Collection`) over
 //! [`SyncDriver`] and [`AsyncDriver`].
 //!
-//! Concrete database adapters implement [`DriverBase`] plus [`SyncDriver`] and/or
+//! Concrete database adapters implement [`DriverBase`] plus [`SyncDriver`] or
 //! [`AsyncDriver`] and automatically inherit the full LinqR query surface, sealed
 //! mandatory row scopes, multi-relation joins, semi-joins, pull-first [`Rows`](linqr::Rows) cursors,
 //! [`ExplainSource`], and [`Monitor`](linqr::Monitor) instrumentation.
@@ -72,51 +72,14 @@ pub trait DriverBase: Clone {
     fn explain_error(error: StorageError) -> Self::Explanation;
 }
 
-/// Synchronous live schema verification contract implemented by relational drivers.
-pub trait SyncVerifySchema: DriverBase {
-    fn verify_schema_sync(
-        &self,
-        schema: &'static Schema,
-        relation: &str,
-    ) -> Result<(), StorageError>;
-}
-
-/// Asynchronous live schema verification contract implemented by relational drivers.
-pub trait AsyncVerifySchema<'a>: DriverBase {
-    fn verify_schema_async(
-        self,
-        schema: &'static Schema,
-        relation: String,
-    ) -> BoxFuture<'a, Result<(), StorageError>>;
-}
-
-/// Lazy live schema verification handle returned by [`Db::verify`] and [`Dataset::verify`].
-/// Call `.run()` on synchronous drivers or `.await` on any async/hybrid driver.
-pub struct VerifyExec<'a, D> {
-    driver: D,
-    schema: &'static Schema,
-    relation: String,
-    _lt: PhantomData<&'a ()>,
-}
-
-impl<D: SyncVerifySchema> VerifyExec<'_, D> {
-    /// Executes live schema verification synchronously.
-    pub fn run(self) -> Result<(), StorageError> {
-        self.driver.verify_schema_sync(self.schema, &self.relation)
-    }
-}
-
-impl<'a, D: AsyncVerifySchema<'a> + 'a> std::future::IntoFuture for VerifyExec<'a, D> {
-    type Output = Result<(), StorageError>;
-    type IntoFuture = BoxFuture<'a, Result<(), StorageError>>;
-
-    fn into_future(self) -> Self::IntoFuture {
-        self.driver.verify_schema_async(self.schema, self.relation)
-    }
+/// Check the mapped relation against its entity using the driver's native timing.
+pub trait VerifySchema: DriverBase {
+    type Verification;
+    fn verify_schema(self, schema: &'static Schema, relation: String) -> Self::Verification;
 }
 
 /// Synchronous physical execution contract.
-pub trait SyncDriver: DriverBase {
+pub trait SyncDriver: DriverBase<Family = SyncAdapter> {
     type Cursor<'a>: SyncCursor<Item = Vec<Scalar>, Error = StorageError>
     where
         Self: 'a;
@@ -149,7 +112,7 @@ pub trait SyncDriver: DriverBase {
 }
 
 /// Asynchronous physical execution contract for `AsyncAdapter` drivers.
-pub trait AsyncDriver<'a>: DriverBase + Send + Sync {
+pub trait AsyncDriver<'a>: DriverBase<Family = AsyncAdapter> + Send + Sync {
     type Cursor<'c>: AsyncCursor<Item = Vec<Scalar>, Error = StorageError> + Send
     where
         Self: 'c;
@@ -230,26 +193,9 @@ pub trait FamilyRowDriver<'d, F>: DriverBase {
         Self: 'c;
 }
 
-/// Synchronous operations on the same cursor used by the async interface.
-#[doc(hidden)]
-pub trait FamilySyncRowDriver<'d, F>: FamilyRowDriver<'d, F> {
-    fn open_row_cursor_sync<'c>(
-        self,
-        req: PhysicalRequest<'_>,
-    ) -> Result<(RunFacts, Self::RowCursor<'c>), StorageError>
-    where
-        Self: 'c;
-
-    fn next_row_cursor_sync<'c>(
-        cursor: &mut Self::RowCursor<'c>,
-    ) -> Result<Option<Vec<Scalar>>, StorageError>
-    where
-        Self: 'c;
-}
-
 impl<'d, D> FamilyRowDriver<'d, SyncAdapter> for D
 where
-    D: SyncDriver<Family = SyncAdapter>,
+    D: SyncDriver,
 {
     type RowCursor<'c>
         = ReadyCursor<D::Cursor<'c>>
@@ -283,34 +229,9 @@ where
     }
 }
 
-impl<'d, D> FamilySyncRowDriver<'d, SyncAdapter> for D
-where
-    D: SyncDriver<Family = SyncAdapter>,
-{
-    fn open_row_cursor_sync<'c>(
-        self,
-        req: PhysicalRequest<'_>,
-    ) -> Result<(RunFacts, Self::RowCursor<'c>), StorageError>
-    where
-        Self: 'c,
-    {
-        self.open_cursor_sync(req)
-            .map(|(facts, cursor)| (facts, ReadyCursor(cursor)))
-    }
-
-    fn next_row_cursor_sync<'c>(
-        cursor: &mut Self::RowCursor<'c>,
-    ) -> Result<Option<Vec<Scalar>>, StorageError>
-    where
-        Self: 'c,
-    {
-        SyncCursor::next_item(cursor)
-    }
-}
-
 impl<'d, D> FamilyRowDriver<'d, AsyncAdapter> for D
 where
-    D: AsyncDriver<'d, Family = AsyncAdapter>,
+    D: AsyncDriver<'d>,
 {
     type RowCursor<'c>
         = <D as AsyncDriver<'d>>::Cursor<'c>
@@ -337,31 +258,6 @@ where
 
 // A native async source gains synchronous pulls when its cursor supports
 // them too. Mixing sync and async pulls does not change the cursor type.
-impl<'d, D> FamilySyncRowDriver<'d, AsyncAdapter> for D
-where
-    D: SyncDriver<Family = AsyncAdapter> + AsyncDriver<'d> + 'static,
-    for<'c> D: AsyncDriver<'d, Cursor<'c> = <D as SyncDriver>::Cursor<'c>>,
-{
-    fn open_row_cursor_sync<'c>(
-        self,
-        req: PhysicalRequest<'_>,
-    ) -> Result<(RunFacts, Self::RowCursor<'c>), StorageError>
-    where
-        Self: 'c,
-    {
-        self.open_cursor_sync(req)
-    }
-
-    fn next_row_cursor_sync<'c>(
-        cursor: &mut Self::RowCursor<'c>,
-    ) -> Result<Option<Vec<Scalar>>, StorageError>
-    where
-        Self: 'c,
-    {
-        SyncCursor::next_item(cursor)
-    }
-}
-
 // ============================================================================
 // Decoded cursor & async adapter futures (avoiding `Out: 'd` on `AsyncExecutor`)
 // ============================================================================
@@ -462,54 +358,14 @@ where
     }
 }
 
-/// Future decoding `Vec<Vec<Scalar>>` into `Vec<Out>` without imposing `Out: 'a` on [`AsyncExecutor`].
-#[doc(hidden)]
-pub struct DecodeRowsFuture<Fut, Out> {
-    fut: Fut,
-    _out: PhantomData<fn() -> Out>,
-}
-
-impl<Fut, Out> Future for DecodeRowsFuture<Fut, Out>
-where
-    Fut: Future<Output = Result<Vec<Vec<Scalar>>, StorageError>> + Unpin,
-    Out: FromRow,
-{
-    type Output = Result<Vec<Out>, StorageError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.get_mut().fut)
-            .poll(cx)
-            .map(|result| result.and_then(decode_rows::<Out>))
+fn aggregate_row<Out>(mut rows: Vec<Out>) -> Result<Out, StorageError> {
+    if rows.len() != 1 {
+        return Err(StorageError::engine(format!(
+            "expected 1 aggregate row, got {}",
+            rows.len()
+        )));
     }
-}
-
-/// Future decoding a single aggregate row into `Out` without imposing `Out: 'a` on [`AsyncExecutor`].
-#[doc(hidden)]
-pub struct DecodeAggregateFuture<Fut, Out> {
-    fut: Fut,
-    _out: PhantomData<fn() -> Out>,
-}
-
-impl<Fut, Out> Future for DecodeAggregateFuture<Fut, Out>
-where
-    Fut: Future<Output = Result<Vec<Vec<Scalar>>, StorageError>> + Unpin,
-    Out: FromRow,
-{
-    type Output = Result<Out, StorageError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.get_mut().fut)
-            .poll(cx)
-            .map(|result| result.and_then(decode_aggregate_row::<Out>))
-    }
-}
-
-fn decode_aggregate_row<Out: FromRow>(rows: Vec<Vec<Scalar>>) -> Result<Out, StorageError> {
-    let row = rows
-        .into_iter()
-        .next()
-        .ok_or_else(|| StorageError::engine("driver returned empty aggregate row"))?;
-    decode_row::<Out>(row)
+    Ok(rows.pop().expect("checked single aggregate row"))
 }
 
 // ============================================================================
@@ -588,22 +444,6 @@ impl<'a, D: DriverBase> Db<'a, D> {
         self.dataset_named(name)
     }
 
-    /// Returns a lazy verifier checking that the live catalog schema for `T`'s default table
-    /// matches `T`'s columns, types, nullability, collation, and primary/unique key.
-    pub fn verify<T: Queryable>(&self) -> VerifyExec<'a, D> {
-        let relation = self.driver.default_relation_name(T::schema());
-        self.verify_named::<T>(relation)
-    }
-
-    /// Returns a lazy verifier checking that the live catalog schema for `name` matches `T`.
-    pub fn verify_named<T: Queryable>(&self, name: impl Into<String>) -> VerifyExec<'a, D> {
-        VerifyExec {
-            driver: self.driver.clone(),
-            schema: T::schema(),
-            relation: name.into(),
-            _lt: PhantomData,
-        }
-    }
 }
 
 // ============================================================================
@@ -709,17 +549,12 @@ impl<D, T: Queryable> Dataset<'_, D, T, Open> {
         self
     }
 
-    /// Returns a lazy verifier checking that the live catalog schema for this dataset matches `T`.
-    pub fn verify<'a>(&self) -> VerifyExec<'a, D>
+    /// Verify the live columns, nullability, collation and key on this mapping.
+    pub fn verify(&self) -> D::Verification
     where
-        D: Clone,
+        D: VerifySchema,
     {
-        VerifyExec {
-            driver: self.input.driver.clone(),
-            schema: T::schema(),
-            relation: self.input.relation.meta().clone(),
-            _lt: PhantomData,
-        }
+        self.input.driver.clone().verify_schema(T::schema(), self.input.relation.meta().clone())
     }
 
     pub fn driver(&self) -> &D {
@@ -895,30 +730,7 @@ impl<D> PreparedRequest<D> {
     where
         D: SyncDriver,
     {
-        let mut rows = self.dispatch(|d, req| d.query_decoded_sync::<Out>(req))?;
-        if rows.len() != 1 {
-            return Err(StorageError::engine(format!(
-                "expected 1 aggregate row, got {}",
-                rows.len()
-            )));
-        }
-        Ok(rows.pop().expect("checked single aggregate row"))
-    }
-
-    fn open_sync<'d, 'c, F, Out: FromRow>(
-        self,
-    ) -> Result<(RunFacts, DecodedCursor<D::RowCursor<'c>, Out>), StorageError>
-    where
-        D: DriverBase<Family = F> + FamilySyncRowDriver<'d, F> + 'c,
-    {
-        let (facts, cursor) = self.dispatch(|driver, req| driver.open_row_cursor_sync(req))?;
-        Ok((
-            facts,
-            DecodedCursor {
-                inner: cursor,
-                _out: PhantomData,
-            },
-        ))
+        aggregate_row(self.fetch_sync()?)
     }
 
     fn fetch_async<'d, Out: FromRow>(
@@ -972,16 +784,7 @@ impl<D> PreparedRequest<D> {
                     req.relations,
                     req.exact_output_total,
                 );
-                Box::pin(async move {
-                    let mut rows = fut.await?;
-                    if rows.len() != 1 {
-                        return Err(StorageError::engine(format!(
-                            "expected 1 aggregate row, got {}",
-                            rows.len()
-                        )));
-                    }
-                    Ok(rows.pop().expect("checked single aggregate row"))
-                })
+                Box::pin(async move { aggregate_row(fut.await?) })
             }
             Err(err) => Box::pin(async move { Err(err) }),
         }
@@ -1271,9 +1074,9 @@ macro_rules! dataset_readers {
             }
         }
 
-        impl<'d, D, F, T, Out, Mode, A: $($access)*, I: Input<D, T>> SyncRowSource<Out, Mode> for $($borrow)* Dataset<'d, D, T, A, I>
+        impl<'d, D, T, Out, Mode, A: $($access)*, I: Input<D, T>> SyncRowSource<Out, Mode> for $($borrow)* Dataset<'d, D, T, A, I>
         where
-            D: DriverBase<Family = F> + FamilySyncRowDriver<'d, F>,
+            D: SyncDriver,
             T: Queryable,
             Out: FromRow,
         {
@@ -1287,12 +1090,9 @@ macro_rules! dataset_readers {
                 Out: 'c,
                 Mode: 'c,
             {
-                self.input.prepare_request(
-                    &plan,
-                    Fetch::All,
-                    exact_output_total,
-                )?
-                .open_sync()
+                let request = self.input.prepare_request(&plan, Fetch::All, exact_output_total)?;
+                let (facts, cursor) = request.dispatch(|d, req| d.open_cursor_sync(req))?;
+                Ok((facts, DecodedCursor { inner: ReadyCursor(cursor), _out: PhantomData }))
             }
 
             fn next_row_sync<'c>(
@@ -1303,7 +1103,7 @@ macro_rules! dataset_readers {
                 Out: 'c,
                 Mode: 'c,
             {
-                D::next_row_cursor_sync(&mut cursor.inner)?
+                SyncCursor::next_item(&mut cursor.inner)?
                     .map(decode_row::<Out>)
                     .transpose()
             }

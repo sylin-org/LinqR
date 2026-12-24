@@ -12,7 +12,7 @@ use linqr_conformance::fixture::*;
 use linqr_conformance::*;
 use linqr_live::mongo::{self as live, database, discover_uri, Fixture, Scratch};
 use linqr_mongodb::*;
-use linqr_store::{decode_rows, PhysicalRequest, PhysicalTemplate, Scalar, StorageError, SyncDriver};
+use linqr_store::{StorageError, SyncDriver};
 use mongodb::error::{ErrorKind, WriteFailure};
 use mongodb::options::{Collation, CollationStrength};
 
@@ -21,113 +21,13 @@ struct MongoTarget {
     right: Fixture,
 }
 
-impl ConformanceTarget for MongoTarget {
+impl StoreFixture for MongoTarget {
     const NAME: &'static str = "linqr-mongodb";
 
-    fn execute_rows<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<T>, StorageError> {
-        let coll = self.left.load(seed)?;
-        let relations = [coll.name().to_owned()];
-        let raw = coll.driver().query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })?;
-        decode_rows(raw)
-    }
-
-    fn execute_count<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<usize, StorageError> {
-        let coll = self.left.load(seed)?;
-        let relations = [coll.name().to_owned()];
-        coll.driver().query_count_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
-    }
-
-    fn execute_exists<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<bool, StorageError> {
-        let coll = self.left.load(seed)?;
-        let relations = [coll.name().to_owned()];
-        coll.driver().query_exists_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
-    }
-
-    fn execute_aggregate<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<Scalar>, StorageError> {
-        let coll = self.left.load(seed)?;
-        let relations = [coll.name().to_owned()];
-        let mut rows = coll.driver().query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })?;
-        rows.pop()
-            .ok_or_else(|| StorageError::engine("empty mongodb aggregate row"))
-    }
-
-    fn execute_projected<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        let coll = self.left.load(seed)?;
-        let relations = [coll.name().to_owned()];
-        coll.driver().query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
-    }
-
-    fn execute_multi_projected<L: TckEntity, R: TckEntity>(
-        &self,
-        left_seed: &[L],
-        right_seed: &[R],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        let left = self.left.load(left_seed)?;
-        let right = self.right.load(right_seed)?;
-        let slots = tpl.relation_slots();
-        let mut relations = Vec::with_capacity(slots);
-        relations.push(left.name().to_owned());
-        for _ in 1..slots {
-            relations.push(right.name().to_owned());
-        }
-        left.driver().query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
+    fn seed<T: TckEntity>(
+        &self, slot: usize, rows: &[T],
+    ) -> Result<linqr_store::Dataset<'_, impl SyncDriver, T>, StorageError> {
+        if slot == 0 { self.left.load(rows) } else { self.right.load(rows) }
     }
 }
 

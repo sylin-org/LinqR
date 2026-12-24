@@ -11,7 +11,7 @@ use linqr::Vector;
 use linqr_conformance::fixture::EmbeddingDoc;
 use linqr_conformance::*;
 use linqr_sqlx::{Db, Postgres, PostgresDriver, StorageError};
-use linqr_store::sql::{advise_indexes, IndexDialect};
+use linqr_store::sql::IndexDialect;
 use linqr_store::SchemaDrift;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -247,7 +247,7 @@ async fn pgvector_verify_schema_and_hnsw_advised_indexes_execute_live() -> anyho
         .order_by(|d| (d.embedding.l2_distance(&probe), d.id))
         .take(2)
         .select(|d| (d.id, d.embedding.l2_distance(&probe)));
-    let advice = advise_indexes(IndexDialect::Postgres, [&*l2_plan]);
+    let advice = IndexDialect::Postgres.advise_indexes([&l2_plan]);
     let hnsw_ddl = advice
         .indexes
         .iter()

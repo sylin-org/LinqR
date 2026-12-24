@@ -65,7 +65,7 @@ that can execute the whole query should be free to do so.
 
 A filter can select rows from a `Vec`, compile to a database predicate, test a single row, scope a handle to a tenant, or be diffed against a replacement. The filter stays in the domain crate while each integration handles only its own boundary:
 
-- SQLx keeps the pool and transaction; `linqr-sqlx` runs a query on either or appends a compiled predicate to a `QueryBuilder`.
+- SQLx keeps the pool and transaction; `linqr-sqlx` runs a query on either or binds a rule with `query.push_filter(&rule)?`. The SQLx builder determines the dialect and parameter positions.
 - Cedar keeps the policy; `linqr-cedar` writes a filter as a `when` clause and lifts a supported partial authorization response into a filter the database can run.
 - Garde keeps validation; `linqr-garde` invokes a LinqR policy as a custom rule.
 - `Feed` folds arrivals into a running answer, `follow` re-queries on a signal, and `Router<T>` finds standing filters affected by an event.
@@ -83,6 +83,11 @@ Adoption stays incremental: a crate that only wants a filter on a slice stops at
 `linqr` owns query composition, expression semantics, domain policies, column and row guards (`Permit<T>`), formal filter verification, standing-query routing (`Router<T>`), terminal execution, pull cursors (`Rows`), execution observation (`Monitor`), and in-memory evaluation.
 
 `linqr-store` lowers a logical plan or multi-relation join DAG into a value-free `PhysicalTemplate` and separates the bound values for each run. Relational adapters share `linqr_store::sql` (including index DDL advice) and document adapters share `linqr_store::doc`, with no runtime dependencies outside the workspace. A driver can execute a whole query in its database or supply native candidates through `InputDriver`. A candidate can lend its fields to the shared evaluator while its own read guard, batch or JSON point stays alive. Stream sources talk to `linqr` directly.
+
+A local join changes where the work runs. Name every participating source
+and the transfer limit once with `locally((&orders, &tiers), 500)`. The same
+relationship still describes a match. Each input enforces its own scope and
+the sources determine whether the caller awaits the answer.
 
 Third-party adapters get the same lowering and conformance tools as the in-repo providers. See the [architecture](docs/ARCHITECTURE.md) and [adapter guide](docs/ADAPTERS.md).
 

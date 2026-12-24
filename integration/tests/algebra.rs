@@ -403,7 +403,7 @@ fn proptest_pipeline_equivalence() {
         let (template, params) = lower_to_physical(None, summary.plan(), Fetch::All).unwrap();
         let expected_agg = vec![Scalar::U64(expected_summary.0), Scalar::I64(expected_summary.1)];
         prop_assert_eq!(eval_fused_aggregate(&template, &params, &dataset).unwrap(), expected_agg.clone());
-        prop_assert_eq!(run_raw_projected(sqlite_db.driver(), &sql_rel, &template, &params), vec![expected_agg.clone()]);
+        prop_assert_eq!(run_raw_projected(sqlite_db.blocking().driver(), &sql_rel, &template, &params), vec![expected_agg.clone()]);
         prop_assert_eq!(run_raw_projected(json_db.driver(), &json_rel, &template, &params), vec![expected_agg]);
 
         let projected = bound.select(|p| p.id);
@@ -511,7 +511,7 @@ fn proptest_pipeline_equivalence() {
         ).unwrap();
         let oracle_b = eval_fused_rows(&tpl_rows, &params_rows, &dataset).unwrap();
         let art_rows = SqliteCompiler::compile(&tpl_rows).unwrap();
-        let oracle_c: Vec<Product> = run_raw_rows(sqlite_db.driver(), &sql_rel, &tpl_rows, &params_rows);
+        let oracle_c: Vec<Product> = run_raw_rows(sqlite_db.blocking().driver(), &sql_rel, &tpl_rows, &params_rows);
 
         let order_state = plan.order_state(OrderState::UnorderedBag);
         prop_assert!(
@@ -530,7 +530,7 @@ fn proptest_pipeline_equivalence() {
             &plan_q,
             Fetch::All,
         ).unwrap();
-        let q_sql: Vec<Product> = run_raw_rows(sqlite_db.driver(), &sql_rel, &tpl_q, &params_q);
+        let q_sql: Vec<Product> = run_raw_rows(sqlite_db.blocking().driver(), &sql_rel, &tpl_q, &params_q);
         prop_assert!(
             rows_match_by_order_state(&oracle_a, &q_mem, order_state),
             "closure plan != q! plan (reference evaluator) for steps={steps:?}"
@@ -554,11 +554,11 @@ fn proptest_pipeline_equivalence() {
         );
 
         let (tpl_cnt, p_cnt) = lower_to_physical(None, plan.count().plan(), Fetch::All).unwrap();
-        let sql_cnt = run_raw_count(sqlite_db.driver(), &sql_rel, &tpl_cnt, &p_cnt);
+        let sql_cnt = run_raw_count(sqlite_db.blocking().driver(), &sql_rel, &tpl_cnt, &p_cnt);
         prop_assert_eq!(sql_cnt, oracle_a.len());
 
         let (tpl_ex, p_ex) = lower_to_physical(None, plan.exists().plan(), Fetch::All).unwrap();
-        let sql_ex = run_raw_exists(sqlite_db.driver(), &sql_rel, &tpl_ex, &p_ex);
+        let sql_ex = run_raw_exists(sqlite_db.blocking().driver(), &sql_rel, &tpl_ex, &p_ex);
         prop_assert_eq!(sql_ex, !oracle_a.is_empty());
         prop_assert_eq!(run_raw_count(json_db.driver(), &json_rel, &tpl_cnt, &p_cnt), oracle_a.len());
         prop_assert_eq!(run_raw_exists(json_db.driver(), &json_rel, &tpl_ex, &p_ex), !oracle_a.is_empty());
@@ -571,7 +571,7 @@ fn proptest_pipeline_equivalence() {
         prop_assert_eq!(plan_q.on(&dataset).exactly(1).unwrap(), expected == 1);
         let (bounded, args) = lower_to_physical(None, plan.at_least(bound).plan(), Fetch::All).unwrap();
         prop_assert_eq!(eval_fused_rows(&bounded, &args, &dataset).unwrap().len(), expected.min(bound));
-        prop_assert_eq!(run_raw_count(sqlite_db.driver(), &sql_rel, &bounded, &args), expected.min(bound));
+        prop_assert_eq!(run_raw_count(sqlite_db.blocking().driver(), &sql_rel, &bounded, &args), expected.min(bound));
         prop_assert_eq!(run_raw_count(json_db.driver(), &json_rel, &bounded, &args), expected.min(bound));
 
         if let Some(pg) = &pg {
@@ -773,8 +773,8 @@ fn proptest_pipeline_equivalence_on_nested_entity() {
         prop_assert_eq!(selected_q.on(&dataset).all().unwrap(), &expected_points[..]);
 
         let sql = SqliteCompiler::compile(&tpl).unwrap();
-        let sqlite: Vec<WorkItem> = run_raw_rows(sqlite_db.driver(), &sql_rel, &tpl, &params);
-        let sqlite_q: Vec<WorkItem> = run_raw_rows(sqlite_db.driver(), &sql_rel, &tpl_q, &params_q);
+        let sqlite: Vec<WorkItem> = run_raw_rows(sqlite_db.blocking().driver(), &sql_rel, &tpl, &params);
+        let sqlite_q: Vec<WorkItem> = run_raw_rows(sqlite_db.blocking().driver(), &sql_rel, &tpl_q, &params_q);
         prop_assert!(same(&reference, &sqlite), "reference != SQLite for {steps:?}, sql={}", sql.sql);
         prop_assert!(same(&reference, &sqlite_q), "reference != SQLite (q!) for {steps:?}");
 
@@ -786,9 +786,9 @@ fn proptest_pipeline_equivalence_on_nested_entity() {
 
         let (tpl_cnt, p_cnt) = lower_to_physical(None, plan.count().plan(), Fetch::All).unwrap();
         let (tpl_ex, p_ex) = lower_to_physical(None, plan_q.exists().plan(), Fetch::All).unwrap();
-        prop_assert_eq!(run_raw_count(sqlite_db.driver(), &sql_rel, &tpl_cnt, &p_cnt), reference.len());
+        prop_assert_eq!(run_raw_count(sqlite_db.blocking().driver(), &sql_rel, &tpl_cnt, &p_cnt), reference.len());
         prop_assert_eq!(run_raw_count(json_db.driver(), &json_rel, &tpl_cnt, &p_cnt), reference.len());
-        prop_assert_eq!(run_raw_exists(sqlite_db.driver(), &sql_rel, &tpl_ex, &p_ex), !reference.is_empty());
+        prop_assert_eq!(run_raw_exists(sqlite_db.blocking().driver(), &sql_rel, &tpl_ex, &p_ex), !reference.is_empty());
         prop_assert_eq!(run_raw_exists(json_db.driver(), &json_rel, &tpl_ex, &p_ex), !reference.is_empty());
 
         let expected_sum = reference.iter().map(|row| row.points).sum::<i64>();
@@ -798,11 +798,11 @@ fn proptest_pipeline_equivalence_on_nested_entity() {
         let (tpl_sum_q, p_sum_q) = lower_to_physical(None, sum_q.plan(), Fetch::All).unwrap();
         let expected_sum_row = vec![vec![Scalar::I64(expected_sum)]];
         prop_assert_eq!(
-            run_raw_projected(sqlite_db.driver(), &sql_rel, &tpl_sum, &p_sum),
+            run_raw_projected(sqlite_db.blocking().driver(), &sql_rel, &tpl_sum, &p_sum),
             expected_sum_row.clone(),
         );
         prop_assert_eq!(
-            run_raw_projected(sqlite_db.driver(), &sql_rel, &tpl_sum_q, &p_sum_q),
+            run_raw_projected(sqlite_db.blocking().driver(), &sql_rel, &tpl_sum_q, &p_sum_q),
             expected_sum_row.clone(),
         );
         prop_assert_eq!(
@@ -1091,7 +1091,7 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
             Fetch::All,
         ).unwrap();
         let fused_scalars = eval_fused_projected(&tpl_g, &params_g, &dataset).unwrap();
-        let sql_scalars = run_raw_projected(sqlite_db.driver(), &sqlite_rel, &tpl_g, &params_g);
+        let sql_scalars = run_raw_projected(sqlite_db.blocking().driver(), &sqlite_rel, &tpl_g, &params_g);
         let doc_scalars = run_raw_projected(docs_db.driver(), &docs_rel, &tpl_g, &params_g);
         prop_assert_eq!(&fused_scalars, &sql_scalars);
         prop_assert_eq!(&fused_scalars, &doc_scalars);

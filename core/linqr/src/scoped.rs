@@ -14,7 +14,7 @@ use std::borrow::Borrow;
 /// A source carrying a private mandatory row filter ahead of stage 0.
 ///
 /// Over reusable sources (`&[T]`, `&Vec<T>`, etc.), `&Scoped<S>` implements [`LinqSource`], so
-/// querying, counting, streaming, joining, or calling `.seam()` on a `Scoped` handle borrows it
+/// querying, counting, streaming, joining, or calling `locally` on a `Scoped` handle borrows it
 /// automatically without consuming it. Over one-shot [`Owned`] collections, `Scoped<Owned<C>>`
 /// implements [`LinqSource`] by value and moves surviving elements out on execution.
 pub struct Scoped<S: LinqSource> {

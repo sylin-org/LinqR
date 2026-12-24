@@ -3,7 +3,7 @@ mod comparison;
 
 use linqr::policy::{Policy, PolicyExt};
 use linqr::prelude::*;
-use linqr_sqlx::{compile_postgres_where, push_postgres, PostgresStatement};
+use linqr_sqlx::PushFilter;
 use linqr_stream::Feed;
 use sqlx::{Connection, PgConnection, Postgres, QueryBuilder};
 
@@ -25,10 +25,10 @@ fn eligibility(minimum: i64) -> anyhow::Result<Policy<Invoice>> {
 
 // The caller owns the statement, batch selection, connection and transaction.
 fn backfill(
-    predicate: &PostgresStatement,
+    rule: &linqr::Rule<Invoice>,
     batch: i64,
     explain: bool,
-) -> QueryBuilder<Postgres> {
+) -> anyhow::Result<QueryBuilder<Postgres>> {
     let mut query = QueryBuilder::new(if explain {
         "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) "
     } else {
@@ -38,9 +38,8 @@ fn backfill(
         .push("SELECT id FROM pg_temp.invoices WHERE batch = ")
         .push_bind(batch)
         .push(" AND (");
-    push_postgres(&mut query, predicate);
-    query.push(") ORDER BY id");
-    query
+    query.push_filter(rule)?.push(") ORDER BY id");
+    Ok(query)
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -69,8 +68,7 @@ async fn main() -> anyhow::Result<()> {
             .all()
             .await?.0;
 
-        let predicate = compile_postgres_where(&eligible)?;
-        let historical = backfill(&predicate, batch, false)
+        let historical = backfill(&eligible, batch, false)?
             .build_query_scalar::<i64>()
             .fetch_all(&mut *tx)
             .await?;
@@ -84,7 +82,7 @@ async fn main() -> anyhow::Result<()> {
             expected.len(),
             intake.rejected.len()
         );
-        comparison::measure(&mut tx, batch, minimum, &predicate, &expected).await?;
+        comparison::measure(&mut tx, batch, minimum, &eligible, &expected).await?;
         sets.push(expected);
     }
     assert_ne!(sets[0], sets[1]);

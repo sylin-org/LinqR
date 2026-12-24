@@ -478,10 +478,11 @@ async fn inspection_uses_the_prepared_question_or_its_refusal() -> anyhow::Resul
 async fn refill_errors_are_delivered_once_in_both_modes() -> anyhow::Result<()> {
     use linqr::{AsyncCursor, RowSource, SyncRowSource};
     use linqr_sqlite::{SqliteDriver, Table};
-    type Source = Table<'static, SqliteDriver, Reading>;
+    type Direct = Table<'static, SqliteDriver<linqr::SyncAdapter>, Reading>;
 
     let db = Sqlite::in_memory()?;
     let table = db.create_table::<Reading>()?;
+    let direct = db.blocking().table::<Reading>();
     let plan = Reading::plan()
         .order_by(|r| r.id)
         .select(|r| r.numerator / r.denominator);
@@ -495,36 +496,33 @@ async fn refill_errors_are_delivered_once_in_both_modes() -> anyhow::Result<()> 
                 })
                 .collect::<Vec<_>>(),
         )?;
-        for asynchronous in [false, true] {
-            let opened = if asynchronous {
-                (&table).open_rows(plan.clone(), false).await
-            } else {
-                (&table).open_rows_sync(plan.clone(), false)
-            };
-            if bad == 1 {
-                assert!(matches!(
-                    opened,
-                    Err(StorageError::Eval(linqr::EvalError::DivisionByZero))
-                ));
-                continue;
-            }
-            let (_, mut cursor) = opened?;
-            for id in 1..=bad + 2 {
-                let step = if asynchronous {
-                    cursor.next_item().await
-                } else {
-                    <&Source as SyncRowSource<i64, Projected>>::next_row_sync(&mut cursor)
-                };
-                if id == bad {
+        macro_rules! check {
+            ($open:expr, |$cursor:ident| $next:expr) => {{
+                let opened = $open;
+                if bad == 1 {
                     assert!(matches!(
-                        step,
+                        opened,
                         Err(StorageError::Eval(linqr::EvalError::DivisionByZero))
                     ));
                 } else {
-                    assert_eq!(step?, (id < bad).then_some(10));
+                    let (_, mut $cursor) = opened?;
+                    for id in 1..=bad + 2 {
+                        let step = $next;
+                        if id == bad {
+                            assert!(matches!(
+                                step,
+                                Err(StorageError::Eval(linqr::EvalError::DivisionByZero))
+                            ));
+                        } else {
+                            assert_eq!(step?, (id < bad).then_some(10));
+                        }
+                    }
                 }
-            }
+            }};
         }
+        check!((&table).open_rows(plan.clone(), false).await, |cursor| cursor.next_item().await);
+        check!((&direct).open_rows_sync(plan.clone(), false), |cursor|
+            <&Direct as SyncRowSource<i64, Projected>>::next_row_sync(&mut cursor));
     }
     Ok(())
 }

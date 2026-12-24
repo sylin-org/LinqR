@@ -190,6 +190,12 @@ impl<T: Queryable, O, M> Clone for Plan<T, O, M> {
 impl<T: Queryable, O, M> From<Plan<T, O, M>> for LogicalPlan<T> {
     fn from(plan: Plan<T, O, M>) -> Self { plan.logical }
 }
+impl<T: Queryable> AsRef<LogicalPlan<T>> for LogicalPlan<T> {
+    fn as_ref(&self) -> &Self { self }
+}
+impl<T: Queryable, O, M> AsRef<LogicalPlan<T>> for Plan<T, O, M> {
+    fn as_ref(&self) -> &LogicalPlan<T> { &self.logical }
+}
 impl<T: Queryable, O, M> std::ops::Deref for Plan<T, O, M> {
     type Target = LogicalPlan<T>;
     fn deref(&self) -> &Self::Target { &self.logical }

@@ -1,5 +1,5 @@
 use linqr::prelude::*;
-use linqr_sqlite::{compile_sqlite_where, Sqlite, SqliteRefusal};
+use linqr_sqlite::{Sqlite, SqliteStatement};
 
 #[derive(Queryable, Debug, PartialEq)]
 struct Record {
@@ -43,11 +43,7 @@ async fn a_detached_scope_gates_reads_sync_and_async() -> anyhow::Result<()> {
         [1, 2, 3]
     );
 
-    let windowed = visible_to.take(1);
-    let unsupported = compile_sqlite_where(&windowed).unwrap_err();
-    assert_eq!(
-        unsupported.reason::<SqliteRefusal>(),
-        Some(&SqliteRefusal::WherePlanShape)
-    );
+    let predicate = SqliteStatement::predicate(&visible_to)?;
+    assert_eq!(predicate.values().len(), 1);
     Ok(())
 }

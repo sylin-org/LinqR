@@ -131,7 +131,7 @@ pub mod prelude {
     pub use crate::router::{Router, SubId};
     pub use crate::rows::{AsyncForEach, ForEach, PageError, Pages, Rows, RowsExt};
     pub use crate::scoped::{ScopeExt, Scoped, Under};
-    pub use crate::seam::{AsyncSeam, AsyncSeamExt, Seam, SeamError, SeamExt};
+    pub use crate::seam::{locally, SeamError};
     pub use crate::seek::{Cursor, SeekError, SeekPage};
     pub use crate::value::{Date, Decimal, Timestamp, Uuid, Vector};
     #[cfg(feature = "verify")]

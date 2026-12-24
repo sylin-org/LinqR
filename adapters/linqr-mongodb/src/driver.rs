@@ -3,7 +3,7 @@
 
 use crate::inspect::{explain_async, explain_sync};
 use crate::{
-    compile_cached_counted_mongo, decode_aggregate_docs, decode_columns, decode_count_docs,
+    compile_cached_counted_mongo, decode, decode_count_docs,
     document_values_by_schema, engine, mongo_error, off_runtime_static, prepare_pipeline,
     simple_collation, to_document, MongoArtifact, MongoEntity, MongoRefusal,
 };
@@ -13,11 +13,10 @@ use linqr_store::doc::{
 };
 use linqr_store::{
     AsyncCursor, AsyncDriver, Collection, Db, DriverBase, ExecutionPlan, ExplainFuture,
-    PhysicalRequest, PhysicalTemplate, RunFacts, Scalar, Schema, StorageError, SyncCursor,
+    PhysicalRequest, PhysicalTemplate, RunFacts, Scalar, Schema, StorageError,
     SyncDriver,
 };
 use mongodb::bson::{doc, Bson, Document};
-use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -119,25 +118,25 @@ fn decode_row_doc(
     art: &MongoArtifact,
     doc: &Document,
 ) -> Result<Vec<Scalar>, StorageError> {
-    match art.projected() {
-        Some(_) => decode_columns(art, doc),
-        None => document_values_by_schema(schema, doc),
+    let pipeline = art.doc_pipeline();
+    if matches!(pipeline.result, DocumentResult::Documents) {
+        document_values_by_schema(schema, doc)
+    } else {
+        pipeline.columns().map(|(key, ty)| decode(ty, doc.get(key))).collect()
     }
 }
 
 fn decode_pipeline_docs(
     schema: &'static Schema,
     art: &MongoArtifact,
-    docs: &[Document],
+    docs: Vec<Document>,
 ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-    match &art.doc_pipeline().result {
-        DocumentResult::Aggregate(_) => Ok(vec![decode_aggregate_docs(art, docs)?]),
-        DocumentResult::Documents | DocumentResult::Projected => {
-            docs.iter().map(|d| decode_row_doc(schema, art, d)).collect()
-        }
-        DocumentResult::Count => Ok(vec![vec![Scalar::U64(decode_count_docs(docs)? as u64)]]),
-        DocumentResult::Exists => Ok(vec![vec![Scalar::Bool(!docs.is_empty())]]),
-    }
+    art.doc_pipeline().decode_rows(
+        docs,
+        |doc| document_values_by_schema(schema, &doc),
+        |doc, key, ty| decode(ty, doc.get(key)),
+        decode_count_docs,
+    )
 }
 
 fn extract_counted_doc<'a>(
@@ -305,7 +304,7 @@ impl<'a> DriverBase for MongoDriver<'a> {
 
     fn cross_database_error() -> StorageError {
         StorageError::unsupported(MongoRefusal::Operator(
-            "cannot join collections from different database bindings; use .seam() to execute across database boundaries",
+            "cannot join collections from different database bindings; use locally((left, right), max_rows) to execute across database boundaries",
         ))
     }
 
@@ -350,7 +349,7 @@ impl<'a> AsyncDriver<'a> for MongoDriver<'a> {
             while cursor.advance().await.map_err(mongo_error)? {
                 docs.push(cursor.deserialize_current().map_err(mongo_error)?);
             }
-            decode_pipeline_docs(template.schema, &prepared.artifact, &docs)
+            decode_pipeline_docs(template.schema, &prepared.artifact, docs)
         })
     }
 
@@ -546,24 +545,6 @@ impl<'a> MongoSyncDriver<'a> {
     }
 }
 
-pub struct MongoSyncCursor {
-    rows: VecDeque<Vec<Scalar>>,
-    total: Option<u64>,
-}
-
-impl SyncCursor for MongoSyncCursor {
-    type Item = Vec<Scalar>;
-    type Error = StorageError;
-
-    fn output_total(&self) -> Option<u64> {
-        self.total
-    }
-
-    fn next_item(&mut self) -> Result<Option<Self::Item>, Self::Error> {
-        Ok(self.rows.pop_front())
-    }
-}
-
 impl<'a> DriverBase for MongoSyncDriver<'a> {
     type Family = SyncAdapter;
     type Explanation = Result<ExecutionPlan, StorageError>;
@@ -578,7 +559,7 @@ impl<'a> DriverBase for MongoSyncDriver<'a> {
 
     fn cross_database_error() -> StorageError {
         StorageError::unsupported(MongoRefusal::Operator(
-            "cannot join collections from different database bindings; use .seam() to execute across database boundaries",
+            "cannot join collections from different database bindings; use locally((left, right), max_rows) to execute across database boundaries",
         ))
     }
 
@@ -595,7 +576,7 @@ impl<'a> DriverBase for MongoSyncDriver<'a> {
 
 impl<'a> SyncDriver for MongoSyncDriver<'a> {
     type Cursor<'c>
-        = MongoSyncCursor
+        = linqr_store::FusedCursor
     where
         Self: 'c;
 
@@ -603,7 +584,7 @@ impl<'a> SyncDriver for MongoSyncDriver<'a> {
         let prepared = prepare_pipeline(&req.template, &req.params, req.relations)?;
         let coll_name = base_collection_name(req.relations, req.template.schema);
         let docs = self.run_pipeline(&coll_name, prepared.pipeline)?;
-        decode_pipeline_docs(req.template.schema, &prepared.artifact, &docs)
+        decode_pipeline_docs(req.template.schema, &prepared.artifact, docs)
     }
 
     fn query_count_sync(&self, req: PhysicalRequest<'_>) -> Result<usize, StorageError> {
@@ -627,24 +608,8 @@ impl<'a> SyncDriver for MongoSyncDriver<'a> {
     where
         Self: 'c,
     {
-        let rows = self.query_rows_sync(PhysicalRequest {
-            template: req.template,
-            params: req.params,
-            relations: req.relations,
-            exact_output_total: false,
-        })?;
-        let total = req.exact_output_total.then_some(rows.len() as u64);
-        let facts = match total {
-            Some(t) => RunFacts::output(t),
-            None => RunFacts::unknown(),
-        };
-        Ok((
-            facts,
-            MongoSyncCursor {
-                rows: rows.into(),
-                total,
-            },
-        ))
+        let exact = req.exact_output_total;
+        Ok(linqr_store::FusedCursor::buffered(self.query_rows_sync(req)?, exact))
     }
 }
 

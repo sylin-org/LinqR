@@ -3,7 +3,7 @@
 //!
 //! [`compile_relational`] produces SQL chunks and a binding recipe for a dialect.
 //! Use [`compile_relational_where`] for a predicate inside a caller-owned query.
-//! [`IndexAdvisor`] and [`advise_indexes`] synthesize DDL index recommendations from LinqR plans.
+//! [`IndexAdvisor`] and [`IndexDialect::advise_indexes`] synthesize DDL index recommendations from LinqR plans.
 //!
 //! [`table_name`] and [`column_name`] supply default names. Place `#[relational(..)]` or
 //! `#[sql(..)]` above `#[derive(Queryable)]` to override them.

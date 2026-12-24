@@ -446,7 +446,8 @@ impl linqr::SyncCursor for FusedCursor {
 }
 
 impl FusedCursor {
-    fn buffered(rows: Vec<Vec<Scalar>>, exact: bool) -> (linqr::RunFacts, Self) {
+    /// Expose a completed native batch with the same optional totals as a local scan.
+    pub fn buffered(rows: Vec<Vec<Scalar>>, exact: bool) -> (linqr::RunFacts, Self) {
         let total = exact.then_some(rows.len() as u64);
         let facts = total.map_or_else(linqr::RunFacts::unknown, linqr::RunFacts::output);
         (
@@ -470,10 +471,14 @@ impl FusedCursor {
 /// terminal dispatch, short reads, typed decoding and exact output totals.
 /// The returned iterators keep their snapshots alive until dropped.
 pub trait InputDriver: crate::DriverBase<Family = linqr::SyncAdapter> {
-    /// Return one iterator per relation in slot order. Call
-    /// [`PhysicalRequest::prepare_inputs`](crate::PhysicalRequest::prepare_inputs)
-    /// before acquiring resources. A source may consume a window only when it
-    /// supplies the corresponding complete ordered page.
+    /// Parameter failures can have a more specific native representation.
+    fn invalid_parameter(error: EvalError) -> StorageError {
+        Self::runtime_error(error)
+    }
+
+    /// Supply one iterator per relation in slot order. The store validates
+    /// bindings and aligns enums before acquisition. Only consume a window
+    /// when the source supplies the corresponding complete ordered page.
     fn inputs(
         &self,
         request: &mut crate::PhysicalRequest<'_>,
@@ -502,6 +507,7 @@ impl<D: InputDriver> crate::SyncDriver for D {
     }
 
     fn query_count_sync(&self, mut req: crate::PhysicalRequest<'_>) -> Result<usize, StorageError> {
+        req.prepare_inputs::<Self>()?;
         let inputs = self.inputs(&mut req)?;
         req.count_inputs(inputs, Self::runtime_error)
     }
@@ -513,6 +519,7 @@ impl<D: InputDriver> crate::SyncDriver for D {
     where
         Self: 'a,
     {
+        req.prepare_inputs::<Self>()?;
         let inputs = self.inputs(&mut req)?;
         req.open_inputs(inputs, Self::runtime_error)
     }
@@ -521,10 +528,7 @@ impl<D: InputDriver> crate::SyncDriver for D {
 impl crate::PhysicalRequest<'_> {
     /// Check this run's inputs before acquiring resources. The cached artifact
     /// sees only the template. Both explanation and execution use this binding.
-    pub fn prepare_inputs(
-        &mut self,
-        invalid: fn(EvalError) -> StorageError,
-    ) -> Result<&PhysicalTemplate, StorageError> {
+    pub fn prepare_inputs<D: InputDriver>(&mut self) -> Result<&PhysicalTemplate, StorageError> {
         if self.relations.len() != self.template.relation_slots() {
             return Err(StorageError::engine(
                 "expected one binding per physical relation",
@@ -534,7 +538,7 @@ impl crate::PhysicalRequest<'_> {
             return Err(StorageError::engine("expected one value per parameter"));
         }
         for value in &self.params {
-            value.validate().map_err(invalid)?;
+            value.validate().map_err(D::invalid_parameter)?;
         }
         self.align_enums();
         Ok(&self.template)

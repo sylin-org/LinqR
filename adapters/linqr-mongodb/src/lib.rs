@@ -39,7 +39,7 @@ mod driver;
 mod inspect;
 
 pub use driver::{
-    AsyncCollection, Mongo, MongoCursor, MongoDriver, MongoSync, MongoSyncCursor, MongoSyncDriver,
+    AsyncCollection, Mongo, MongoCursor, MongoDriver, MongoSync, MongoSyncDriver,
     SyncCollection,
 };
 pub use linqr_store::doc::{
@@ -266,22 +266,6 @@ fn bind_doc_stage<S: AsRef<str>>(
 impl MongoArtifact {
     pub fn doc_pipeline(&self) -> &DocPipeline {
         &self.inner
-    }
-
-    pub fn doc_pipeline_arc(&self) -> &Arc<DocPipeline> {
-        &self.inner
-    }
-
-    pub fn projected(&self) -> Option<usize> {
-        self.inner.projected()
-    }
-
-    pub fn outputs(&self) -> &[ValueType] {
-        &self.inner.outputs
-    }
-
-    pub fn empty_defaults(&self) -> Option<&[Scalar]> {
-        self.inner.empty_defaults()
     }
 
     /// Binds a single-collection aggregation pipeline for execution on a caller-owned MongoDB
@@ -600,13 +584,6 @@ pub(crate) fn document_values_by_schema(
     Ok(values)
 }
 
-pub(crate) fn decode_columns(art: &MongoArtifact, doc: &Document) -> Result<Vec<Scalar>, StorageError> {
-    art.doc_pipeline()
-        .columns()
-        .map(|(key, ty)| decode(ty, doc.get(key)))
-        .collect()
-}
-
 pub(crate) fn simple_collation() -> mongodb::options::Collation {
     mongodb::options::Collation::builder()
         .locale("simple")
@@ -619,18 +596,5 @@ pub(crate) fn decode_count_docs(docs: &[Document]) -> Result<usize, StorageError
         Some(Some(Bson::Int32(n))) => usize::try_from(*n).map_err(engine),
         Some(Some(Bson::Int64(n))) => usize::try_from(*n).map_err(engine),
         Some(other) => Err(engine(format!("unexpected count result {other:?}"))),
-    }
-}
-
-pub(crate) fn decode_aggregate_docs(
-    art: &MongoArtifact,
-    docs: &[Document],
-) -> Result<Vec<Scalar>, StorageError> {
-    match docs.first() {
-        Some(doc) => decode_columns(art, doc),
-        None => art
-            .empty_defaults()
-            .map(|s| s.to_vec())
-            .ok_or_else(|| engine("expected an aggregate artifact")),
     }
 }

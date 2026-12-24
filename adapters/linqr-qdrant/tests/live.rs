@@ -1,5 +1,5 @@
 //! Live Qdrant certification, pre-filtered Top-K vector search pushdown,
-//! exact vs approximate mode verification, and cross-engine `.seam()` tests.
+//! exact vs approximate mode verification, and cross-engine `locally` tests.
 //!
 //! Discovers Qdrant via `LINQR_TEST_QDRANT_URI` (or `http://127.0.0.1:6333` if reachable).
 //! Without a server, normal `cargo test` skips cleanly; run with `--include-ignored` to enforce
@@ -12,7 +12,7 @@ use linqr_conformance::*;
 use linqr_qdrant::{Qdrant, QdrantDriver, QdrantExactness, QdrantSearchMode};
 use linqr_sqlite::Sqlite;
 use linqr_store::{
-    decode_rows, Db, PhysicalRequest, PhysicalTemplate, Scalar, StepKind, StorageError, SyncDriver,
+    Db, StepKind, StorageError, SyncDriver,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -80,113 +80,13 @@ impl Drop for QdrantFixture {
     }
 }
 
-impl ConformanceTarget for QdrantFixture {
+impl StoreFixture for QdrantFixture {
     const NAME: &'static str = "linqr-qdrant";
 
-    fn execute_rows<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<T>, StorageError> {
-        let name = self.load(0, seed)?;
-        let relations = [name];
-        let raw = self.db.driver().query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })?;
-        decode_rows(raw)
-    }
-
-    fn execute_count<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<usize, StorageError> {
-        let name = self.load(0, seed)?;
-        let relations = [name];
-        self.db.driver().query_count_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
-    }
-
-    fn execute_exists<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<bool, StorageError> {
-        let name = self.load(0, seed)?;
-        let relations = [name];
-        self.db.driver().query_exists_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
-    }
-
-    fn execute_aggregate<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<Scalar>, StorageError> {
-        let name = self.load(0, seed)?;
-        let relations = [name];
-        let mut rows = self.db.driver().query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })?;
-        rows.pop()
-            .ok_or_else(|| StorageError::engine("empty Qdrant aggregate row"))
-    }
-
-    fn execute_projected<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        let name = self.load(0, seed)?;
-        let relations = [name];
-        self.db.driver().query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
-    }
-
-    fn execute_multi_projected<L: TckEntity, R: TckEntity>(
-        &self,
-        left_seed: &[L],
-        right_seed: &[R],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        let left = self.load(0, left_seed)?;
-        let right = self.load(1, right_seed)?;
-        let slots = tpl.relation_slots();
-        let mut relations = Vec::with_capacity(slots);
-        relations.push(left);
-        for _ in 1..slots {
-            relations.push(right.clone());
-        }
-        self.db.driver().query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
+    fn seed<T: TckEntity>(
+        &self, slot: usize, rows: &[T],
+    ) -> Result<linqr_store::Dataset<'_, impl SyncDriver, T>, StorageError> {
+        Ok(self.db.dataset_named(self.load(slot, rows)?))
     }
 }
 
@@ -371,7 +271,7 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
     assert_eq!(approx_stats.vector_searches, 1);
     assert_eq!(approx_stats.last_exactness, Some(QdrantExactness::Approximate));
 
-    // 3. Cross-engine `.seam()` join: Qdrant Top-2 vector hits enriched from SQLite metadata!
+    // 3. Cross-engine `locally` join: Qdrant Top-2 vector hits enriched from SQLite metadata!
     #[derive(Queryable, Debug, PartialEq)]
     struct DocTitle {
         #[linqr(key)]
@@ -379,7 +279,7 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
         title: String,
     }
     let sqlite = Sqlite::in_memory().unwrap();
-    let titles = sqlite.create_table::<DocTitle>().unwrap();
+    let titles = sqlite.blocking().create_table::<DocTitle>().unwrap();
     sqlite
         .insert(&[
             DocTitle { id: 1, title: "Exact match".into() },
@@ -389,12 +289,13 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
         ])
         .unwrap();
 
-    let enriched: Vec<(u64, String)> = docs
+    let nearest = docs
         .query(|d| d.tenant_id == 42)
         .order_by(|d| d.embedding.l2_distance(probe))
-        .take(2)
-        .seam()
-        .join(titles.seam().on(|d, t| d.id == t.id))
+        .take(2);
+    let (nearest, titles) = locally((nearest, &titles), 10);
+    let enriched: Vec<(u64, String)> = nearest
+        .join(titles.on(|d, t| d.id == t.id))
         .select(|d, t| (d.id, t.title))
         .all()
         .unwrap();

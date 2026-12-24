@@ -1025,11 +1025,14 @@ pub fn compile_relational(
     })
 }
 
-/// Compiles a standalone `WHERE` predicate fragment for a single-block filter-only template.
-pub fn compile_relational_where(
-    tpl: &PhysicalTemplate,
+/// Lower a rule to an unqualified predicate and its current parameters.
+/// A window, projection or aggregate cannot enter this boundary.
+pub fn compile_relational_where<T: linqr::Queryable>(
+    rule: &linqr::Rule<T>,
     dialect: RelationalDialect,
-) -> Result<(ChunkList, Vec<BindRecipe>), RelationalShapeRefusal> {
+    refusal: impl FnOnce(RelationalShapeRefusal) -> crate::StorageError,
+) -> Result<(ChunkList, Vec<BindRecipe>, Vec<linqr::ir::Scalar>), crate::StorageError> {
+    let (tpl, params) = crate::lower_to_physical(None, rule, linqr::Fetch::All)?;
     let mut binds = Vec::new();
     let entity_cols = tpl
         .schema
@@ -1044,14 +1047,14 @@ pub fn compile_relational_where(
         syn: "__",
     };
     let chunks = match tpl.blocks[0].filter {
-        Some(expr) => render_predicate(&ctx, dialect, expr, "", &mut binds)?,
+        Some(expr) => render_predicate(&ctx, dialect, expr, "", &mut binds).map_err(refusal)?,
         None => ChunkList::from_raw(if dialect.bool_as_integer() {
             "1 = 1"
         } else {
             "TRUE"
         }),
     };
-    Ok((chunks, binds))
+    Ok((chunks, binds, params))
 }
 
 // Keep a computed child in its own scalar subquery. OFFSET 0 prevents the

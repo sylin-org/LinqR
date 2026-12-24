@@ -31,7 +31,7 @@ Jump straight to: [Architecture](docs/ARCHITECTURE.md) · [Providers & conforman
 | Workload | Primitive | Crate |
 | --- | --- | --- |
 | In-memory collections, policies, guards, rule diffs, `Router` | `query`, `Rule`, `Policy`, `Permit`, `verify`, `Router` | `linqr` |
-| SQLite, PostgreSQL (`sqlx` + `pgvector`), MongoDB, Parquet, Redb, Qdrant | `Table` / `Collection` / `Dataset`, `.seam()` | `linqr-sqlite`, `linqr-sqlx`, `linqr-mongodb`, `linqr-parquet`, `linqr-redb`, `linqr-qdrant` |
+| SQLite, PostgreSQL (`sqlx` + `pgvector`), MongoDB, Parquet, Redb, Qdrant | `Table` / `Collection` / `Dataset`, [`locally`](docs/PROVIDERS.md#joining-different-sources) | `linqr-sqlite`, `linqr-sqlx`, `linqr-mongodb`, `linqr-parquet`, `linqr-redb`, `linqr-qdrant` |
 | Append-only arrival streams & running counts | `Feed::new`, `.rows()`, `.running().ask(&q)` | `linqr-stream` |
 | Signal-driven refresh & keyed snapshot diffs | `follow(signals)`, `changes(capacity)?`, `KeyedView::follow` | `linqr-stream` |
 | Ordered change data capture (CDC) | `Router`, [`KeyedView`](docs/wiki/Watch-a-queue.md#following-a-versioned-change-log) | `linqr` with `router`, `linqr-stream` |

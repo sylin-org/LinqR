@@ -1039,12 +1039,10 @@ fn pg_expected_type(col_ty: ColType) -> String {
     }
 }
 
-impl<'a> linqr_store::AsyncVerifySchema<'a> for PostgresDriver<'a> {
-    fn verify_schema_async(
-        self,
-        schema: &'static Schema,
-        relation: String,
-    ) -> BoxFuture<'a, Result<(), StorageError>> {
+impl<'a> linqr_store::VerifySchema for PostgresDriver<'a> {
+    type Verification = BoxFuture<'a, Result<(), StorageError>>;
+
+    fn verify_schema(self, schema: &'static Schema, relation: String) -> Self::Verification {
         Box::pin(async move {
             use linqr_store::SchemaDrift;
             use sqlx::postgres::types::Oid;

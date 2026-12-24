@@ -190,17 +190,28 @@ pub enum DocumentResult {
 }
 
 impl DocPipeline {
-    pub fn projected(&self) -> Option<usize> {
-        match self.result {
-            DocumentResult::Projected | DocumentResult::Aggregate(_) => Some(self.outputs.len()),
-            _ => None,
-        }
-    }
-
-    pub fn empty_defaults(&self) -> Option<&[Scalar]> {
+    /// Decode the result contract once per batch. Native adapters own field
+    /// access and value conversion. Empty aggregate defaults are already scalars.
+    pub fn decode_rows<D>(
+        &self,
+        docs: Vec<D>,
+        document: impl FnMut(D) -> Result<Vec<Scalar>, crate::StorageError>,
+        mut field: impl FnMut(&mut D, &str, ValueType) -> Result<Scalar, crate::StorageError>,
+        count: impl FnOnce(&[D]) -> Result<usize, crate::StorageError>,
+    ) -> Result<Vec<Vec<Scalar>>, crate::StorageError> {
         match &self.result {
-            DocumentResult::Aggregate(defaults) => Some(defaults),
-            _ => None,
+            DocumentResult::Count => Ok(vec![vec![Scalar::U64(count(&docs)? as u64)]]),
+            DocumentResult::Exists => Ok(vec![vec![Scalar::Bool(!docs.is_empty())]]),
+            DocumentResult::Documents => docs.into_iter().map(document).collect(),
+            DocumentResult::Aggregate(defaults) if docs.is_empty() => Ok(vec![defaults.clone()]),
+            DocumentResult::Aggregate(_) if docs.len() != 1 =>
+                Err(crate::StorageError::engine("expected one aggregate document")),
+            DocumentResult::Projected | DocumentResult::Aggregate(_) => {
+                let columns: Vec<_> = self.columns().collect();
+                docs.into_iter().map(|mut doc| {
+                    columns.iter().map(|(key, ty)| field(&mut doc, key, *ty)).collect()
+                }).collect()
+            }
         }
     }
 

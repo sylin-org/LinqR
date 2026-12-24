@@ -83,7 +83,6 @@ pub enum SqlxRefusal {
     UncheckedIntegerArithmetic,
     UncheckedDecimalArithmetic,
     FloatMembership,
-    WherePlanShape,
     UnsupportedAggregateShape,
     UnsupportedOperator(&'static str),
     EmbeddedNul { param_index: usize },
@@ -108,7 +107,6 @@ impl std::fmt::Display for SqlxRefusal {
             Self::UncheckedDecimalArithmetic => f.write_str(
                 "the SQL dialect cannot preserve exact decimal arithmetic for this operation",
             ),
-            Self::WherePlanShape => f.write_str("a SQL WHERE predicate requires a filter-only plan"),
             Self::UnsupportedAggregateShape => {
                 f.write_str("standalone sum or unsupported summary shape in headless SQL compilation")
             }
@@ -129,7 +127,7 @@ impl std::fmt::Display for SqlxRefusal {
                 f.write_str("timestamp is outside the shared finite PostgreSQL TIMESTAMPTZ range")
             }
             Self::CrossDatabaseJoin => {
-                f.write_str("all tables in a SQLx join or semi-join must belong to the same database; use .seam() to execute across database boundaries")
+                f.write_str("all tables in a SQLx join or semi-join must belong to the same database; use locally((left, right), max_rows) to execute across database boundaries")
             }
         }
     }
@@ -248,7 +246,7 @@ pub fn counted_postgres_cache_stats() -> ArtifactCacheStats {
 
 macro_rules! define_statement {
     ($name:ident, $style:expr) => {
-        /// Compiled SQL statement or `WHERE` predicate carrying structured [`SqlChunk`]s and bound values.
+        /// Compiled SQL statement carrying structured [`SqlChunk`]s and bound values.
         pub struct $name {
             sql: String,
             chunks: ChunkList,
@@ -294,7 +292,7 @@ macro_rules! define_statement {
                 &self.values
             }
 
-            /// Types of the selected output columns (empty for a `WHERE` predicate fragment).
+            /// Types of the selected output columns.
             pub fn outputs(&self) -> &[ValueType] {
                 &self.outputs
             }
@@ -341,37 +339,25 @@ pub trait PushFilter {
 
 impl PushFilter for QueryBuilder<SqlxSqliteBackend> {
     fn push_filter<T: Queryable>(&mut self, rule: &linqr::Rule<T>) -> Result<&mut Self, StorageError> {
-        push_sqlite(self, &compile_sqlite_where(rule)?);
+        let (chunks, binds, params) = compile_relational_where(rule, RelationalDialect::SqliteHeadless, |e| {
+            StorageError::unsupported(map_shape_refusal(e))
+        })?;
+        let values = bind_relational_params(&binds, &params, RelationalDialect::SqliteHeadless)
+            .map_err(map_value_issue)?;
+        push_sqlite_chunks(self, &chunks, &values, None)?;
         Ok(self)
     }
 }
 
 impl PushFilter for QueryBuilder<SqlxPostgres> {
     fn push_filter<T: Queryable>(&mut self, rule: &linqr::Rule<T>) -> Result<&mut Self, StorageError> {
-        push_postgres(self, &compile_postgres_where(rule)?);
+        let (chunks, binds, params) = compile_relational_where(rule, RelationalDialect::Postgres, |e| {
+            StorageError::unsupported(map_shape_refusal(e))
+        })?;
+        let values = bind_postgres_params(&binds, &params, false)?;
+        push_postgres_chunks(self, &chunks, &values, None)?;
         Ok(self)
     }
-}
-
-/// Compiles a filter-only plan into an unqualified SQLite `WHERE` predicate fragment.
-pub fn compile_sqlite_where<T: Queryable, Out, Mode>(
-    plan: &Plan<T, Out, Mode>,
-) -> Result<SqliteStatement, StorageError> {
-    plan.validate()?;
-    if !plan.is_filter_only() {
-        return Err(StorageError::unsupported(SqlxRefusal::WherePlanShape));
-    }
-    let (template, params) = lower_to_physical(None, plan, Fetch::All)?;
-    let (chunks, binds) = compile_relational_where(&template, RelationalDialect::SqliteHeadless)
-        .map_err(|e| StorageError::unsupported(map_shape_refusal(e)))?;
-    let values = bind_relational_params(&binds, &params, RelationalDialect::SqliteHeadless)
-        .map_err(map_value_issue)?;
-    Ok(SqliteStatement::from_parts(
-        chunks,
-        binds,
-        values,
-        Vec::new(),
-    ))
 }
 
 /// Compiles a `SELECT` statement for PostgreSQL using cached relational chunks.
@@ -391,28 +377,7 @@ pub fn compile_postgres<T: Queryable, Out, Mode>(
     ))
 }
 
-/// Compiles a filter-only plan into an unqualified PostgreSQL `WHERE` predicate fragment.
-/// PostgreSQL natively checks 64-bit integer (`BIGINT`) overflow and division by zero on the server.
-pub fn compile_postgres_where<T: Queryable, Out, Mode>(
-    plan: &Plan<T, Out, Mode>,
-) -> Result<PostgresStatement, StorageError> {
-    plan.validate()?;
-    if !plan.is_filter_only() {
-        return Err(StorageError::unsupported(SqlxRefusal::WherePlanShape));
-    }
-    let (template, params) = lower_to_physical(None, plan, Fetch::All)?;
-    let (chunks, binds) = compile_relational_where(&template, RelationalDialect::Postgres)
-        .map_err(|e| StorageError::unsupported(map_shape_refusal(e)))?;
-    let values = bind_postgres_params(&binds, &params, false)?;
-    Ok(PostgresStatement::from_parts(
-        chunks,
-        binds,
-        values,
-        Vec::new(),
-    ))
-}
-
-/// Appends a compiled SQLite statement or `WHERE` fragment directly to a caller's [`QueryBuilder<Sqlite>`]
+/// Appends a compiled SQLite statement directly to a caller's [`QueryBuilder<Sqlite>`]
 /// by walking its structured [`SqlChunk`]s — with zero SQL text re-lexing.
 pub fn push_sqlite(
     builder: &mut QueryBuilder<SqlxSqliteBackend>,
@@ -472,7 +437,7 @@ pub(crate) fn push_sqlite_chunks(
     })
 }
 
-/// Appends a compiled PostgreSQL statement or `WHERE` fragment directly to a caller's [`QueryBuilder<Postgres>`]
+/// Appends a compiled PostgreSQL statement directly to a caller's [`QueryBuilder<Postgres>`]
 /// by walking its structured [`SqlChunk`]s — renumbering `$n` slots automatically in text order.
 pub fn push_postgres(
     builder: &mut QueryBuilder<SqlxPostgres>,

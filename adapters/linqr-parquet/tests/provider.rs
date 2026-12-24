@@ -7,7 +7,7 @@ use linqr_conformance::fixture::*;
 use linqr_conformance::*;
 use linqr_parquet::*;
 use linqr_sqlite::Sqlite;
-use linqr_store::{decode_rows, PhysicalRequest, PhysicalTemplate, Scalar, StorageError, SyncDriver};
+use linqr_store::{StorageError, SyncDriver};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
@@ -23,122 +23,20 @@ impl ParquetTarget {
             created: Mutex::new(HashSet::new()),
         }
     }
+}
 
-    fn prepare_slot<T: TckEntity>(&self, slot: usize, seed: &[T]) -> Result<String, StorageError> {
+impl StoreFixture for ParquetTarget {
+    const NAME: &'static str = "linqr-parquet";
+
+    fn seed<T: TckEntity>(
+        &self,
+        slot: usize,
+        seed: &[T],
+    ) -> Result<linqr_store::Dataset<'_, impl SyncDriver, T>, StorageError> {
         let name = format!("tck_{}_{slot}", dataset_name(T::schema()));
         self.db.replace_named(&name, seed)?;
         self.created.lock().unwrap().insert(name.clone());
-        Ok(name)
-    }
-}
-
-impl ConformanceTarget for ParquetTarget {
-    const NAME: &'static str = "linqr-parquet";
-
-    fn execute_rows<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<T>, StorageError> {
-        let ds = self.prepare_slot(0, seed)?;
-        let relations = [ds];
-        let raw = self.db.driver().query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })?;
-        decode_rows(raw)
-    }
-
-    fn execute_count<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<usize, StorageError> {
-        let ds = self.prepare_slot(0, seed)?;
-        let relations = [ds];
-        self.db.driver().query_count_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
-    }
-
-    fn execute_exists<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<bool, StorageError> {
-        let ds = self.prepare_slot(0, seed)?;
-        let relations = [ds];
-        self.db.driver().query_exists_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
-    }
-
-    fn execute_aggregate<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<Scalar>, StorageError> {
-        let ds = self.prepare_slot(0, seed)?;
-        let relations = [ds];
-        let mut rows = self.db.driver().query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })?;
-        rows.pop()
-            .ok_or_else(|| StorageError::engine("empty parquet aggregate row"))
-    }
-
-    fn execute_projected<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        let ds = self.prepare_slot(0, seed)?;
-        let relations = [ds];
-        self.db.driver().query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
-    }
-
-    fn execute_multi_projected<L: TckEntity, R: TckEntity>(
-        &self,
-        left_seed: &[L],
-        right_seed: &[R],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        let left = self.prepare_slot(0, left_seed)?;
-        let right = self.prepare_slot(1, right_seed)?;
-        let slots = tpl.relation_slots();
-        let mut relations = Vec::with_capacity(slots);
-        relations.push(left);
-        for _ in 1..slots {
-            relations.push(right.clone());
-        }
-        self.db.driver().query_rows_sync(PhysicalRequest {
-            template: tpl.clone(),
-            params: params.to_vec(),
-            relations: &relations,
-            exact_output_total: false,
-        })
+        Ok(self.db.dataset_named(name))
     }
 }
 
@@ -516,7 +414,7 @@ fn parquet_joins_across_engines_with_sqlite_via_seam_and_enforces_scopes() {
 
     // Operational customers in SQLite.
     let sqlite = Sqlite::in_memory().unwrap();
-    let customers = sqlite.create_table::<Customer>().unwrap();
+    let customers = sqlite.blocking().create_table::<Customer>().unwrap();
     sqlite
         .insert(&[
             Customer { id: 1, tenant: 7, name: "Ada".into() },
@@ -537,9 +435,9 @@ fn parquet_joins_across_engines_with_sqlite_via_seam_and_enforces_scopes() {
     let tenant_customers = customers.scoped(|c| c.tenant == 7);
     let tenant_events = pq.dataset::<ClickEvent>().scoped(|e| e.tenant == 7);
 
+    let (tenant_customers, tenant_events) = locally((&tenant_customers, &tenant_events), 100);
     let joined: Vec<(String, i64)> = tenant_customers
-        .seam()
-        .join(tenant_events.seam().on(|c, e| c.id == e.customer_id))
+        .join(tenant_events.on(|c, e| c.id == e.customer_id))
         .select(|c, e| (c.name, e.ms))
         .order_by(|row| row.1)
         .all()

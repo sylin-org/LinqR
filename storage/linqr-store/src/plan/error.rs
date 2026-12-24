@@ -5,7 +5,7 @@ use std::fmt;
 
 /// Structured diagnostic describing how a live database table diverges from a LinqR entity schema.
 ///
-/// Returned inside [`StorageError::Engine`] by `table.verify()` / `db.verify::<T>()`
+/// Returned inside [`StorageError::Engine`] by `table.verify()`
 /// and inspectable via `err.reason::<SchemaDrift>()`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SchemaDrift {

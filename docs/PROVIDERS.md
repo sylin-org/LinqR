@@ -21,12 +21,15 @@ Add `linqr-sqlite`. Copy the rows into a temporary table and ask it the same que
 ```rust
 let db = linqr_sqlite::Sqlite::in_memory()?;
 let table = db.create_table::<Ticket>()?;
+table.verify().await?;
 db.insert(&tickets)?;
 let stored = table.ask(&reviews).await?; // 2
 let direct = db.blocking().table::<Ticket>().ask(&reviews)?; // 2
 ```
 
-Both handles share one SQLite connection. Pick direct reads when the caller
+Both handles share one SQLite connection. `verify()` checks the live schema of
+the mapped table. On the calling thread use `db.blocking().table::<Ticket>().verify()?`.
+Mapping a handle performs no I/O and verification never changes a table. Pick direct reads when the caller
 can block. Inside an async function, `.await` belongs on the final answer.
 A synchronous function using an async-only store needs the application's
 executor at that boundary, for example `runtime.block_on(table.ask(&reviews))?`.
@@ -64,7 +67,9 @@ You can inspect the PostgreSQL predicate for `waiting` without opening a connect
 
 <!-- example: pg_waiting -->
 ```rust
-let predicate = linqr_sqlx::compile_postgres_where(&waiting)?;
+use linqr_sqlx::PushFilter;
+let mut predicate = sqlx::QueryBuilder::<sqlx::Postgres>::new("");
+predicate.push_filter(&waiting)?;
 ```
 
 The filter compiles to `(("open") AND (("assignee" IS NULL)))`.
@@ -134,7 +139,7 @@ PostgreSQL `create_table` and `create_table_named` create regular logged tables 
 
 PostgreSQL reports evaluation errors such as overflow or division by zero as statement failures. Inside `Postgres::tx(&mut tx)`, a failed statement aborts the transaction until you roll back, and LinqR does not create savepoints automatically; wrap fallible queries in `tx.begin()` if you want to roll back only the savepoint.
 
-For caller-owned connections, `linqr_store::sql` compiles plans into dialect-aware SQL chunks and recommends covering indexes (`advise_indexes`), `linqr-sqlx` binds chunks into `sqlx::QueryBuilder<Sqlite>` or `sqlx::QueryBuilder<Postgres>` without `rusqlite`, and `MongoArtifact` binds a BSON pipeline or emits a filter-only collection validator. The Garde bridge maps `Policy<T>` clause columns onto `garde::Report` field paths. The Cedar bridge emits `when` clauses and lifts partial authorization responses for unknown resources into typed `Rule<T>` values; for nested optional fields, test presence from the resource (`resource has address.city`) rather than evaluating a potentially absent parent attribute first, which LinqR declines to lift. See [SQLx transactions](SCENARIOS.md#14-add-a-rule-audit-to-a-caller-owned-sqlx-transaction) and [Cedar policies](SCENARIOS.md#15-reuse-a-rule-at-a-policy-boundary).
+For caller-owned connections, `linqr_store::sql` compiles plans into dialect-aware SQL chunks and suggests covering indexes with `IndexDialect::Postgres.advise_indexes([&reviews])`, `linqr-sqlx` binds chunks into `sqlx::QueryBuilder<Sqlite>` or `sqlx::QueryBuilder<Postgres>` without `rusqlite`, and `MongoArtifact` binds a BSON pipeline or emits a filter-only collection validator. The Garde bridge maps `Policy<T>` clause columns onto `garde::Report` field paths. The Cedar bridge emits `when` clauses and lifts partial authorization responses for unknown resources into typed `Rule<T>` values; for nested optional fields, test presence from the resource (`resource has address.city`) rather than evaluating a potentially absent parent attribute first, which LinqR declines to lift. See [SQLx transactions](SCENARIOS.md#14-add-a-rule-audit-to-a-caller-owned-sqlx-transaction) and [Cedar policies](SCENARIOS.md#15-reuse-a-rule-at-a-policy-boundary).
 
 ## Map existing data
 
@@ -170,7 +175,7 @@ read and write through the schema without `serde`. Document field renaming is un
 
 SQLite uses `INTEGER`, `REAL`, `TEXT`, and `BLOB`: timestamps are microseconds, dates are days, UUIDs are 16 bytes, `Vector<N>` is a `4 * N`-byte `BLOB` of packed little-endian finite `f32` coordinates, and `Decimal` is stored as a 24-byte `BLOB` via `Decimal::to_ordered_bytes()` (decoded with `Decimal::from_ordered_bytes`), preserving numeric order and equality. Managed SQLite registers custom functions for checked integer, float, and decimal arithmetic, Unicode case folding, exact vector distances (`VEC_L2`, `VEC_COSINE`, `VEC_INNER`), and exact float `IN` membership (using compact binary payloads without `serde_json`).
 
-Headless SQLite (`compile_sqlite`, `compile_sqlite_where`, and `SqlxSqlite`) cannot assume those functions are registered on the connection, so it refuses checked arithmetic, checked sums, floating-point `IN` sets, vector distance operators, and Unicode case conversion (including `ieq` and `icontains`, even for ASCII search terms). Both SQLite modes store signed 64-bit integers; add a unique final sort key for stable paging.
+Headless SQLite (`compile_sqlite`, `SqliteStatement::predicate`, and `SqlxSqlite`) cannot assume those functions are registered on the connection, so it refuses checked arithmetic, checked sums, floating-point `IN` sets, vector distance operators, and Unicode case conversion (including `ieq` and `icontains`, even for ASCII search terms). Both SQLite modes store signed 64-bit integers; add a unique final sort key for stable paging.
 
 PostgreSQL (`linqr-sqlx`) uses `BOOLEAN`, `BIGINT`, `DOUBLE PRECISION`, `NUMERIC` (for `Decimal`),
 `TEXT COLLATE "C"` (with ICU `"und-x-icu"` for Unicode `LOWER`/`UPPER` case folding) and `BYTEA`
@@ -195,7 +200,7 @@ adapter refuses `BytesOrder` and `min` or `max` on `Vec<u8>`. Because MongoDB's 
 `Vector<N>` to PostgreSQL `vector(N)`, pushes `l2_distance` (`<->`), `cosine_distance` (`<=>`
 with non-finite zero-norm guards), and `inner_product` (`-(a <#> b)` with HNSW-friendly
 `ORDER BY col <#> $1 ASC` for descending Top-K), verifies `vector(N)` dimensions in `verify()`,
-and recommends HNSW indexes via `linqr_store::sql::advise_indexes`.
+and recommends HNSW indexes via `IndexDialect::Postgres.advise_indexes`.
 
 Parquet (`linqr-parquet`) maps columns to native Arrow/Parquet types: `Boolean`, `Int64`, `UInt64`,
 `Float64`, `Utf8`, `Binary`, `Date32`, `Timestamp(Microsecond, UTC)`, `FixedSizeBinary(16)` for
@@ -235,8 +240,7 @@ To run a multi-relation query on SQLite, PostgreSQL, JsonDoc, MongoDB, Parquet, 
 input `Dataset` handles (`table`, `collection`, or `dataset`) from one `Db` binding (`Sqlite`,
 `Postgres`, `JsonDoc`, `MongoSync`, `Mongo`, `Parquet`, `Redb`, or `Qdrant`). Each side's mandatory
 `.scoped(..)` or `.under(&rule)` filter and pre-join stages apply before matching, and
-cross-database handle combinations are refused before sending a command (use `.seam()` /
-`.seam_async()` for explicit cross-source joins).
+cross-database handle combinations are refused before sending a command. Use [`locally`](#joining-different-sources) to opt in.
 
 A filter written after a join or a grouping tests only the rows the earlier filters kept,
 each input's mandatory scope included. A SQL planner may move such a filter down beside the
@@ -255,6 +259,35 @@ rows already in memory and then ends. A running answer is a stream, and awaiting
 ends collects every answer in order.
 
 A running count over arrivals can only grow. To track the current matching count in a table that also allows updates or deletions, use [`follow`](SCENARIOS.md#19-render-a-total-and-follow-updates), which evaluates the question on the first poll and after each signal while suppressing unchanged answers. Because a refresh can miss a change that reverses between signals, use `Rule::change` with before/after row pairs when every edit matters.
+
+### Joining different sources
+
+Which of the [stored tickets](#try-the-ticket-queries) are on a local shortlist
+and still waiting for an assignee? Apply the rule on SQLite and join by ID.
+
+<!-- example: local_shortlist -->
+```rust
+use linqr::prelude::*;
+let shortlist = vec![42_i64, 43];
+let (waiting_tickets, ids) = locally((waiting.on(&table), &shortlist), 4);
+let matching = waiting_tickets.join(ids.on(|ticket, id| ticket.id == *id))
+    .select(|ticket, _| ticket.id)
+    .all().await?;
+assert_eq!(matching, [43]);
+```
+
+`locally` accepts two to six inputs. Each source keeps its own mandatory scope
+and window. If any input is asynchronous, await the answer. With only direct
+sources the answer is a `Result`. A synchronous input still runs on the calling
+thread. Use the same handles for `left_join`, `with` and `without`.
+
+The limit counts rows transferred from all branches per execution. When
+you combine handles with different limits, the smallest applies to the whole
+join. Repeated probes count again. A source can return one extra row to
+detect overflow.
+`SeamError::RowLimit` fails the read without truncating a batch. Earlier cursor
+batches stay delivered. This limit says nothing about bytes, native scans,
+prefetch or how many pairs the join produces.
 
 ### MongoDB execution
 

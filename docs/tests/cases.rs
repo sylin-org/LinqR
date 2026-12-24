@@ -247,6 +247,7 @@ mod readme {
         example!(provider_filter);
         assert_eq!(local, 2);
         example!(ticket_table);
+        { example!(local_shortlist); }
         assert_eq!((stored, direct), (2, 2));
         example!(readme_database);
         answers("readme_database", &[&format!("result: {count}")]);
@@ -255,7 +256,7 @@ mod readme {
         assert_eq!(rows.position(), 2);
         example!(pg_waiting);
         let providers = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../PROVIDERS.md"));
-        assert!(providers.contains(&format!("compiles to `{}`", predicate.sql())));
+        assert!(providers.contains(&format!("compiles to `{}`", predicate.sql().as_str())));
 
         {
             // Capture both sides of the handoff in the order the reader sees.

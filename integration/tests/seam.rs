@@ -1,4 +1,4 @@
-//! Cross-engine federated `.seam()` join integration tests spanning `Sqlite`, `JsonDoc`, and `Vec`.
+//! Cross-engine federated `locally` join integration tests spanning `Sqlite`, `JsonDoc`, and `Vec`.
 
 use linqr::prelude::*;
 use linqr_jsondoc::JsonDoc;
@@ -32,7 +32,7 @@ struct Region {
 async fn three_way_sqlite_vec_jsondoc_seam_join_sync_and_async() -> anyhow::Result<()> {
     // 1. Orders in SQLite.
     let sqlite = Sqlite::in_memory()?;
-    let orders_tbl = sqlite.create_table::<Order>()?;
+    let orders_tbl = sqlite.blocking().create_table::<Order>()?;
     sqlite.insert(&[
         Order { id: 1, tenant_id: 7, tier_id: 10, region_code: "US".into(), amount: 100 },
         Order { id: 2, tenant_id: 7, tier_id: 20, region_code: "EU".into(), amount: 250 },
@@ -60,10 +60,10 @@ async fn three_way_sqlite_vec_jsondoc_seam_join_sync_and_async() -> anyhow::Resu
     let scoped_orders = orders_tbl.scoped(|o| o.tenant_id == 7);
     let scoped_regions = regions_coll.scoped(|r| r.active);
 
-    let sync_rows: Vec<(u64, String, String)> = scoped_orders
-        .seam()
-        .join((&tiers).seam().on(|o, t| o.tier_id == t.id))
-        .join(scoped_regions.seam().on(|o, _t, r| {
+    let (orders, labels, regions) = locally((&scoped_orders, &tiers, &scoped_regions), 20);
+    let sync_rows: Vec<(u64, String, String)> = (&orders)
+        .join((&labels).on(|o, t| o.tier_id == t.id))
+        .join((&regions).on(|o, _t, r| {
             o.region_code == r.code
         }))
         .select(|o, t, r| (o.id, t.label, r.currency))
@@ -78,10 +78,11 @@ async fn three_way_sqlite_vec_jsondoc_seam_join_sync_and_async() -> anyhow::Resu
     );
 
     // Same 3-way join awaited via `.await`.
-    let async_rows: Vec<(u64, String, String)> = scoped_orders
-        .seam_async()
-        .join((&tiers).seam_async().on(|o, t| o.tier_id == t.id))
-        .join(scoped_regions.seam_async().on(|o, _t, r| {
+    let worker = sqlite.table::<Order>().scoped(|o| o.tenant_id == 7);
+    let (remote, prices, countries) = locally((&worker, &tiers, &scoped_regions), 20);
+    let async_rows: Vec<(u64, String, String)> = remote
+        .join(prices.on(|o, t| o.tier_id == t.id))
+        .join(countries.on(|o, _t, r| {
             o.region_code == r.code
         }))
         .select(|o, t, r| (o.id, t.label, r.currency))
@@ -91,9 +92,8 @@ async fn three_way_sqlite_vec_jsondoc_seam_join_sync_and_async() -> anyhow::Resu
     assert_eq!(async_rows, sync_rows);
 
     // Left join across SQLite + Vec: order 4 has tier_id 30 (no matching Tier -> None).
-    let left_rows: Vec<(u64, Option<String>)> = scoped_orders
-        .seam()
-        .left_join((&tiers).seam().on(|o, t| o.tier_id == t.id))
+    let left_rows: Vec<(u64, Option<String>)> = (&orders)
+        .left_join((&labels).on(|o, t| o.tier_id == t.id))
         .select(|o, t| (o.id, t.label))
         .order_by(|row| row.0)
         .all()?;
@@ -108,9 +108,8 @@ async fn three_way_sqlite_vec_jsondoc_seam_join_sync_and_async() -> anyhow::Resu
 
     // Scope-oracle soundness: post-join fallible division `10 / r.divisor == 5` must NOT fail
     // on the inactive AP row whose `divisor == 0`, because `scoped_regions` filters it natively.
-    let safe_div: Vec<u64> = scoped_orders
-        .seam()
-        .join(scoped_regions.seam().on(|o, r| o.region_code == r.code))
+    let safe_div: Vec<u64> = (&orders)
+        .join((&regions).on(|o, r| o.region_code == r.code))
         .query(|_o, r| 10 / r.divisor == 5)
         .select(|o, _r| o.id)
         .all()?;
@@ -118,18 +117,17 @@ async fn three_way_sqlite_vec_jsondoc_seam_join_sync_and_async() -> anyhow::Resu
 
     // Pre-join window preservation: taking only the first tier (id == 10, "Gold") before joining
     // excludes order 2 (tier_id == 20).
-    let top_tier = (&tiers).order_by(|t| t.id).take(1).seam();
-    let windowed_ids: Vec<u64> = scoped_orders
-        .seam()
+    let (orders, top_tier) = locally((&scoped_orders, tiers.order_by(|t| t.id).take(1)), 20);
+    let windowed_ids: Vec<u64> = (&orders)
         .join(top_tier.on(|o, t| o.tier_id == t.id))
         .select(|o, _t| o.id)
         .all()?;
     assert_eq!(windowed_ids, vec![1]);
 
     // Reverse the inputs to exercise a scoped async driver as the probed branch.
-    let by_tier = (&tiers)
-        .seam_async()
-        .join(scoped_orders.seam_async().on(|t, o| t.id == o.tier_id))
+    let (tiers_first, orders_next) = locally((&tiers, &worker), 20);
+    let by_tier = tiers_first
+        .join(orders_next.on(|t, o| t.id == o.tier_id))
         .select(|t, o| (t.id, o.amount))
         .rows()
         .pull(4)
@@ -137,10 +135,10 @@ async fn three_way_sqlite_vec_jsondoc_seam_join_sync_and_async() -> anyhow::Resu
     assert_eq!(by_tier, Some(vec![(10, 100), (20, 250)]));
 
     // Empty left short-circuit + count terminal.
-    let empty_count = orders_tbl
-        .scoped(|o| o.tenant_id == 999)
-        .seam()
-        .join((&tiers).seam().on(|o, t| o.tier_id == t.id))
+    let empty = orders_tbl.scoped(|o| o.tenant_id == 999);
+    let (empty, tiers) = locally((&empty, &tiers), 0);
+    let empty_count = empty
+        .join(tiers.on(|o, t| o.tier_id == t.id))
         .count()?;
     assert_eq!(empty_count, 0);
 
@@ -167,7 +165,7 @@ struct Refund {
 #[tokio::test]
 async fn seam_phase2_semi_joins_having_composite_pushdown_and_bounded_streaming() -> anyhow::Result<()> {
     let sqlite = Sqlite::in_memory()?;
-    let orders_tbl = sqlite.create_table::<Order>()?;
+    let orders_tbl = sqlite.blocking().create_table::<Order>()?;
     sqlite.insert(&[
         Order { id: 1, tenant_id: 7, tier_id: 10, region_code: "US".into(), amount: 100 },
         Order { id: 2, tenant_id: 7, tier_id: 20, region_code: "EU".into(), amount: 250 },
@@ -197,9 +195,9 @@ async fn seam_phase2_semi_joins_having_composite_pushdown_and_bounded_streaming(
     let scoped_lines = lines_coll.scoped(|l| l.tenant_id == 7);
 
     // 1. Composite equijoin (`o.tenant_id == l.tenant_id && o.id == l.order_id`) across SQLite + JsonDoc!
-    let composite_sync: Vec<(u64, u64, i64)> = orders_tbl
-        .seam()
-        .join(lines_coll.seam().on(|o, l| {
+    let (all_orders, all_lines) = locally((&orders_tbl, &lines_coll), 20);
+    let composite_sync: Vec<(u64, u64, i64)> = all_orders
+        .join(all_lines.on(|o, l| {
             o.tenant_id == l.tenant_id && o.id == l.order_id
         }))
         .query(|o, _l| o.tenant_id == 7)
@@ -209,44 +207,41 @@ async fn seam_phase2_semi_joins_having_composite_pushdown_and_bounded_streaming(
     assert_eq!(composite_sync, vec![(1, 101, 5), (1, 102, 7), (2, 103, 3)]);
 
     // 2. Cross-source `.with`, `.without` + chained `.join` across 3 engines!
-    let has_ids: Vec<u64> = scoped_orders
-        .seam()
-        .with(scoped_lines.seam().on(|o, l| o.id == l.order_id))
+    let (orders, lines, refunds, labels) = locally((&scoped_orders, &scoped_lines, &refunds, &tiers), 20);
+    let has_ids: Vec<u64> = (&orders)
+        .with((&lines).on(|o, l| o.id == l.order_id))
         .select(|o| o.id)
         .order_by(|id| *id)
         .all()?;
     assert_eq!(has_ids, vec![1, 2]);
 
-    let lacks_ids: Vec<u64> = scoped_orders
-        .seam()
-        .without(scoped_lines.seam().on(|o, l| o.id == l.order_id))
+    let lacks_ids: Vec<u64> = (&orders)
+        .without((&lines).on(|o, l| o.id == l.order_id))
         .select(|o| o.id)
         .all()?;
     assert_eq!(lacks_ids, vec![4]);
 
     // Chained `.with` (JsonDoc) + `.without` (Vec) + `.join` (Vec) on SQLite orders!
-    let settled_with_tier: Vec<(u64, String)> = scoped_orders
-        .seam()
-        .with(scoped_lines.seam().on(|o, l| o.id == l.order_id))
-        .without((&refunds).seam().on(|o, r| o.id == r.order_id))
-        .join((&tiers).seam().on(|o, t| o.tier_id == t.id))
+    let settled_with_tier: Vec<(u64, String)> = (&orders)
+        .with((&lines).on(|o, l| o.id == l.order_id))
+        .without(refunds.on(|o, r| o.id == r.order_id))
+        .join((&labels).on(|o, t| o.tier_id == t.id))
         .select(|o, t| (o.id, t.label))
         .all()?;
     assert_eq!(settled_with_tier, vec![(1, "Gold".to_owned())]);
 
     // Both execution modes qualify the same relationship.
     let lines_for = Rel::<Order, LineItem>::new(|o, l| o.id == l.order_id);
-    let multi_line_orders: Vec<u64> = scoped_orders
-        .seam()
-        .with(lines_for.on(scoped_lines.seam()).at_least(2))
+    let multi_line_orders: Vec<u64> = (&orders)
+        .with(lines_for.on(&lines).at_least(2))
         .select(|o| o.id)
         .all()?;
     assert_eq!(multi_line_orders, vec![1]);
 
-    let high_qty_async: Vec<u64> = scoped_orders
-        .query(|o| o.amount >= 50)
-        .seam_async()
-        .with(lines_for.on(scoped_lines.seam_async()).sum(|l| l.qty).above(10))
+    let worker = sqlite.table::<Order>().scoped(|o| o.tenant_id == 7);
+    let (orders, lines) = locally((worker.query(|o| o.amount >= 50), &scoped_lines), 20);
+    let high_qty_async: Vec<u64> = orders
+        .with(lines_for.on(lines).sum(|l| l.qty).above(10))
         .select(|o| o.id)
         .all()
         .await?;
@@ -257,7 +252,7 @@ async fn seam_phase2_semi_joins_having_composite_pushdown_and_bounded_streaming(
     // (divisor = 0!). Pulling the first 3 rows via `.rows()` or `.pages(2)` must stream ONLY the
     // first 512-row chunk and NEVER evaluate the poison tail chunk!
     let big_sqlite = Sqlite::in_memory()?;
-    let big_orders_tbl = big_sqlite.create_table::<Order>()?;
+    let big_orders_tbl = big_sqlite.blocking().create_table::<Order>()?;
     let big_orders: Vec<Order> = (1..=1200u64)
         .map(|id| Order {
             id,
@@ -277,10 +272,9 @@ async fn seam_phase2_semi_joins_having_composite_pushdown_and_bounded_streaming(
     ])?;
 
     // Sync `Rows::pull(3)` stops in chunk 0 without touching rows 901..=1200!
-    let mut sync_cursor = big_orders_tbl
-        .order_by(|o| o.id)
-        .seam()
-        .join(region_coll.seam().on(|o, r| o.region_code == r.code))
+    let (orders, regions) = locally((big_orders_tbl.order_by(|o| o.id), &region_coll), 2000);
+    let mut sync_cursor = orders
+        .join(regions.on(|o, r| o.region_code == r.code))
         .query(|o, r| o.amount / r.divisor == 50)
         .select(|o, r| (o.id, r.currency))
         .rows();
@@ -296,11 +290,11 @@ async fn seam_phase2_semi_joins_having_composite_pushdown_and_bounded_streaming(
     assert_eq!(sync_cursor.position(), 3);
     drop(sync_cursor);
 
-    // Async `Pages::next().await` over `.seam_async()` also streams chunk 0 lazily!
-    let mut async_pages = big_orders_tbl
-        .order_by(|o| o.id)
-        .seam_async()
-        .join(region_coll.seam_async().on(|o, r| o.region_code == r.code))
+    // Async `Pages::next().await` on the worker also streams chunk 0 lazily!
+    let worker = big_sqlite.table::<Order>();
+    let (orders, regions) = locally((worker.order_by(|o| o.id), &region_coll), 2000);
+    let mut async_pages = orders
+        .join(regions.on(|o, r| o.region_code == r.code))
         .query(|o, r| o.amount / r.divisor == 50)
         .select(|o, _r| o.id)
         .pages(4).unwrap();
@@ -309,6 +303,14 @@ async fn seam_phase2_semi_joins_having_composite_pushdown_and_bounded_streaming(
     drop(async_pages);
 
     Ok(())
+}
+
+// Drive identical in-memory fixtures through both backend implementations.
+// The mixed-source cases above test family selection separately.
+macro_rules! branch {
+    ($mode:ident, $input:expr) => {
+        linqr::seam::LocalInput::<linqr::$mode>::local($input, 10_000)
+    };
 }
 
 fn region(divisor: i64, active: bool) -> Region {
@@ -326,9 +328,8 @@ async fn rejected_last_place_still_exhausts_the_join_window() -> anyhow::Result<
     let right = vec![region(1, true)];
     macro_rules! joined {
         ($mode:ident, $n:expr) => {
-            (&left)
-                .$mode()
-                .join((&right).$mode().on(|l, r| l.code == r.code))
+            branch!($mode, &left)
+                .join(branch!($mode, &right).on(|l, r| l.code == r.code))
                 .select(|l, _| (l.divisor, l.active))
                 .query(|row| 10 / row.0 == 10)
                 .take($n)
@@ -344,19 +345,19 @@ async fn rejected_last_place_still_exhausts_the_join_window() -> anyhow::Result<
         .select(|r| (r.divisor, r.active))
         .all()?;
     assert!(expected.is_empty());
-    assert_eq!(joined!(seam, 1).count()?, 0);
-    assert_eq!(joined!(seam_async, 1).all().await?, expected);
-    assert_eq!(joined!(seam, 1).all()?, expected);
-    assert_eq!(joined!(seam, 1).rows().pull(2)?, None);
-    assert_eq!(joined!(seam_async, 1).rows().pull(2).await?, None);
+    assert_eq!(joined!(SyncAdapter, 1).count()?, 0);
+    assert_eq!(joined!(AsyncAdapter, 1).all().await?, expected);
+    assert_eq!(joined!(SyncAdapter, 1).all()?, expected);
+    assert_eq!(joined!(SyncAdapter, 1).rows().pull(2)?, None);
+    assert_eq!(joined!(AsyncAdapter, 1).rows().pull(2).await?, None);
 
     // Widening the window makes the second row's error observable.
     assert!(matches!(
-        joined!(seam, 2).all(),
+        joined!(SyncAdapter, 2).all(),
         Err(SeamError::Eval(EvalError::DivisionByZero))
     ));
     assert!(matches!(
-        joined!(seam_async, 2).rows().pull(2).await,
+        joined!(AsyncAdapter, 2).rows().pull(2).await,
         Err(PageError::Source(SeamError::Eval(EvalError::DivisionByZero)))
     ));
     Ok(())
@@ -372,9 +373,8 @@ async fn join_windows_span_chunks_and_drain_accepted_rows() -> anyhow::Result<()
     let right = vec![region(1, true)];
     macro_rules! joined {
         ($mode:ident) => {
-            (&left)
-                .$mode()
-                .join((&right).$mode().on(|l, r| l.code == r.code))
+            branch!($mode, &left)
+                .join(branch!($mode, &right).on(|l, r| l.code == r.code))
                 .select(|l, _| (l.divisor, l.active))
                 .query(|row| 10 / row.0 > 0)
                 .skip(n - 1)
@@ -382,8 +382,8 @@ async fn join_windows_span_chunks_and_drain_accepted_rows() -> anyhow::Result<()
                 .query(|row| row.1)
         };
     }
-    let mut sync = joined!(seam).rows();
-    let mut pages = joined!(seam_async).pages(1).unwrap();
+    let mut sync = joined!(SyncAdapter).rows();
+    let mut pages = joined!(AsyncAdapter).pages(1).unwrap();
     for divisor in [1, 2] {
         let expected = Some(vec![(divisor, true)]);
         assert_eq!(sync.pull(1)?, expected);
@@ -403,19 +403,17 @@ async fn exhausted_semi_join_does_not_pull_another_chunk() -> anyhow::Result<()>
     // Put the division on the source. Even fetching the next chunk would fail.
     macro_rules! joined {
         ($mode:ident) => {
-            (&left)
-                .query(|l| 10 / l.divisor == 10)
-                .$mode()
-                .with((&right).$mode().on(|l, r| l.code == r.code))
+            branch!($mode, left.query(|l| 10 / l.divisor == 10))
+                .with(branch!($mode, &right).on(|l, r| l.code == r.code))
                 .take(n)
                 .query(|l| l.active)
-                .join((&right).$mode().on(|l, r| l.code == r.code))
+                .join(branch!($mode, &right).on(|l, r| l.code == r.code))
                 .select(|l, _| l.divisor)
                 .rows()
         };
     }
-    assert_eq!(joined!(seam).pull(1)?, None);
-    assert_eq!(joined!(seam_async).pull(1).await?, None);
+    assert_eq!(joined!(SyncAdapter).pull(1)?, None);
+    assert_eq!(joined!(AsyncAdapter).pull(1).await?, None);
     Ok(())
 }
 
@@ -433,9 +431,8 @@ async fn join_windows_restart_after_sort_and_group_boundaries() -> anyhow::Resul
     let right = vec![region(1, true)];
     macro_rules! grouped {
         ($mode:ident) => {
-            (&left)
-                .$mode()
-                .join((&right).$mode().on(|l, r| l.code == r.code))
+            branch!($mode, &left)
+                .join(branch!($mode, &right).on(|l, r| l.code == r.code))
                 .select(|l, _| (l.divisor, l.active))
                 .take(4)
                 .order_by(|row| 12 / row.0)
@@ -447,8 +444,8 @@ async fn join_windows_restart_after_sort_and_group_boundaries() -> anyhow::Resul
         };
     }
     let expected = vec![(true, 3)];
-    assert_eq!(grouped!(seam).all()?, expected);
-    assert_eq!(grouped!(seam_async).rows().pull(2).await?, Some(expected));
+    assert_eq!(grouped!(SyncAdapter).all()?, expected);
+    assert_eq!(grouped!(AsyncAdapter).rows().pull(2).await?, Some(expected));
     Ok(())
 }
 
@@ -485,9 +482,8 @@ async fn windowed_right_preserves_duplicates_and_null_padding_across_chunks() ->
     ];
     macro_rules! joined {
         ($mode:ident) => {
-            (&left)
-                .$mode()
-                .left_join((&right).take(3).$mode().on(|l, r| {
+            branch!($mode, &left)
+                .left_join(branch!($mode, (&right).take(3)).on(|l, r| {
                     l.tenant == r.tenant && l.symbol == r.symbol
                 }))
                 .select(|l, r| (l.price, r.price))
@@ -495,14 +491,14 @@ async fn windowed_right_preserves_duplicates_and_null_padding_across_chunks() ->
     }
     let mut expected = [(1, Some(20)), (1, Some(10))].repeat(n);
     expected.extend([(2, Some(30)), (3, None), (4, Some(20)), (4, Some(10))]);
-    assert_eq!(joined!(seam).all()?, expected);
-    assert_eq!(joined!(seam_async).all().await?, expected);
+    assert_eq!(joined!(SyncAdapter).all()?, expected);
+    assert_eq!(joined!(AsyncAdapter).all().await?, expected);
     assert_eq!(
-        joined!(seam).rows().pull(expected.len() + 1)?.unwrap(),
+        joined!(SyncAdapter).rows().pull(expected.len() + 1)?.unwrap(),
         expected
     );
     assert_eq!(
-        joined!(seam_async)
+        joined!(AsyncAdapter)
             .rows()
             .pull(expected.len() + 1)
             .await?
@@ -527,32 +523,29 @@ async fn composite_probes_match_whole_keys_and_preserve_input_order() -> anyhow:
     ];
     macro_rules! joined {
         ($mode:ident) => {
-            (&left)
-                .$mode()
-                .join((&right).$mode().on(|l, r| {
+            branch!($mode, &left)
+                .join(branch!($mode, &right).on(|l, r| {
                     l.tenant == r.tenant && l.symbol == r.symbol
                 }))
                 .select(|_, r| r.price)
         };
     }
-    assert_eq!(joined!(seam).all()?, [1, 2, 3]);
+    assert_eq!(joined!(SyncAdapter).all()?, [1, 2, 3]);
     assert_eq!(
-        joined!(seam_async).rows().pull(5).await?,
+        joined!(AsyncAdapter).rows().pull(5).await?,
         Some(vec![1, 2, 3])
     );
     assert_eq!(
-        (&left)
-            .seam()
-            .with((&right).seam().on(|l, r| l.tenant == r.tenant
+        branch!(SyncAdapter, &left)
+            .with(branch!(SyncAdapter, &right).on(|l, r| l.tenant == r.tenant
                 && l.symbol == r.symbol))
             .select(|l| l.tenant)
             .all()?,
         [0, n as i64]
     );
     assert_eq!(
-        (&left)
-            .seam_async()
-            .without((&right).seam_async().on(|l, r| l.tenant == r.tenant
+        branch!(AsyncAdapter, &left)
+            .without(branch!(AsyncAdapter, &right).on(|l, r| l.tenant == r.tenant
                 && l.symbol == r.symbol))
             .select(|l| l.tenant)
             .count()
@@ -569,29 +562,26 @@ async fn predicate_joins_evaluate_pairs_in_order_and_semi_joins_stop_on_a_match(
     let right = vec![quote(3, "A", 2), quote(4, "C", 3)];
     macro_rules! joined {
         ($mode:ident) => {
-            (&left)
-                .$mode()
-                .left_join((&right).$mode().on(|l, r| l.price / r.price > 3))
+            branch!($mode, &left)
+                .left_join(branch!($mode, &right).on(|l, r| l.price / r.price > 3))
                 .select(|l, r| (l.tenant, r.tenant))
         };
     }
     let expected = vec![(1, Some(3)), (1, Some(4)), (2, None)];
-    assert_eq!(joined!(seam).rows().pull(4)?, Some(expected.clone()));
-    assert_eq!(joined!(seam_async).all().await?, expected);
+    assert_eq!(joined!(SyncAdapter).rows().pull(4)?, Some(expected.clone()));
+    assert_eq!(joined!(AsyncAdapter).all().await?, expected);
     let right = vec![quote(3, "A", 2), quote(4, "C", 0)];
     assert_eq!(
-        (&left)
-            .seam_async()
-            .with((&right).seam_async().on(|l, r| l.price / r.price > 1))
+        branch!(AsyncAdapter, &left)
+            .with(branch!(AsyncAdapter, &right).on(|l, r| l.price / r.price > 1))
             .select(|l| l.tenant)
             .all()
             .await?,
         [1, 2]
     );
     assert!(matches!(
-        (&left)
-            .seam()
-            .join((&right).seam().on(|l, r| l.price / r.price > 1))
+        branch!(SyncAdapter, &left)
+            .join(branch!(SyncAdapter, &right).on(|l, r| l.price / r.price > 1))
             .select(|l, _| l.tenant)
             .all(),
         Err(SeamError::Eval(EvalError::DivisionByZero))
@@ -605,25 +595,24 @@ async fn federated_reductions_preserve_checked_projection_demand() -> anyhow::Re
     let right = vec![quote(1, "A", 2), quote(1, "B", 0)];
     macro_rules! joined {
         ($mode:ident) => {
-            (&left)
-                .$mode()
-                .join((&right).$mode().on(|l, r| l.symbol == r.symbol))
+            branch!($mode, &left)
+                .join(branch!($mode, &right).on(|l, r| l.symbol == r.symbol))
                 .select(|l, r| (l.price, l.price / r.price))
         };
     }
-    assert!(joined!(seam).at_least(1)?);
-    assert!(joined!(seam_async).exists().await?);
-    assert_eq!(joined!(seam).take(1).sum(|r| r.0)?, 12);
+    assert!(joined!(SyncAdapter).at_least(1)?);
+    assert!(joined!(AsyncAdapter).exists().await?);
+    assert_eq!(joined!(SyncAdapter).take(1).sum(|r| r.0)?, 12);
     assert!(matches!(
-        joined!(seam_async).at_least(2).await,
+        joined!(AsyncAdapter).at_least(2).await,
         Err(SeamError::Eval(EvalError::DivisionByZero))
     ));
     assert!(matches!(
-        joined!(seam).count(),
+        joined!(SyncAdapter).count(),
         Err(SeamError::Eval(EvalError::DivisionByZero))
     ));
     assert!(matches!(
-        joined!(seam_async).sum(|r| r.0).await,
+        joined!(AsyncAdapter).sum(|r| r.0).await,
         Err(SeamError::Eval(EvalError::DivisionByZero))
     ));
     Ok(())
@@ -633,26 +622,23 @@ async fn federated_reductions_preserve_checked_projection_demand() -> anyhow::Re
 async fn federated_float_keys_use_numeric_equality_and_checked_values() -> anyhow::Result<()> {
     let left = vec![-0.0_f64, 2.0];
     let right = vec![0.0_f64, -0.0];
-    let matched = (&left)
-        .seam_async()
-        .join((&right).seam_async().on(|l, r| *l == *r))
+    let matched = branch!(AsyncAdapter, &left)
+        .join(branch!(AsyncAdapter, &right).on(|l, r| *l == *r))
         .select(|l, _| *l)
         .all()
         .await?;
     assert_eq!(matched, [0.0, 0.0]);
     assert_eq!(
-        (&left)
-            .seam()
-            .without((&right).seam().on(|l, r| *l == *r))
+        branch!(SyncAdapter, &left)
+            .without(branch!(SyncAdapter, &right).on(|l, r| *l == *r))
             .all()?,
         [2.0]
     );
 
     let invalid = vec![f64::NAN];
     assert!(
-        (&left)
-            .seam()
-            .join((&invalid).take(1).seam().on(|l, r| *l == *r))
+        branch!(SyncAdapter, &left)
+            .join(branch!(SyncAdapter, (&invalid).take(1)).on(|l, r| *l == *r))
             .select(|l, _| *l)
             .all()
             .is_err()
@@ -667,18 +653,90 @@ async fn a_semi_join_window_precedes_an_outer_probe() -> anyhow::Result<()> {
     let eligible = vec![quote(1, "A", 0), quote(1, "B", 0)];
     macro_rules! joined {
         ($mode:ident) => {
-            (&left)
-                .$mode()
+            branch!($mode, &left)
                 .left_join(
-                    (&right)
-                        .$mode()
-                        .with((&eligible).$mode().on(|r, e| r.symbol == e.symbol))
+                    branch!($mode, &right)
+                        .with(branch!($mode, &eligible).on(|r, e| r.symbol == e.symbol))
                         .take(1).on(|l, r| l.symbol == r.symbol),
                 )
                 .select(|_, r| r.price)
         };
     }
-    assert_eq!(joined!(seam).all()?, [None]);
-    assert_eq!(joined!(seam_async).rows().pull(2).await?, Some(vec![None]));
+    assert_eq!(joined!(SyncAdapter).all()?, [None]);
+    assert_eq!(joined!(AsyncAdapter).rows().pull(2).await?, Some(vec![None]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_limits_count_native_rows_across_sources_and_reset_each_run() -> anyhow::Result<()> {
+    let db = Sqlite::in_memory()?;
+    let table = db.create_table::<Tier>()?;
+    db.insert(&[
+        Tier { id: 1, label: "open".into(), discount_pct: 2 },
+        Tier { id: 2, label: "hidden".into(), discount_pct: 0 },
+    ])?;
+    let visible = table.scoped(|t| t.id == 1);
+    let ids = vec![1_u64, 1, 2];
+    // Three left rows plus one permitted right row. The hidden row
+    // neither spends budget nor reaches the fallible post-join predicate.
+    let (left, right) = locally((&ids, &visible), 4);
+    for _ in 0..2 {
+        let answer = (&left).join((&right).on(|id, t| *id == t.id))
+            .query(|_, t| 10 / t.discount_pct > 0).count().await?;
+        assert_eq!(answer, 2);
+    }
+    let (left, right) = locally((&ids, &visible), 3);
+    assert!(matches!(
+        left.join(right.on(|id, t| *id == t.id)).count().await,
+        Err(SeamError::RowLimit { limit: 3 })
+    ));
+    let direct = db.blocking().table::<Tier>();
+    let (left, right) = locally((&ids, &direct), 4);
+    assert!(matches!(
+        left.with(right.on(|id, t| *id == t.id)).select(|id| *id).all(),
+        Err(SeamError::RowLimit { limit: 4 })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_probes_spend_the_same_cursor_budget() -> anyhow::Result<()> {
+    let n = linqr::seam::SEAM_IN_BATCH;
+    let ids = vec![1_i64; n + 1];
+    let keys = vec![1_i64];
+    let (left, right) = locally((&ids, &keys), n + 2);
+    // The batch path probes the one key once. A cursor probes it twice.
+    assert_eq!((&left).join((&right).on(|l, r| *l == *r)).count()?, n + 1);
+    let mut rows = left.join(right.on(|l, r| *l == *r)).select(|l, _| *l).rows();
+    assert_eq!(rows.pull(n)?.unwrap().len(), n);
+    assert!(matches!(rows.pull(1), Err(PageError::Source(SeamError::RowLimit { limit })) if limit == n + 2));
+
+    let db = Sqlite::in_memory()?;
+    let table = db.create_table::<Tier>()?;
+    db.insert(&[Tier { id: 1, label: "one".into(), discount_pct: 0 }])?;
+    let ids = vec![1_u64; n + 1];
+    let (left, right) = locally((&ids, &table), n + 2);
+    let mut rows = left.join(right.on(|l, r| *l == r.id)).select(|l, _| *l).rows();
+    assert_eq!(rows.pull(n).await?.unwrap().len(), n);
+    assert!(matches!(rows.pull(1).await, Err(PageError::Source(SeamError::RowLimit { limit })) if limit == n + 2));
+    Ok(())
+}
+
+#[test]
+fn local_limits_apply_before_expansion_and_cannot_be_relaxed_by_rebinding() -> anyhow::Result<()> {
+    let ids = vec![1_i64; 3];
+    let (a, b) = locally((&ids, &ids), 6);
+    assert_eq!((&a).join((&b).on(|x, y| *x == *y)).count()?, 9);
+
+    let (strict, _) = locally((&ids, &ids), 5);
+    for (left, right) in [(&strict, &b), (&a, &strict)] {
+        assert!(matches!(
+            left.join(right.on(|x, y| *x == *y)).count(),
+            Err(SeamError::RowLimit { limit: 5 })
+        ));
+    }
+
+    // A failed run does not exhaust the next independent execution.
+    assert_eq!(a.join(b.on(|x, y| *x == *y)).count()?, 9);
     Ok(())
 }

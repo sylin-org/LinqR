@@ -88,7 +88,7 @@ show how source costs affect that choice.
 
 ### Crate boundaries
 
-The core crate (`linqr`) owns the query language, observable semantics, collection execution, `Rows` / `Monitor`, `#[rules]` / `Policy<T>`, `Guard` / `Permit<T>`, `verify`, and `Router<T>`. The store tier (`linqr-store`) lowers plans and join DAGs into value-free templates, provides the shared `Db<D>` / `Dataset<D, T>` driver shells, compiles SQL (`feature = "sql"`, including `pgvector` and `advise_indexes`), document pipelines (`feature = "doc"`), columnar projection and row-group pruning plans (`feature = "columnar"`), key-value access plans with order-preserving key encoding (`feature = "kv"`), and vector search pre-filter / Top-K plans (`feature = "vector"`), and pairs with `linqr-conformance`. Adapters connect concrete engines, live streams, filesystems, policy languages, and wire boundaries. See [ADR 0013](adr/0013-an-agnostic-core.md) and [ADR 0043](adr/0043-minimalist-ddd-topology-and-unified-execution.md).
+The core crate (`linqr`) owns the query language, observable semantics, collection execution, `Rows` / `Monitor`, `#[rules]` / `Policy<T>`, `Guard` / `Permit<T>`, `verify`, and `Router<T>`. The store tier (`linqr-store`) lowers plans and join DAGs into value-free templates, provides the shared `Db<D>` / `Dataset<D, T>` driver shells, compiles SQL (`feature = "sql"`, including `pgvector` and `IndexDialect::advise_indexes`), document pipelines (`feature = "doc"`), columnar projection and row-group pruning plans (`feature = "columnar"`), key-value access plans with order-preserving key encoding (`feature = "kv"`), and vector search pre-filter / Top-K plans (`feature = "vector"`), and pairs with `linqr-conformance`. Adapters connect concrete engines, live streams, filesystems, policy languages, and wire boundaries. See [ADR 0013](adr/0013-an-agnostic-core.md) and [ADR 0043](adr/0043-minimalist-ddd-topology-and-unified-execution.md).
 
 ## Workspace
 
@@ -100,7 +100,7 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | `core/linqr-macros` | core | `#[derive(Queryable)]` (>128-column direct proxy fields, `Option<Nested>`, unit enums with optional `rename_all`/`rename`), `#[derive(Projection)]` (value constructors without `*Proj` leak), `q!` (single- and multi-row), `#[rules]` (`#[must]` / `#[should]`), `#[guard(..)]` |
 | `core/linqr` | core | entity contract, capture, logical plans (`ScalarRow`, backward column pruning), `Rows` / `Pages` / `Monitor`, `seek_after`, composite & `left_join`, `Rel<A, B>`, in-memory execution, `policy`, `guard` (`Permit<T>`), `verify`, `router` (`Router<T>`) |
 | `core/linqr-fixture` | core | sample entities for workspace tests |
-| `storage/linqr-store` | storage | value-free `PhysicalTemplate`, `lower_to_physical`, `lower_join_to_physical`, `ArtifactCache`, `StorageError`, universal `Db<'a, D>` / `Dataset<'a, D, T>`, `sql` compiler (`pgvector` + `advise_indexes`), `doc` pipeline compiler, `columnar` projection/row-group pruning compiler, `kv` order-preserving key-access compiler, `vector` pre-filter/Top-K search compiler, fused reference evaluators |
+| `storage/linqr-store` | storage | value-free `PhysicalTemplate`, `lower_to_physical`, `lower_join_to_physical`, `ArtifactCache`, `StorageError`, universal `Db<'a, D>` / `Dataset<'a, D, T>`, `sql` compiler (`pgvector` + `IndexDialect::advise_indexes`), `doc` pipeline compiler, `columnar` projection/row-group pruning compiler, `kv` order-preserving key-access compiler, `vector` pre-filter/Top-K search compiler, fused reference evaluators |
 | `storage/linqr-store-macros` | storage | `#[relational(..)]` table and column naming attribute |
 | `storage/linqr-conformance` | storage | 43 capabilities, order-state comparison, 28 deliberately altered drivers, `certify`, schema-driven row generation |
 | `adapters/linqr-sqlite` | adapter | zero-Tokio, zero-`serde_json` `Sqlite` (`in_memory`, `open`), `SyncDriver` and `AsyncDriver` (one cursor for both), checked integer/float/decimal/vector UDFs, Unicode case folding, headless `compile_sqlite` |
@@ -130,7 +130,7 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | `ir` | `#[non_exhaustive]` `Scalar`, `ScalarRow`, `PlanArena`, `ExprNode`, `Plan`, `LogicalStage`, backward `needed_fields`, reference evaluator |
 | `query`, `seek` | `Query`, `LinqSource`, `Rule<T>` (`&`, `\|`, `!`, `matches`, `change`), `IntoFilter` / `IntoOrder` / `IntoSelect`, stateless keyset `Cursor` / `SeekPage` (`seek_after`) |
 | `exec`, `rows`, `monitor` | source-directed terminal answers, pull-based `Rows` / `Pages`, `Monitor` / `Observe` / `RunFacts` / `Progress` / `RunReport` |
-| `group`, `join`, `seam` | `GroupBy` (`group_by`), `Summary` measures for `summarize`, server-pushed `GroupSpec`, `Rel<A, B>`, `join` and `left_join` for pairs, `with` and `without` for parent rows, explicit cross-source `Seam` / `AsyncSeam` (`.seam()` / `.seam_async()`) |
+| `group`, `join`, `seam` | `GroupBy` (`group_by`), `Summary` measures for `summarize`, server-pushed `GroupSpec`, `Rel<A, B>`, `join` and `left_join` for pairs, `with` and `without` for parent rows, bounded cross-source joins with `locally((left, right), max_rows)` |
 | `collections` | 64-row bitmask scans, prefix first-hit seeking, associative `i128`/`u128` `.sum()`, zero-copy borrows and `retain_matching` |
 | `policy`, `guard`, `verify`, `router` | `#[rules]` / `Policy<T>` (`audit`, `Policy::only`, `passing`, `failing`), `Guard` / `Permit<T>`, interval & string/enum/field-chain `verify` (`Witness::materialize`, `audit_rules`), sub-linear `Router<T>` standing-query & CDC router |
 
@@ -229,6 +229,13 @@ establish declaration order.
 
 ### Federated joins
 
+[`locally`](PROVIDERS.md#joining-different-sources) binds a tuple of handles
+or whole-row questions through the existing join inputs. The row families
+determine whether the answer is ready or deferred. The join tree takes the
+smallest limit across its inputs. Every execution creates a fresh counter.
+Native reads ask for the remaining allowance plus one and charge each
+returned row once, before pair expansion or local filtering.
+
 A federated read combines the columns used by the logical plan with the fields
 used by join predicates and filters. Each branch receives its own local field
 IDs. A count or aggregate can omit unused output columns, but still evaluates
@@ -252,6 +259,15 @@ the remaining window across chunks. The first row reaching `take(1)` consumes
 its place even if a later filter drops it. The cursor drains accepted rows and
 stops before requesting another chunk. Sorts and groups consume their input
 before later stages begin.
+
+### Document answers
+
+The document compiler records the result shape, ordered output slots and
+empty aggregate defaults. `DocPipeline::decode_rows` uses that contract
+for both JSON and BSON. Only the adapter knows how to read a stored entity,
+convert a native field or interpret the count. Owned projected JSON fields
+move out of the result. Buffered document readers use the same
+`FusedCursor::buffered` as local selection.
 
 ### Ordering and selecting buffered rows
 
