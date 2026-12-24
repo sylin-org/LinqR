@@ -2,7 +2,8 @@
 //! sharing value-free [`CompiledRelational`] templates via [`ArtifactCache`](linqr_store::ArtifactCache)
 //! using [`RelationalDialect::SqliteHeadless`].
 
-use crate::cursor::SqlxCursor;
+use crate::cursor::{NativeRow, SqlxCursor};
+use crate::shared::{on_target, Target};
 use crate::{
     map_shape_refusal, map_sqlx_error, map_value_issue, push_sqlite_chunks, SqliteChunkCompiler,
     SqlxRefusal, SQLITE_CACHE,
@@ -13,17 +14,16 @@ use linqr_store::sql::{
     RelationalValue,
 };
 use linqr_store::{
-    canonical_finite_f64, decode_from_access, enum_value, exact_int_to_f64, ArtifactCache,
-    AsyncDriver, BoxFuture, Db, Decimal, DecodeError, DriverBase, ExecutionPlan, ExplainFuture,
-    FromRow, PhysicalRequest, PhysicalTemplate, PlanCompiler, RowAccess, Scalar, Schema,
+    canonical_finite_f64, enum_value, exact_int_to_f64, ArtifactCache,
+    AsyncDriver, BoxFuture, Db, Decimal, DriverBase, ExecutionPlan, ExplainFuture,
+    FromRow, PhysicalRequest, PhysicalTemplate, PlanCompiler, Scalar, Schema,
     StorageError, ValueKind, ValueType,
 };
 use sqlx::sqlite::SqliteRow;
 use sqlx::{QueryBuilder, Row, SqliteConnection, SqlitePool, TypeInfo, ValueRef};
 use std::fmt;
-use std::future::poll_fn;
 use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::Mutex;
 
 struct SqliteCountedCompiler;
 impl PlanCompiler for SqliteCountedCompiler {
@@ -210,55 +210,16 @@ fn decode_sqlite_cell(row: &SqliteRow, idx: usize, ty: ValueType) -> Result<Scal
     }
 }
 
-fn decode_sqlite_row(
-    row: &SqliteRow,
-    outputs: &[ValueType],
-) -> Result<Vec<Scalar>, StorageError> {
-    (0..outputs.len())
-        .map(|i| decode_sqlite_cell(row, i, outputs[i]))
-        .collect()
-}
+impl NativeRow for SqliteRow {
+    const CELL_ERROR: &'static str = "SQLite cell decode failed";
 
-struct SqlxSqliteRowAccess<'r, 'o> {
-    row: &'r SqliteRow,
-    outputs: &'o [ValueType],
-    col: usize,
-    storage_err: Option<StorageError>,
-}
-
-impl RowAccess for SqlxSqliteRowAccess<'_, '_> {
-    #[inline]
-    fn next_scalar(&mut self) -> Result<Option<Scalar>, DecodeError> {
-        let Some(&ty) = self.outputs.get(self.col) else {
-            return Ok(None);
-        };
-        let idx = self.col;
-        self.col += 1;
-        match decode_sqlite_cell(self.row, idx, ty) {
-            Ok(scalar) => Ok(Some(scalar)),
-            Err(err) => {
-                self.storage_err = Some(err);
-                Err(DecodeError("SQLite cell decode failed".into()))
-            }
-        }
+    fn cell(&self, idx: usize, ty: ValueType) -> Result<Scalar, StorageError> {
+        decode_sqlite_cell(self, idx, ty)
     }
-}
 
-fn decode_sqlite_row_into<Out: FromRow>(
-    row: &SqliteRow,
-    outputs: &[ValueType],
-) -> Result<Out, StorageError> {
-    let mut access = SqlxSqliteRowAccess {
-        row,
-        outputs,
-        col: 0,
-        storage_err: None,
-    };
-    decode_from_access::<Out, _>(&mut access).map_err(|decode_err| {
-        access
-            .storage_err
-            .unwrap_or_else(|| StorageError::engine(decode_err))
-    })
+    fn count_at(&self, idx: usize) -> Result<i64, StorageError> {
+        self.try_get(idx).map_err(map_sqlx_error)
+    }
 }
 
 /// Entrypoint for building LinqR [`Db`] handles backed by a SQLx SQLite pool or transaction.
@@ -268,14 +229,14 @@ impl SqlxSqlite {
     /// Wraps a borrowed [`sqlx::SqlitePool`] in a LinqR [`Db`].
     pub fn pool<'a>(pool: &'a SqlitePool) -> Db<'a, SqlxSqliteDriver<'a>> {
         Db::new(SqlxSqliteDriver {
-            target: SqliteTarget::PoolRef(pool),
+            target: Target::PoolRef(pool),
         })
     }
 
     /// Wraps an owned [`sqlx::SqlitePool`] in a `'static` LinqR [`Db`].
     pub fn from_pool(pool: SqlitePool) -> Db<'static, SqlxSqliteDriver<'static>> {
         Db::new(SqlxSqliteDriver {
-            target: SqliteTarget::PoolOwned(Arc::new(pool)),
+            target: Target::PoolOwned(Arc::new(pool)),
         })
     }
 
@@ -298,25 +259,8 @@ impl SqlxSqlite {
     {
         let conn: &'a mut SqliteConnection = &mut **tx;
         Db::new(SqlxSqliteDriver {
-            target: SqliteTarget::Tx(Arc::new(Mutex::new(conn))),
+            target: Target::Tx(Arc::new(Mutex::new(conn))),
         })
-    }
-}
-
-#[derive(Clone)]
-enum SqliteTarget<'a> {
-    PoolRef(&'a SqlitePool),
-    PoolOwned(Arc<SqlitePool>),
-    Tx(Arc<Mutex<&'a mut SqliteConnection>>),
-}
-
-impl SqliteTarget<'_> {
-    fn pool(&self) -> Option<&SqlitePool> {
-        match self {
-            Self::PoolRef(p) => Some(p),
-            Self::PoolOwned(p) => Some(p),
-            Self::Tx(_) => None,
-        }
     }
 }
 
@@ -324,15 +268,15 @@ impl SqliteTarget<'_> {
 /// [`RelationalDialect::SqliteHeadless`].
 #[derive(Clone)]
 pub struct SqlxSqliteDriver<'a> {
-    target: SqliteTarget<'a>,
+    target: Target<'a, sqlx::Sqlite>,
 }
 
 impl fmt::Debug for SqlxSqliteDriver<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.target {
-            SqliteTarget::PoolRef(_) => f.write_str("SqlxSqliteDriver::PoolRef(..)"),
-            SqliteTarget::PoolOwned(_) => f.write_str("SqlxSqliteDriver::PoolOwned(..)"),
-            SqliteTarget::Tx(_) => f.write_str("SqlxSqliteDriver::Tx(..)"),
+            Target::PoolRef(_) => f.write_str("SqlxSqliteDriver::PoolRef(..)"),
+            Target::PoolOwned(_) => f.write_str("SqlxSqliteDriver::PoolOwned(..)"),
+            Target::Tx(_) => f.write_str("SqlxSqliteDriver::Tx(..)"),
         }
     }
 }
@@ -340,11 +284,7 @@ impl fmt::Debug for SqlxSqliteDriver<'_> {
 impl SqlxSqliteDriver<'_> {
     /// Returns the underlying [`SqlitePool`] when backed by a pool (`None` inside [`SqlxSqlite::tx`]).
     pub fn pool(&self) -> Option<&SqlitePool> {
-        match &self.target {
-            SqliteTarget::PoolRef(pool) => Some(pool),
-            SqliteTarget::PoolOwned(pool) => Some(pool),
-            SqliteTarget::Tx(_) => None,
-        }
+        self.target.pool()
     }
 
     async fn fetch_all_bound(
@@ -354,22 +294,10 @@ impl SqlxSqliteDriver<'_> {
         art: &CompiledRelational,
         tables: &[String],
     ) -> Result<Vec<SqliteRow>, StorageError> {
-        match &self.target {
-            SqliteTarget::PoolRef(pool) => {
-                let mut builder = bound.query(prefix, art, tables)?;
-                builder.build().fetch_all(*pool).await
-            }
-            SqliteTarget::PoolOwned(pool) => {
-                let mut builder = bound.query(prefix, art, tables)?;
-                builder.build().fetch_all(pool.as_ref()).await
-            }
-            SqliteTarget::Tx(tx) => {
-                let mut guard = tx.lock().await;
-                let mut builder = bound.query(prefix, art, tables)?;
-                builder.build().fetch_all(&mut **guard).await
-            }
-        }
-        .map_err(map_sqlx_error)
+        on_target!(self.target, |executor| {
+            let mut builder = bound.query(prefix, art, tables)?;
+            builder.build().fetch_all(executor).await
+        }).map_err(map_sqlx_error)
     }
 
     async fn fetch_one_bound(
@@ -379,22 +307,10 @@ impl SqlxSqliteDriver<'_> {
         art: &CompiledRelational,
         tables: &[String],
     ) -> Result<SqliteRow, StorageError> {
-        match &self.target {
-            SqliteTarget::PoolRef(pool) => {
-                let mut builder = bound.query(prefix, art, tables)?;
-                builder.build().fetch_one(*pool).await
-            }
-            SqliteTarget::PoolOwned(pool) => {
-                let mut builder = bound.query(prefix, art, tables)?;
-                builder.build().fetch_one(pool.as_ref()).await
-            }
-            SqliteTarget::Tx(tx) => {
-                let mut guard = tx.lock().await;
-                let mut builder = bound.query(prefix, art, tables)?;
-                builder.build().fetch_one(&mut **guard).await
-            }
-        }
-        .map_err(map_sqlx_error)
+        on_target!(self.target, |executor| {
+            let mut builder = bound.query(prefix, art, tables)?;
+            builder.build().fetch_one(executor).await
+        }).map_err(map_sqlx_error)
     }
 
     async fn exec_template_projected(
@@ -407,7 +323,7 @@ impl SqlxSqliteDriver<'_> {
         let bound = SqliteBindings::new(&art, params)?;
         let rows = self.fetch_all_bound("", &bound, &art, tables).await?;
         rows.iter()
-            .map(|r| decode_sqlite_row(r, &art.outputs))
+            .map(|r| r.scalars(&art.outputs))
             .collect()
     }
 }
@@ -421,13 +337,7 @@ impl<'a> DriverBase for SqlxSqliteDriver<'a> {
     }
 
     fn same_database(&self, other: &Self) -> bool {
-        match (&self.target, &other.target) {
-            (SqliteTarget::Tx(a), SqliteTarget::Tx(b)) => Arc::ptr_eq(a, b),
-            (a, b) => match (a.pool(), b.pool()) {
-                (Some(pa), Some(pb)) => Arc::ptr_eq(&pa.connect_options(), &pb.connect_options()),
-                _ => false,
-            },
-        }
+        self.target.same_database(&other.target)
     }
 
     fn cross_database_error() -> StorageError {
@@ -499,7 +409,7 @@ impl<'a> AsyncDriver<'a> for SqlxSqliteDriver<'a> {
             let bound = SqliteBindings::new(&art, &params)?;
             let rows = self.fetch_all_bound("", &bound, &art, &relations).await?;
             rows.iter()
-                .map(|r| decode_sqlite_row_into::<Out>(r, &art.outputs))
+                .map(|r| r.decode_into::<Out>(&art.outputs))
                 .collect()
         })
     }
@@ -545,13 +455,7 @@ impl<'a> AsyncDriver<'a> for SqlxSqliteDriver<'a> {
         Self: 'c,
     {
         Box::pin(async move {
-            let pool = match &self.target {
-                SqliteTarget::PoolRef(pool) => Some((*pool).clone()),
-                SqliteTarget::PoolOwned(pool) => Some((**pool).clone()),
-                SqliteTarget::Tx(_) => None,
-            };
-
-            if let Some(pool) = pool {
+            if let Some(pool) = self.pool().cloned() {
                 let (art, _) = if exact_output_total {
                     compile_cached_counted_sqlite(&template)
                 } else {
@@ -560,78 +464,16 @@ impl<'a> AsyncDriver<'a> for SqlxSqliteDriver<'a> {
                 .map_err(StorageError::unsupported)?;
                 let bound = SqliteBindings::new(&art, &params)?;
 
-                let (start_tx, start_rx) = oneshot::channel::<Option<u64>>();
-                let (row_tx, row_rx) = mpsc::channel::<Vec<Scalar>>(32);
-
-                let worker = tokio::spawn(async move {
+                SqlxCursor::start("SQLite stream closed before startup", move |sink| async move {
                     let mut builder = bound.query("", &art, &relations)?;
                     let query = builder.build();
-                    let mut stream = query.fetch(&pool);
-                    let width = art.outputs.len();
-
-                    if exact_output_total {
-                        match poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-                            None => {
-                                let _ = start_tx.send(Some(0));
-                                return Ok(());
-                            }
-                            Some(Err(e)) => return Err(map_sqlx_error(e)),
-                            Some(Ok(first)) => {
-                                let total: i64 = first.try_get(width).map_err(map_sqlx_error)?;
-                                let total_u64 =
-                                    u64::try_from(total).map_err(StorageError::engine)?;
-                                let decoded = decode_sqlite_row(&first, &art.outputs)?;
-                                if start_tx.send(Some(total_u64)).is_err()
-                                    || row_tx.send(decoded).await.is_err()
-                                {
-                                    return Ok(());
-                                }
-                            }
-                        }
-                    } else if start_tx.send(None).is_err() {
-                        return Ok(());
-                    }
-
-                    while !row_tx.is_closed() {
-                        match poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-                            None => break,
-                            Some(Err(e)) => return Err(map_sqlx_error(e)),
-                            Some(Ok(row)) => {
-                                let decoded = decode_sqlite_row(&row, &art.outputs)?;
-                                if row_tx.send(decoded).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    Ok(())
-                });
-
-                let mut cursor = SqlxCursor::stream(row_rx, worker);
-                match start_rx.await {
-                    Ok(total) => {
-                        cursor.set_total(total);
-                        let facts = match total {
-                            Some(n) => RunFacts::output(n),
-                            None => RunFacts::unknown(),
-                        };
-                        Ok((facts, cursor))
-                    }
-                    Err(_) => {
-                        cursor.finish_worker().await?;
-                        Err(StorageError::engine("SQLite stream closed before startup"))
-                    }
-                }
+                    sink.forward(query.fetch(&pool), &art.outputs, exact_output_total).await
+                }).await
             } else {
                 let rows = self
                     .exec_template_projected(&template, &params, &relations)
                     .await?;
-                let total = exact_output_total.then_some(rows.len() as u64);
-                let facts = match total {
-                    Some(n) => RunFacts::output(n),
-                    None => RunFacts::unknown(),
-                };
-                Ok((facts, SqlxCursor::buffered(rows, total)))
+                Ok(SqlxCursor::buffered(rows, exact_output_total))
             }
         })
     }
@@ -644,23 +486,9 @@ impl<'a> linqr_store::VerifySchema for SqlxSqliteDriver<'a> {
         Box::pin(async move {
             use linqr_store::sql::{verify_sqlite_catalog, SqliteColumnInfo};
             let info_sql = "SELECT name, type, \"notnull\", pk FROM pragma_table_xinfo(?1)";
-            let info_rows = match &self.target {
-                SqliteTarget::PoolRef(p) => sqlx::query(info_sql).bind(&relation).fetch_all(*p).await,
-                SqliteTarget::PoolOwned(p) => {
-                    sqlx::query(info_sql)
-                        .bind(&relation)
-                        .fetch_all(p.as_ref())
-                        .await
-                }
-                SqliteTarget::Tx(tx) => {
-                    let mut conn = tx.lock().await;
-                    sqlx::query(info_sql)
-                        .bind(&relation)
-                        .fetch_all(&mut **conn)
-                        .await
-                }
-            }
-            .map_err(map_sqlx_error)?;
+            let info_rows = on_target!(self.target, |executor| {
+                sqlx::query(info_sql).bind(&relation).fetch_all(executor).await
+            }).map_err(map_sqlx_error)?;
 
             let mut columns = Vec::with_capacity(info_rows.len());
             for row in &info_rows {
@@ -676,48 +504,16 @@ impl<'a> linqr_store::VerifySchema for SqlxSqliteDriver<'a> {
             if !columns.is_empty() && !schema.key.is_empty() {
                 let idx_sql =
                     "SELECT name FROM pragma_index_list(?1) WHERE \"unique\" != 0 AND partial = 0";
-                let idx_rows = match &self.target {
-                    SqliteTarget::PoolRef(p) => {
-                        sqlx::query(idx_sql).bind(&relation).fetch_all(*p).await
-                    }
-                    SqliteTarget::PoolOwned(p) => {
-                        sqlx::query(idx_sql)
-                            .bind(&relation)
-                            .fetch_all(p.as_ref())
-                            .await
-                    }
-                    SqliteTarget::Tx(tx) => {
-                        let mut conn = tx.lock().await;
-                        sqlx::query(idx_sql)
-                            .bind(&relation)
-                            .fetch_all(&mut **conn)
-                            .await
-                    }
-                }
-                .map_err(map_sqlx_error)?;
+                let idx_rows = on_target!(self.target, |executor| {
+                    sqlx::query(idx_sql).bind(&relation).fetch_all(executor).await
+                }).map_err(map_sqlx_error)?;
 
                 let ii_sql = "SELECT name FROM pragma_index_info(?1)";
                 for row in &idx_rows {
                     let idx_name: String = row.try_get(0).map_err(map_sqlx_error)?;
-                    let ii_rows = match &self.target {
-                        SqliteTarget::PoolRef(p) => {
-                            sqlx::query(ii_sql).bind(&idx_name).fetch_all(*p).await
-                        }
-                        SqliteTarget::PoolOwned(p) => {
-                            sqlx::query(ii_sql)
-                                .bind(&idx_name)
-                                .fetch_all(p.as_ref())
-                                .await
-                        }
-                        SqliteTarget::Tx(tx) => {
-                            let mut conn = tx.lock().await;
-                            sqlx::query(ii_sql)
-                                .bind(&idx_name)
-                                .fetch_all(&mut **conn)
-                                .await
-                        }
-                    }
-                    .map_err(map_sqlx_error)?;
+                    let ii_rows = on_target!(self.target, |executor| {
+                        sqlx::query(ii_sql).bind(&idx_name).fetch_all(executor).await
+                    }).map_err(map_sqlx_error)?;
                     let mut cols = Vec::new();
                     for r in &ii_rows {
                         if let Some(c) =
@@ -733,27 +529,12 @@ impl<'a> linqr_store::VerifySchema for SqlxSqliteDriver<'a> {
             }
 
             let ddl_sql = "SELECT sql FROM sqlite_master WHERE type IN ('table', 'view') AND lower(name) = lower(?1)";
-            let create_sql: Option<String> = match &self.target {
-                SqliteTarget::PoolRef(p) => {
-                    sqlx::query_scalar(ddl_sql)
-                        .bind(&relation)
-                        .fetch_optional(*p)
-                        .await
-                }
-                SqliteTarget::PoolOwned(p) => {
-                    sqlx::query_scalar(ddl_sql)
-                        .bind(&relation)
-                        .fetch_optional(p.as_ref())
-                        .await
-                }
-                SqliteTarget::Tx(tx) => {
-                    let mut conn = tx.lock().await;
-                    sqlx::query_scalar(ddl_sql)
-                        .bind(&relation)
-                        .fetch_optional(&mut **conn)
-                        .await
-                }
-            }
+            let create_sql: Option<String> = on_target!(self.target, |executor| {
+                sqlx::query_scalar(ddl_sql)
+                    .bind(&relation)
+                    .fetch_optional(executor)
+                    .await
+            })
             .ok()
             .flatten();
 

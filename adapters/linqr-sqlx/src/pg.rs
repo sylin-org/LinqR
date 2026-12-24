@@ -3,7 +3,8 @@
 //! across [`Db`], [`Table`], joins, semi-joins, sealed scopes,
 //! [`Rows`](linqr::Rows) cursors, and [`Monitor`](linqr::Monitor)s.
 
-use crate::cursor::SqlxCursor;
+use crate::cursor::{NativeRow, SqlxCursor};
+use crate::shared::{on_target, Target};
 use crate::pg_types::{check_temporal_scalar, PgDate, PgTimestamp};
 use crate::{
     bind_postgres_params, map_shape_refusal, map_sqlx_error, map_value_issue,
@@ -16,17 +17,16 @@ use linqr_store::sql::{
     table_name, CompiledRelational, RelationalDialect, RelationalValue,
 };
 use linqr_store::{
-    canonical_finite_f64, decode_from_access, enum_value, ArtifactCache, AsyncDriver, BoxFuture,
-    ColType, Db, Decimal, DecodeError, DriverBase, ExecutionPlan, ExplainFuture, FieldId, FromRow,
-    PhysicalRequest, PhysicalTemplate, PlanCompiler, PlanStep, Queryable, RowAccess, Scalar,
+    canonical_finite_f64, enum_value, ArtifactCache, AsyncDriver, BoxFuture,
+    ColType, Db, Decimal, DriverBase, ExecutionPlan, ExplainFuture, FieldId, FromRow,
+    PhysicalRequest, PhysicalTemplate, PlanCompiler, PlanStep, Queryable, Scalar,
     Schema, StepKind, StorageError, Table, ValueKind, ValueType,
 };
 use sqlx::postgres::PgRow;
 use sqlx::{Column, PgConnection, PgPool, QueryBuilder, Row, TypeInfo};
 use std::fmt;
-use std::future::poll_fn;
 use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::Mutex;
 
 struct PostgresCountedCompiler;
 impl PlanCompiler for PostgresCountedCompiler {
@@ -253,49 +253,16 @@ fn parse_pg_vector_text(text: &str, expected_dim: u16) -> Result<Scalar, Storage
     Ok(Scalar::Vector(linqr::VectorData::from_slice(&coords)))
 }
 
-struct PgRowAccess<'r, 'o> {
-    row: &'r PgRow,
-    outputs: &'o [ValueType],
-    col: usize,
-    storage_err: Option<StorageError>,
-}
+impl NativeRow for PgRow {
+    const CELL_ERROR: &'static str = "PostgreSQL cell decode failed";
 
-impl RowAccess for PgRowAccess<'_, '_> {
-    #[inline]
-    fn next_scalar(&mut self) -> Result<Option<Scalar>, DecodeError> {
-        let Some(&ty) = self.outputs.get(self.col) else {
-            return Ok(None);
-        };
-        let idx = self.col;
-        self.col += 1;
-        match decode_pg_cell(self.row, idx, ty) {
-            Ok(scalar) => Ok(Some(scalar)),
-            Err(err) => {
-                self.storage_err = Some(err);
-                Err(DecodeError("PostgreSQL cell decode failed".into()))
-            }
-        }
+    fn cell(&self, idx: usize, ty: ValueType) -> Result<Scalar, StorageError> {
+        decode_pg_cell(self, idx, ty)
     }
-}
 
-fn decode_pg_row_into<Out: FromRow>(row: &PgRow, outputs: &[ValueType]) -> Result<Out, StorageError> {
-    let mut access = PgRowAccess {
-        row,
-        outputs,
-        col: 0,
-        storage_err: None,
-    };
-    decode_from_access::<Out, _>(&mut access).map_err(|decode_err| {
-        access
-            .storage_err
-            .unwrap_or_else(|| StorageError::engine(decode_err))
-    })
-}
-
-fn decode_pg_row(row: &PgRow, outputs: &[ValueType]) -> Result<Vec<Scalar>, StorageError> {
-    (0..outputs.len())
-        .map(|i| decode_pg_cell(row, i, outputs[i]))
-        .collect()
+    fn count_at(&self, idx: usize) -> Result<i64, StorageError> {
+        self.try_get(idx).map_err(map_sqlx_error)
+    }
 }
 
 fn push_seed_batch(
@@ -371,7 +338,7 @@ impl Postgres {
     /// Wraps a borrowed [`sqlx::PgPool`] in a LinqR [`Db`].
     pub fn pool<'a>(pool: &'a PgPool) -> Db<'a, PostgresDriver<'a>> {
         Db::new(PostgresDriver {
-            target: PgTarget::PoolRef(pool),
+            target: Target::PoolRef(pool),
             pgvector: false,
         })
     }
@@ -379,7 +346,7 @@ impl Postgres {
     /// Wraps an owned [`sqlx::PgPool`] in a `'static` LinqR [`Db`].
     pub fn from_pool(pool: PgPool) -> Db<'static, PostgresDriver<'static>> {
         Db::new(PostgresDriver {
-            target: PgTarget::PoolOwned(Arc::new(pool)),
+            target: Target::PoolOwned(Arc::new(pool)),
             pgvector: false,
         })
     }
@@ -403,42 +370,25 @@ impl Postgres {
     {
         let conn: &'a mut PgConnection = &mut **tx;
         Db::new(PostgresDriver {
-            target: PgTarget::Tx(Arc::new(Mutex::new(conn))),
+            target: Target::Tx(Arc::new(Mutex::new(conn))),
             pgvector: false,
         })
-    }
-}
-
-#[derive(Clone)]
-enum PgTarget<'a> {
-    PoolRef(&'a PgPool),
-    PoolOwned(Arc<PgPool>),
-    Tx(Arc<Mutex<&'a mut PgConnection>>),
-}
-
-impl PgTarget<'_> {
-    fn pool(&self) -> Option<&PgPool> {
-        match self {
-            Self::PoolRef(p) => Some(p),
-            Self::PoolOwned(p) => Some(p),
-            Self::Tx(_) => None,
-        }
     }
 }
 
 /// [`linqr_store`] driver executing LinqR queries on PostgreSQL pools and transactions.
 #[derive(Clone)]
 pub struct PostgresDriver<'a> {
-    target: PgTarget<'a>,
+    target: Target<'a, sqlx::Postgres>,
     pgvector: bool,
 }
 
 impl fmt::Debug for PostgresDriver<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.target {
-            PgTarget::PoolRef(_) => f.write_str("PostgresDriver::PoolRef(..)"),
-            PgTarget::PoolOwned(_) => f.write_str("PostgresDriver::PoolOwned(..)"),
-            PgTarget::Tx(_) => f.write_str("PostgresDriver::Tx(..)"),
+            Target::PoolRef(_) => f.write_str("PostgresDriver::PoolRef(..)"),
+            Target::PoolOwned(_) => f.write_str("PostgresDriver::PoolOwned(..)"),
+            Target::Tx(_) => f.write_str("PostgresDriver::Tx(..)"),
         }
     }
 }
@@ -461,26 +411,16 @@ impl<'a> PostgresDriver<'a> {
     }
     /// Returns the underlying [`PgPool`] when backed by a pool (`None` inside [`Postgres::tx`]).
     pub fn pool(&self) -> Option<&PgPool> {
-        match &self.target {
-            PgTarget::PoolRef(pool) => Some(pool),
-            PgTarget::PoolOwned(pool) => Some(pool),
-            PgTarget::Tx(_) => None,
-        }
+        self.target.pool()
     }
 
     /// Runs a statement this adapter wrote. Every name in it went through `quote_ident`,
     /// and it holds no caller value.
     async fn execute_sql(&self, sql: &str) -> Result<(), StorageError> {
         let statement = sqlx::query(sqlx::AssertSqlSafe(sql));
-        match &self.target {
-            PgTarget::PoolRef(pool) => statement.execute(*pool).await.map(|_| ()),
-            PgTarget::PoolOwned(pool) => statement.execute(pool.as_ref()).await.map(|_| ()),
-            PgTarget::Tx(tx) => {
-                let mut guard = tx.lock().await;
-                statement.execute(&mut **guard).await.map(|_| ())
-            }
-        }
-        .map_err(map_sqlx_error)
+        on_target!(self.target, |executor| {
+            statement.execute(executor).await.map(|_| ())
+        }).map_err(map_sqlx_error)
     }
 
     async fn fetch_all_bound(
@@ -490,22 +430,10 @@ impl<'a> PostgresDriver<'a> {
         art: &CompiledRelational,
         tables: &[String],
     ) -> Result<Vec<PgRow>, StorageError> {
-        match &self.target {
-            PgTarget::PoolRef(pool) => {
-                let mut builder = bound.query(prefix, art, tables)?;
-                builder.build().fetch_all(*pool).await
-            }
-            PgTarget::PoolOwned(pool) => {
-                let mut builder = bound.query(prefix, art, tables)?;
-                builder.build().fetch_all(pool.as_ref()).await
-            }
-            PgTarget::Tx(tx) => {
-                let mut guard = tx.lock().await;
-                let mut builder = bound.query(prefix, art, tables)?;
-                builder.build().fetch_all(&mut **guard).await
-            }
-        }
-        .map_err(map_sqlx_error)
+        on_target!(self.target, |executor| {
+            let mut builder = bound.query(prefix, art, tables)?;
+            builder.build().fetch_all(executor).await
+        }).map_err(map_sqlx_error)
     }
 
     async fn fetch_one_bound(
@@ -515,22 +443,10 @@ impl<'a> PostgresDriver<'a> {
         art: &CompiledRelational,
         tables: &[String],
     ) -> Result<PgRow, StorageError> {
-        match &self.target {
-            PgTarget::PoolRef(pool) => {
-                let mut builder = bound.query(prefix, art, tables)?;
-                builder.build().fetch_one(*pool).await
-            }
-            PgTarget::PoolOwned(pool) => {
-                let mut builder = bound.query(prefix, art, tables)?;
-                builder.build().fetch_one(pool.as_ref()).await
-            }
-            PgTarget::Tx(tx) => {
-                let mut guard = tx.lock().await;
-                let mut builder = bound.query(prefix, art, tables)?;
-                builder.build().fetch_one(&mut **guard).await
-            }
-        }
-        .map_err(map_sqlx_error)
+        on_target!(self.target, |executor| {
+            let mut builder = bound.query(prefix, art, tables)?;
+            builder.build().fetch_one(executor).await
+        }).map_err(map_sqlx_error)
     }
 
     /// Drops `name` if it exists (`DROP TABLE IF EXISTS "..."`).
@@ -671,25 +587,11 @@ impl<'a> PostgresDriver<'a> {
             .collect();
         let prefix = format!("INSERT INTO {quoted} ({}) VALUES ", col_names.join(", "));
         for batch in encoded_rows.chunks(250) {
-            match &self.target {
-                PgTarget::PoolRef(pool) => {
-                    let mut builder = QueryBuilder::<sqlx::Postgres>::new(&prefix);
-                    push_seed_batch(&mut builder, batch);
-                    builder.build().execute(*pool).await
-                }
-                PgTarget::PoolOwned(pool) => {
-                    let mut builder = QueryBuilder::<sqlx::Postgres>::new(&prefix);
-                    push_seed_batch(&mut builder, batch);
-                    builder.build().execute(pool.as_ref()).await
-                }
-                PgTarget::Tx(tx) => {
-                    let mut guard = tx.lock().await;
-                    let mut builder = QueryBuilder::<sqlx::Postgres>::new(&prefix);
-                    push_seed_batch(&mut builder, batch);
-                    builder.build().execute(&mut **guard).await
-                }
-            }
-            .map_err(map_sqlx_error)?;
+            on_target!(self.target, |executor| {
+                let mut builder = QueryBuilder::<sqlx::Postgres>::new(&prefix);
+                push_seed_batch(&mut builder, batch);
+                builder.build().execute(executor).await
+            }).map_err(map_sqlx_error)?;
         }
         Ok(())
     }
@@ -705,7 +607,7 @@ impl<'a> PostgresDriver<'a> {
         let pg_rows = self.fetch_all_bound("", &bound, &art, tables).await?;
         pg_rows
             .iter()
-            .map(|r| decode_pg_row(r, &art.outputs))
+            .map(|r| r.scalars(&art.outputs))
             .collect()
     }
 
@@ -744,13 +646,7 @@ impl<'a> DriverBase for PostgresDriver<'a> {
     }
 
     fn same_database(&self, other: &Self) -> bool {
-        match (&self.target, &other.target) {
-            (PgTarget::Tx(a), PgTarget::Tx(b)) => Arc::ptr_eq(a, b),
-            (a, b) => match (a.pool(), b.pool()) {
-                (Some(pa), Some(pb)) => Arc::ptr_eq(&pa.connect_options(), &pb.connect_options()),
-                _ => false,
-            },
-        }
+        self.target.same_database(&other.target)
     }
 
     fn cross_database_error() -> StorageError {
@@ -822,7 +718,7 @@ impl<'a> AsyncDriver<'a> for PostgresDriver<'a> {
             let pg_rows = self.fetch_all_bound("", &bound, &art, &relations).await?;
             pg_rows
                 .iter()
-                .map(|r| decode_pg_row_into::<Out>(r, &art.outputs))
+                .map(|r| r.decode_into::<Out>(&art.outputs))
                 .collect()
         })
     }
@@ -862,13 +758,7 @@ impl<'a> AsyncDriver<'a> for PostgresDriver<'a> {
         Self: 'c,
     {
         Box::pin(async move {
-            let pool = match &self.target {
-                PgTarget::PoolRef(pool) => Some((*pool).clone()),
-                PgTarget::PoolOwned(pool) => Some((**pool).clone()),
-                PgTarget::Tx(_) => None,
-            };
-
-            if let Some(pool) = pool {
+            if let Some(pool) = self.pool().cloned() {
                 let (art, _) = if exact_output_total {
                     compile_cached_counted_pg(&template, self.pgvector)
                 } else {
@@ -877,82 +767,16 @@ impl<'a> AsyncDriver<'a> for PostgresDriver<'a> {
                 .map_err(StorageError::unsupported)?;
                 let bound = PgBindings::new(&art, &params, self.pgvector)?;
 
-                let (start_tx, start_rx) = oneshot::channel::<Option<u64>>();
-                let (row_tx, row_rx) = mpsc::channel::<Vec<Scalar>>(32);
-
-                let worker = tokio::spawn(async move {
+                SqlxCursor::start("PostgreSQL stream closed before startup", move |sink| async move {
                     let mut builder = bound.query("", &art, &relations)?;
                     let query = builder.build();
-                    let mut stream = query.fetch(&pool);
-                    let width = art.outputs.len();
-
-                    if exact_output_total {
-                        match poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-                            None => {
-                                let _ = start_tx.send(Some(0));
-                                return Ok(());
-                            }
-                            Some(Err(e)) => return Err(map_sqlx_error(e)),
-                            Some(Ok(first)) => {
-                                let total: i64 = first.try_get(width).map_err(map_sqlx_error)?;
-                                let total_u64 =
-                                    u64::try_from(total).map_err(StorageError::engine)?;
-                                let decoded = decode_pg_row(&first, &art.outputs)?;
-                                if start_tx.send(Some(total_u64)).is_err()
-                                    || row_tx.send(decoded).await.is_err()
-                                {
-                                    return Ok(());
-                                }
-                            }
-                        }
-                    } else if start_tx.send(None).is_err() {
-                        return Ok(());
-                    }
-
-                    while !row_tx.is_closed() {
-                        match poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-                            None => break,
-                            Some(Err(e)) => return Err(map_sqlx_error(e)),
-                            Some(Ok(row)) => {
-                                let decoded = decode_pg_row(&row, &art.outputs)?;
-                                if row_tx.send(decoded).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    Ok(())
-                });
-
-                // Own the task before the first suspension. Dropping a pending open must
-                // abort a worker that is still waiting for a connection or a counted row.
-                let mut cursor = SqlxCursor::stream(row_rx, worker);
-                match start_rx.await {
-                    Ok(total) => {
-                        cursor.set_total(total);
-                        let facts = match total {
-                            Some(n) => RunFacts::output(n),
-                            None => RunFacts::unknown(),
-                        };
-                        Ok((facts, cursor))
-                    }
-                    Err(_) => {
-                        cursor.finish_worker().await?;
-                        Err(StorageError::engine(
-                            "PostgreSQL stream closed before startup",
-                        ))
-                    }
-                }
+                    sink.forward(query.fetch(&pool), &art.outputs, exact_output_total).await
+                }).await
             } else {
                 let rows = self
                     .exec_projected(&template, &params, &relations)
                     .await?;
-                let total = exact_output_total.then_some(rows.len() as u64);
-                let facts = match total {
-                    Some(n) => RunFacts::output(n),
-                    None => RunFacts::unknown(),
-                };
-                Ok((facts, SqlxCursor::buffered(rows, total)))
+                Ok(SqlxCursor::buffered(rows, exact_output_total))
             }
         })
     }
@@ -1000,31 +824,13 @@ impl<'a> linqr_store::VerifySchema for PostgresDriver<'a> {
 
             let reg_sql = "SELECT COALESCE(to_regclass($1), to_regclass($2))::oid";
             let quoted = quote_ident(&relation);
-            let oid_opt: Option<Oid> = match &self.target {
-                PgTarget::PoolRef(p) => {
-                    sqlx::query_scalar(reg_sql)
-                        .bind(&relation)
-                        .bind(&quoted)
-                        .fetch_one(*p)
-                        .await
-                }
-                PgTarget::PoolOwned(p) => {
-                    sqlx::query_scalar(reg_sql)
-                        .bind(&relation)
-                        .bind(&quoted)
-                        .fetch_one(p.as_ref())
-                        .await
-                }
-                PgTarget::Tx(tx) => {
-                    let mut conn = tx.lock().await;
-                    sqlx::query_scalar(reg_sql)
-                        .bind(&relation)
-                        .bind(&quoted)
-                        .fetch_one(&mut **conn)
-                        .await
-                }
-            }
-            .map_err(map_sqlx_error)?;
+            let oid_opt: Option<Oid> = on_target!(self.target, |executor| {
+                sqlx::query_scalar(reg_sql)
+                    .bind(&relation)
+                    .bind(&quoted)
+                    .fetch_one(executor)
+                    .await
+            }).map_err(map_sqlx_error)?;
 
             let Some(table_oid) = oid_opt else {
                 return Err(StorageError::engine(SchemaDrift::MissingTable {
@@ -1038,23 +844,9 @@ impl<'a> linqr_store::VerifySchema for PostgresDriver<'a> {
                            JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
                            LEFT JOIN pg_catalog.pg_collation c ON c.oid = a.attcollation \
                            WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped";
-            let col_rows: Vec<(String, String, bool, String, String)> = match &self.target {
-                PgTarget::PoolRef(p) => sqlx::query_as(col_sql).bind(table_oid).fetch_all(*p).await,
-                PgTarget::PoolOwned(p) => {
-                    sqlx::query_as(col_sql)
-                        .bind(table_oid)
-                        .fetch_all(p.as_ref())
-                        .await
-                }
-                PgTarget::Tx(tx) => {
-                    let mut conn = tx.lock().await;
-                    sqlx::query_as(col_sql)
-                        .bind(table_oid)
-                        .fetch_all(&mut **conn)
-                        .await
-                }
-            }
-            .map_err(map_sqlx_error)?;
+            let col_rows: Vec<(String, String, bool, String, String)> = on_target!(self.target, |executor| {
+                sqlx::query_as(col_sql).bind(table_oid).fetch_all(executor).await
+            }).map_err(map_sqlx_error)?;
 
             for col in &schema.columns {
                 let expected_name = column_name(col);
@@ -1109,25 +901,9 @@ impl<'a> linqr_store::VerifySchema for PostgresDriver<'a> {
                                  ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) \
                                WHERE i.indrelid = $1 AND i.indisunique AND i.indisvalid AND i.indpred IS NULL \
                                GROUP BY i.indexrelid";
-                let unique_sets: Vec<(Vec<String>,)> = match &self.target {
-                    PgTarget::PoolRef(p) => {
-                        sqlx::query_as(idx_sql).bind(table_oid).fetch_all(*p).await
-                    }
-                    PgTarget::PoolOwned(p) => {
-                        sqlx::query_as(idx_sql)
-                            .bind(table_oid)
-                            .fetch_all(p.as_ref())
-                            .await
-                    }
-                    PgTarget::Tx(tx) => {
-                        let mut conn = tx.lock().await;
-                        sqlx::query_as(idx_sql)
-                            .bind(table_oid)
-                            .fetch_all(&mut **conn)
-                            .await
-                    }
-                }
-                .map_err(map_sqlx_error)?;
+                let unique_sets: Vec<(Vec<String>,)> = on_target!(self.target, |executor| {
+                    sqlx::query_as(idx_sql).bind(table_oid).fetch_all(executor).await
+                }).map_err(map_sqlx_error)?;
 
                 let mut expected_keys: Vec<String> = schema
                     .key

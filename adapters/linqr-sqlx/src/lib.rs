@@ -72,6 +72,7 @@ use sqlx::Postgres as SqlxPostgres;
 use sqlx::Sqlite as SqlxSqliteBackend;
 
 mod cursor;
+mod shared;
 #[cfg(feature = "postgres")]
 mod pg;
 #[cfg(feature = "postgres")]
