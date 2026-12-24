@@ -354,6 +354,16 @@ async fn tracking_refuses_unsupported_stages_with_zero_reads_and_detects_overflo
         })
     };
 
+    let calls = std::cell::Cell::new(0);
+    let invalid = Ticket::plan().query(|t| {
+        calls.set(calls.get() + 1);
+        calls.get() == 1 && t.open
+    });
+    assert!(matches!(
+        invalid.on((&rows).follow(counted_signals())).changes(16),
+        Err(KeyedError::InvalidPlan(linqr::EvalError::Capture(_)))
+    ));
+
     // 1. Refuse `order_by`, `skip`, `take`, and `group_by` upfront with zero signal polls.
     for (plan, stage) in [
         (Ticket::plan().order_by(|t| t.id), "order_by"),
@@ -931,7 +941,7 @@ fn untagged_refresh_keeps_stale_check_but_cannot_anchor_cdc() {
         assert_eq!(
             untagged.advance(observed, []),
             Err(KeyedError::HistoryLost {
-                expected: 0,
+                expected: 8,
                 observed
             })
         );
@@ -1199,4 +1209,15 @@ async fn the_declared_composite_key_identifies_each_borrowed_row_in_field_order(
             (("a".to_owned(), 2), &lines[0]),
         ])]
     );
+}
+
+#[test]
+fn modification_requires_a_present_key_in_the_staged_view() {
+    for after_key in [1, 2] {
+        let mut view = KeyedView::new(2);
+        view.reset(CompleteSnapshot::with_revision(vec![(1,10)], 7)).unwrap();
+        let update = KeyedEdit::Modified { before_key: 1, after_key, after_value: 11 };
+        assert_eq!(view.advance(8, [KeyedEdit::Exited(1), update]), Err(KeyedError::MissingKey));
+        assert!(!view.has_baseline());
+    }
 }

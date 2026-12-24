@@ -137,11 +137,17 @@ impl<K, V> KeyedChange<K, V> {
 pub enum KeyedError<E = Infallible> {
     /// The underlying snapshot read or authorization check failed.
     Source(E),
+    /// The captured question was invalid before any source was opened.
+    InvalidPlan(linqr::EvalError),
     /// Two rows in the same complete snapshot carried the same key.
     DuplicateKey,
+    /// A modification referred to a key absent from the current or staged view.
+    MissingKey,
     /// A snapshot exceeded the configured complete-snapshot capacity limit.
     CapacityExceeded { max_rows: usize },
     /// Missing revisioned baseline or skipped log revision. Supply a fresh baseline.
+    /// `expected` is the successor of the last known revision (saturating at
+    /// `u64::MAX`), or zero when no revision has been accepted.
     HistoryLost { expected: u64, observed: u64 },
     /// An older snapshot or a log revision already accepted.
     StaleRevision { previous: u64, observed: u64 },
@@ -153,10 +159,12 @@ impl KeyedError {
     fn with_source<E>(self) -> KeyedError<E> {
         match self {
             Self::Source(never) => match never {},
+            Self::InvalidPlan(e) => KeyedError::InvalidPlan(e),
             Self::HistoryLost { expected, observed } => {
                 KeyedError::HistoryLost { expected, observed }
             }
             Self::DuplicateKey => KeyedError::DuplicateKey,
+            Self::MissingKey => KeyedError::MissingKey,
             Self::CapacityExceeded { max_rows } => KeyedError::CapacityExceeded { max_rows },
             Self::StaleRevision { previous, observed } => {
                 KeyedError::StaleRevision { previous, observed }
@@ -170,10 +178,12 @@ impl<E: fmt::Display> fmt::Display for KeyedError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Source(err) => err.fmt(f),
+            Self::InvalidPlan(err) => err.fmt(f),
             Self::HistoryLost { expected, observed } => write!(
                 f,
                 "missing keyed history at revision {observed} (expected {expected}), reset from a complete answer"
             ),
+            Self::MissingKey => f.write_str("modified key missing from visible result"),
             Self::DuplicateKey => f.write_str("duplicate key in visible result"),
             Self::CapacityExceeded { max_rows } => write!(
                 f,
@@ -195,7 +205,9 @@ impl<E: std::error::Error + 'static> std::error::Error for KeyedError<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Source(err) => Some(err),
+            Self::InvalidPlan(err) => Some(err),
             Self::DuplicateKey
+            | Self::MissingKey
             | Self::CapacityExceeded { .. }
             | Self::HistoryLost { .. }
             | Self::StaleRevision { .. }
@@ -275,9 +287,10 @@ fn reconcile<K: Ord + Clone, V: PartialEq + Clone>(
 pub enum KeyedEdit<K, V> {
     /// A row entered the authorized visible result with key `K` and visible value `V`.
     Entered(K, V),
-    /// A row with key `K` left the authorized visible result.
+    /// Remove the key if present. Repeated exits are idempotent.
     Exited(K),
-    /// A row remained in the authorized visible result (possibly changing its key or visible fields).
+    /// A row remained in the visible result. The old key must exist after
+    /// earlier edits in this batch, even when the new key is the same.
     Modified {
         before_key: K,
         after_key: K,
@@ -419,11 +432,9 @@ where
         ops: impl IntoIterator<Item = KeyedEdit<K, V>>,
     ) -> Result<Option<KeyedChange<K, V>>, KeyedError> {
         let (Some(prev_rev), Some(state)) = (self.last_revision(), &mut self.state) else {
+            let expected = self.watermark.map_or(0, |rev| rev.saturating_add(1));
             self.clear();
-            return Err(KeyedError::HistoryLost {
-                expected: 0,
-                observed: revision,
-            });
+            return Err(KeyedError::HistoryLost { expected, observed: revision });
         };
         if revision <= prev_rev {
             self.clear();
@@ -472,10 +483,18 @@ where
                 } => {
                     let moved = before_key != after_key;
                     if moved {
-                        stage(before_key, None);
+                        if !stage(before_key, None) {
+                            self.clear();
+                            return Err(KeyedError::MissingKey);
+                        }
+                        stage(after_key, Some(after_value))
+                    } else {
+                        if !stage(after_key, Some(after_value)) {
+                            self.clear();
+                            return Err(KeyedError::MissingKey);
+                        }
+                        false
                     }
-                    let occupied = stage(after_key, Some(after_value));
-                    moved && occupied
                 }
             };
             if duplicate {
@@ -631,6 +650,7 @@ where
         KeyedError,
     > {
         let (Following { source, signals }, plan) = self.into_parts();
+        plan.validate().map_err(KeyedError::InvalidPlan)?;
         validate_keyed_plan(&plan).map_err(KeyedError::UnsupportedPlan)?;
         let question = plan.take(capacity.saturating_add(1)).all();
         let snapshots = refresh_on(signals, move || {

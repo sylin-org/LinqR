@@ -303,6 +303,14 @@ async fn startup_refusals_take_zero_input_order_errors_fairness_and_cancellation
         Some(Err(TimeWindowError::ExpectedRule))
     );
 
+    let mut zero = Feed::new(counted()).window(Duration::ZERO, 16).count().take(0);
+    assert_eq!(zero.next().await, Some(Err(TimeWindowError::InvalidWindow(Duration::ZERO))));
+    assert_eq!(zero.next().await, None);
+    let mut staged = Feed::new(counted())
+        .window(Duration::from_secs(1), 16).take(1).count().take(0);
+    assert_eq!(staged.next().await, Some(Err(TimeWindowError::ExpectedRule)));
+    assert_eq!(staged.next().await, None);
+
     // Zero duration & sub-microsecond duration fail with zero upstream polls.
     assert_eq!(
         Feed::new(counted())

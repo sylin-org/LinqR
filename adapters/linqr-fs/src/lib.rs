@@ -139,14 +139,27 @@ pub struct ScopedEntries {
     mandatory_scope: Rule<FileEntry>,
 }
 
+impl ScopeExt for Entries {
+    type Scoped = ScopedEntries;
+
+    fn seal(self, filter: &Rule<FileEntry>) -> ScopedEntries {
+        ScopedEntries { entries: self, mandatory_scope: filter.clone() }
+    }
+}
+
+impl ScopeExt for OwnedScopedEntries {
+    type Scoped = ScopedEntries;
+
+    fn seal(self, filter: &Rule<FileEntry>) -> ScopedEntries {
+        self.0.narrow(filter)
+    }
+}
+
 impl ScopeExt for &Entries {
     type Scoped = ScopedEntries;
 
     fn seal(self, filter: &Rule<FileEntry>) -> ScopedEntries {
-        ScopedEntries {
-            entries: self.clone(),
-            mandatory_scope: filter.clone(),
-        }
+        self.clone().seal(filter)
     }
 }
 
@@ -276,19 +289,7 @@ impl Matching for &FileEntryProxy {
         self.matches(pattern)
     }
 }
-impl Matching for Entries {
-    type Output = Query<Self, FileEntry>;
-    fn matching(self, pattern: &str) -> Self::Output {
-        self.query(|f| f.matches(pattern))
-    }
-}
-impl Matching for &Entries {
-    type Output = Query<Self, FileEntry>;
-    fn matching(self, pattern: &str) -> Self::Output {
-        self.query(|f| f.matches(pattern))
-    }
-}
-impl Matching for &ScopedEntries {
+impl<S: WatchInput> Matching for S {
     type Output = Query<Self, FileEntry>;
     fn matching(self, pattern: &str) -> Self::Output {
         self.query(|f| f.matches(pattern))
@@ -320,72 +321,59 @@ pub trait Deltas {
     fn deltas(self) -> DeltaStream;
 }
 
-impl Changes for Entries {
-    fn changes(self) -> ChangeFeed {
-        FileEntry::plan().on(self).changes()
-    }
+// A live input must own the root and preserve every sealed rule.
+trait WatchInput: LinqSource<Entity = FileEntry> + Sized {
+    fn watch_input<M>(self, plan: Plan<FileEntry, FileEntry, M>) -> (Entries, Plan<FileEntry, FileEntry, M>);
 }
-impl Changes for &Entries {
-    fn changes(self) -> ChangeFeed {
-        FileEntry::plan().on(self).changes()
-    }
-}
-impl Changes for &ScopedEntries {
-    fn changes(self) -> ChangeFeed {
-        FileEntry::plan().on(self).changes()
-    }
-}
-impl<M: WholeRowMode + Send + 'static> Changes for Query<Entries, FileEntry, M> {
-    fn changes(self) -> ChangeFeed {
-        let (entries, plan) = self.into_parts();
-        Feed::new(Input::changes(entries, plan))
-    }
-}
-impl<M: WholeRowMode + Send + 'static> Changes for Query<&Entries, FileEntry, M> {
-    fn changes(self) -> ChangeFeed {
-        let (entries, plan) = self.into_parts();
-        Feed::new(Input::changes(entries.clone(), plan))
-    }
-}
-impl<M: WholeRowMode + Send + 'static> Changes for Query<&ScopedEntries, FileEntry, M> {
-    fn changes(self) -> ChangeFeed {
-        let (scoped, plan) = self.into_parts();
-        let effective = prepend_scope_plan(&scoped.mandatory_scope, &plan);
-        Feed::new(Input::changes(scoped.entries.clone(), effective))
+
+impl WatchInput for Entries {
+    fn watch_input<M>(self, plan: Plan<FileEntry, FileEntry, M>) -> (Entries, Plan<FileEntry, FileEntry, M>) {
+        (self, plan)
     }
 }
 
-impl Deltas for Entries {
+impl WatchInput for OwnedScopedEntries {
+    fn watch_input<M>(self, plan: Plan<FileEntry, FileEntry, M>) -> (Entries, Plan<FileEntry, FileEntry, M>) {
+        (self.0.entries, prepend_scope_plan(&self.0.mandatory_scope, &plan))
+    }
+}
+
+impl WatchInput for &Entries {
+    fn watch_input<M>(self, plan: Plan<FileEntry, FileEntry, M>) -> (Entries, Plan<FileEntry, FileEntry, M>) {
+        self.clone().watch_input(plan)
+    }
+}
+
+impl WatchInput for &ScopedEntries {
+    fn watch_input<M>(self, plan: Plan<FileEntry, FileEntry, M>) -> (Entries, Plan<FileEntry, FileEntry, M>) {
+        self.clone().into_owned_source().watch_input(plan)
+    }
+}
+
+impl<S: WatchInput> Changes for S {
+    fn changes(self) -> ChangeFeed {
+        FileEntry::plan().on(self).changes()
+    }
+}
+
+impl<S: WatchInput> Deltas for S {
     fn deltas(self) -> DeltaStream {
         FileEntry::plan().on(self).deltas()
     }
 }
-impl Deltas for &Entries {
-    fn deltas(self) -> DeltaStream {
-        FileEntry::plan().on(self).deltas()
+
+impl<S: WatchInput, M: WholeRowMode + Send + 'static> Changes for Query<S, FileEntry, M> {
+    fn changes(self) -> ChangeFeed {
+        let (source, plan) = self.into_parts();
+        let (entries, plan) = source.watch_input(plan);
+        Feed::new(Input::changes(entries, plan))
     }
 }
-impl Deltas for &ScopedEntries {
+
+impl<S: WatchInput, M: WholeRowMode + Send + 'static> Deltas for Query<S, FileEntry, M> {
     fn deltas(self) -> DeltaStream {
-        FileEntry::plan().on(self).deltas()
-    }
-}
-impl<M: WholeRowMode + Send + 'static> Deltas for Query<Entries, FileEntry, M> {
-    fn deltas(self) -> DeltaStream {
-        let (entries, plan) = self.into_parts();
+        let (source, plan) = self.into_parts();
+        let (entries, plan) = source.watch_input(plan);
         DeltaStream::new(Input::deltas(entries, plan))
-    }
-}
-impl<M: WholeRowMode + Send + 'static> Deltas for Query<&Entries, FileEntry, M> {
-    fn deltas(self) -> DeltaStream {
-        let (entries, plan) = self.into_parts();
-        DeltaStream::new(Input::deltas(entries.clone(), plan))
-    }
-}
-impl<M: WholeRowMode + Send + 'static> Deltas for Query<&ScopedEntries, FileEntry, M> {
-    fn deltas(self) -> DeltaStream {
-        let (scoped, plan) = self.into_parts();
-        let effective = prepend_scope_plan(&scoped.mandatory_scope, &plan);
-        DeltaStream::new(Input::deltas(scoped.entries.clone(), effective))
     }
 }

@@ -33,7 +33,7 @@ fn assert_same(a: &Plan<FileEntry>, b: &Plan<FileEntry>) {
 fn narrowing_a_source_preserves_each_handle() {
     let dir = tree();
     let entries = fs.files(dir.path());
-    let rust = entries.scoped(|f| f.matching("**/*.rs"));
+    let rust = (&entries).scoped(|f| f.matching("**/*.rs"));
     let nested = rust.scoped(|f| f.matching("nested/**"));
     assert_eq!(entries.count().unwrap(), 5);
     assert_eq!(nested.count().unwrap(), 2);
@@ -55,7 +55,7 @@ async fn buffered_questions_match_the_same_inventory_in_memory() {
     let rows = (&entries).all().unwrap();
     let scope = FileEntry::rule(|f| f.matching("**/*.rs"));
     let memory = rows.under(&scope);
-    let files = entries.under(&scope);
+    let files = (&entries).under(&scope);
     let plan = FileEntry::plan().order_by(|f| f.path).skip(1);
     let summary = plan.summarize(|g| (g.count(), g.sum(|f| f.size), g.sum(|f| f.depth)));
     assert_eq!((&files).ask(&summary).unwrap(), (&memory).ask(&summary).unwrap());
@@ -577,4 +577,31 @@ fn a_file_dated_outside_the_nanosecond_range_is_listed_without_a_time() {
     assert_eq!(undated, ["other.txt"]);
     assert_eq!(entries.query(|f| f.modified_ns > Some(0)).count().unwrap(), 4);
     assert_eq!(entries.query(|f| f.modified_ns < Some(i64::MAX)).count().unwrap(), 4);
+}
+
+#[test]
+fn exact_totals_count_selected_files_on_each_handle() {
+    let dir = tree();
+    let files = fs.files(dir.path());
+    let mut rows = (&files).matching("**/*.rs").with_total().rows();
+    assert!(rows.next().unwrap().is_some());
+    assert_eq!(rows.total(), Some(3));
+    let scoped = (&files).under(&FileEntry::rule(|f| f.size > 1));
+    let mut selected = (&scoped).matching("**/*.rs").with_total().rows();
+    assert!(selected.next().unwrap().is_some());
+    assert_eq!(selected.total(), Some(2));
+}
+
+#[tokio::test]
+async fn owned_watchers_keep_the_sealed_input() {
+    use linqr::scoped::NarrowScope;
+    let dir = tree();
+    let sealed = ScopeExt::seal(fs.files(dir.path()), &FileEntry::rule(|f| f.size == 3));
+    let owned = sealed.into_owned_source();
+    assert_eq!(owned.clone().matching("**/*.rs").count().unwrap(), 1);
+    let change = owned.clone().changes().take(1).all().await.unwrap();
+    assert_eq!(change[0].file.name, "main.rs");
+    let mut delta = owned.matching("**/*.rs").deltas().take(1);
+    let item = timeout(Duration::from_secs(5), delta.next()).await.unwrap().unwrap().unwrap();
+    assert!(matches!(item, Delta::Entered(f) if f.name == "main.rs"));
 }

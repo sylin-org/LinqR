@@ -396,7 +396,7 @@ pub struct JsonDocDriver {
 
 impl std::fmt::Debug for JsonDocDriver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let count = self.collections.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
+        let count = self.collections().len();
         f.debug_struct("JsonDocDriver")
             .field("collections", &count)
             .finish()
@@ -404,6 +404,10 @@ impl std::fmt::Debug for JsonDocDriver {
 }
 
 impl JsonDocDriver {
+    fn collections(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Vec<Value>>>> {
+        self.collections.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Creates an empty JSON document driver.
     pub fn new() -> Self {
         Self::default()
@@ -417,7 +421,7 @@ impl JsonDocDriver {
     /// Appends `rows` into the named collection `name`.
     pub fn insert_named<T: Queryable>(&self, name: &str, rows: &[T]) -> Result<(), StorageError> {
         let docs = encode_seed(rows)?;
-        let mut map = self.collections.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut map = self.collections();
         let entry = map
             .entry(name.to_owned())
             .or_insert_with(|| Arc::new(Vec::new()));
@@ -431,7 +435,7 @@ impl JsonDocDriver {
     /// such a field into a row is an error. A value that is not a stored form, such as a
     /// `$bytes` string that is not hex, is an error for every query over the collection.
     pub fn insert_documents(&self, name: &str, docs: impl IntoIterator<Item = Value>) {
-        let mut map = self.collections.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut map = self.collections();
         let entry = map
             .entry(name.to_owned())
             .or_insert_with(|| Arc::new(Vec::new()));
@@ -446,7 +450,7 @@ impl JsonDocDriver {
     /// Replaces the named collection `name` with `rows`.
     pub fn replace_named<T: Queryable>(&self, name: &str, rows: &[T]) -> Result<(), StorageError> {
         let docs = Arc::new(encode_seed(rows)?);
-        self.collections.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(name.to_owned(), docs);
+        self.collections().insert(name.to_owned(), docs);
         Ok(())
     }
 
@@ -457,24 +461,20 @@ impl JsonDocDriver {
 
     /// Removes all documents from the named collection `name`.
     pub fn clear_named(&self, name: &str) {
-        self.collections
-            .lock()
-            .unwrap()
+        self.collections()
             .insert(name.to_owned(), Arc::new(Vec::new()));
     }
 
     /// Returns a snapshot of the raw JSON documents stored in `name`.
     pub fn docs(&self, name: &str) -> Vec<Value> {
-        self.collections
-            .lock()
-            .unwrap()
+        self.collections()
             .get(name)
             .map(|docs| (**docs).clone())
             .unwrap_or_default()
     }
 
     fn snapshot_relations(&self, names: &[String]) -> Vec<Arc<Vec<Value>>> {
-        let map = self.collections.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let map = self.collections();
         let empty = Arc::new(Vec::new());
         names
             .iter()
@@ -576,4 +576,17 @@ impl SyncDriver for JsonDocDriver {
         let exact = req.exact_output_total;
         Ok(linqr_store::FusedCursor::buffered(self.query_rows_sync(req)?, exact))
     }
+}
+
+#[test]
+fn snapshots_and_clear_recover_after_poison() {
+    let db = JsonDocDriver::new();
+    let map = db.collections.clone();
+    assert!(std::thread::spawn(move || {
+        let _guard = map.lock().unwrap();
+        panic!("poison");
+    }).join().is_err());
+    assert!(db.docs("test").is_empty());
+    db.clear_named("test");
+    assert!(db.docs("test").is_empty());
 }

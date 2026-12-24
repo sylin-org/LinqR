@@ -22,7 +22,7 @@ pub use linqr_store::{
 use arrow_array::RecordBatch;
 use bytes::Bytes;
 use codec::{
-    arrow_schema_for, batches_to_parquet_bytes, entities_to_record_batch, parquet_column_name,
+    batches_to_parquet_bytes, entities_to_record_batch, parquet_column_name,
 };
 
 use linqr::{Decimal, Queryable};
@@ -60,8 +60,6 @@ pub enum ParquetRefusal {
     Io(String),
     /// Attempted to join datasets from two different `Parquet` instances.
     DifferentDatabase,
-    /// The requested dataset has not been registered or written yet.
-    UnknownDataset(String),
 }
 
 impl std::fmt::Display for ParquetRefusal {
@@ -76,9 +74,6 @@ impl std::fmt::Display for ParquetRefusal {
             ParquetRefusal::DifferentDatabase => f.write_str(
                 "joining Parquet handles from different store instances; use locally((left, right), max_rows) to execute across store boundaries",
             ),
-            ParquetRefusal::UnknownDataset(name) => {
-                write!(f, "unknown Parquet dataset `{name}`")
-            }
         }
     }
 }
@@ -251,7 +246,7 @@ impl ParquetDriver {
         replace: bool,
     ) -> Result<(), StorageError> {
         let batch = entities_to_record_batch(rows)?;
-        let arrow_schema = arrow_schema_for(T::schema());
+        let arrow_schema = batch.schema();
         let (dir, row_group_size) = {
             let guard = self.lock();
             (guard.dir.clone(), guard.row_group_size)
@@ -277,8 +272,11 @@ impl ParquetDriver {
             }
             batches.push(batch);
             let bytes = batches_to_parquet_bytes(arrow_schema, &batches, row_group_size)?;
-            std::fs::write(&path, &bytes)
-                .map_err(|e| StorageError::engine(ParquetRefusal::Io(e.to_string())))?;
+            let io = |e: std::io::Error| StorageError::engine(ParquetRefusal::Io(e.to_string()));
+            let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(&dir))
+                .map_err(io)?;
+            std::io::Write::write_all(&mut tmp, &bytes).map_err(io)?;
+            tmp.persist(&path).map_err(|e| io(e.error))?;
             let mut guard = self.lock();
             guard
                 .datasets

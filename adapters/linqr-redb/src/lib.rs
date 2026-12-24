@@ -23,7 +23,7 @@ use codec::{Entry, encode_entity};
 use linqr::Queryable;
 use linqr_store::{EvalError, InputDriver, InputRow, InputRows, Scalar, Schema};
 
-use redb::{Database, TableDefinition};
+use redb::{Database, ReadableTable, TableDefinition};
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -77,7 +77,6 @@ pub struct RedbScanStats {
 
 struct RedbInner {
     db: Database,
-    next_seq: AtomicU64,
     point_lookups: AtomicU64,
     range_scans: AtomicU64,
     full_scans: AtomicU64,
@@ -116,7 +115,6 @@ impl Redb {
         Db::new(RedbDriver {
             inner: Arc::new(RedbInner {
                 db,
-                next_seq: AtomicU64::new(1),
                 point_lookups: AtomicU64::new(0),
                 range_scans: AtomicU64::new(0),
                 full_scans: AtomicU64::new(0),
@@ -157,7 +155,7 @@ impl RedbDriver {
         let write_txn = self.inner.db.begin_write().map_err(redb_err)?;
         {
             let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(name);
-            let _ = write_txn.delete_table(def);
+            write_txn.delete_table(def).map_err(redb_err)?;
         }
         write_txn.commit().map_err(redb_err)?;
         Ok(())
@@ -193,8 +191,7 @@ impl RedbDriver {
         for row in rows {
             let val = encode_entity(row)?;
             let key = if schema.key.is_empty() {
-                let seq = self.inner.next_seq.fetch_add(1, Ordering::Relaxed);
-                seq.to_be_bytes().to_vec()
+                Vec::new()
             } else {
                 let key_parts: Vec<Scalar> =
                     schema.key.iter().map(|&fid| row.field_scalar(fid)).collect();
@@ -211,11 +208,29 @@ impl RedbDriver {
         {
             let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(name);
             if replace {
-                let _ = write_txn.delete_table(def);
+                write_txn.delete_table(def).map_err(redb_err)?;
             }
             let mut table = write_txn.open_table(def).map_err(redb_err)?;
-            for (k, v) in &encoded {
-                table.insert(k.as_slice(), v.as_slice()).map_err(redb_err)?;
+            // The write transaction serializes allocation with the insert,
+            // including the first append after a reopen.
+            let mut last = 0_u64;
+            if schema.key.is_empty()
+                && let Some((key, _)) = table.last().map_err(redb_err)?
+            {
+                last = u64::from_be_bytes(key.value().try_into()
+                    .map_err(|_| StorageError::engine("invalid keyless sequence"))?);
+            }
+            for (key, value) in &encoded {
+                let bytes;
+                let k = if schema.key.is_empty() {
+                    last = last.checked_add(1)
+                        .ok_or_else(|| StorageError::engine("keyless sequence exhausted"))?;
+                    bytes = last.to_be_bytes();
+                    bytes.as_slice()
+                } else {
+                    key.as_slice()
+                };
+                table.insert(k, value.as_slice()).map_err(redb_err)?;
             }
         }
         write_txn.commit().map_err(redb_err)?;

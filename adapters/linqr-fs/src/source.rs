@@ -125,6 +125,7 @@ impl Entries {
         &self,
         scope: Option<&Rule<FileEntry>>,
         plan: &Selection,
+        with_total: bool,
     ) -> Result<(RunFacts, ReadyCursor<FsCursor<Out>>)> {
         validate_inputs(scope, plan)?;
         let effective = effective_plan(scope, plan);
@@ -132,42 +133,47 @@ impl Entries {
             let inventory = self.inventory()?;
             let seen_input = inventory.len() as u64;
             let rows: Vec<Out> = inventory.as_slice().exec_fetch(&effective, Fetch::All)?;
-            let total = rows.len() as u64;
-            return Ok((
-                RunFacts::collection(seen_input, Some(total)),
-                ReadyCursor(FsCursor(FsCursorInner::Buffered {
-                    iter: rows.into_iter(),
-                    output_total: total,
-                    seen_input,
-                })),
-            ));
+            return Ok(FsCursor::buffered(rows, seen_input));
         };
         self.validate_root()?;
         if selection.is_done() {
-            return Ok((
-                RunFacts::output(0),
-                ReadyCursor(FsCursor(FsCursorInner::Buffered {
-                    iter: Vec::new().into_iter(),
-                    output_total: 0,
-                    seen_input: 0,
-                })),
-            ));
+            return Ok(FsCursor::buffered(Vec::new(), 0));
         }
-        let stack = self.initial_stack(&self.root, false)?;
-        Ok((
-            RunFacts::stream(),
-            ReadyCursor(FsCursor(FsCursorInner::Streaming {
-                entries: self.clone(),
-                stack,
-                selection,
-                seen_delta: 0,
-            })),
-        ))
+        let mut cursor = FsCursor(FsCursorInner::Streaming {
+            entries: self.clone(),
+            stack: self.initial_stack(&self.root, false)?,
+            selection,
+            seen_delta: 0,
+        });
+        if !with_total {
+            return Ok((RunFacts::stream(), ReadyCursor(cursor)));
+        }
+        // Finish this walk once. Reopening the directory for a separate count
+        // could observe different files and would defeat early window limits.
+        let mut rows = Vec::new();
+        while let Some(row) = cursor.next_item()? {
+            rows.push(row);
+        }
+        Ok(FsCursor::buffered(rows, cursor.take_seen_input()))
     }
 }
 
 /// Pull-first synchronous cursor over filesystem entries.
 pub struct FsCursor<Out>(FsCursorInner<Out>);
+
+impl<Out> FsCursor<Out> {
+    fn buffered(rows: Vec<Out>, seen_input: u64) -> (RunFacts, ReadyCursor<Self>) {
+        let output_total = rows.len() as u64;
+        (
+            RunFacts::collection(seen_input, Some(output_total)),
+            ReadyCursor(Self(FsCursorInner::Buffered {
+                iter: rows.into_iter(),
+                output_total,
+                seen_input,
+            })),
+        )
+    }
+}
 
 enum FsCursorInner<Out> {
     Streaming {
@@ -276,13 +282,13 @@ macro_rules! impl_fs_source {
                 Out: 'a,
                 Mode: 'a;
 
-            fn open_rows<'a>(self, plan: Plan<Self::Entity, Out, Mode>, _: bool) -> Self::OpenFuture<'a>
+            fn open_rows<'a>(self, plan: Plan<Self::Entity, Out, Mode>, with_total: bool) -> Self::OpenFuture<'a>
             where
                 Self: 'a,
                 Out: 'a,
                 Mode: 'a,
             {
-                ready(Self::open_rows_sync(self, plan, false))
+                ready(Self::open_rows_sync(self, plan, with_total))
             }
         }
 
@@ -290,7 +296,7 @@ macro_rules! impl_fs_source {
             fn open_rows_sync<'a>(
                 self,
                 plan: Plan<Self::Entity, Out, Mode>,
-                _: bool,
+                with_total: bool,
             ) -> Result<(RunFacts, Self::Cursor<'a>)>
             where
                 Self: 'a,
@@ -299,7 +305,7 @@ macro_rules! impl_fs_source {
             {
                 let $this = &self;
                 let (entries, scope) = $parts;
-                entries.open_rows_with(scope, &plan)
+                entries.open_rows_with(scope, &plan, with_total)
             }
 
             fn next_row_sync<'a>(cursor: &mut Self::Cursor<'a>) -> Result<Option<Self::Item>>

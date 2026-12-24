@@ -41,8 +41,8 @@ pub fn parquet_column_name(col: &ColumnDef) -> String {
 }
 
 /// Maps a [`ColType`] to its canonical Arrow [`DataType`].
-pub fn arrow_type_for(ty: ColType) -> DataType {
-    match ty {
+pub fn arrow_type_for(ty: ColType) -> Result<DataType, StorageError> {
+    Ok(match ty {
         ColType::Bool => DataType::Boolean,
         ColType::I64 => DataType::Int64,
         ColType::U64 => DataType::UInt64,
@@ -55,29 +55,30 @@ pub fn arrow_type_for(ty: ColType) -> DataType {
         ColType::Timestamp => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
         ColType::Date => DataType::Date32,
         ColType::Uuid => DataType::FixedSizeBinary(16),
-        ColType::Vector(dim) => DataType::FixedSizeList(
+        ColType::Vector(dim) if dim != 0 => DataType::FixedSizeList(
             Arc::new(ArrowField::new("item", DataType::Float32, false)),
             i32::from(dim),
         ),
-        #[allow(unreachable_patterns)]
-        other => panic!("unsupported ColType in arrow_type_for: {other:?}"),
-    }
+        other => return Err(StorageError::unsupported(ParquetRefusal::UnsupportedType(
+            format!("unsupported Arrow column type {other:?}"),
+        ))),
+    })
 }
 
 /// Builds the canonical [`ArrowSchema`] for a LinqR [`Schema`].
-pub fn arrow_schema_for(schema: &'static Schema) -> Arc<ArrowSchema> {
+pub fn arrow_schema_for(schema: &'static Schema) -> Result<Arc<ArrowSchema>, StorageError> {
     let fields: Vec<ArrowField> = schema
         .columns
         .iter()
-        .map(|col| ArrowField::new(parquet_column_name(col), arrow_type_for(col.ty), col.nullable))
-        .collect();
-    Arc::new(ArrowSchema::new(fields))
+        .map(|col| Ok(ArrowField::new(parquet_column_name(col), arrow_type_for(col.ty)?, col.nullable)))
+        .collect::<Result<_, StorageError>>()?;
+    Ok(Arc::new(ArrowSchema::new(fields)))
 }
 
 /// Converts typed entities `rows` into an Arrow [`RecordBatch`], validating every cell.
 pub fn entities_to_record_batch<T: Queryable>(rows: &[T]) -> Result<RecordBatch, StorageError> {
     let schema = T::schema();
-    let arrow_schema = arrow_schema_for(schema);
+    let arrow_schema = arrow_schema_for(schema)?;
     let num_rows = rows.len();
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.columns.len());
 
@@ -597,4 +598,10 @@ fn arrow_lends_slices_until_output_and_checks_nullability() {
     let owned = decode_cell(text, &[], &strings, 0).unwrap().into_owned();
     drop(strings);
     assert_eq!(owned, Scalar::Str("hello".into()));
+}
+
+#[test]
+fn arrow_mapping_rejects_invalid_vector_dimensions() {
+    let result: Result<DataType, StorageError> = arrow_type_for(ColType::Vector(0));
+    assert!(matches!(result, Err(StorageError::Unsupported(_))));
 }

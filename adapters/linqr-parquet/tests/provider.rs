@@ -447,3 +447,23 @@ fn parquet_joins_across_engines_with_sqlite_via_seam_and_enforces_scopes() {
         vec![("Ada".into(), 15), ("Ada".into(), 40)]
     );
 }
+
+#[test]
+fn directory_replacement_preserves_the_previous_file_for_readers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let writer = Parquet::open_dir(tmp.path()).unwrap();
+    let current = tmp.path().join("items.parquet");
+    let old = tmp.path().join("before.parquet");
+    writer.replace_named("items", &[Item { id: 1, label: "one".into() }]).unwrap();
+    std::fs::hard_link(&current, &old).unwrap();
+    let bytes = std::fs::read(&current).unwrap();
+    writer.replace_named("items", &[Item { id: 2, label: "two".into() }]).unwrap();
+    assert_ne!(std::fs::read(current).unwrap(), bytes);
+    assert!(std::fs::read(old).unwrap() == bytes);
+}
+
+#[test]
+fn missing_dataset_reads_as_empty() {
+    let db = Parquet::in_memory();
+    assert_eq!(db.dataset::<Item>().query(|_| true).count().unwrap(), 0);
+}

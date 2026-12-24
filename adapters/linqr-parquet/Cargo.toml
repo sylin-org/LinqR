@@ -23,10 +23,10 @@ arrow-buffer = { version = "60", default-features = false }
 arrow-schema = { version = "60", default-features = false }
 parquet = { version = "60", default-features = false, features = ["arrow", "snap"] }
 bytes = "1"
+tempfile = "3"
 
 [dev-dependencies]
 linqr = { workspace = true, features = ["guard", "policy"] }
 linqr-conformance.workspace = true
 linqr-fixture.workspace = true
 linqr-sqlite.workspace = true
-tempfile = "3"

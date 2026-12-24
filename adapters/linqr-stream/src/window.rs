@@ -264,7 +264,7 @@ pub struct SlidingWindowCount<S, T: Queryable> {
 impl<S, T: Queryable> Unpin for SlidingWindowCount<S, T> {}
 
 impl<S, T: Queryable> SlidingWindowCount<S, T> {
-    /// Bounds the number of delivered [`WindowCount`] ticks. Zero completes immediately without
+    /// Bounds the number of delivered [`WindowCount`] ticks. Zero still reports a startup error without
     /// opening or polling upstream.
     pub fn take(mut self, n: usize) -> Self {
         self.remaining = Some(self.remaining.map_or(n, |old| old.min(n)));
@@ -297,14 +297,13 @@ where
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        if this.remaining == Some(0) {
-            this.startup_error = None;
-            this.close_state();
-            return Poll::Ready(None);
-        }
         if let Some(err) = this.startup_error.take() {
             this.close_state();
             return Poll::Ready(Some(Err(err)));
+        }
+        if this.remaining == Some(0) {
+            this.close_state();
+            return Poll::Ready(None);
         }
         let Some((stream, _)) = &mut this.stream else {
             return Poll::Ready(None);

@@ -438,3 +438,16 @@ fn text_and_bytes_borrow_the_guard_across_repeated_reads() {
     drop(row);
     assert_eq!(owned, Scalar::Bytes(vec![0, 65]));
 }
+
+#[test]
+fn reopening_a_keyless_bucket_appends_to_existing_rows() {
+    #[derive(Queryable, Debug, PartialEq)]
+    struct Visit { n: u64 }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("visits.redb");
+    let rows: Vec<_> = (0..5).map(|n| Visit { n }).collect();
+    Redb::open(&path).unwrap().insert(&rows[..3]).unwrap();
+    let db = Redb::open(&path).unwrap();
+    db.insert(&rows[3..]).unwrap();
+    assert_eq!(db.table::<Visit>().all().unwrap(), rows);
+}

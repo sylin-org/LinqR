@@ -287,14 +287,14 @@ impl<T: Send + 'static> RowStream for Input<T> {
 
 /// Asynchronous stream of [`Delta<FileEntry>`] transitions backed by `notify` OS events.
 pub struct DeltaStream {
-    input: Pin<Box<Input<Delta<FileEntry>>>>,
+    input: Option<Pin<Box<Input<Delta<FileEntry>>>>>,
     remaining: Option<usize>,
 }
 
 impl DeltaStream {
     pub(crate) fn new(input: Input<Delta<FileEntry>>) -> Self {
         Self {
-            input: Box::pin(input),
+            input: Some(Box::pin(input)),
             remaining: None,
         }
     }
@@ -302,6 +302,9 @@ impl DeltaStream {
     /// Limits the stream to at most `n` transitions. `take(0)` never opens the watcher.
     pub fn take(mut self, n: usize) -> Self {
         self.remaining = Some(self.remaining.map_or(n, |old| old.min(n)));
+        if n == 0 {
+            self.input = None;
+        }
         self
     }
 }
@@ -310,23 +313,15 @@ impl Stream for DeltaStream {
     type Item = Result<Delta<FileEntry>, FeedError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.remaining == Some(0) {
-            return Poll::Ready(None);
+        let Some(input) = self.input.as_mut() else { return Poll::Ready(None) };
+        let next = std::task::ready!(input.as_mut().poll_row(cx));
+        if let Some(left) = &mut self.remaining {
+            *left -= 1;
         }
-        match self.input.as_mut().poll_row(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(Some(delta))) => {
-                if let Some(left) = &mut self.remaining {
-                    *left -= 1;
-                }
-                Poll::Ready(Some(Ok(delta)))
-            }
-            Poll::Ready(Ok(None)) => Poll::Ready(None),
-            Poll::Ready(Err(err)) => {
-                self.remaining = Some(0);
-                Poll::Ready(Some(Err(err)))
-            }
+        if self.remaining == Some(0) || !matches!(next, Ok(Some(_))) {
+            self.input = None;
         }
+        Poll::Ready(next.transpose())
     }
 }
 
@@ -802,6 +797,27 @@ mod tests {
     use super::*;
     use std::fs;
     use std::time::Instant;
+
+    #[tokio::test]
+    async fn delivering_the_last_delta_releases_the_idle_producer() {
+        use futures_util::StreamExt;
+        let (done, stopped) = sync_channel(1);
+        let input = Input::new(Box::new(move |rows, _wake, signals| {
+            rows.blocking_send(Message::Ready).unwrap();
+            let entry = FileEntry {
+                path: "one".into(), name: "one".into(), extension: None,
+                kind: EntryKind::File, depth: 1, size: 0, modified_ns: None, readonly: false,
+            };
+            rows.blocking_send(Message::Row(Delta::Entered(entry))).unwrap();
+            let _ = signals.recv();
+            let _ = done.send(());
+            Ok(())
+        }));
+        let mut deltas = DeltaStream::new(input).take(1);
+        assert!(matches!(deltas.next().await, Some(Ok(Delta::Entered(_)))));
+        stopped.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        assert!(deltas.next().await.is_none());
+    }
 
     #[test]
     fn subscriptions_share_one_root_watcher_and_receive_bounded_invalidations() {
