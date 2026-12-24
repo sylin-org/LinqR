@@ -1,11 +1,10 @@
 //! The host owns the rows, grant and revision numbers. One checked selection
 //! supplies both complete answers and the membership test for new arrivals.
 use linqr::prelude::*;
-use linqr::guard::ColumnUsage;
 use linqr::ir::Delta;
-use linqr_codec::{Codec, CodecError};
+use linqr_codec::{CodecError, Console};
 use linqr_stream::{CompleteSnapshot, KeyedError, KeyedView};
-use linqr_wire::{WireError, WirePermit};
+use linqr_wire::{Questions, WireError, WirePermit};
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -28,44 +27,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Guard::allow_unclassified(),
         (),
     );
-    let codec = Codec::builder()
-        .entity::<Ticket>("tickets")
-        .build_allowed(|_, col| {
-            [ColumnUsage::Filter, ColumnUsage::Project]
-                .into_iter()
-                .any(|usage| permit.columns().allows(col, usage))
-        })?;
-    let budget = 2;
-    let watch = permit.keyed(budget);
+    let watch = permit.keyed(2);
+    let tickets = Console::new("tickets", &watch)?;
     let tool = watch.describe_tool_with("watch", "Follow tickets awaiting review");
     let fields = &tool["inputSchema"]["properties"]["select"]["items"]["enum"];
     assert!(fields.as_array().unwrap().contains(&json!("points")));
     assert!(!fields.as_array().unwrap().contains(&json!("note")));
 
-    let prepare = |text: &str| -> Result<_, Box<dyn std::error::Error>> {
-        let request = codec.parse(text)?;
-        if request.entity != "tickets" {
-            return Err("expected tickets".into());
-        }
-        Ok(watch.compile(&request.query)?)
-    };
-    let denied = prepare("tickets select id, note").err().unwrap();
     assert!(matches!(
-        denied.downcast_ref(),
-        Some(CodecError::UnknownField { .. })
+        tickets.parse("tickets select id, note"),
+        Err(CodecError::UnknownField { .. })
     ));
-    let refused = prepare("tickets order_by points desc select id")
-        .err()
-        .unwrap();
     assert!(matches!(
-        refused.downcast_ref(),
-        Some(WireError::UnsupportedOperation {
-            operation: "order_by",
-            ..
-        })
+        tickets.parse("tickets order_by points desc select id"),
+        Err(CodecError::Refused(WireError::UnsupportedOperation { operation: "order_by", .. }))
     ));
 
-    let selection = prepare("tickets where open = true and points >= 8 select id, points")?;
+    let selection = tickets.parse("tickets where open = true and points >= 8 select id, points")?;
     println!("{}", selection.plan().describe());
     let snapshot = |rows: &[Ticket], revision| -> Result<_, Box<dyn std::error::Error>> {
         let answer = rows.ask(&selection)?;

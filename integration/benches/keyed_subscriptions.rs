@@ -43,7 +43,7 @@ use linqr_stream::{
     CompleteSnapshot, KeyedEdit, KeyedView, KeyedChange, Changes,
     KeyedError,
 };
-use linqr_wire::{WirePermit, KeyedRow, KeyedSelection, WireQuery};
+use linqr_wire::{Questions, WirePermit, KeyedRow, KeyedSelection, WireQuery};
 use serde_json::{Value, json};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

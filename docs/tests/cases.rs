@@ -41,7 +41,6 @@ mod readme {
 
     #[tokio::test]
     async fn coming_from_dotnet() -> anyhow::Result<()> {
-        use linqr_codec::Codec;
         use linqr_wire::WireResponse;
 
         let tickets = backlog();
@@ -110,7 +109,6 @@ mod readme {
             .lines()
             .find(|line| line.starts_with("tickets where "))
             .expect("the support team's console query");
-        let catalog = Codec::builder().entity::<Ticket>("tickets").build()?;
         let permit = Permit::from(Ticket::rule(|t| t.open));
         example!(readme_console);
         assert_eq!(tool["name"], "search_tickets");
@@ -421,12 +419,8 @@ mod wiki {
         let points = &schema["properties"]["points"];
         assert_eq!(points["type"], "integer");
         assert!(points["x-linqr-usages"].is_array());
-        assert!(command.clauses.is_empty());
-        let all = codec.parse("tickets count")?;
-        assert_eq!(
-            tickets.ask(&answers.compile(&all.query)?)?,
-            WireResponse::Count(3)
-        );
+        let all = console.parse("tickets count")?;
+        assert_eq!(tickets.ask(&all)?, WireResponse::Count(3));
         let readme = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"));
         assert!(readme.contains(&format!("{input} watch")));
         Ok(())

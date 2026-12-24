@@ -24,7 +24,7 @@ use linqr::guard::{ColumnUsage, Denied, Permit};
 use linqr::ir::Scalar;
 use linqr::prelude::*;
 use linqr_wire::{
-    WirePermit, WireError, WireExecError, WireFilter, WireLimits,
+    Questions, WirePermit, WireError, WireExecError, WireFilter, WireLimits,
     WireOp, WireQuery, WireResponse, WireSeekPage, MAX_FILTER_DEPTH, MAX_IN_VALUES,
 };
 use model::*;

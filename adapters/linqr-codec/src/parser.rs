@@ -397,161 +397,99 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_select(&mut self, kw_span: Span) -> Result<Vec<String>, CodecError> {
-        let mut fields = Vec::new();
-        let mut expect_field = true;
+    fn parse_select(&mut self, span: Span) -> Result<Vec<String>, CodecError> {
+        self.field_list("select", span, |f| f.project, |col, _, _| Ok(col.canonical.clone()))
+    }
 
-        while let Some(tok) = self.peek() {
-            if !expect_field {
-                if !tok.quoted && tok.text == "," {
-                    self.next();
-                    expect_field = true;
-                    continue;
-                }
-                if self.is_clause_boundary(tok) {
-                    break;
-                }
-            } else if !tok.quoted && tok.text == "," {
-                return Err(CodecError::Syntax {
-                    message: "unexpected `,` in `select` list".into(),
-                    span: tok.span,
-                    hint: Some("provide a column name before `,`".into()),
+    fn parse_orderby(&mut self, span: Span) -> Result<Vec<WireSort>, CodecError> {
+        let mut seen = HashSet::new();
+        self.field_list("orderby", span, |f| f.sort, |col, span, dir| {
+            if !seen.insert(col.canonical.as_str()) {
+                return Err(CodecError::DuplicateClause {
+                    clause: format!("orderby {}", col.canonical),
+                    span,
                 });
-            } else if fields.is_empty() && self.is_clause_boundary(tok) {
+            }
+            Ok(WireSort { field: col.canonical.clone(), dir })
+        })
+    }
+
+    // The text tokenizer separates commas. CLI arguments may keep commas
+    // inside a word or against either edge. Split only in a field list so
+    // literal values and host arguments keep their original boundaries.
+    fn field_list<R>(
+        &mut self,
+        clause: &str,
+        span: Span,
+        allows: fn(&linqr_wire::OfferedField) -> bool,
+        mut item: impl FnMut(&'a ColumnEntry, Span, WireSortDir) -> Result<R, CodecError>,
+    ) -> Result<Vec<R>, CodecError> {
+        let mut fields = Vec::new();
+        let mut pending = None;
+        let mut comma = false;
+        while let Some(tok) = self.peek() {
+            if !comma && self.is_clause_boundary(tok) {
                 break;
             }
-
-            let tok = self.next().unwrap();
-            if !tok.quoted && tok.text.contains(',') {
-                for piece in tok.text.split(',') {
-                    if piece.is_empty() {
-                        return Err(CodecError::Syntax {
-                            message: "empty field name in `select` list".into(),
-                            span: tok.span,
-                            hint: None,
-                        });
-                    }
-                    let col = self.resolve_column(piece, tok.span)?;
-                    fields.push(col.canonical.clone());
-                }
-            } else {
-                let col = self.resolve_column(&tok.text, tok.span)?;
-                fields.push(col.canonical.clone());
+            self.next();
+            if tok.text.is_empty() {
+                return Err(CodecError::Syntax {
+                    message: format!("empty field name in `{clause}` list"),
+                    span: tok.span,
+                    hint: None,
+                });
             }
-            expect_field = false;
+            for piece in tok.text.split_inclusive(|c| !tok.quoted && c == ',') {
+                let separator = !tok.quoted && piece.ends_with(',');
+                let word = if separator { &piece[..piece.len() - 1] } else { piece };
+                let direction = if clause == "orderby" && pending.is_some() && !tok.quoted {
+                    match word {
+                        d if d.eq_ignore_ascii_case("asc") => Some(WireSortDir::Asc),
+                        d if d.eq_ignore_ascii_case("desc") => Some(WireSortDir::Desc),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some((col, at)) = pending.take() {
+                    fields.push(item(col, at, direction.unwrap_or(WireSortDir::Asc))?);
+                }
+                if word.is_empty() && (comma || fields.is_empty()) {
+                    return Err(CodecError::Syntax {
+                        message: format!("unexpected `,` in `{clause}` list"),
+                        span: tok.span,
+                        hint: Some("provide a column name before `,`".into()),
+                    });
+                }
+                if !word.is_empty() && direction.is_none() {
+                    let col = self.resolve_column(word, tok.span, allows)?;
+                    if separator {
+                        fields.push(item(col, tok.span, WireSortDir::Asc)?);
+                    } else {
+                        pending = Some((col, tok.span));
+                    }
+                }
+                comma = separator;
+            }
         }
-
+        if let Some((col, at)) = pending {
+            fields.push(item(col, at, WireSortDir::Asc)?);
+        }
         if fields.is_empty() {
             return Err(CodecError::Syntax {
-                message: "expected at least one field name after `select`".into(),
-                span: kw_span,
-                hint: Some(format!(
-                    "valid fields: {}",
-                    self.entity.valid_field_names().join(", ")
-                )),
+                message: format!("expected at least one field name after `{clause}`"),
+                span,
+                hint: Some(format!("valid fields: {}", self.entity.valid_field_names(allows).join(", "))),
             });
         }
-        if expect_field {
+        if comma {
             return Err(CodecError::Syntax {
-                message: "trailing `,` in `select` list".into(),
+                message: format!("trailing `,` in `{clause}` list"),
                 span: self.eof_span(),
                 hint: Some("remove the trailing `,` or add another field".into()),
             });
         }
-
         Ok(fields)
-    }
-
-    fn parse_orderby(&mut self, kw_span: Span) -> Result<Vec<WireSort>, CodecError> {
-        let mut sorts = Vec::new();
-        let mut seen_fields: HashSet<String> = HashSet::new();
-        let mut expect_field = true;
-
-        while let Some(tok) = self.peek() {
-            if !expect_field {
-                if !tok.quoted && tok.text == "," {
-                    self.next();
-                    expect_field = true;
-                    continue;
-                }
-                if self.is_clause_boundary(tok) {
-                    break;
-                }
-            } else if !tok.quoted && tok.text == "," {
-                return Err(CodecError::Syntax {
-                    message: "unexpected `,` in `orderby` list".into(),
-                    span: tok.span,
-                    hint: Some("provide a column name before `,`".into()),
-                });
-            } else if sorts.is_empty() && self.is_clause_boundary(tok) {
-                break;
-            }
-
-            let tok = self.next().unwrap();
-            let pieces: Vec<&str> = if !tok.quoted && tok.text.contains(',') {
-                tok.text.split(',').collect()
-            } else {
-                vec![tok.text.as_str()]
-            };
-
-            for (idx, piece) in pieces.iter().enumerate() {
-                if piece.is_empty() {
-                    return Err(CodecError::Syntax {
-                        message: "empty field name in `orderby` list".into(),
-                        span: tok.span,
-                        hint: None,
-                    });
-                }
-                let col = self.resolve_column(piece, tok.span)?;
-                if !seen_fields.insert(col.canonical.clone()) {
-                    return Err(CodecError::DuplicateClause {
-                        clause: format!("orderby {}", col.canonical),
-                        span: tok.span,
-                    });
-                }
-                let is_last = idx + 1 == pieces.len();
-                let dir = if is_last {
-                    match self.peek() {
-                        Some(d) if !d.quoted && d.text.eq_ignore_ascii_case("asc") => {
-                            self.next();
-                            WireSortDir::Asc
-                        }
-                        Some(d) if !d.quoted && d.text.eq_ignore_ascii_case("desc") => {
-                            self.next();
-                            WireSortDir::Desc
-                        }
-                        _ => WireSortDir::Asc,
-                    }
-                } else {
-                    WireSortDir::Asc
-                };
-                sorts.push(WireSort {
-                    field: col.canonical.clone(),
-                    dir,
-                });
-            }
-            expect_field = false;
-        }
-
-        if sorts.is_empty() {
-            return Err(CodecError::Syntax {
-                message: "expected at least one field name after `orderby`".into(),
-                span: kw_span,
-                hint: Some(format!(
-                    "valid fields: {}",
-                    self.entity.valid_field_names().join(", ")
-                )),
-            });
-        }
-        if expect_field {
-            return Err(CodecError::Syntax {
-                message: "trailing `,` in `orderby` list".into(),
-                span: self.eof_span(),
-                hint: Some("remove the trailing `,` or add another sort field".into()),
-            });
-        }
-
-        Ok(sorts)
     }
 
     fn is_clause_boundary(&self, tok: &Token) -> bool {
@@ -668,7 +606,7 @@ impl<'a> Parser<'a> {
 
         // 1. Compact inline operator form (e.g. `status=up`, `working_set_mb>=500`, `name~chrome`).
         if let Some((field_raw, op, val_raw, val_quoted)) = split_inline_predicate(tok) {
-            let col = self.resolve_column(field_raw, tok.span)?;
+            let col = self.resolve_column(field_raw, tok.span, |f| f.filter)?;
             let (raw_val, quoted, val_span) = if val_raw.is_empty() && !val_quoted {
                 // Allow `field= value` when operator is glued to field but space precedes value.
                 let Some(next_tok) = self.next() else {
@@ -691,7 +629,7 @@ impl<'a> Parser<'a> {
         }
 
         // 2. Spaced predicate form (`<field> <op> [<value>]`).
-        let col = self.resolve_column(&tok.text, tok.span)?;
+        let col = self.resolve_column(&tok.text, tok.span, |f| f.filter)?;
         let Some(op_tok) = self.next() else {
             return Err(CodecError::Syntax {
                 message: format!("expected an operator after field `{}`", col.canonical),
@@ -986,11 +924,11 @@ impl<'a> Parser<'a> {
             .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(kw))
     }
 
-    fn resolve_column(&self, field: &str, span: Span) -> Result<&'a ColumnEntry, CodecError> {
+    fn resolve_column(&self, field: &str, span: Span, allows: fn(&linqr_wire::OfferedField) -> bool) -> Result<&'a ColumnEntry, CodecError> {
         if let Some(col) = self.entity.lookup_column(field) {
             return Ok(col);
         }
-        let valid_fields = self.entity.valid_field_names();
+        let valid_fields = self.entity.valid_field_names(allows);
         let suggestion = closest_match(field, valid_fields.iter().map(String::as_str));
         Err(CodecError::UnknownField {
             entity: self.entity.name.clone(),
@@ -1003,7 +941,7 @@ impl<'a> Parser<'a> {
 
     fn unknown_top_level_token(&self, tok: &Token) -> CodecError {
         // Suggest against relational clause keywords + registered host clauses.
-        let candidates = RESERVED_KEYWORDS.iter().copied().chain(
+        let candidates = RESERVED_KEYWORDS.iter().copied().filter(|kw| self.entity.offers(kw)).chain(
             self.codec.clauses.iter().flat_map(|c| {
                 std::iter::once(c.name.as_str()).chain(c.aliases.iter().map(String::as_str))
             }),
@@ -1030,7 +968,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn relational_clause(word: &str) -> Option<&'static str> {
+pub(crate) fn relational_clause(word: &str) -> Option<&'static str> {
     Some(match word.to_ascii_lowercase().as_str() {
         "where" => "where",
         "orderby" | "order_by" | "sortby" | "sort_by" => "orderby",
@@ -1138,7 +1076,7 @@ fn parse_op_value(
             | WireOp::Ieq
     );
     if is_string_op {
-        if col.def.ty != ColType::Text {
+        if col.field.column.ty != ColType::Text {
             return Err(CodecError::InvalidLiteral {
                 field: col.canonical.clone(),
                 expected: "text column for string matching operator".into(),
@@ -1159,13 +1097,13 @@ fn parse_literal(
     allow_null: bool,
 ) -> Result<Value, CodecError> {
     if !quoted && raw.eq_ignore_ascii_case("null") {
-        if col.def.nullable && allow_null {
+        if col.field.column.nullable && allow_null {
             return Ok(Value::Null);
         }
-        if col.def.ty != ColType::Text {
+        if col.field.column.ty != ColType::Text {
             return Err(CodecError::InvalidLiteral {
                 field: col.canonical.clone(),
-                expected: if col.def.nullable {
+                expected: if col.field.column.nullable {
                     "non-null literal".into()
                 } else {
                     "non-null value (column is not nullable)".into()
@@ -1176,7 +1114,7 @@ fn parse_literal(
         }
     }
 
-    match col.def.ty {
+    match col.field.column.ty {
         ColType::Bool => match raw.to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" => Ok(Value::Bool(true)),
             "false" | "0" | "no" => Ok(Value::Bool(false)),
@@ -1194,7 +1132,7 @@ fn parse_literal(
                 raw: raw.to_owned(),
                 span,
             })?;
-            if let ScalarDomain::Signed { min, max } = col.def.domain
+            if let ScalarDomain::Signed { min, max } = col.field.column.domain
                 && (v < min || v > max)
             {
                 return Err(CodecError::InvalidLiteral {
@@ -1213,7 +1151,7 @@ fn parse_literal(
                 raw: raw.to_owned(),
                 span,
             })?;
-            if let ScalarDomain::Unsigned { min, max } = col.def.domain
+            if let ScalarDomain::Unsigned { min, max } = col.field.column.domain
                 && (v < min || v > max)
             {
                 return Err(CodecError::InvalidLiteral {
@@ -1247,7 +1185,7 @@ fn parse_literal(
         }
         ColType::Text => Ok(Value::String(raw.to_owned())),
         ColType::Sym => {
-            let variants = col.def.variants.unwrap_or(&[]);
+            let variants = col.field.column.variants.unwrap_or(&[]);
             if let Some(&exact) = variants.iter().find(|&&v| v == raw) {
                 return Ok(Value::String(exact.to_owned()));
             }

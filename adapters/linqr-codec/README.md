@@ -12,7 +12,7 @@ cargo add linqr linqr-codec linqr-wire
 
 Minimum supported Rust version: `1.89` (no async runtime required).
 
-Register an entity once with `Codec::builder()`, and `parse` validates field names and literal types and returns a [`WireQuery`](https://github.com/sylin-org/LinqR/tree/main/adapters/linqr-wire) together with the canonical entity name. `parse` refuses every host clause. For host-specific commands use `decode` and check `command.clauses.reject_unhandled(&handled)?` before compiling.
+Bind `Console::new("tickets", &answers)?` once per audience. Its `parse` and `parse_tokens` return questions ready for `source.ask`. A permit alone accepts predicates. Use `permit.answers(limits)` for bounded reads or `permit.keyed(capacity)` for complete keyed selections.
 
 [Build a console from scratch](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Build-a-query-language.md) · [Choose compatible crates](https://github.com/sylin-org/LinqR/blob/main/docs/COMPATIBILITY.md#choose-dependencies)
 
@@ -28,8 +28,8 @@ This example decodes a text query for open tickets worth at least 8 points and e
 
 ```rust
 use linqr::prelude::*;
-use linqr_codec::Codec;
-use linqr_wire::{WirePermit, WireLimits, WireResponse};
+use linqr_codec::Console;
+use linqr_wire::{Questions, WirePermit, WireLimits, WireResponse};
 use serde_json::json;
 
 #[derive(Queryable)]
@@ -41,13 +41,6 @@ struct Ticket {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let codec = Codec::builder().entity::<Ticket>("tickets").build()?;
-    let command = codec.parse(
-        "tickets where open = true and points >= 8 orderby points desc select id, points"
-    )?;
-    assert_eq!(command.entity, "tickets");
-    assert!(command.clauses.is_empty());
-
     let rows = vec![
         Ticket { id: 42, tenant: 1, open: true, points: 8 },
         Ticket { id: 43, tenant: 1, open: true, points: 13 },
@@ -55,7 +48,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ];
     let permit = Permit::from(Ticket::rule(|t| t.tenant == 1));
     let limits = WireLimits { default_take: 10, max_take: 50 };
-    let question = permit.answers(limits).compile(&command.query)?;
+    let answers = permit.answers(limits);
+    let console = Console::new("tickets", &answers)?;
+    let question = console.parse(
+        "tickets where open = true and points >= 8 orderby points desc select id, points"
+    )?;
     let answer = rows.ask(&question)?;
     let mut bytes = Vec::new();
     linqr_codec::WireFormat::Json.write(&answer, &mut bytes)?;
@@ -64,8 +61,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         json!({"id": 42, "points": 8}),
     ]));
 
-    let text = codec.encode(&command);
-    assert_eq!(codec.parse(&text)?, command);
+    let count = answers.json(json!({"terminal":"count"}))?;
+    assert_eq!(rows.ask(&count)?, WireResponse::Count(2));
     Ok(())
 }
 ```
@@ -74,9 +71,22 @@ Ask for `tickets orderby id take 10 page` to receive the first page. Continue wi
 
 Use `source.ask(&question)` to obtain the requested answer (for example, `tickets where open = true count` returns `WireResponse::Count`). For private columns or veiled values, pass a `Permit::new(...)` with column grants (see [`linqr-wire`'s column-grant example](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-wire/README.md#column-grants-and-veiling)) and expose only permitted fields in help and diagnostics.
 
-Use `build_allowed` to restrict field discovery, parsing and typo suggestions
-to the same set of fields. Apply the caller’s permit when compiling the
-request. If the host already knows the entity, use `parse_for` or
+`console.describe()` lists fields, their uses and supported keywords.
+`answers.describe_tool("search")` offers the JSON form. A syntax error
+keeps its byte span. `CodecError::Refused` carries the compiler’s `WireError`.
+Use its `Display` message for operators. The underlying error can include
+policy details and key names. Rebuild the console when grants change so
+help and suggestions reflect the new audience. Compilation and execution
+each check current authority.
+
+For aliases, multiple entities or custom clauses, register
+`Codec::builder().questions("tickets", &["t"], &answers)`. A built `Codec`
+parses to a command for host dispatch. `parse` refuses extensions. Use
+`decode` and `command.clauses.reject_unhandled(&handled)?` when implementing
+extensions. Compile the decoded request with `answers.compile(&command.query)?`.
+Raw `entity` and `schema` registration exposes all declared fields.
+
+If the host already knows the entity, use `parse_for` or
 `parse_tokens_for`. The cache offers `parse_hot` for a known entity and
 `parse_command_hot` for a complete command. Both return `CodecError::UnhandledClause`
 for host clauses. Rejected parses leave cached entries and hit counts unchanged.

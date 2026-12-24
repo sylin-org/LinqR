@@ -4,6 +4,16 @@
 
 ## Test coverage
 
+[External questions](../integration/tests/keyed_changes.rs) compare the
+fields and uses listed by tool and console for a predicate, bounded answer,
+complete watch and unavailable key. The same page arrives through text,
+CLI arguments and JSON. A masked value and the continuation survive
+encoding without another read. Revoking a column after preparation blocks
+both a second parse and the prepared read before the provider is called.
+Rebuilding the console removes the name from discovery.
+[Codec tests](../adapters/linqr-codec/tests/codec.rs)
+check argument boundaries, comma lists, hidden names and unhandled clauses.
+
 Three checks cover different failure modes. The collection executor must
 agree with ordinary Rust. Translating a plan must preserve its results and
 observable errors. A database adapter must match that behavior for every

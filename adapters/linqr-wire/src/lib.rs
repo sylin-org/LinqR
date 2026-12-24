@@ -15,7 +15,7 @@
 //! ```
 //! use linqr::guard::Permit;
 //! use linqr::prelude::*;
-//! use linqr_wire::{WirePermit, WireLimits, WireQuery, WireResponse};
+//! use linqr_wire::{Questions, WirePermit, WireLimits, WireResponse};
 //! use serde_json::json;
 //!
 //! #[derive(Queryable)]
@@ -34,16 +34,16 @@
 //!     ];
 //!
 //!     // A request as a client or an agent sends it.
-//!     let request = WireQuery::from_json_value(json!({
+//!     let request = json!({
 //!         "filter": { "field": "open", "op": "eq", "value": true },
 //!         "order_by": [{ "field": "points", "dir": "desc" }],
 //!         "select": ["id", "points"]
-//!     }))?;
+//!     });
 //!
 //!     // The caller sees tenant 42 only, whatever the request asks for.
 //!     let permit = Permit::from(Ticket::rule(|t| t.tenant_id == 42));
 //!     let limits = WireLimits { default_take: 10, max_take: 50 };
-//!     let question = permit.answers(limits).compile(&request)?;
+//!     let question = permit.answers(limits).json(request)?;
 //!     let WireResponse::Rows(rows) = tickets.ask(&question)? else { unreachable!() };
 //!
 //!     assert_eq!(rows, [json!({ "id": 42, "points": 8 }), json!({ "id": 41, "points": 3 })]);
@@ -620,8 +620,8 @@ mod parse;
 mod compile;
 mod exec;
 
-pub use schema::WirePermit;
+pub use schema::{OfferedField, WirePermit};
 use present::{present_row, scalar_to_json};
-pub use exec::{AuthorizedRule, Fields, KeyedRow, KeyedSelection, PreparedAnswer, Requests, SelectFields};
+pub use exec::{AuthorizedRule, Fields, KeyedRow, KeyedSelection, PreparedAnswer, Questions, Requests, SelectFields};
 use compile::ColumnAccess;
 use schema::field_name;

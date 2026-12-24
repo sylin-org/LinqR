@@ -111,6 +111,23 @@ On vectors whose elements implement `Ord`, call `LinqSource::max(&tickets, |t| t
 | `Router<T>` (`feature = "router"`) | Find matching subscriptions for an event or a change to a row. | `router.route(&event)`, `router.route_pair(before, after)` for membership or `router.route_cdc(before, after)` for whole-row changes |
 | `IndexDialect::advise_indexes` | Suggest indexes from logical plans with the `linqr-store` feature `sql`. | `IndexDialect::Postgres.advise_indexes([&plan])` |
 
+## Accept external questions
+
+Import `linqr_wire::{Questions, WirePermit}` and `linqr_codec::Console`.
+Choose `let answers = permit.answers(limits);`, then bind
+`let console = Console::new("tickets", &answers)?;` once per audience.
+
+| Input | Expression | Result |
+| --- | --- | --- |
+| Help | `console.describe()` or `answers.describe_tool("search")` | CLI fields and keywords or a tool schema |
+| Command | `console.parse(text)?` or `console.parse_tokens(&args)?` | Checked question |
+| JSON value | `answers.json(value)?` | Same question type |
+| Decoded request | `answers.compile(&request)?` | Same compiler after host dispatch |
+| Presentation | `let answer = source.ask(&question)?; format.write(&answer, sink)?;` | One presented answer per record |
+
+Use a permit alone for a row predicate or `permit.keyed(capacity)` for a
+complete selection. [Build a console](wiki/Build-a-query-language.md).
+
 ## Defining a rule and asking for index advice
 
 The `policy` feature enables rule collections, and `linqr-store`'s `sql` feature generates index suggestions to review against your workload:

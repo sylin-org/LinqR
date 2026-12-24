@@ -35,7 +35,7 @@ Jump straight to: [Architecture](docs/ARCHITECTURE.md) · [Providers & conforman
 | Append-only arrival streams & running counts | `Feed::new`, `.rows()`, `.running().ask(&q)` | `linqr-stream` |
 | Signal-driven refresh & keyed snapshot diffs | `follow(signals)`, `changes(capacity)?`, `KeyedView::follow` | `linqr-stream` |
 | Ordered change data capture (CDC) | [`view.advance(revision, edits)?`](docs/wiki/Watch-a-queue.md#following-a-versioned-change-log) | `linqr-stream`, optionally `linqr` with `router` for many listeners |
-| Guarded JSON / MCP / operator text consoles | `WireQuery`, `WirePermit`, `WireLimits`, `Codec` | `linqr-wire`, `linqr-codec` |
+| Guarded JSON / MCP / operator text consoles | `WirePermit`, `Questions`, `Console` | `linqr-wire`, `linqr-codec` |
 
 ---
 
@@ -304,20 +304,21 @@ The opening count query looks like this:
 tickets where open = true and assignee is null count
 ```
 
-With the [ticket catalog](docs/wiki/Build-a-query-language.md), compile that command once. Ask again when the tickets change.
+Bind a [console](docs/wiki/Build-a-query-language.md) to the questions this caller may ask. Parse once and ask again when the tickets change.
 
 <!-- example: readme_console -->
 ```rust
-use linqr_wire::{WireLimits, WirePermit};
+use linqr_codec::Console;
+use linqr_wire::{Questions, WireLimits, WirePermit};
 
-let command = catalog.parse(input)?;
 let answers = permit.answers(WireLimits::default());
 let tool = answers.describe_tool("search_tickets");
-let question = answers.compile(&command.query)?;
+let console = Console::new("tickets", &answers)?;
+let question = console.parse(input)?;
 let answer = tickets.ask(&question)?;
 ```
 
-`WireLimits` sets default and maximum row counts. A filter can nest up to 64 levels and contain up to 1,024 values across all `in` lists. A catalog with multiple entities uses `command.entity` to choose the authorized source.
+`WireLimits` sets default and maximum row counts. A filter can nest up to 64 levels and contain up to 1,024 values across all `in` lists. For a JSON value, use `answers.json(value)?`. Both paths return the same type of question. For multiple entities use `Codec::builder().questions("tickets", &[], &answers)` and dispatch by `command.entity`.
 
 `parse` rejects unhandled host clauses. Applications implementing custom verbs use `decode` and explicitly check the clauses they handle, such as `watch` for a live count.
 

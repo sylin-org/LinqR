@@ -33,6 +33,7 @@ The records below link each milestone to its implementation or measurements.
 | M11.1 | Reuse conditions, ask reviewed questions and compare visible edits directly | Implemented | [Semantic continuity](#m111--semantic-continuity) |
 | M11.2 | Reuse named rules for selection, evidence and verification under sealed grants | Implemented | [Rules and authority](#m112--rules-and-authority) |
 | M11.3 | Compare visible answers across direct edits, routed edits and complete reads | Implemented | [Time](#m113--time), [follow a queue](../examples/review_queue/examples/follow.rs) |
+| M11.4 | Describe, parse and present the same permitted questions | Implemented | [External questions](#m114--external-questions), [console](wiki/Build-a-query-language.md) |
 
 <a id="m5-give-time-an-explicit-meaning"></a>
 
@@ -285,7 +286,7 @@ The source determines whether the call needs `.await`.
 
 <!-- example: roadmap_requests -->
 ```rust
-use linqr_wire::WirePermit;
+use linqr_wire::{Questions, WirePermit};
 
 let answers = permit.answers(limits);
 let tool = answers.describe_tool("search");
@@ -357,7 +358,7 @@ and capacity across the initial answer, updates and recovery.
 
 | Caller goal | API | What to check |
 | --- | --- | --- |
-| Offer only visible fields | `Codec::builder().build_allowed(...)` | Parser errors, suggestions and help expose the same fields. Rebuild when permissions change. |
+| Offer only visible fields | `Codec::builder().questions("tickets", &[], &answers).build()?` | Parser errors, suggestions and help expose the same fields. Rebuild when permissions change. |
 | Accept a relational question | `codec.parse_for("tickets", text)?` or `cache.parse_hot("tickets", text, epoch)?` | Reject host clauses even after a permissive cache hit. Use `decode` for host extensions. |
 | Describe an authorized watch | `let watch = permit.keyed(capacity);` then `watch.describe_tool_with(name, description)` | The tool and `watch.compile(&request.query)?` use the same budget and grants. Explicit selections include every key. |
 | Present one subscriber’s edit | `selection.change(before, after)?` | A hidden edit produces no visible delta. A gap requires a fresh complete snapshot. |
@@ -416,13 +417,14 @@ Neither spelling can silently discard a clause.
 ### One subscription from discovery to recovery
 
 ```text
-let watch = permit.keyed(capacity)?;
-let tool  = watch.describe_tool("watch")?;
-let query = catalog.parse(text)?;
-let queue = watch.compile(&query)?;
+let watch = permit.keyed(capacity);
+let tool = watch.describe_tool("watch");
+let console = Console::new("tickets", &watch)?;
+let queue = console.parse(text)?;
 
-let mut view = queue.start(&source, revision)?;
-view.baseline().apply(&mut visible);
+let mut view = KeyedView::new(queue.max_rows());
+let rows = source.ask(&queue)?;
+view.reset(CompleteSnapshot::with_revision(rows, revision))?.apply(&mut visible);
 if let Some(change) = view.advance(next_revision, edits)? {
     change.apply(&mut visible);
 }
@@ -564,7 +566,7 @@ before relying on a particular first row.
 | W4 | Choose columns at runtime | `table.under(&permit).select_fields(&names)?.all().await?` | Check each requested path and present only permitted output. A misspelling fails before I/O. |
 | W5 | Subscribe by identity | `let selection = watch.compile(&request)?;` | Require complete membership and an accessible unmasked key. Reject sorting, windows and overflow. No truncation. |
 | W6 | Tell an agent what it can ask | `let tool = permit.keyed(capacity).describe_tool("watch");` | Discovery and execution share the same restrictions. A hidden field is neither offered nor accepted. |
-| W7 | Read a console command | `let command = catalog.parse(text)?;` | JSON and parsed commands converge on the same question. Unknown or unconsumed host clauses fail closed. |
+| W7 | Read a console command | `let question = console.parse(text)?;` | JSON and parsed commands converge on the same question. Unknown or unconsumed host clauses fail closed. |
 | W8 | Choose an output format | `format.write(&answer, sink)?;` | One permitted answer can be encoded for different transports. Never re-read hidden fields or repeat the query. |
 | W9 | Route checked inserts | `let id = selection.subscribe(&mut router)?;` | Only matching, permitted inserts reach the keyed presenter. A raw routing hit alone grants no access. |
 
@@ -890,11 +892,54 @@ deliveries and fresh answers across input switches and recovery. The
 images and key-only updates against a separate map. Its consumers no longer
 merge hits or track a second list of subscriptions to advance.
 
+### M11.4 — External questions
+
+**Which questions may this caller ask?** The host supplies a permit and
+chooses an answer. A [console](../adapters/linqr-codec/src/lib.rs) names
+the entity once. Tool descriptions, text help and compilation share the
+[allowed uses of each field](../adapters/linqr-wire/src/schema.rs).
+
+```text
+let answers = permit.answers(limits);
+let console = Console::new("tickets", &answers)?;
+let tool = answers.describe_tool("search");
+
+let question = console.parse("tickets where open=true count")?;
+let answer = tickets.ask(&question)?;
+format.write(&answer, sink)?;
+```
+
+Use `answers.json(value)?` for an agent request or
+`console.parse_tokens(&args)?` for a CLI. Both return the same
+`PreparedAnswer`. An ordered page retains its cursor when written to
+another sink. [The integration test](../integration/tests/keyed_changes.rs)
+compares text, CLI and JSON against the same masked answer and counts
+provider reads during presentation.
+
+**One grant, three uses.** A predicate offers filter fields alone.
+A bounded answer can also order and project. A complete watch needs
+an unmasked key and has no sorting. A field granted solely for sorting
+therefore disappears from a watch, including from suggestions and tool
+metadata. A key denied for projection disables the entire watch.
+
+**What the host still owns.** Choose the caller and source, bind additional
+restrictions before discovery, rebuild indexed names after a grant change,
+and explicitly handle custom clauses. Compilation checks the request again.
+The source can narrow the grant on every read. A tool schema or cached
+parse cannot confer access.
+
+| Before | Now |
+| --- | --- |
+| `use linqr_wire::WirePermit;` for compilation | Import `linqr_wire::{Questions, WirePermit}`. `Questions` owns compilation, JSON input and tool descriptions. |
+| Register an entity, repeat the allowed column uses in `build_allowed`, check its name and compile the decoded query | `Console::new("tickets", &answers)?.parse(input)?`. Keep the console for repeated input. `CodecError::Refused` preserves the wire error. |
+| `answers.compile(&WireQuery::from_json_value(value)?)?` | `answers.json(value)?`. Use `compile` for an already decoded request. |
+| A custom dialect with `build_allowed` | `Codec::builder().questions("tickets", &["t"], &answers).flag("watch", &[]).build()?`. Decode, claim the extension and compile under the chosen authority. |
+| All registered keywords and column names in help | `console.describe()` lists relevant keywords and each column’s `usages`. A restricted catalog with a non-projectable field withholds the full schema. |
+
 ### Next experiments
 
 | Milestone | Question to settle |
 | --- | --- |
-| M11.4 · External questions | Can the same allowed question describe itself, accept text or JSON and present an answer without a second declaration? |
 | M11.5 · Independent use | Give a human and an agent the [reading exercise](#delivery-order) and an unfamiliar domain. Record wrong predictions and what they had to look up. |
 | M11.6 · Ablation | Remove every competing path that failed to earn its place, including helpers hidden in adapters, macros and examples. Recheck the smallest complete programs. |
 

@@ -4,7 +4,7 @@ use linqr_codec::{
     ClauseKind, ClauseSpec, Codec, CodecBuildError, CodecError, HotCodecCache, RESERVED_KEYWORDS,
     Span,
 };
-use linqr_wire::{WirePermit, WireFilter, WireLimits, WireOp, WireSort, WireSortDir, WireTerminal};
+use linqr_wire::{Questions, WirePermit, WireFilter, WireLimits, WireOp, WireSort, WireSortDir, WireTerminal};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -720,11 +720,43 @@ fn m0_decoded_queries_preserve_all_clauses_and_reject_unhandled_host_clauses() {
 }
 
 #[test]
+fn text_and_argv_share_field_lists_without_splitting_literal_commas() {
+    let codec = build_test_codec();
+    let expected = codec.parse(
+        "svc where name = 'a,b' orderby name desc, id asc select id, name"
+    ).unwrap();
+    for tail in [
+        vec!["name", "desc,", "id", "asc", "select", "id,", "name"],
+        vec!["name", "desc,id", "asc", "select", "id", ",name"],
+        vec!["name", "desc", ",", "id", "asc", "select", "id,name"],
+    ] {
+        let args = ["svc", "where", "name", "=", "a,b", "orderby"].into_iter()
+            .chain(tail).map(String::from).collect::<Vec<_>>();
+        assert_eq!(codec.parse_tokens(&args).unwrap(), expected);
+    }
+    for clause in ["select", "orderby"] {
+        for arg in [",id", "id,", "id,,name", ""] {
+            assert!(codec.parse_tokens(&["svc", clause, arg].map(String::from)).is_err());
+        }
+    }
+}
+
+#[test]
 fn restricted_fields_are_absent_from_discovery_lookup_hints_and_suggestions() {
-    let codec = Codec::builder()
-        .entity_with_aliases::<Service>("services", &["svc"])
-        .build_allowed(|entity, col| entity == "services" && col.path != ["owner_tenant"])
-        .unwrap();
+    use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor};
+    struct Private;
+    impl GuardContributor<()> for Private {
+        fn check_column(&self, col: &linqr::entity::ColumnDef, _: ColumnUsage, _: &()) -> AccessDecision {
+            if col.path == ["owner_tenant"] {
+                AccessDecision::Deny("private".into())
+            } else {
+                AccessDecision::Abstain
+            }
+        }
+    }
+    let permit = Permit::<Service>::from_guard(Guard::allow_unclassified().with(Private), ());
+    let answers = permit.answers(WireLimits::default());
+    let codec = Codec::builder().questions("services", &["svc"], &answers).build().unwrap();
     assert!(codec.schema("services").is_none());
     assert!(codec.proto_schema("svc", None).is_none());
     assert!(codec.describe().entities[0].columns.iter().all(|c| c.name != "owner_tenant"));

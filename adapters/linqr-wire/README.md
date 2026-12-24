@@ -21,7 +21,7 @@ In this example, a client requests open tickets sorted by points descending, whi
 ```rust
 use linqr::guard::Permit;
 use linqr::prelude::*;
-use linqr_wire::{WirePermit, WireLimits, WireQuery, WireResponse};
+use linqr_wire::{Questions, WirePermit, WireLimits, WireResponse};
 use serde_json::json;
 
 #[derive(Queryable)]
@@ -40,16 +40,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ];
 
     // A request as a client or an agent sends it.
-    let request = WireQuery::from_json_value(json!({
+    let request = json!({
         "filter": { "field": "open", "op": "eq", "value": true },
         "order_by": [{ "field": "points", "dir": "desc" }],
         "select": ["id", "points"]
-    }))?;
+    });
 
     // The caller sees tenant 42 only, whatever the request asks for.
     let permit = Permit::from(Ticket::rule(|t| t.tenant_id == 42));
     let limits = WireLimits { default_take: 10, max_take: 50 };
-    let question = permit.answers(limits).compile(&request)?;
+    let question = permit.answers(limits).json(request)?;
     let WireResponse::Rows(rows) = tickets.ask(&question)? else { unreachable!() };
 
     assert_eq!(rows, [json!({ "id": 42, "points": 8 }), json!({ "id": 41, "points": 3 })]);
@@ -67,7 +67,7 @@ Even an unfiltered request stays restricted to tenant 42.
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Permit, Veil};
 use linqr::ir::ColumnDef;
 use linqr::prelude::*;
-use linqr_wire::{WirePermit, WireError, WireLimits, WireQuery, WireResponse};
+use linqr_wire::{Questions, WirePermit, WireError, WireLimits, WireQuery, WireResponse};
 use serde_json::json;
 
 #[derive(Queryable)]
@@ -176,7 +176,7 @@ Supported filter `op` values: `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `in`, `contain
 
 ## Pick the answer the caller needs
 
-Import `linqr_wire::WirePermit`. Use the authenticated caller's permit for both discovery and compilation.
+Import `linqr_wire::{Questions, WirePermit}`. Use `.json(value)?` for a JSON value or `.compile(&request)?` for a decoded `WireQuery`. Both paths check the same field uses, shape and budget.
 
 | Intent | Call | Result |
 | --- | --- | --- |
@@ -202,7 +202,7 @@ Every request runs under `WireLimits`. Each field may appear at most once in `or
 
 Output values round-trip as valid request literals: byte strings use hex (with or without `0x`) or `base64:`-prefixed base64; dates use `YYYY-MM-DD` (signed outside 0000 to 9999, such as `-0044-03-15` or `+10000-01-01`); unit enums use their canonical `QueryableEnum::VARIANTS` names (customizable via `#[linqr(rename_all = "...")]` / `#[linqr(rename = "...")]`). For floating-point parameters, integer literals must be exactly representable at the field's width (for `f32`, `16777216` is accepted while `16777217`, `16777217.0`, and `1.6777217e7` are rejected), fractional values round at the target width, and nonzero values that underflow to zero are rejected. Veiled columns are masked in row projections and rejected in `distinct`, `group_by`, and `summarize`/`aggregates` so raw values cannot leak through grouping or reductions.
 
-`permit.schema()` and `permit.answers(limits).describe_tool("search")` describe the permitted query surface as JSON Schema and as an MCP tool definition.
+`permit.schema()` reports the general column grant. Use `permit.describe_tool("match")` for a predicate, `permit.answers(limits).describe_tool("search")` for bounded answers and `permit.keyed(capacity).describe_tool("watch")` for complete membership. Each tool offers only the uses available to that kind of question. A watch with an unavailable key offers no fields.
 
 ## Documentation
 

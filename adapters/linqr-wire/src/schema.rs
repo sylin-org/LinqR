@@ -8,19 +8,46 @@ pub(crate) fn field_name(col: &ColumnDef) -> String {
     col.path.join(".")
 }
 
-fn permitted_usages(col: &ColumnDef, access: &dyn ColumnAccess) -> Vec<&'static str> {
-    let mut usages = Vec::with_capacity(3);
-    let allowed = |usage| access.allows(col, usage);
-    if allowed(ColumnUsage::Filter) {
-        usages.push("filter");
+/// A column and the direct uses offered by this kind of question.
+/// Discovery grants no access. Compilation checks the actual operation.
+#[derive(Clone, Copy, Debug)]
+pub struct OfferedField {
+    pub column: &'static ColumnDef,
+    pub filter: bool,
+    pub sort: bool,
+    pub project: bool,
+}
+
+impl OfferedField {
+    /// Names used by both the tool and text catalog.
+    pub fn usages(self) -> Vec<&'static str> {
+        [(self.filter, "filter"), (self.sort, "sort"), (self.project, "project")]
+            .into_iter().filter_map(|(allowed, usage)| allowed.then_some(usage)).collect()
     }
-    if allowed(ColumnUsage::Sort) {
-        usages.push("sort");
-    }
-    if allowed(ColumnUsage::Project) {
-        usages.push("project");
-    }
-    usages
+}
+
+pub(crate) fn fields(
+    schema: &'static Schema,
+    access: &dyn ColumnAccess,
+    delivery: Option<WireDelivery>,
+) -> impl Iterator<Item = OfferedField> {
+    let available = delivery != Some(WireDelivery::KeyedSnapshot)
+        || compile::resolve_keyed_projection(
+            schema, None::<&[&str]>, &mut compile::DemandRecorder::new(access),
+        ).is_ok();
+    schema.columns.iter().filter_map(move |col| {
+        if !available {
+            return None;
+        }
+        let filter = access.allows(col, ColumnUsage::Filter);
+        let sort = match delivery {
+            None => true,
+            Some(WireDelivery::Answer) => !matches!(col.ty, ColType::Vector(_)),
+            _ => false,
+        } && access.allows(col, ColumnUsage::Sort);
+        let project = delivery != Some(WireDelivery::Rule) && access.allows(col, ColumnUsage::Project);
+        (filter || sort || project).then_some(OfferedField { column: col, filter, sort, project })
+    })
 }
 
 fn column_type_schema(col: &ColumnDef, include_nullable: bool) -> Value {
@@ -114,17 +141,13 @@ fn column_type_schema(col: &ColumnDef, include_nullable: bool) -> Value {
 /// Compile and describe requests under the same authority.
 pub trait WirePermit<T: Queryable> {
     fn schema(&self) -> Value;
-    fn compile(&self, query: &WireQuery) -> Result<AuthorizedRule<T>, WireError>;
     fn answers(&self, limits: WireLimits) -> Requests<T, WireLimits>;
     fn keyed(&self, capacity: usize) -> Requests<T, usize>;
 }
 
 impl<T: Queryable> WirePermit<T> for Permit<T> {
     fn schema(&self) -> Value {
-        entity_json_schema_inner(T::NAME, T::schema(), self.columns())
-    }
-    fn compile(&self, query: &WireQuery) -> Result<AuthorizedRule<T>, WireError> {
-        AuthorizedRule::new(self.clone(), query)
+        entity_schema(T::NAME, fields(T::schema(), self.columns(), None))
     }
     fn answers(&self, limits: WireLimits) -> Requests<T, WireLimits> {
         Requests { permit: self.clone(), limit: limits }
@@ -134,25 +157,17 @@ impl<T: Queryable> WirePermit<T> for Permit<T> {
     }
 }
 
-fn entity_json_schema_inner(
-    entity_name: &'static str,
-    schema: &'static linqr::entity::Schema,
-    access: &dyn ColumnAccess,
-) -> Value {
+fn entity_schema(entity_name: &str, fields: impl IntoIterator<Item = OfferedField>) -> Value {
     let mut properties = Map::new();
     let mut required = Vec::new();
-
-    for col in &schema.columns {
-        let usages = permitted_usages(col, access);
-        if usages.is_empty() {
-            continue;
-        }
+    for field in fields {
+        let col = field.column;
         let name = field_name(col);
         let mut field_schema = match column_type_schema(col, true) {
             Value::Object(map) => map,
             _ => unreachable!(),
         };
-        field_schema.insert("x-linqr-usages".into(), json!(usages));
+        field_schema.insert("x-linqr-usages".into(), json!(field.usages()));
         if !col.nullable {
             required.push(Value::String(name.clone()));
         }
@@ -264,52 +279,6 @@ fn filter_branches_for_column(col: &ColumnDef, name: &str) -> Vec<Value> {
     branches
 }
 
-/// Emits an MCP-ready tool descriptor whose `inputSchema` strictly constrains
-/// `filter`, `order_by`, `select`, `distinct`, `terminal`, `summarize`, `group_by`,
-/// `aggregates`, `skip`, `take` (capped at `max_take`), and `cursor` to the columns
-/// and enum variants permitted by `permit`, alongside `outputSchema`.
-fn projected_row_json_schema_inner(
-    entity_name: &'static str,
-    schema: &'static linqr::entity::Schema,
-    access: &dyn ColumnAccess,
-) -> Value {
-    let mut properties = Map::new();
-    for col in &schema.columns {
-        if !access.allows(col, ColumnUsage::Project) {
-            continue;
-        }
-        let name = field_name(col);
-        let typed = column_type_schema(col, true);
-        let is_veiled = access.veils(col);
-        let field_schema = if is_veiled {
-            json!({ "anyOf": [typed, { "type": "string" }] })
-        } else {
-            typed
-        };
-        properties.insert(name, field_schema);
-    }
-
-    json!({
-        "title": format!("{entity_name}Row"),
-        "type": "object",
-        "additionalProperties": false,
-        "properties": properties
-    })
-}
-
-impl<T: Queryable> Requests<T, WireLimits> {
-    /// Describe the accepted request shapes and the presented response envelope.
-    pub fn describe_tool(&self, name: &str) -> Value {
-        self.describe_tool_with(name, &format!("Query {}", T::NAME))
-    }
-
-    /// Describe this tool in the host's vocabulary, preserving the permitted schema.
-    pub fn describe_tool_with(&self, name: &str, description: &str) -> Value {
-        describe_answers(T::NAME, T::schema(), name, description,
-            self.permit.columns(), self.limit.max_take)
-    }
-}
-
 fn build_filter_def(filter_branches: Vec<Value>) -> Value {
     let mut filter_variants = vec![
         json!({
@@ -366,58 +335,63 @@ fn build_select_schema(project_fields: Vec<Value>) -> Value {
     }
 }
 
-fn describe_answers(
+pub(crate) fn describe_answers(
     entity_name: &'static str,
-    schema: &'static linqr::entity::Schema,
+    fields: impl Iterator<Item = OfferedField>,
     tool_name: &str,
     description: &str,
     access: &dyn ColumnAccess,
     max_take: usize,
 ) -> Value {
-    let allowed = |col: &ColumnDef, usage: ColumnUsage| {
-        access.allows(col, usage)
-    };
-    let veiled = |col: &ColumnDef| access.veils(col);
-
     let mut filter_branches = Vec::new();
     let mut sort_fields = Vec::new();
     let mut project_fields = Vec::new();
     let mut group_fields = Vec::new();
     let mut numeric_agg_fields = Vec::new();
     let mut order_agg_fields = Vec::new();
+    let mut row = Map::new();
 
-    for col in &schema.columns {
+    let columns = fields.inspect(|field| {
+        let col = field.column;
         let name = field_name(col);
-        let can_filter = allowed(col, ColumnUsage::Filter);
-        let can_sort = allowed(col, ColumnUsage::Sort);
-        let can_project = allowed(col, ColumnUsage::Project);
-        let is_veiled = veiled(col);
-
-        let is_ordered = !matches!(col.ty, ColType::Vector(_));
-        if can_filter {
+        if field.filter {
             filter_branches.extend(filter_branches_for_column(col, &name));
         }
-        if can_sort && is_ordered {
+        if field.sort {
             sort_fields.push(Value::String(name.clone()));
         }
-        if can_project {
+        if field.project {
             project_fields.push(Value::String(name.clone()));
-        }
-        if can_filter && can_sort && can_project && !is_veiled {
-            group_fields.push(Value::String(name.clone()));
-        }
-        if can_filter && can_project && !is_veiled {
-            if is_ordered {
-                order_agg_fields.push(Value::String(name.clone()));
+            let typed = column_type_schema(col, true);
+            let veiled = access.veils(col);
+            row.insert(name.clone(), if veiled {
+                json!({ "anyOf": [typed, { "type": "string" }] })
+            } else {
+                typed
+            });
+            if field.filter && !veiled {
+                // Grouping requires the sort grant even for a vector,
+                // which cannot itself be an order_by expression.
+                let ordered = !matches!(col.ty, ColType::Vector(_));
+                if field.sort || (!ordered && access.allows(col, ColumnUsage::Sort)) {
+                    group_fields.push(Value::String(name.clone()));
+                }
+                if ordered {
+                    order_agg_fields.push(Value::String(name.clone()));
+                }
+                if matches!(col.ty, ColType::I64 | ColType::U64 | ColType::F64 | ColType::Decimal) {
+                    numeric_agg_fields.push(Value::String(name));
+                }
             }
-            if matches!(
-                col.ty,
-                ColType::I64 | ColType::U64 | ColType::F64 | ColType::Decimal
-            ) {
-                numeric_agg_fields.push(Value::String(name));
-            }
         }
-    }
+    });
+    let entity_schema = entity_schema(entity_name, columns);
+    let projected_row_schema = json!({
+        "title": format!("{entity_name}Row"),
+        "type": "object",
+        "additionalProperties": false,
+        "properties": row
+    });
 
     let take_schema = json!({
         "type": "integer",
@@ -513,9 +487,6 @@ fn describe_answers(
             "items": { "type": "string", "enum": group_fields }
         })
     };
-
-    let entity_schema = entity_json_schema_inner(entity_name, schema, access);
-    let projected_row_schema = projected_row_json_schema_inner(entity_name, schema, access);
 
     // Express runtime delivery compatibility rules in JSON Schema so structural validation agrees
     // with the delivery checks in `compile::validate`.
@@ -675,100 +646,51 @@ fn describe_answers(
         })
 }
 
-impl<T: Queryable> Requests<T, usize> {
-    /// An unavailable key yields a schema that accepts no request and names no hidden key.
-    pub fn describe_tool(&self, name: &str) -> Value {
-        self.describe_tool_with(name, &format!("Watch {}", T::NAME))
-    }
-
-    /// Describe this tool in the host's vocabulary, preserving the permitted schema.
-    pub fn describe_tool_with(&self, name: &str, description: &str) -> Value {
-        describe_keyed(T::NAME, T::schema(), name, description,
-            self.permit.columns(), self.limit)
-    }
-}
-
-fn describe_keyed(
+pub(crate) fn describe_filter(
     entity_name: &'static str,
     schema: &'static linqr::entity::Schema,
     tool_name: &str,
     description: &str,
-    access: &dyn ColumnAccess,
-    max_rows: usize,
+    fields: impl Iterator<Item = OfferedField>,
+    capacity: Option<usize>,
 ) -> Value {
-    let allowed = |col: &ColumnDef, usage: ColumnUsage| {
-        access.allows(col, usage)
-    };
-    let entity_schema = entity_json_schema_inner(entity_name, schema, access);
-    let keyed_available = compile::resolve_keyed_projection(
-        schema, None::<&[&str]>, &mut compile::DemandRecorder::new(access)
-    ).is_ok();
-
-    if !keyed_available {
-        return json!({
-            "name": tool_name,
-            "description": description,
-            "inputSchema": {
-                "$schema": JSON_SCHEMA_DRAFT_2020_12,
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {},
-                "not": {},
-                "x-linqr-entity": entity_schema,
-                "x-linqr-keyed-available": false,
-                "x-linqr-key-fields": [],
-                "x-linqr-max-rows": max_rows
-            }
-        });
-    }
-
-    let mut filter_branches = Vec::new();
-    let mut project_fields = Vec::new();
-    for col in &schema.columns {
-        let name = field_name(col);
-        if allowed(col, ColumnUsage::Filter) {
-            filter_branches.extend(filter_branches_for_column(col, &name));
+    let mut branches = Vec::new();
+    let mut projects = Vec::new();
+    let columns = fields.inspect(|field| {
+        let name = field_name(field.column);
+        if field.filter {
+            branches.extend(filter_branches_for_column(field.column, &name));
         }
-        if allowed(col, ColumnUsage::Project) {
-            project_fields.push(Value::String(name));
+        if field.project {
+            projects.push(Value::String(name));
+        }
+    });
+    let entity = entity_schema(entity_name, columns);
+    let mut input = json!({
+        "$schema": JSON_SCHEMA_DRAFT_2020_12,
+        "type": "object",
+        "additionalProperties": false,
+        "properties": { "filter": { "$ref": "#/$defs/filter" } },
+        "$defs": { "filter": build_filter_def(branches) },
+        "x-linqr-entity": entity
+    });
+    if let Some(max_rows) = capacity {
+        // A usable key always contributes at least one projected field.
+        let available = !projects.is_empty();
+        input["x-linqr-max-rows"] = json!(max_rows);
+        input["x-linqr-keyed-available"] = json!(available);
+        if available {
+            let keys: Vec<_> = schema.key.iter().map(|&id| field_name(schema.col(id))).collect();
+            let mut select = build_select_schema(projects);
+            select["minItems"] = json!(keys.len());
+            select["allOf"] = Value::Array(keys.iter().map(|k| json!({ "contains": { "const": k } })).collect());
+            input["properties"]["select"] = select;
+            input["x-linqr-key-fields"] = json!(keys);
+        } else {
+            input["properties"] = json!({});
+            input["not"] = json!({});
+            input["x-linqr-key-fields"] = json!([]);
         }
     }
-
-    let key_fields: Vec<Value> = schema
-        .key
-        .iter()
-        .map(|&fid| Value::String(field_name(schema.col(fid))))
-        .collect();
-
-    let required_keys: Vec<Value> = key_fields
-        .iter()
-        .map(|k| json!({ "contains": { "const": k } }))
-        .collect();
-    let mut select_schema = build_select_schema(project_fields);
-    if let Some(obj) = select_schema.as_object_mut() {
-        obj.insert("minItems".into(), json!(key_fields.len()));
-        obj.insert("allOf".into(), Value::Array(required_keys));
-    }
-
-    json!({
-        "name": tool_name,
-        "description": description,
-        "inputSchema": {
-            "$schema": JSON_SCHEMA_DRAFT_2020_12,
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "filter": { "$ref": "#/$defs/filter" },
-                "select": select_schema
-            },
-            "$defs": {
-                "filter": build_filter_def(filter_branches)
-            },
-            "x-linqr-entity": entity_schema,
-            "x-linqr-keyed-available": true,
-            "x-linqr-key-fields": key_fields,
-            "x-linqr-max-rows": max_rows
-        }
-    })
+    json!({ "name": tool_name, "description": description, "inputSchema": input })
 }
-

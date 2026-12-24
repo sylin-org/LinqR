@@ -2,6 +2,12 @@
 
 Use when a CLI, API, or agent needs to query domain rows. Start from the vocabulary the host supports: `linqr-codec` parses the command, `linqr-wire` executes it under grants, and the host controls refresh loops.
 
+For one entity, use `let answers = permit.answers(limits);` and
+`let console = linqr_codec::Console::new("services", &answers)?;`.
+`console.parse(command)?` and `answers.json(value)?` return questions ready for
+`source.ask(&question)`. Use `answers.describe_tool("search")` for JSON input
+and `console.describe()` for text help. Rebuild the console when grants change.
+
 ## Let an operator watch running services
 
 Add `linqr`, `linqr-codec` and `linqr-wire`. Here `svc` is an alias,
@@ -13,7 +19,7 @@ use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Permit,
 use linqr::ir::ColumnDef;
 use linqr::prelude::*;
 use linqr_codec::Codec;
-use linqr_wire::{WirePermit, WireError, WireLimits, WireResponse};
+use linqr_wire::{Questions, WirePermit, WireLimits, WireResponse};
 
 #[derive(Queryable)]
 struct Service { id: u64, host: u64, running: bool, secret: String, owner_email: String }
@@ -37,15 +43,6 @@ impl GuardContributor<()> for OpsGuard {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let codec = Codec::builder()
-        .entity_with_aliases::<Service>("services", &["svc"])
-        .flag("watch", &[])
-        .build()?;
-    let command = codec.decode("svc where running = true count watch")?;
-    assert_eq!(command.entity, "services");
-    assert!(command.clauses.reject_unhandled(&[]).is_err());
-    command.clauses.reject_unhandled(&["watch"])?;
-
     let permit = Permit::new(
         Service::rule(|s| s.host == 7),
         Guard::allow_unclassified().with(OpsGuard),
@@ -54,12 +51,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!(permit.schema()["properties"].get("secret").is_none());
 
     let limits = WireLimits { default_take: 10, max_take: 50 };
+    let answers = permit.answers(limits);
+    let codec = Codec::builder()
+        .questions("services", &["svc"], &answers)
+        .flag("watch", &[])
+        .build()?;
+    let command = codec.decode("svc where running = true count watch")?;
+    assert_eq!(command.entity, "services");
+    assert!(command.clauses.reject_unhandled(&[]).is_err());
+    command.clauses.reject_unhandled(&["watch"])?;
+
     let mut rows = vec![
         Service { id: 1, host: 7, running: true, secret: "s1".into(), owner_email: "a@ex.com".into() },
         Service { id: 2, host: 7, running: false, secret: "s2".into(), owner_email: "b@ex.com".into() },
         Service { id: 3, host: 8, running: true, secret: "s3".into(), owner_email: "c@ex.com".into() },
     ];
-    let answers = permit.answers(limits);
     let question = answers.compile(&command.query)?;
     assert_eq!(rows.ask(&question)?, WireResponse::Count(1));
     if command.clauses.has_flag("watch") {
@@ -67,11 +73,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(rows.ask(&question)?, WireResponse::Count(2));
     }
 
-    // Denied columns fail with AccessDenied; veiled columns return masked JSON.
-    let denied = codec.parse("svc where secret = 's1' count")?;
+    // The text catalog omits private columns from names and suggestions.
     assert!(matches!(
-        answers.compile(&denied.query),
-        Err(WireError::AccessDenied(_))
+        codec.parse("svc where secret = 's1' count"),
+        Err(linqr_codec::CodecError::UnknownField { .. })
     ));
     let masked = codec.parse("svc where id = 1 select id, owner_email")?;
     match rows.ask(&answers.compile(&masked.query)?)? {

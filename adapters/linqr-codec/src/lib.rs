@@ -1,10 +1,9 @@
 //! Give a Rust application a text query language over its own types.
 //!
 //! A support console can accept `tickets where open = true count`.
-//! Register the ticket type once with [`Codec::builder`]. [`Codec::parse`]
-//! checks field names and literal types and rejects unhandled host clauses.
-//! Compile the resulting [`linqr_wire::WireQuery`] under the caller's permit,
-//! ask the source once and send the answer with [`WireFormat::write`].
+//! Bind [`Console`] to the caller's [`Questions`]. Parse a command, ask a
+//! source and send the presented answer with [`WireFormat::write`].
+//! Use [`CodecBuilder::questions`] for aliases and host extensions.
 //!
 //! # What can a user type?
 //!
@@ -35,8 +34,8 @@ pub use cache::{HotCodecCache, HotCodecStats};
 pub use tokenizer::{Token, tokenize};
 pub use wire::WireFormat;
 
-use linqr::entity::{ColType, ColumnDef, Queryable, Schema};
-use linqr_wire::WireQuery;
+use linqr::entity::{ColType, Queryable, Schema};
+use linqr_wire::{OfferedField, Questions, WireDelivery, WireError, WireQuery};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -237,6 +236,8 @@ impl std::error::Error for CodecBuildError {}
 /// Errors produced when decoding a query string or token slice.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CodecError {
+    /// The command parsed but the permitted question refused it.
+    Refused(WireError),
     /// The named entity is not registered in this [`Codec`].
     UnknownEntity {
         entity: String,
@@ -300,7 +301,7 @@ impl CodecError {
             | Self::UnhandledClause { span, .. }
             | Self::DuplicateClause { span, .. }
             | Self::InvalidLiteral { span, .. } => Some(*span),
-            Self::Complexity { .. } => None,
+            Self::Complexity { .. } | Self::Refused(_) => None,
         }
     }
 }
@@ -391,12 +392,24 @@ impl fmt::Display for CodecError {
                 f,
                 "invalid literal `{raw}` for field `{field}` (expected {expected})"
             ),
+            // The host can inspect the typed refusal. Keep grant internals
+            // and unavailable key names out of console diagnostics.
+            Self::Refused(WireError::AccessDenied(_)) => f.write_str("field use denied"),
+            Self::Refused(WireError::MissingKeyColumn { .. }) => f.write_str("a complete visible key is required"),
+            Self::Refused(err) => err.fmt(f),
             Self::Complexity { message } => write!(f, "query complexity limit exceeded: {message}"),
         }
     }
 }
 
-impl std::error::Error for CodecError {}
+impl std::error::Error for CodecError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Refused(err) => Some(err),
+            _ => None,
+        }
+    }
+}
 
 /// A recursively decoded nested host clause (e.g. `having dependencies where target=RpcSs`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -497,6 +510,8 @@ pub struct DecodedQuery {
 /// Self-describing column entry inside [`EntityDescriptor`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColumnDescriptor {
+    /// Supported uses in this catalog. The compiler enforces the current grant.
+    pub usages: Vec<String>,
     pub name: String,
     pub ty: String,
     pub nullable: bool,
@@ -543,10 +558,11 @@ pub struct CodecDescriptor {
 
 pub(crate) struct ColumnEntry {
     pub(crate) canonical: String,
-    pub(crate) def: &'static ColumnDef,
+    pub(crate) field: OfferedField,
 }
 
 pub(crate) struct EntityEntry {
+    delivery: Option<WireDelivery>,
     pub(crate) name: String,
     pub(crate) aliases: Vec<String>,
     pub(crate) schema: &'static Schema,
@@ -561,8 +577,21 @@ impl EntityEntry {
             .map(|&idx| &self.columns[idx])
     }
 
-    pub(crate) fn valid_field_names(&self) -> Vec<String> {
-        self.columns.iter().map(|c| c.canonical.clone()).collect()
+    fn valid_field_names(&self, allows: fn(&OfferedField) -> bool) -> Vec<String> {
+        self.columns.iter().filter(|c| allows(&c.field)).map(|c| c.canonical.clone()).collect()
+    }
+
+    fn offers(&self, word: &str) -> bool {
+        match self.delivery {
+            None => true,
+            Some(WireDelivery::KeyedSnapshot) if self.columns.is_empty() => false,
+            Some(delivery) => match parser::relational_clause(word).unwrap_or(word) {
+                "where" | "and" | "or" | "not" | "is" | "null" => self.columns.iter().any(|c| c.field.filter),
+                "select" => self.columns.iter().any(|c| c.field.project),
+                "orderby" | "asc" | "desc" => self.columns.iter().any(|c| c.field.sort),
+                _ => delivery == WireDelivery::Answer,
+            },
+        }
     }
 }
 
@@ -574,16 +603,10 @@ enum ClauseMetaPatch {
     AllowSpaceSep(bool),
 }
 
-struct PendingEntity {
-    name: String,
-    aliases: Vec<String>,
-    schema: &'static Schema,
-}
-
 /// Boot-time builder for an immutable [`Codec`].
 #[derive(Default)]
 pub struct CodecBuilder {
-    entities: Vec<PendingEntity>,
+    entities: Vec<EntityEntry>,
     clauses: Vec<ClauseSpec>,
     patches: Vec<(String, ClauseMetaPatch)>,
 }
@@ -611,15 +634,40 @@ impl CodecBuilder {
 
     /// Registers an entity schema dynamically under `name` with optional `aliases`.
     pub fn schema_with_aliases(
-        mut self,
+        self,
         name: &str,
         aliases: &[&str],
         schema: &'static Schema,
     ) -> Self {
-        self.entities.push(PendingEntity {
+        self.register(name, aliases, schema, None, schema.columns.iter().map(|column| OfferedField {
+            column, filter: true, sort: true, project: true,
+        }))
+    }
+
+    /// Index the permitted fields for a host dialect or a multi-entity catalog.
+    /// The host handles its extensions and compiles under the same authority.
+    pub fn questions<Q: Questions>(self, name: &str, aliases: &[&str], questions: &Q) -> Self {
+        self.register(name, aliases, Q::Entity::schema(), Some(Q::DELIVERY), questions.fields())
+    }
+
+    fn register(
+        mut self,
+        name: &str,
+        aliases: &[&str],
+        schema: &'static Schema,
+        delivery: Option<WireDelivery>,
+        fields: impl Iterator<Item = OfferedField>,
+    ) -> Self {
+        let mut column_index = HashMap::new();
+        let columns = fields.enumerate().map(|(i, field)| {
+            let canonical = field.column.path.join(".");
+            column_index.insert(canonical.to_ascii_lowercase(), i);
+            ColumnEntry { canonical, field }
+        }).collect();
+        self.entities.push(EntityEntry {
             name: name.to_owned(),
             aliases: aliases.iter().map(|s| (*s).to_owned()).collect(),
-            schema,
+            schema, delivery, column_index, columns,
         });
         self
     }
@@ -698,26 +746,11 @@ impl CodecBuilder {
     /// Validates all registered entities and clauses and freezes an immutable,
     /// O(1)-indexed [`Codec`].
     pub fn build(self) -> Result<Codec, CodecBuildError> {
-        self.build_allowed(|_, _| true)
-    }
-
-    /// Index only fields visible to this audience. The predicate sees the
-    /// canonical entity name, even for queries using aliases. Discovery,
-    /// parsing, completion hints and typo suggestions share this index.
-    ///
-    /// Build a separate codec and cache per visibility set. Still compile
-    /// requests under the caller's permit to enforce usage and row rules.
-    pub fn build_allowed(
-        self,
-        visible: impl Fn(&str, &ColumnDef) -> bool,
-    ) -> Result<Codec, CodecBuildError> {
-        // 1. Validate and index entities + their columns.
-        let mut entities: Vec<EntityEntry> = Vec::with_capacity(self.entities.len());
+        let entities = self.entities;
         let mut entity_index: HashMap<String, usize> = HashMap::new();
 
-        for pending in self.entities {
+        for (idx, pending) in entities.iter().enumerate() {
             validate_token_name("entity", &pending.name)?;
-            let idx = entities.len();
 
             let mut all_tokens = Vec::with_capacity(1 + pending.aliases.len());
             all_tokens.push(pending.name.as_str());
@@ -729,42 +762,14 @@ impl CodecBuilder {
             for raw_tok in all_tokens {
                 let key = raw_tok.to_ascii_lowercase();
                 if let Some(&existing_idx) = entity_index.get(&key) {
-                    let existing = if existing_idx == idx {
-                        pending.name.clone()
-                    } else {
-                        entities[existing_idx].name.clone()
-                    };
                     return Err(CodecBuildError::DuplicateEntity {
                         token: raw_tok.to_owned(),
-                        existing,
-                        new: pending.name,
+                        existing: entities[existing_idx].name.clone(),
+                        new: pending.name.clone(),
                     });
                 }
                 entity_index.insert(key, idx);
             }
-
-            let mut columns = Vec::with_capacity(pending.schema.columns.len());
-            let mut column_index = HashMap::with_capacity(pending.schema.columns.len());
-            for col in &pending.schema.columns {
-                if !visible(&pending.name, col) {
-                    continue;
-                }
-                let canonical = col.path.join(".");
-                let cidx = columns.len();
-                column_index.insert(canonical.to_ascii_lowercase(), cidx);
-                columns.push(ColumnEntry {
-                    canonical,
-                    def: col,
-                });
-            }
-
-            entities.push(EntityEntry {
-                name: pending.name,
-                aliases: pending.aliases,
-                schema: pending.schema,
-                column_index,
-                columns,
-            });
         }
 
         // 2. Validate and index clauses.
@@ -843,6 +848,35 @@ fn validate_token_name(kind: &'static str, name: &str) -> Result<(), CodecBuildE
         });
     }
     Ok(())
+}
+
+/// A single permitted command language. The catalog is built once and
+/// borrowed authority compiles each command before it reaches the source.
+/// Rebuild it when the audience or available fields change.
+pub struct Console<'a, Q> {
+    questions: &'a Q,
+    codec: Codec,
+}
+
+impl<'a, Q: Questions> Console<'a, Q> {
+    pub fn new(name: &str, questions: &'a Q) -> Result<Self, CodecBuildError> {
+        let codec = Codec::builder().questions(name, &[], questions).build()?;
+        Ok(Self { questions, codec })
+    }
+
+    pub fn describe(&self) -> CodecDescriptor {
+        self.codec.describe()
+    }
+
+    /// Parse a full command, including the registered entity name.
+    pub fn parse(&self, text: &str) -> Result<Q::Question, CodecError> {
+        self.questions.compile(&self.codec.parse(text)?.query).map_err(CodecError::Refused)
+    }
+
+    /// Parse a CLI command without joining or re-tokenizing arguments.
+    pub fn parse_tokens(&self, tokens: &[String]) -> Result<Q::Question, CodecError> {
+        self.questions.compile(&self.codec.parse_tokens(tokens)?.query).map_err(CodecError::Refused)
+    }
 }
 
 /// Immutable, thread-safe (`Send + Sync`) query codec and dialect bootloader.
@@ -989,10 +1023,11 @@ impl Codec {
                     .iter()
                     .map(|c| ColumnDescriptor {
                         name: c.canonical.clone(),
-                        ty: col_type_label(c.def.ty),
-                        nullable: c.def.nullable,
+                        usages: c.field.usages().into_iter().map(String::from).collect(),
+                        ty: col_type_label(c.field.column.ty),
+                        nullable: c.field.column.nullable,
                         variants: c
-                            .def
+                            .field.column
                             .variants
                             .unwrap_or(&[])
                             .iter()
@@ -1023,18 +1058,19 @@ impl Codec {
             clauses,
             relational_keywords: RESERVED_KEYWORDS
                 .iter()
+                .filter(|kw| self.entities.is_empty() || self.entities.iter().any(|e| e.offers(kw)))
                 .map(|kw| (*kw).to_owned())
                 .collect(),
         }
     }
 
-    /// Returns the static LinqR [`Schema`] only when every field is visible.
+    /// Returns the static LinqR [`Schema`] only when every field is projectable.
     /// For partial schemas use [`Self::describe`].
     pub fn schema(&self, entity: &str) -> Option<&'static Schema> {
         self.entity_index
             .get(&entity.to_ascii_lowercase())
             .map(|&idx| &self.entities[idx])
-            .filter(|e| e.columns.len() == e.schema.columns.len())
+            .filter(|e| e.columns.len() == e.schema.columns.len() && e.columns.iter().all(|c| c.field.project))
             .map(|e| e.schema)
     }
 

@@ -7,14 +7,14 @@ use linqr::prelude::*;
 use linqr::query::{AsyncExecutor, Executor, Fetch, LinqSource};
 use linqr::question::{Measures, Question};
 use linqr::router::Router;
-use linqr_codec::Codec;
+use linqr_codec::{Codec, CodecError, Console};
 use linqr_sqlite::Sqlite;
 use linqr_stream::{
     CompleteSnapshot, Follow, KeyedChange, KeyedError, KeyedView,
 };
 use linqr_wire::{
     WireDelivery, WireError, WireExecError, WireLimits, WireQuery,
-    WirePermit,
+    Questions, WirePermit,
 };
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -61,21 +61,139 @@ impl GuardContributor<()> for DenyColumn {
     }
 }
 
-fn build_codec() -> Codec {
-    Codec::builder()
-        .entity_with_aliases::<Ticket>("tickets", &["t"])
-        .flag("watch", &[])
-        .clause_doc("watch", "Enable live keyed watch")
-        .build()
-        .unwrap()
-}
-
 fn canonical_sorted_pairs(rows: Vec<(u64, i64)>) -> Vec<(u64, i64)> {
     let mut map = BTreeMap::new();
     for (id, pts) in rows {
         map.insert(id, pts);
     }
     map.into_iter().collect()
+}
+
+#[test]
+fn one_grant_describes_and_checks_each_delivery_without_exposing_other_uses() {
+    struct Roles;
+    impl GuardContributor<()> for Roles {
+        fn check_column(&self, col: &ColumnDef, usage: ColumnUsage, _: &()) -> AccessDecision {
+            let available = match col.path.as_slice() {
+                ["points"] => usage == ColumnUsage::Sort,
+                ["open"] => usage == ColumnUsage::Filter,
+                ["id"] | ["assignee"] => usage == ColumnUsage::Project,
+                _ => false,
+            };
+            if available { AccessDecision::Abstain } else { AccessDecision::Deny("private".into()) }
+        }
+    }
+    let permit = Permit::new(
+        Ticket::rule(|t| t.tenant_id == 1),
+        Guard::allow_unclassified().with(Roles).with(DenySecretVeilAssignee),
+        (),
+    );
+    let answers = permit.answers(WireLimits { default_take: 1, max_take: 2 });
+    let watch = permit.keyed(1);
+    fn check<Q: Questions>(q: &Q, names: &[&str]) {
+        let tool = q.describe_tool("tickets");
+        let entity = &tool["inputSchema"]["x-linqr-entity"]["properties"];
+        let console = Console::new("tickets", q).unwrap();
+        let description = console.describe();
+        let fields = &description.entities[0].columns;
+        assert_eq!(fields.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), names);
+        assert_eq!(fields.len(), entity.as_object().unwrap().len());
+        for col in fields {
+            assert_eq!(entity[&col.name]["x-linqr-usages"], json!(col.usages));
+        }
+        for hidden in ["secret_note", "tenant_id"] {
+            assert!(!tool.to_string().contains(hidden));
+            assert!(!serde_json::to_string(&description).unwrap().contains(hidden));
+        }
+        assert!(console.parse("other where open=true").is_err());
+        assert!(console.parse("tickets where open=true watch").is_err());
+    }
+    check(&permit, &["open"]);
+    check(&answers, &["id", "open", "points", "assignee"]);
+    check(&watch, &["id", "open", "assignee"]);
+    let rules = Console::new("tickets", &permit).unwrap();
+    let search = Console::new("tickets", &answers).unwrap();
+    let queue = Console::new("tickets", &watch).unwrap();
+    assert!(!queue.describe().relational_keywords.iter().any(|kw| kw == "sortby" || kw == "take"));
+    assert!(!rules.describe().relational_keywords.iter().any(|kw| kw == "fields"));
+    let row = |tenant_id| Ticket {
+        id: tenant_id, tenant_id, open: true, points: 9,
+        assignee: "Ada".into(), secret_note: "hidden".into(),
+    };
+    let rows = vec![row(2), row(1)];
+    let rule = rules.parse("tickets where open=true").unwrap();
+    let filter = permit.json(json!({"filter":{"field":"open","op":"eq","value":true}})).unwrap();
+    for ticket in &rows {
+        assert_eq!(rule.matches(ticket).unwrap(), ticket.tenant_id == 1);
+        assert_eq!(filter.matches(ticket).unwrap(), ticket.tenant_id == 1);
+    }
+    let select = queue.parse("tickets where open=true select id,assignee").unwrap();
+    let json = watch.json(json!({"filter":{"field":"open","op":"eq","value":true},
+        "select":["id","assignee"]})).unwrap();
+    let result = rows.ask(&select).unwrap();
+    assert_eq!(result, rows.ask(&json).unwrap());
+    assert_eq!(result[0].1, json!({"id":1,"assignee":"redacted"}));
+    assert_eq!(select.change(None, Some(&rows[1])).unwrap(), Some(Delta::Entered(result[0].clone())));
+    let narrow = Permit::from_guard(Guard::allow_unclassified().with(DenyColumn("id")), ());
+    let denied = permit.and(&narrow).keyed(1);
+    check(&denied, &[]);
+    assert!(!denied.describe_tool("watch").to_string().contains(r#""id""#));
+    let refusal = Console::new("tickets", &denied).unwrap().parse("tickets").err().unwrap();
+    assert!(!refusal.to_string().contains("`id`"));
+    assert!(denied.json(json!({})).is_err());
+    for (text, value) in [
+        ("tickets take 3", json!({"take":3})),
+        ("tickets count take 1", json!({"terminal":"count","take":1})),
+        ("tickets select open", json!({"select":["open"]})),
+    ] {
+        let failure = answers.json(value).err().unwrap();
+        assert_eq!(search.parse(text).err(), Some(CodecError::Refused(failure)));
+    }
+    let err = queue.parse("tickets select point").err().unwrap();
+    let CodecError::UnknownField { valid_fields, suggestion, .. } = err else { panic!("{err}") };
+    assert_eq!(valid_fields, ["id", "assignee"]);
+    assert_ne!(suggestion.as_deref(), Some("points"));
+    assert!(matches!(queue.parse("tickets take 1"), Err(CodecError::Refused(
+        WireError::UnsupportedOperation { delivery: WireDelivery::KeyedSnapshot, .. }
+    ))));
+    assert!(matches!(rules.parse("tickets take 1"), Err(CodecError::Refused(
+        WireError::UnsupportedOperation { delivery: WireDelivery::Rule, .. }
+    ))));
+}
+
+#[tokio::test]
+async fn a_catalog_and_a_prepared_answer_cannot_extend_a_revoked_grant() {
+    struct Revocable(Arc<AtomicBool>);
+    impl GuardContributor<()> for Revocable {
+        fn check_column(&self, col: &ColumnDef, _: ColumnUsage, _: &()) -> AccessDecision {
+            if col.path == ["points"] && self.0.load(Ordering::SeqCst) {
+                AccessDecision::Deny("internal policy detail".into())
+            } else {
+                AccessDecision::Abstain
+            }
+        }
+    }
+    let revoked = Arc::new(AtomicBool::new(false));
+    let guard = Guard::allow_unclassified().with(Revocable(revoked.clone()));
+    let permit = Permit::<Ticket>::from_guard(guard, ());
+    let answers = permit.answers(WireLimits::default());
+    let console = Console::new("tickets", &answers).unwrap();
+    let text = "tickets select id,points";
+    let question = console.parse(text).unwrap();
+    revoked.store(true, Ordering::SeqCst);
+
+    let refusal = console.parse(text).err().unwrap();
+    assert!(!refusal.to_string().contains("internal policy detail"));
+    let wire = answers.json(json!({"select":["id", "points"]})).err().unwrap();
+    assert_eq!(refusal, CodecError::Refused(wire));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let source = BarrierAsyncProvider::counted(Vec::new(), reads.clone());
+    assert!(matches!(source.ask(&question).await, Err(WireExecError::Wire(WireError::AccessDenied(_)))));
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+    assert!(!answers.describe_tool("search").to_string().contains("points"));
+    let rebuilt = Console::new("tickets", &answers).unwrap();
+    assert!(matches!(rebuilt.parse(text), Err(CodecError::UnknownField { .. })));
 }
 
 #[tokio::test]
@@ -117,13 +235,17 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
 
     let guard = Guard::allow_unclassified().with(DenySecretVeilAssignee);
     let tenant1_permit = Permit::new(Ticket::rule(|t| t.tenant_id == 1), guard, ());
-    let codec = build_codec();
 
     // The tool, text and JSON all describe the same bounded question.
     use linqr_codec::WireFormat;
     use linqr_stream::Feed;
     use linqr_wire::{SelectFields, WireResponse};
     let answers = tenant1_permit.answers(WireLimits { default_take: 1, max_take: 4 });
+    let codec = Codec::builder()
+        .questions("tickets", &["t"], &answers)
+        .flag("watch", &[])
+        .clause_doc("watch", "Enable live keyed watch")
+        .build().unwrap();
     let tool = answers.describe_tool("tickets");
     assert_eq!(tool["inputSchema"]["properties"]["take"]["maximum"], 4);
     assert!(!tool.to_string().contains("secret_note"));
@@ -133,8 +255,13 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
     assert_eq!(codec.parse(&codec.encode(&command)).unwrap(), command);
     let json = json!({"order_by":[{"field":"id","dir":"asc"}], "select":["id","assignee"], "take":1, "page":true});
     assert_eq!(serde_json::to_value(&command.query).unwrap(), json);
-    let page = answers.compile(&WireQuery::from_json_value(json).unwrap()).unwrap();
+    let console = Console::new("t", &answers).unwrap();
+    let page = console.parse(text).unwrap();
     let answer = tickets.ask(&page).unwrap();
+    assert_eq!(tickets.ask(&answers.json(json).unwrap()).unwrap(), answer);
+    let args = ["t", "orderby", "id", "asc", "select", "id,", "assignee", "take", "1", "page"];
+    let cli = console.parse_tokens(&args.map(String::from)).unwrap();
+    assert_eq!(tickets.ask(&cli).unwrap(), answer);
     let replay = || Feed::replay(tickets.clone());
     assert!(matches!(replay().ask(&page).await, Err(WireExecError::Source(linqr_stream::FeedError::UnsupportedSort))));
     let entries = Arc::new(AtomicUsize::new(0));
@@ -167,7 +294,7 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
         json!({ "group_by": ["open"], "aggregates":{"n":{"op":"count"}} }),
         json!({ "select": ["assignee"] }),
     ] {
-        let question = answers.compile(&WireQuery::from_json_value(request).unwrap()).unwrap();
+        let question = answers.json(request).unwrap();
         assert_eq!(provider().ask(&question).await.unwrap(), tickets.ask(&question).unwrap());
     }
     let names = ["assignee".to_string()];
@@ -984,11 +1111,10 @@ proptest! {
 
         rt.block_on(async move {
             let permit = Permit::from(Ticket::rule(|t| t.tenant_id == 1));
-            let codec = build_codec();
+            let watch = permit.keyed(max_rows);
+            let console = Console::new("tickets", &watch).unwrap();
             let text_cmd = format!("tickets where open = true and points >= {threshold} select id, points");
-            let decoded = codec.parse(&text_cmd).unwrap();
-            let keyed = permit.keyed(max_rows).compile(&decoded.query)
-                .unwrap();
+            let keyed = console.parse(&text_cmd).unwrap();
 
             let typed_plan = Ticket::plan()
                 .query(|t| t.open && t.points >= threshold)

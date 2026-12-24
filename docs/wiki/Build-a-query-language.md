@@ -22,27 +22,26 @@ Copy the [first program](Run-the-example.md) into `src/main.rs`, keeping the pre
 
 <!-- example: wiki_codec -->
 ```rust
-use linqr_codec::Codec;
-use linqr_wire::{WirePermit, WireLimits, WireResponse};
+use linqr_codec::Console;
+use linqr_wire::{Questions, WirePermit, WireLimits, WireResponse};
 
-let codec = Codec::builder().entity::<Ticket>("tickets").build()?;
-let input = "tickets where open = true and assignee is null count";
-let command = codec.parse(input)?;
+let permit = Permit::from(Ticket::rule(|t| t.open));
+let limits = WireLimits { default_take: 10, max_take: 50 };
+let answers = permit.answers(limits);
+let console = Console::new("tickets", &answers)?;
 ```
 
-The codec validates field names and types against `Ticket`'s schema; misspelling `open` as `opne` fails at decode time.
+The application restricts the console to open tickets. Its field names and spelling suggestions come from the same permitted questions.
 
 ## Running the command under a permit
 
-The application restricts this console to open tickets, regardless of what the caller types:
+`console.parse` checks the entity, syntax, field uses and limits. A misspelling such as `opne` fails before any read.
 
 <!-- example: wiki_answer -->
 ```rust
 let tickets = backlog();
-let permit = Permit::from(Ticket::rule(|t| t.open));
-let limits = WireLimits { default_take: 10, max_take: 50 };
-let answers = permit.answers(limits);
-let question = answers.compile(&command.query)?;
+let input = "tickets where open = true and assignee is null count";
+let question = console.parse(input)?;
 let answer = tickets.ask(&question)?;
 assert_eq!(answer, WireResponse::Count(2));
 println!("{answer:?}");
@@ -56,11 +55,12 @@ To tell a UI or CLI which fields a caller may filter, sort, or select, generate 
 
 <!-- example: wiki_discovery -->
 ```rust
-let schema = permit.schema();
+let tool = answers.describe_tool("tickets");
+let schema = &tool["inputSchema"]["x-linqr-entity"];
 println!("{}", schema["properties"]["points"]);
 ```
 
-The schema reports `points` as an integer along with its allowed operations. Call `codec.describe()` for the full registered vocabulary, including custom flags. Use `answers.describe_tool("tickets")` for a tool scoped to this caller and budget.
+The schema reports `points` as an integer along with its allowed operations. Call `console.describe()` for CLI help. When an agent sends a JSON value, `answers.json(value)?` returns a question you can pass to the same `tickets.ask(&question)?`. Use `console.parse_tokens(&args)?` for a shell argument vector.
 
 ## Adding a custom verb
 
@@ -73,9 +73,12 @@ Here `watch` tells the CLI to print the current answer and keep printing after e
 <!-- example: wiki_cli -->
 ```rust
 use linqr_codec::Codec;
-use linqr_wire::{WirePermit, WireLimits};
+use linqr_wire::{Questions, WirePermit, WireLimits};
 
-let codec = Codec::builder().entity::<Ticket>("tickets").flag("watch", &[]).build()?;
+let permit = Permit::from(Ticket::rule(|t| t.open));
+let limits = WireLimits { default_take: 10, max_take: 50 };
+let answers = permit.answers(limits);
+let codec = Codec::builder().questions("tickets", &[], &answers).flag("watch", &[]).build()?;
 let input = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
 ```
 
@@ -86,13 +89,11 @@ Decode the command once, reject any unknown trailing flags, and stop after the f
 let command = codec.decode(&input)?;
 command.clauses.reject_unhandled(&["watch"])?;
 
-let permit = Permit::from(Ticket::rule(|t| t.open));
-let limits = WireLimits { default_take: 10, max_take: 50 };
 let tickets = backlog();
 let mut edited = backlog();
 edited[0].assignee = Some("Jo".into());
 
-let question = permit.answers(limits).compile(&command.query)?;
+let question = answers.compile(&command.query)?;
 for snapshot in [&tickets, &edited] {
     let answer = snapshot.ask(&question)?;
     println!("{answer:?}");

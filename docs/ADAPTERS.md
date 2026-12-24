@@ -224,7 +224,7 @@ the connection an application will use.
 
 ### Binding a wire query
 
-A console host resolves `codec.parse(text)?.entity` to the authorized source. Compile its `query` or a JSON `WireQuery` with `permit.answers(limits).compile(&request)?`. Import `linqr_wire::WirePermit`. Run `source.ask(&question)?` on a ready source or `source.ask(&question).await?` on a deferred one. Call `.nested()` on the question for nested row objects. `WireResponse::Page` preserves continuation metadata.
+Import `linqr_wire::{Questions, WirePermit}`. Create `let answers = permit.answers(limits);` and bind `let console = linqr_codec::Console::new("tickets", &answers)?;`. Use `console.parse(text)?` or `answers.json(value)?` to obtain the question. For a host dialect, register `.questions("tickets", &[], &answers)`, resolve the decoded entity, handle extensions and call `answers.compile(&command.query)?`. Run `source.ask(&question)?` on a ready source or `source.ask(&question).await?` on a deferred one. Call `.nested()` on the question for nested row objects. `WireResponse::Page` preserves continuation metadata.
 
 The compiling permit checks field uses before parsing operands. Supply the caller's actual authority at compilation. A source can narrow it further at execution, including uses simplified out of the plan. An omitted projection shrinks under those grants. An explicit projection must be honored in full. The guard checks effective seek keys before reporting malformed cursor errors.
 

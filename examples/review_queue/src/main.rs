@@ -21,8 +21,8 @@ use linqr_stream::{
     KeyedView, Follow, CompleteSnapshot, Feed, KeyedChange, KeyedError,
 };
 use linqr_wire::{
-    WirePermit, WireDelivery, WireError,
-    WireExecError, WireLimits, WireQuery, WireResponse,
+    Questions, WirePermit, WireDelivery, WireError,
+    WireExecError, WireLimits, WireResponse,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -379,15 +379,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_take: 100,
     };
 
+    let answers = tenant1_permit.answers(limits);
+    let watch = tenant1_permit.keyed(16);
     let codec = Codec::builder()
-        .entity_with_aliases::<Ticket>("tickets", &["t"])
+        .questions("tickets", &["t"], &answers)
         .flag("watch", &[])
         .clause_doc("watch", "Subscribe to complete keyed snapshot changes")
-        .build_allowed(|_, col| {
-            [ColumnUsage::Filter, ColumnUsage::Sort, ColumnUsage::Project]
-                .into_iter()
-                .any(|usage| tenant1_permit.columns().allows(col, usage))
-        })?;
+        .build()?;
 
     let manifest = codec.describe();
     assert_eq!(manifest.entities.len(), 1);
@@ -396,8 +394,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let typo = codec.parse("t select secret_not").unwrap_err();
     assert!(!typo.to_string().contains("secret_note"));
 
-    let answers = tenant1_permit.answers(limits);
-    let watch = tenant1_permit.keyed(16);
     let query_desc = answers.describe_tool("query_tickets");
     let keyed_desc = watch.describe_tool("watch_review_queue");
     let keyed_props = keyed_desc["inputSchema"]["properties"].as_object().unwrap();
@@ -434,7 +430,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Unhandled host clauses are never silently ignored.
     assert!(decoded.clauses.reject_unhandled(&[]).is_err());
 
-    let wire_json = WireQuery::from_json_value(json!({
+    let wire_json = json!({
         "filter": {
             "and": [
                 { "field": "open", "op": "eq", "value": true },
@@ -442,7 +438,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ]
         },
         "select": ["id", "points"]
-    }))?;
+    });
 
     // Compile ONCE (`keyed_preparations == 1`) and reuse across snapshots.
     let mut keyed_preparations = 0usize;
@@ -450,8 +446,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         keyed_preparations += 1;
         watch.compile(&decoded.query)?
     };
-    let keyed_from_json = watch.compile(&wire_json)?;
-    let prepared_count = answers.compile(&WireQuery::from_json_value(json!({
+    let keyed_from_json = watch.json(wire_json)?;
+    let prepared_count = answers.json(json!({
         "filter": {
             "and": [
                 { "field": "open", "op": "eq", "value": true },
@@ -459,7 +455,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ]
         },
         "terminal": "count"
-    }))?)?;
+    }))?;
 
     let to_sorted = |mut v: Vec<(u64, i64)>| {
         v.sort_by_key(|(id, _)| *id);
@@ -496,7 +492,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .all()
         .is_err());
     assert!(matches!(
-        watch.compile(&WireQuery::from_json_value(json!({ "select": ["id", "secret_note"] }))?),
+        watch.json(json!({ "select": ["id", "secret_note"] })),
         Err(WireError::AccessDenied(d)) if d.field == "secret_note"
     ));
     let sorted_text = codec.parse("tickets where open = true order_by points desc select id, points")?;
@@ -509,7 +505,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     ));
     assert!(matches!(
-        answers.compile(&WireQuery::from_json_value(json!({ "terminal": "count", "take": 1 }))?),
+        answers.json(json!({ "terminal": "count", "take": 1 })),
         Err(WireError::UnsupportedOperation {
             operation: "take",
             delivery: WireDelivery::Answer,

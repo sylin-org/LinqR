@@ -41,7 +41,20 @@ Start with the smallest interface the caller needs.
 | Text | [`Codec::decode`](../adapters/linqr-codec/README.md) resolves a registered entity and returns a `DecodedQuery` | Dispatch to the typed source and handle or reject each host clause (`ClauseBag::reject_unhandled`) |
 | JSON or decoded text | [The permit compiles a rule, bounded question or complete keyed selection](../adapters/linqr-wire/src/exec.rs). `source.ask(&question)` executes the selected terminal. | Authenticate, choose limits and deliver the presented answer. Use the same grant for discovery. |
 
-`Codec::describe` lists registered syntax and the permit-aware JSON schema lists permitted field operations, so hosts can combine them for CLI help and tool discovery while still enforcing execution checks on every submitted request. The optional `HotCodecCache` caches decoded input (including literals) keyed by entity, input string, and epoch; cache hits skip parsing, while source binding still enforces which operations and columns are allowed.
+[`Questions`](../adapters/linqr-wire/src/exec.rs) describes what a caller
+can ask. Its field list intersects the grant with predicate, bounded answer
+or complete membership requirements. The [text catalog](../adapters/linqr-codec/src/lib.rs)
+indexes those fields for parsing, help and spelling suggestions. The tool
+descriptor uses the same fields for the input grammar and projected rows.
+`permit.schema()` describes the general grant, which may allow more uses
+than a particular tool.
+
+A bound `Console` checks the entity and passes decoded input to the same
+compiler as `questions.json(value)?`. Custom host clauses require explicit
+handling. `HotCodecCache` stores decoded commands by entity, input and
+epoch. Rebuild indexes and change the cache epoch when grants change.
+A cached command still requires compilation. Presentation applies the
+effective source grant, including veils, before the host selects a format.
 
 ### What is changing?
 

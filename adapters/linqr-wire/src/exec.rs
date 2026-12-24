@@ -12,6 +12,39 @@ use std::{
     task::{Context, Poll, ready},
 };
 
+/// A family of questions available to a caller. A permit accepts predicates,
+/// `permit.answers(limits)` accepts bounded requests and `permit.keyed(n)`
+/// accepts complete selections. Text adapters use the same allowed fields.
+pub trait Questions {
+    type Entity: Queryable;
+    type Question;
+    const DELIVERY: WireDelivery;
+
+    /// Fields usable in at least one supported position. Compilation checks
+    /// the actual position, shape and current grant on every request.
+    fn fields(&self) -> impl Iterator<Item = OfferedField>;
+
+    /// Compile an already decoded request, including one from a host dialect.
+    fn compile(&self, request: &WireQuery) -> Result<Self::Question, WireError>;
+
+    /// Decode a JSON value and apply the same checks as [`Self::compile`].
+    fn json(&self, input: Value) -> Result<Self::Question, WireError> {
+        self.compile(&WireQuery::from_json_value(input)?)
+    }
+
+    /// Describe this question family using the host's tool name.
+    fn describe_tool(&self, name: &str) -> Value {
+        let verb = match Self::DELIVERY {
+            WireDelivery::Rule => "Match",
+            WireDelivery::Answer => "Query",
+            WireDelivery::KeyedSnapshot => "Watch",
+        };
+        self.describe_tool_with(name, &format!("{verb} {}", Self::Entity::NAME))
+    }
+
+    fn describe_tool_with(&self, name: &str, description: &str) -> Value;
+}
+
 /// The same authority and budget drive discovery and compilation.
 pub struct Requests<T: Queryable, L> {
     pub(crate) permit: Permit<T>,
@@ -24,20 +57,34 @@ pub struct AuthorizedRule<T: Queryable> {
     filter: Rule<T>,
 }
 
-impl<T: Queryable> AuthorizedRule<T> {
-    pub(crate) fn new(permit: Permit<T>, query: &WireQuery) -> Result<Self, WireError> {
-        validate(query, WireDelivery::Rule)?;
-        let filter = compile_user_filter(query, &mut DemandRecorder::new(permit.columns()))?;
-        Ok(Self { permit, filter })
+impl<T: Queryable> Questions for Permit<T> {
+    type Entity = T;
+    type Question = AuthorizedRule<T>;
+    const DELIVERY: WireDelivery = WireDelivery::Rule;
+
+    fn fields(&self) -> impl Iterator<Item = OfferedField> {
+        schema::fields(T::schema(), self.columns(), Some(Self::DELIVERY))
     }
 
+    fn describe_tool_with(&self, name: &str, description: &str) -> Value {
+        schema::describe_filter(T::NAME, T::schema(), name, description, self.fields(), None)
+    }
+
+    fn compile(&self, query: &WireQuery) -> Result<AuthorizedRule<T>, WireError> {
+        validate(query, Self::DELIVERY)?;
+        let filter = compile_user_filter(query, &mut DemandRecorder::new(self.columns()))?;
+        Ok(AuthorizedRule { permit: self.clone(), filter })
+    }
+}
+
+impl<T: Queryable> AuthorizedRule<T> {
     pub fn matches(&self, row: &T) -> Result<bool, GuardedError<linqr::EvalError>> {
         self.permit.matches(&self.filter, row)
     }
 }
 
 impl WireQuery {
-    /// Compile a trusted predicate. For untrusted input use [`WirePermit::compile`].
+    /// Compile a trusted predicate. For untrusted input use [`Questions::compile`].
     pub fn compile<T: Queryable>(&self) -> Result<Rule<T>, WireError> {
         validate(self, WireDelivery::Rule)?;
         compile_user_filter(self, &mut DemandRecorder::new(Permit::<T>::unrestricted().columns()))
@@ -136,10 +183,22 @@ enum Intent<T: Queryable> {
     Page(Question<T, PageOp>, Projection, Option<Plan<T>>, Option<Cursor>, usize),
 }
 
-impl<T: Queryable> Requests<T, WireLimits> {
+impl<T: Queryable> Questions for Requests<T, WireLimits> {
+    type Entity = T;
+    type Question = PreparedAnswer<T>;
+    const DELIVERY: WireDelivery = WireDelivery::Answer;
+
+    fn fields(&self) -> impl Iterator<Item = OfferedField> {
+        schema::fields(T::schema(), self.permit.columns(), Some(Self::DELIVERY))
+    }
+
+    fn describe_tool_with(&self, name: &str, description: &str) -> Value {
+        schema::describe_answers(T::NAME, self.fields(), name, description, self.permit.columns(), self.limit.max_take)
+    }
+
     /// Preserve the complete request, including terminal and page metadata.
-    pub fn compile(&self, request: &WireQuery) -> Result<PreparedAnswer<T>, WireError> {
-        validate(request, WireDelivery::Answer)?;
+    fn compile(&self, request: &WireQuery) -> Result<PreparedAnswer<T>, WireError> {
+        validate(request, Self::DELIVERY)?;
         let mut rec = DemandRecorder::new(self.permit.columns());
         let plan = compile_user_filter::<T>(request, &mut rec)?.into_plan();
         let schema = T::schema();
@@ -248,9 +307,21 @@ pub struct KeyedSelection<T: Queryable> {
     max_rows: usize,
 }
 
-impl<T: Queryable> Requests<T, usize> {
-    pub fn compile(&self, request: &WireQuery) -> Result<KeyedSelection<T>, WireError> {
-        validate(request, WireDelivery::KeyedSnapshot)?;
+impl<T: Queryable> Questions for Requests<T, usize> {
+    type Entity = T;
+    type Question = KeyedSelection<T>;
+    const DELIVERY: WireDelivery = WireDelivery::KeyedSnapshot;
+
+    fn fields(&self) -> impl Iterator<Item = OfferedField> {
+        schema::fields(T::schema(), self.permit.columns(), Some(Self::DELIVERY))
+    }
+
+    fn describe_tool_with(&self, name: &str, description: &str) -> Value {
+        schema::describe_filter(T::NAME, T::schema(), name, description, self.fields(), Some(self.limit))
+    }
+
+    fn compile(&self, request: &WireQuery) -> Result<KeyedSelection<T>, WireError> {
+        validate(request, Self::DELIVERY)?;
         let mut rec = DemandRecorder::new(self.permit.columns());
         let filter = compile_user_filter::<T>(request, &mut rec)?;
         let fields = Projection::resolve::<T>(request.select.as_deref(), &mut rec, true)?;

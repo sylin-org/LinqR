@@ -6,7 +6,7 @@ use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Permit}
 use linqr::ir::ColumnDef;
 use linqr::prelude::*;
 use linqr_wire::{
-    SelectFields, WirePermit, WireError, WireExecError, WireLimits, WireQuery,
+    SelectFields, Questions, WirePermit, WireError, WireExecError, WireLimits, WireQuery,
     WireResponse, MAX_FILTER_DEPTH, MAX_IN_VALUES,
 };
 use serde_json::{json, Value};
@@ -1359,6 +1359,16 @@ fn vector_columns_schema_filter_and_presentation() {
             "x-linqr-usages": ["filter", "sort", "project"]
         })
     );
+
+    let answers = Permit::<VecRow>::unrestricted().answers(WireLimits::default());
+    let tool = answers.describe_tool("vectors");
+    let input = &tool["inputSchema"];
+    assert_eq!(input["x-linqr-entity"]["properties"]["embedding"]["x-linqr-usages"],
+        json!(["filter", "project"]));
+    assert!(input["properties"]["group_by"]["items"]["enum"].as_array().unwrap()
+        .contains(&json!("embedding")));
+    assert!(answers.json(json!({"group_by":["embedding"]})).is_ok());
+    assert!(answers.json(json!({"order_by":[{"field":"embedding"}]})).is_err());
 
     let rows = vec![
         VecRow {
