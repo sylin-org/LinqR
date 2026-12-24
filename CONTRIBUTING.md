@@ -47,7 +47,7 @@ See [Verification and performance](docs/VERIFICATION.md) for what each test suit
 - Rustdoc and doctests: `RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace --no-deps` builds the API docs, and `cargo test --locked --doc --workspace` runs crate README and module doctests.
 - Guide examples: `cargo test --locked -p linqr-doc-tests` runs every `<!-- example: name -->` Rust block in `README.md`, `docs/*.md`, and `docs/wiki/*.md` via `docs/tests/cases.rs`, checks printed figures and tables, and verifies quoted diagnostics in [Read a compiler error](docs/DIAGNOSTICS.md).
 - Agent skill playbooks: edit playbooks in [`skills/linqr/`](skills/linqr/SKILL.md) and copy `SKILL.md` and `references/` verbatim into `core/linqr/` so the packaged crate stays identical. Register new playbooks in [`docs/tests/src/lib.rs`](docs/tests/src/lib.rs) and run `cargo test --locked -p linqr-doc-tests --doc`.
-- GitHub wiki: edit tour pages in `docs/wiki/` and run `cargo test --locked -p linqr-doc-tests --test guides wiki::`. Render wiki pages with `python -B .github/render_wiki.py --out target/wiki` (or `--check <wiki checkout>` to diff against a wiki clone), then copy the rendered pages and `_Sidebar.md` into the wiki checkout.
+- GitHub wiki: edit tour pages in `docs/wiki/` and run `cargo test --locked -p linqr-doc-tests --test guides wiki::`. Render wiki pages with `python -B .github/render_wiki.py target/wiki` (or `--check <wiki checkout>` to diff against a wiki clone), then copy the rendered pages and `_Sidebar.md` into the wiki checkout.
 
 ## Release verification
 

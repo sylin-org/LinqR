@@ -4,8 +4,7 @@
 A lesson link becomes a wiki URL. A link into the repository becomes a link to that file on the
 main branch. The `<!-- example: name -->` markers stay in the repository.
 
-Rendering never refuses. A link to a file this checkout lacks is reported on standard error and
-rendered all the same.
+Missing or out-of-tree repository links fail the check before any pages are written.
 """
 import argparse
 import re
@@ -19,11 +18,11 @@ LINK = re.compile(r"\]\(([^)\s]+)\)")
 MARKER = re.compile(r"<!-- example: [a-z0-9_]+ -->")
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--out", type=Path, help="write the rendered pages into this directory")
+parser.add_argument("out", nargs="?", type=Path, help="write the rendered pages into this directory")
 parser.add_argument("--check", type=Path, help="compare the rendered pages with this wiki checkout")
 args = parser.parse_args()
 if not args.out and not args.check:
-    parser.error("give --out, --check or both")
+    parser.error("give an output directory, --check or both")
 
 pages = {path.name: path.read_text(encoding="utf-8").replace("\r\n", "\n") for path in sorted(SOURCE.glob("*.md"))}
 warnings = []
@@ -59,6 +58,9 @@ def rendered(name: str, text: str) -> str:
 output = {name: rendered(name, text) for name, text in pages.items()}
 for warning in dict.fromkeys(warnings):
     print(f"warning: {warning}", file=sys.stderr)
+
+if warnings:
+    sys.exit(1)
 
 if args.out:
     args.out.mkdir(parents=True, exist_ok=True)
