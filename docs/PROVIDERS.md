@@ -106,7 +106,7 @@ Use `plan.on(source)` to bind a [saved plan](QUERY.md#rules-plans-and-questions)
 | MongoDB | `linqr-mongodb` | `1.94.1` / `tokio` | `MongoSync::db(&db)` runs synchronously; `Mongo::db(&db)` and `Mongo::connect(..)` use the async driver (`.await?`). |
 | Apache Parquet | `linqr-parquet` | `1.89` / none | `Parquet::in_memory()` and `Parquet::open_dir(path)` query Parquet files and Arrow `RecordBatch`es in process with `ProjectionMask` column pruning and sound row-group statistics skipping. |
 | redb | `linqr-redb` | `1.89` / none | `Redb::in_memory()` and `Redb::open(path)` query single-file or in-memory pure-Rust key-value tables with B-tree `PointGet`, `MultiPointGet`, and `KeyRange` pushdown. |
-| Qdrant | `linqr-qdrant` | `1.89` / none (`tls` optional) | `Qdrant::connect(url)` queries live Qdrant collections over REST with pre-filtered `/points/query` pushdown, `SearchMode::Exact` default, and opt-in `SearchMode::Approximate { hnsw_ef }`. |
+| Qdrant | `linqr-qdrant` | `1.89` / none (`tls` enabled by default) | `Qdrant::connect(url)` queries live Qdrant collections over REST with pre-filtered `/points/query` pushdown, `SearchMode::Exact` default, and opt-in `SearchMode::Approximate { hnsw_ef }`. |
 
 ### Streams, files, and wire/policy bridges
 

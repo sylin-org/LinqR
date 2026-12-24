@@ -23,11 +23,16 @@ pub(crate) fn zero_flag_key(col: &ColumnDef) -> String {
     format!("__linqr_zero_{}", payload_key(col))
 }
 
-fn exact_f64_key(col: &ColumnDef) -> String {
+pub(crate) fn exact_f64_value(value: f64) -> Value {
+    let canonical = if value == 0.0 { 0.0 } else { value };
+    Value::String(canonical.to_bits().to_string())
+}
+
+pub(crate) fn exact_f64_key(col: &ColumnDef) -> String {
     format!("__linqr_f64_{}", payload_key(col))
 }
 
-fn exact_u64_key(col: &ColumnDef) -> String {
+pub(crate) fn exact_u64_key(col: &ColumnDef) -> String {
     format!("__linqr_u64_{}", payload_key(col))
 }
 
@@ -85,7 +90,7 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, StorageError> {
 }
 
 /// Validates and encodes a LinqR entity row into a Qdrant point object.
-pub(crate) fn encode_point<T: Queryable>(row: &T, point_id: u64) -> Result<Value, StorageError> {
+pub(crate) fn encode_point<T: Queryable>(row: &T) -> Result<Value, StorageError> {
     let schema = T::schema();
     let mut payload = Map::new();
     let mut vectors = Map::new();
@@ -114,13 +119,12 @@ pub(crate) fn encode_point<T: Queryable>(row: &T, point_id: u64) -> Result<Value
                 payload.insert(exact_u64_key(col), Value::String(n.to_string()));
             }
             Scalar::F64(Real(f)) => {
-                let canon = if f == 0.0 { 0.0 } else { f };
-                if let Some(num) = Number::from_f64(canon) {
+                if let Some(num) = Number::from_f64(f) {
                     payload.insert(key, Value::Number(num));
                 } else {
                     return Err(StorageError::value(EvalError::NonFiniteFloat));
                 }
-                payload.insert(exact_f64_key(col), Value::String(canon.to_bits().to_string()));
+                payload.insert(exact_f64_key(col), exact_f64_value(f));
             }
             Scalar::Decimal(d) => {
                 payload.insert(key, Value::String(d.to_string()));
@@ -175,7 +179,7 @@ pub(crate) fn encode_point<T: Queryable>(row: &T, point_id: u64) -> Result<Value
     }
 
     Ok(json!({
-        "id": point_id,
+        "id": uuid::Uuid::now_v7().to_string(),
         "vector": vectors,
         "payload": payload,
     }))
@@ -231,6 +235,11 @@ pub(crate) fn decode_field<'a>(
             .map_err(|_| StorageError::engine(format!("invalid u64 payload {s}")));
     }
     if val.is_null() {
+        if !col.nullable {
+            return Err(StorageError::engine(linqr::DecodeError(format!(
+                "NULL stored in non-nullable Qdrant column '{}'", payload_key(col)
+            ))));
+        }
         return Ok(FieldValue::owned(Scalar::Null));
     }
     Ok(FieldValue::owned(match col.ty {
@@ -368,4 +377,16 @@ fn payload_text_aliases_json_and_hex_requires_decoding() {
         panic!()
     };
     assert_eq!(b, [0, 65]);
+}
+
+#[test]
+fn reject_null_required_payload() {
+    use linqr::prelude::*;
+    #[derive(Queryable)]
+    struct Doc { score: i64 }
+    let (tpl, _) =
+        linqr_store::lower_to_physical(None, Doc::plan().all().plan(), linqr::Fetch::All).unwrap();
+    let (plan, _) = linqr_store::vector::compile_cached_vector(&tpl);
+    let point = json!({"payload":{"score": null}});
+    assert!(decode_field(&plan.relations[0], &point, 0).is_err());
 }

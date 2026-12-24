@@ -16,13 +16,15 @@ license.workspace = true
 workspace = true
 
 [features]
-default = []
+default = ["tls"]
 tls = ["ureq/rustls"]
 
 [dependencies]
 linqr.workspace = true
 linqr-store = { workspace = true, default-features = false, features = ["vector"] }
 serde_json.workspace = true
+percent-encoding = "2"
+uuid = { version = "1.16", features = ["v7"] }
 ureq = { version = "3", default-features = false }
 
 [dev-dependencies]

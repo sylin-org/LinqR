@@ -18,7 +18,8 @@ use codec::{
     payload_selector, vector_slot_name, zero_flag_key,
 };
 use filter::compile_qdrant_filter;
-use http::HttpClient;
+use http::{HttpClient, collection_path};
+use std::time::Duration;
 
 use linqr::entity::{Queryable, Schema};
 use linqr::ir::{EvalError, Scalar, VectorMetric};
@@ -32,13 +33,14 @@ use linqr_store::{
 };
 
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub use linqr_store::vector::{SearchExactness as QdrantExactness, SearchMode as QdrantSearchMode};
-pub use linqr_store::{Dataset, Db as QdrantDb, StorageError as QdrantError};
+pub use linqr_store::{Dataset, StorageError as QdrantError};
+/// A database connected to a Qdrant server.
+pub type QdrantDb = Db<'static, QdrantDriver>;
 
 type Rows = InputRows<Point>;
 
@@ -102,7 +104,6 @@ pub struct QdrantScanStats {
 
 struct QdrantInner {
     http: HttpClient,
-    next_ids: Mutex<HashMap<String, u64>>,
     stats: Mutex<QdrantScanStats>,
     instance_id: u64,
 }
@@ -115,7 +116,7 @@ pub struct Qdrant;
 impl Qdrant {
     /// Connects to a Qdrant REST endpoint (e.g. `"http://127.0.0.1:6333"`) in
     /// [`SearchMode::Exact`] mode.
-    pub fn connect(base_url: impl Into<String>) -> Db<'static, QdrantDriver> {
+    pub fn connect(base_url: impl Into<String>) -> QdrantDb {
         Self::connect_with_mode(base_url, SearchMode::Exact)
     }
 
@@ -123,7 +124,7 @@ impl Qdrant {
     pub fn connect_with_mode(
         base_url: impl Into<String>,
         mode: SearchMode,
-    ) -> Db<'static, QdrantDriver> {
+    ) -> QdrantDb {
         Self::connect_with_api_key(base_url, None, mode)
     }
 
@@ -132,11 +133,20 @@ impl Qdrant {
         base_url: impl Into<String>,
         api_key: Option<String>,
         mode: SearchMode,
-    ) -> Db<'static, QdrantDriver> {
+    ) -> QdrantDb {
+        Self::connect_with_timeout(base_url, api_key, mode, Duration::from_secs(30))
+    }
+
+    /// Set the timeout per HTTP attempt. Only reads retry, at most twice.
+    pub fn connect_with_timeout(
+        base_url: impl Into<String>,
+        api_key: Option<String>,
+        mode: SearchMode,
+        timeout: Duration,
+    ) -> QdrantDb {
         Db::new(QdrantDriver {
             inner: Arc::new(QdrantInner {
-                http: HttpClient::new(base_url, api_key),
-                next_ids: Mutex::new(HashMap::new()),
+                http: HttpClient::new(base_url, api_key, timeout),
                 stats: Mutex::new(QdrantScanStats::default()),
                 instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             }),
@@ -163,7 +173,7 @@ impl fmt::Debug for QdrantDriver {
 
 impl QdrantDriver {
     /// Returns a [`Db`] handle sharing this client configured with `mode`.
-    pub fn with_search_mode(&self, mode: SearchMode) -> Db<'static, QdrantDriver> {
+    pub fn with_search_mode(&self, mode: SearchMode) -> QdrantDb {
         Db::new(Self {
             inner: Arc::clone(&self.inner),
             mode,
@@ -177,12 +187,12 @@ impl QdrantDriver {
 
     /// Returns cumulative scan and search statistics recorded on this client.
     pub fn scan_stats(&self) -> QdrantScanStats {
-        *self.inner.stats.lock().expect("stats lock")
+        *self.inner.stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Resets scan and search statistics to zero.
     pub fn reset_scan_stats(&self) {
-        *self.inner.stats.lock().expect("stats lock") = QdrantScanStats::default();
+        *self.inner.stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = QdrantScanStats::default();
     }
 
     /// Verifies that the Qdrant server responds cleanly to `/readyz`.
@@ -197,8 +207,7 @@ impl QdrantDriver {
         }
     }
 
-    /// Creates the default Qdrant collection for `T` (dropping any existing collection with the
-    /// same name) and returns its [`Collection`] handle.
+    /// Creates the default collection for `T`, failing if it already exists.
     pub fn create_collection<T: Queryable>(
         &self,
     ) -> Result<Collection<'static, Self, T>, StorageError> {
@@ -206,34 +215,23 @@ impl QdrantDriver {
         self.create_collection_named(name)
     }
 
-    /// Creates a named Qdrant collection for `T` (recreating it if it already exists).
+    /// Creates a named Qdrant collection for `T` (failing if it already exists).
     pub fn create_collection_named<T: Queryable>(
         &self,
         name: impl Into<String>,
     ) -> Result<Collection<'static, Self, T>, StorageError> {
         let name = name.into();
-        let _ = self.drop_collection(&name);
         let body = collection_create_body(T::schema());
         self.inner
             .http
-            .put_json(&format!("/collections/{name}"), &body)?;
-        self.inner
-            .next_ids
-            .lock()
-            .expect("next_ids lock")
-            .insert(name.clone(), 1);
+            .put_json(&collection_path(&name, ""), &body)?;
         Ok(Collection::named(self.clone(), name))
     }
 
     /// Drops a Qdrant collection if it exists.
     pub fn drop_collection(&self, name: &str) -> Result<(), StorageError> {
-        let (status, json) = self.inner.http.delete(&format!("/collections/{name}"))?;
+        let (status, json) = self.inner.http.delete(&collection_path(name, ""))?;
         if (200..300).contains(&status) || status == 404 {
-            self.inner
-                .next_ids
-                .lock()
-                .expect("next_ids lock")
-                .remove(name);
             Ok(())
         } else {
             Err(StorageError::engine(format!(
@@ -244,12 +242,12 @@ impl QdrantDriver {
 
     /// Ensures the collection exists with `T`'s vector schema without recreating it if present.
     pub fn ensure_collection_named<T: Queryable>(&self, name: &str) -> Result<(), StorageError> {
-        let (status, _) = self.inner.http.get(&format!("/collections/{name}"))?;
+        let (status, _) = self.inner.http.get(&collection_path(name, ""))?;
         if status == 404 {
             let body = collection_create_body(T::schema());
             self.inner
                 .http
-                .put_json(&format!("/collections/{name}"), &body)?;
+                .put_json(&collection_path(name, ""), &body)?;
         } else if !(200..300).contains(&status) {
             return Err(StorageError::engine(format!(
                 "qdrant GET /collections/{name} returned HTTP {status}"
@@ -265,28 +263,7 @@ impl QdrantDriver {
 
     /// Appends `rows` into collection `name`.
     pub fn insert_named<T: Queryable>(&self, name: &str, rows: &[T]) -> Result<(), StorageError> {
-        let mut points = Vec::with_capacity(rows.len());
-        let start_id = {
-            let mut guard = self.inner.next_ids.lock().expect("next_ids lock");
-            let entry = guard.entry(name.to_owned()).or_insert(1);
-            let start = *entry;
-            *entry = start.saturating_add(rows.len() as u64);
-            start
-        };
-        for (i, row) in rows.iter().enumerate() {
-            points.push(encode_point(row, start_id + i as u64)?);
-        }
-        self.ensure_collection_named::<T>(name)?;
-        if points.is_empty() {
-            return Ok(());
-        }
-        for chunk in points.chunks(256) {
-            self.inner.http.put_json(
-                &format!("/collections/{name}/points?wait=true"),
-                &json!({ "points": chunk }),
-            )?;
-        }
-        Ok(())
+        self.write_named(name, rows, false)
     }
 
     /// Replaces all rows in the default collection for `T` without dropping and recreating the
@@ -297,20 +274,22 @@ impl QdrantDriver {
 
     /// Replaces all rows in collection `name`, reusing the existing collection when present.
     pub fn replace_named<T: Queryable>(&self, name: &str, rows: &[T]) -> Result<(), StorageError> {
-        let mut points = Vec::with_capacity(rows.len());
-        for (i, row) in rows.iter().enumerate() {
-            points.push(encode_point(row, (i as u64) + 1)?);
-        }
+        self.write_named(name, rows, true)
+    }
+
+    fn write_named<T: Queryable>(
+        &self, name: &str, rows: &[T], replace: bool,
+    ) -> Result<(), StorageError> {
+        // Validate the entire batch before changing the collection. Time-ordered
+        // UUIDs keep append order in this process without a per-client counter.
+        let points = rows.iter().map(encode_point).collect::<Result<Vec<_>, _>>()?;
         self.ensure_collection_named::<T>(name)?;
-        self.clear_named(name)?;
-        self.inner
-            .next_ids
-            .lock()
-            .expect("next_ids lock")
-            .insert(name.to_owned(), (points.len() as u64) + 1);
+        if replace {
+            self.clear_named(name)?;
+        }
         for chunk in points.chunks(256) {
             self.inner.http.put_json(
-                &format!("/collections/{name}/points?wait=true"),
+                &collection_path(name, "/points?wait=true"),
                 &json!({ "points": chunk }),
             )?;
         }
@@ -325,7 +304,7 @@ impl QdrantDriver {
     /// Removes all points from collection `name` while keeping its schema intact.
     pub fn clear_named(&self, name: &str) -> Result<(), StorageError> {
         self.inner.http.post_json(
-            &format!("/collections/{name}/points/delete?wait=true"),
+            &collection_path(name, "/points/delete?wait=true"),
             &json!({ "filter": {} }),
         )?;
         Ok(())
@@ -340,7 +319,7 @@ impl QdrantDriver {
         let resp = self
             .inner
             .http
-            .post_json(&format!("/collections/{name}/points/count"), &Value::Object(body))?;
+            .post_json(&collection_path(name, "/points/count"), &Value::Object(body))?;
         resp.pointer("/result/count")
             .and_then(Value::as_u64)
             .ok_or_else(|| StorageError::engine(format!("unexpected Qdrant count response: {resp}")))
@@ -354,7 +333,7 @@ impl QdrantDriver {
         filter: Option<Value>,
     ) -> Rows {
         let driver = self.clone();
-        let path = format!("/collections/{name}/points/scroll");
+        let path = collection_path(name, "/points/scroll");
         let mut body = json!({
             "limit": 256, "with_vector": false,
             "with_payload": payload_selector(&plan.relations[idx]),
@@ -376,6 +355,8 @@ impl QdrantDriver {
                 if done {
                     return None;
                 }
+                // An error is terminal. Only an explicit next offset reopens this scan.
+                done = true;
                 let mut resp = match driver.inner.http.post_json(&path, &body) {
                     Ok(resp) => resp,
                     Err(e) => return Some(Err(e)),
@@ -386,14 +367,14 @@ impl QdrantDriver {
                         "unexpected Qdrant scroll response: {resp}"
                     ))));
                 };
-                let mut stats = driver.inner.stats.lock().expect("stats lock");
+                let mut stats = driver.inner.stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 stats.scrolls += 1;
                 stats.points_fetched += page.len();
                 stats.last_exactness = Some(SearchExactness::Exact);
                 points = page.into_iter();
-                match resp.pointer("/result/next_page_offset") {
-                    Some(Value::Null) | None => done = true,
-                    Some(next) => body["offset"] = next.clone(),
+                if let Some(next) = resp.pointer("/result/next_page_offset").filter(|v| !v.is_null()) {
+                    body["offset"] = next.clone();
+                    done = false;
                 }
             }
         }))
@@ -509,7 +490,7 @@ impl QdrantDriver {
         }
 
         let mut resp = self.inner.http.post_json(
-            &format!("/collections/{name}/points/query"),
+            &collection_path(name, "/points/query"),
             &Value::Object(body),
         )?;
         let Some(Value::Array(points)) = resp.pointer_mut("/result/points").map(Value::take) else {
@@ -519,7 +500,7 @@ impl QdrantDriver {
         };
 
         {
-            let mut stats = self.inner.stats.lock().expect("stats lock");
+            let mut stats = self.inner.stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             stats.vector_searches += 1;
             stats.points_fetched += points.len();
             stats.last_exactness = Some(if is_approx {
@@ -659,3 +640,6 @@ impl InputDriver for QdrantDriver {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests;

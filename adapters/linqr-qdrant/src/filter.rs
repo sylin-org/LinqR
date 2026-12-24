@@ -1,8 +1,8 @@
-use crate::codec::payload_key;
+use crate::codec::{exact_f64_key, exact_f64_value, exact_u64_key, payload_key};
 use linqr::entity::{ColType, ColumnDef, Schema};
 use linqr::ir::{ParamId, Real, Scalar};
 use linqr_store::vector::VectorFilter;
-use serde_json::{json, Map, Number, Value};
+use serde_json::{json, Map, Value};
 
 /// Result of translating a [`VectorFilter`] into a Qdrant JSON filter object.
 pub(crate) struct CompiledQdrantFilter {
@@ -65,17 +65,25 @@ pub(crate) fn compile_qdrant_filter(
     }
 }
 
+fn match_key(col: &ColumnDef) -> String {
+    match col.ty {
+        ColType::U64 => exact_u64_key(col),
+        ColType::F64 => exact_f64_key(col),
+        _ => payload_key(col),
+    }
+}
+
 fn match_value_for_col(col: &ColumnDef, scalar: &Scalar) -> Option<Value> {
     match (col.ty, scalar) {
         (ColType::Bool, Scalar::Bool(b)) => Some(Value::Bool(*b)),
         (ColType::I64, Scalar::I64(n)) => Some(json!(*n)),
-        (ColType::U64, Scalar::U64(n)) => i64::try_from(*n).ok().map(|s| json!(s)),
+        (ColType::U64, Scalar::U64(n)) => Some(Value::String(n.to_string())),
         (ColType::Text, Scalar::Str(s)) => Some(Value::String(s.clone())),
         (ColType::Sym, Scalar::Sym(sym)) => Some(Value::String(sym.name().to_owned())),
         (ColType::Date, Scalar::Date(d)) => Some(json!(*d)),
         (ColType::Timestamp, Scalar::Timestamp(ts)) => Some(json!(*ts)),
         (ColType::Uuid, Scalar::Uuid(u)) => Some(Value::String(format!("{u:032x}"))),
-        // Qdrant `match` does not support floating-point equality directly.
+        (ColType::F64, Scalar::F64(Real(f))) if f.is_finite() => Some(exact_f64_value(*f)),
         _ => None,
     }
 }
@@ -83,13 +91,8 @@ fn match_value_for_col(col: &ColumnDef, scalar: &Scalar) -> Option<Value> {
 fn range_number_for_col(col: &ColumnDef, scalar: &Scalar) -> Option<Value> {
     match (col.ty, scalar) {
         (ColType::I64, Scalar::I64(n)) => Some(json!(*n)),
-        (ColType::U64, Scalar::U64(n)) => i64::try_from(*n).ok().map(|s| json!(s)),
         (ColType::Date, Scalar::Date(d)) => Some(json!(*d)),
         (ColType::Timestamp, Scalar::Timestamp(ts)) => Some(json!(*ts)),
-        (ColType::F64, Scalar::F64(Real(f))) if f.is_finite() => {
-            let canon = if *f == 0.0 { 0.0 } else { *f };
-            Number::from_f64(canon).map(Value::Number)
-        }
         _ => None,
     }
 }
@@ -98,12 +101,15 @@ fn get_param(params: &[Scalar], pid: ParamId) -> Option<&Scalar> {
     params.get(pid.0 as usize)
 }
 
-fn is_null_cond(key: &str) -> Value {
-    json!({ "is_null": { "key": key } })
-}
-
-fn is_not_null_cond(key: &str) -> Value {
-    json!({ "must_not": [{ "is_null": { "key": key } }] })
+fn null_test(col: &ColumnDef, negated: bool) -> Value {
+    // Null unsigned values have no exact payload, unlike the signed key
+    // which is also null on overflow. `is_empty` covers missing and null.
+    let condition = if col.ty == ColType::U64 {
+        json!({ "is_empty": { "key": match_key(col) } })
+    } else {
+        json!({ "is_null": { "key": payload_key(col) } })
+    };
+    if negated { json!({ "must_not": [condition] }) } else { condition }
 }
 
 fn translate_node(schema: &Schema, node: &VectorFilter, params: &[Scalar]) -> Option<Value> {
@@ -115,8 +121,8 @@ fn translate_node(schema: &Schema, node: &VectorFilter, params: &[Scalar]) -> Op
                 "match": { "value": expected }
             }))
         }
-        VectorFilter::IsNull(fid) => Some(is_null_cond(&payload_key(schema.col(*fid)))),
-        VectorFilter::IsNotNull(fid) => Some(is_not_null_cond(&payload_key(schema.col(*fid)))),
+        VectorFilter::IsNull(fid) => Some(null_test(schema.col(*fid), false)),
+        VectorFilter::IsNotNull(fid) => Some(null_test(schema.col(*fid), true)),
         VectorFilter::Eq(fid, pid) => {
             let col = schema.col(*fid);
             let param = get_param(params, *pid)?;
@@ -126,7 +132,7 @@ fn translate_node(schema: &Schema, node: &VectorFilter, params: &[Scalar]) -> Op
             }
             let mv = match_value_for_col(col, param)?;
             Some(json!({
-                "key": payload_key(col),
+                "key": match_key(col),
                 "match": { "value": mv }
             }))
         }
@@ -137,7 +143,7 @@ fn translate_node(schema: &Schema, node: &VectorFilter, params: &[Scalar]) -> Op
                 return None;
             }
             let mv = match_value_for_col(col, param)?;
-            let key = payload_key(col);
+            let key = match_key(col);
             let not_eq = json!({
                 "must_not": [{
                     "key": key,
@@ -146,7 +152,7 @@ fn translate_node(schema: &Schema, node: &VectorFilter, params: &[Scalar]) -> Op
             });
             if col.nullable {
                 Some(json!({
-                    "must": [is_not_null_cond(&key), not_eq]
+                    "must": [null_test(col, true), not_eq]
                 }))
             } else {
                 Some(not_eq)
@@ -155,9 +161,9 @@ fn translate_node(schema: &Schema, node: &VectorFilter, params: &[Scalar]) -> Op
         VectorFilter::EqNullable(fid, pid) => {
             let col = schema.col(*fid);
             let param = get_param(params, *pid)?;
-            let key = payload_key(col);
+            let key = match_key(col);
             if matches!(param, Scalar::Null) {
-                Some(is_null_cond(&key))
+                Some(null_test(col, false))
             } else {
                 let mv = match_value_for_col(col, param)?;
                 Some(json!({
@@ -169,9 +175,9 @@ fn translate_node(schema: &Schema, node: &VectorFilter, params: &[Scalar]) -> Op
         VectorFilter::NeNullable(fid, pid) => {
             let col = schema.col(*fid);
             let param = get_param(params, *pid)?;
-            let key = payload_key(col);
+            let key = match_key(col);
             if matches!(param, Scalar::Null) {
-                Some(is_not_null_cond(&key))
+                Some(null_test(col, true))
             } else {
                 let mv = match_value_for_col(col, param)?;
                 Some(json!({
@@ -199,7 +205,7 @@ fn translate_node(schema: &Schema, node: &VectorFilter, params: &[Scalar]) -> Op
             let mut range = Map::new();
             range.insert(range_key.to_owned(), num);
             Some(json!({
-                "key": payload_key(col),
+                "key": match_key(col),
                 "range": Value::Object(range),
             }))
         }
@@ -209,10 +215,10 @@ fn translate_node(schema: &Schema, node: &VectorFilter, params: &[Scalar]) -> Op
                 return None;
             };
             // Qdrant `match.any` accepts integer or keyword string arrays (not bools/floats).
-            if matches!(col.ty, ColType::Bool | ColType::F64) {
+            if col.ty == ColType::Bool {
                 return None;
             }
-            let key = payload_key(col);
+            let key = match_key(col);
             let mut has_null = false;
             let mut values = Vec::new();
             for item in items {
@@ -230,7 +236,7 @@ fn translate_node(schema: &Schema, node: &VectorFilter, params: &[Scalar]) -> Op
                 }));
             }
             if has_null {
-                branches.push(is_null_cond(&key));
+                branches.push(null_test(col, false));
             }
             match branches.len() {
                 0 => None,

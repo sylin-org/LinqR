@@ -4,8 +4,8 @@ Pure-Rust [Qdrant](https://qdrant.tech/) vector database adapter for [`linqr`](h
 
 ```sh
 cargo add linqr linqr-qdrant
-# Enable rustls for HTTPS / Qdrant Cloud endpoints:
-cargo add linqr-qdrant --features tls
+# Plain HTTP only, for local deployments:
+cargo add linqr-qdrant --no-default-features
 ```
 
 Minimum supported Rust version: `1.89` (synchronous terminals return a `Result`).
@@ -24,11 +24,24 @@ Single-collection scrolls request another page only when the query needs more ro
 
 Both scrolls and native searches request the payload fields needed for evaluation. Projecting only `id` from a `u64` field requests `id` and `__linqr_u64_id` to preserve values above the signed range. Local filter checks and final ranking can require additional fields. The HTTP client parses the response as JSON. LinqR converts each payload field to a scalar only when evaluation reaches it. Joins keep the input points and read their payloads through references. Plain counts and existence checks request no payload and still visit point IDs.
 
+`create_collection` fails if the name exists. Use `insert` to append across
+connections, `replace` to clear and refill, or `drop_collection` to remove
+the collection explicitly. Writes use time-ordered UUIDs as point IDs.
+Use `order_by` to establish a total order across independent writers.
+
+Unsigned and floating-point equality use exact string payloads. Ranges
+on those fields run in the evaluator to preserve precision.
+
+HTTP requests default to 30 seconds per attempt. Set a different timeout
+with `Qdrant::connect_with_timeout(url, api_key, mode, timeout)`. Reads retry
+up to twice on transient connection failures or HTTP 429, 502, 503 and 504.
+Writes are never retried by the adapter.
+
 ## Features
 
 | Feature | Default | Adds |
 | --- | --- | --- |
-| `tls` | no | HTTPS support via `ureq/rustls` (required for TLS / Qdrant Cloud endpoints) |
+| `tls` | yes | HTTPS support via `ureq/rustls` (required for TLS / Qdrant Cloud endpoints) |
 
 ## Example
 

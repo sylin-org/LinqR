@@ -2044,8 +2044,10 @@ dependencies = [
  "linqr-fixture",
  "linqr-sqlite",
  "linqr-store",
+ "percent-encoding",
  "serde_json",
  "ureq",
+ "uuid",
 ]
 
 [[package]]
