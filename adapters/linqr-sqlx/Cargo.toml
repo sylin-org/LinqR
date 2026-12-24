@@ -16,12 +16,17 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["postgres", "sqlite"]
+postgres = ["sqlx/postgres"]
+sqlite = ["sqlx/sqlite"]
+
 [dependencies]
 futures-core = "0.3"
 linqr.workspace = true
 linqr-store = { workspace = true, default-features = false, features = ["sql"] }
-sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "postgres", "json", "runtime-tokio", "uuid"] }
-tokio = { workspace = true, features = ["sync"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["json", "runtime-tokio", "uuid"] }
+tokio = { workspace = true, features = ["sync", "rt"] }
 
 [dev-dependencies]
 linqr-sqlite.workspace = true
@@ -31,4 +36,20 @@ linqr = { workspace = true, features = ["guard", "policy"] }
 anyhow.workspace = true
 linqr-conformance.workspace = true
 linqr-fixture.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[[test]]
+name = "live_pg"
+required-features = ["postgres"]
+
+[[test]]
+name = "live_pgvector"
+required-features = ["postgres"]
+
+[[test]]
+name = "headless"
+required-features = ["sqlite"]
+
+[[test]]
+name = "transaction"
+required-features = ["postgres", "sqlite"]

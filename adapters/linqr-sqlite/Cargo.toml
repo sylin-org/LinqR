@@ -25,4 +25,4 @@ linqr = { workspace = true, features = ["guard", "policy"] }
 linqr-conformance.workspace = true
 anyhow.workspace = true
 tempfile = "3"
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

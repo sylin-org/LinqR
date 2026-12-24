@@ -16,12 +16,16 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["sync"]
+sync = ["mongodb/sync", "dep:tokio"]
+
 [dependencies]
 linqr.workspace = true
 linqr-store = { workspace = true, default-features = false, features = ["doc"] }
 mongodb.workspace = true
 futures-core = "0.3"
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt"], optional = true }
 
 [dev-dependencies]
 linqr-live = { workspace = true, features = ["mongo"] }
@@ -29,4 +33,4 @@ linqr = { workspace = true, features = ["guard"] }
 anyhow.workspace = true
 linqr-conformance.workspace = true
 linqr-fixture.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

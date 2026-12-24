@@ -8,6 +8,8 @@ cargo add linqr linqr-mongodb
 
 Minimum supported Rust version: `1.94.1` (required by `mongodb`; uses `tokio` for async `Mongo`, with synchronous `MongoSync` also available).
 
+`Mongo` is always available. Set `default-features = false` to omit `sync` and its blocking `MongoSync` API. The upstream MongoDB driver still enables Tokio macros in async-only builds.
+
 `Mongo` wraps the asynchronous MongoDB driver and `MongoSync` wraps the synchronous driver. Parameters and foreign collection names bind as BSON values, with decimals stored as `Decimal128`. The adapter refuses operations MongoDB cannot evaluate with LinqR semantics (for example, sorting byte strings, which MongoDB orders by length before bytes, or full-Unicode case folding).
 
 A collection holds whatever writers inserted. Comparisons evaluate to false on documents missing the compared field or storing an undeclared enum variant, while decoding such a field into a row returns an error.

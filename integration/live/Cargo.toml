@@ -2,7 +2,9 @@
 name = "linqr-live"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# The postgres fixture requires SQLx's compiler. Enabling mongo raises
+# the minimum to the MongoDB driver's 1.94.1 (checked separately in CI).
+rust-version = "1.94"
 publish = false
 license.workspace = true
 
@@ -19,5 +21,5 @@ linqr-sqlx = { workspace = true, optional = true }
 linqr-store = { workspace = true, features = ["sql"], optional = true }
 linqr-mongodb = { workspace = true, optional = true }
 mongodb = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["rt"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio"], optional = true }

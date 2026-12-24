@@ -1959,6 +1959,7 @@ dependencies = [
  "linqr-live",
  "linqr-mongodb",
  "linqr-parquet",
+ "linqr-qdrant",
  "linqr-redb",
  "linqr-sqlite",
  "linqr-sqlx",

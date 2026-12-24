@@ -16,9 +16,12 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-linqr = { workspace = true, features = ["guard"] }
+linqr.workspace = true
 # Partial evaluation is experimental in Cedar and `cedar-policy-core` is its internal crate,
 # so a new minor release can change either. Patch releases are accepted.
 cedar-policy = { version = "~4.15.0", default-features = false, features = ["partial-eval"] }
 cedar-policy-core = { version = "~4.15.0", default-features = false }
 serde_json.workspace = true
+
+[dev-dependencies]
+linqr = { workspace = true, features = ["guard"] }

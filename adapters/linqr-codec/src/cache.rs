@@ -36,7 +36,7 @@ pub struct HotCodecStats {
 /// Hot in-memory prepared decode cache wrapping an immutable [`Arc<Codec>`].
 ///
 /// Entries are keyed by `(canonical_entity, input, epoch)`. Bumping `epoch`
-/// (for instance when a [`linqr::guard::Permit`] or host policy rotates)
+/// (for instance when a `Permit` or host policy rotates)
 /// immediately bypasses stale entries without needing a global lock pause.
 pub struct HotCodecCache {
     codec: Arc<Codec>,

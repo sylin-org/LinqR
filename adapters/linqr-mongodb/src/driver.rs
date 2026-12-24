@@ -1,20 +1,25 @@
-//! Universal [`MongoDriver`] (`AsyncAdapter`) and [`MongoSyncDriver`] (`SyncAdapter`) over
+//! Universal [`MongoDriver`] (`AsyncAdapter`) and `MongoSyncDriver` (`SyncAdapter`) over
 //! [`linqr_store::Db`] and [`linqr_store::Collection`].
 
-use crate::inspect::{explain_async, explain_sync};
+use crate::inspect::explain_async;
+#[cfg(feature = "sync")]
+use crate::{inspect::explain_sync, off_runtime_static};
+#[cfg(feature = "sync")]
+use linqr::SyncAdapter;
+#[cfg(feature = "sync")]
+use linqr_store::{ExecutionPlan, SyncDriver};
 use crate::{
     compile_cached_counted_mongo, decode, decode_count_docs,
-    document_values_by_schema, engine, mongo_error, off_runtime_static, prepare_pipeline,
+    document_values_by_schema, engine, mongo_error, prepare_pipeline,
     simple_collation, to_document, MongoArtifact, MongoRefusal,
 };
-use linqr::{AsyncAdapter, BoxFuture, Queryable, SyncAdapter};
+use linqr::{AsyncAdapter, BoxFuture, Queryable};
 use linqr_store::doc::{
     collection_name, DocumentResult, COUNTED_ROW_FIELD, COUNTED_TOTAL_FIELD,
 };
 use linqr_store::{
-    AsyncCursor, AsyncDriver, Collection, Db, DriverBase, ExecutionPlan, ExplainFuture,
+    AsyncCursor, AsyncDriver, Collection, Db, DriverBase, ExplainFuture,
     PhysicalRequest, PhysicalTemplate, RunFacts, Scalar, Schema, StorageError,
-    SyncDriver,
 };
 use mongodb::bson::{doc, Bson, Document};
 use std::marker::PhantomData;
@@ -73,8 +78,10 @@ impl Mongo {
 }
 
 /// Entrypoint for synchronous MongoDB [`Db`] handles (safe to invoke inside or outside Tokio).
+#[cfg(feature = "sync")]
 pub struct MongoSync;
 
+#[cfg(feature = "sync")]
 impl MongoSync {
     /// Borrows an existing [`mongodb::sync::Database`] for lifetime `'a`.
     pub fn db<'a>(db: &'a mongodb::sync::Database) -> Db<'a, MongoSyncDriver<'a>> {
@@ -449,6 +456,7 @@ impl<'a> AsyncDriver<'a> for MongoDriver<'a> {
 // Synchronous Driver: `MongoSyncDriver<'a>`
 // ============================================================================
 
+#[cfg(feature = "sync")]
 #[derive(Clone, Debug)]
 pub struct MongoSyncDriver<'a> {
     db: mongodb::sync::Database,
@@ -456,6 +464,7 @@ pub struct MongoSyncDriver<'a> {
     _lt: PhantomData<&'a ()>,
 }
 
+#[cfg(feature = "sync")]
 impl<'a> MongoSyncDriver<'a> {
     pub fn database(&self) -> &mongodb::sync::Database {
         &self.db
@@ -533,6 +542,7 @@ impl<'a> MongoSyncDriver<'a> {
     }
 }
 
+#[cfg(feature = "sync")]
 impl<'a> DriverBase for MongoSyncDriver<'a> {
     type Family = SyncAdapter;
     type Explanation = Result<ExecutionPlan, StorageError>;
@@ -562,6 +572,7 @@ impl<'a> DriverBase for MongoSyncDriver<'a> {
     }
 }
 
+#[cfg(feature = "sync")]
 impl<'a> SyncDriver for MongoSyncDriver<'a> {
     type Cursor<'c>
         = linqr_store::FusedCursor
@@ -602,6 +613,7 @@ impl<'a> SyncDriver for MongoSyncDriver<'a> {
 }
 
 /// Type alias for a synchronous MongoDB collection handle.
+#[cfg(feature = "sync")]
 pub type SyncCollection<'a, T> = Collection<'a, MongoSyncDriver<'a>, T>;
 /// Type alias for an asynchronous MongoDB collection handle.
 pub type AsyncCollection<'a, T> = Collection<'a, MongoDriver<'a>, T>;

@@ -28,4 +28,11 @@ for version in sorted(declared, key=lambda v: [int(part) for part in v.split("."
         run("rustup", "toolchain", "install", version, "--profile", "minimal", "--no-self-update",
             check=True)
     selected = [argument for name in names for argument in ("-p", name)]
+    # The empty live harness is never a sufficient MSRV check. Compile each
+    # fixture on its driver's floor, even if that driver's tests stop using it.
+    for driver, feature in (("linqr-sqlx", "postgres"), ("linqr-mongodb", "mongo")):
+        if driver in names:
+            if "linqr-live" not in names:
+                selected.extend(("-p", "linqr-live"))
+            selected.extend(("--features", f"linqr-live/{feature}"))
     run("cargo", f"+{version}", "check", "--locked", "--all-targets", *selected, check=True)

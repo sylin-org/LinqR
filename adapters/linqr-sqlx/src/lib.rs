@@ -1,20 +1,23 @@
+#![cfg(any(feature = "postgres", feature = "sqlite"))]
 //! Run LinqR queries on PostgreSQL and SQLite pools and caller-owned uncommitted transactions,
 //! or embed compiled SQL fragments into existing [`sqlx::QueryBuilder`] statements.
 //!
-//! Use [`Postgres::pool`], [`Postgres::from_pool`], [`Postgres::connect`], or [`Postgres::tx`]
-//! for PostgreSQL, and [`SqlxSqlite::pool`], [`SqlxSqlite::from_pool`], [`SqlxSqlite::connect`],
-//! or [`SqlxSqlite::tx`] for headless SQLite. Each returns a [`Db`] handle backed by
+//! Use `Postgres::pool`, `Postgres::from_pool`, `Postgres::connect`, or `Postgres::tx`
+//! for PostgreSQL, and `SqlxSqlite::pool`, `SqlxSqlite::from_pool`, `SqlxSqlite::connect`,
+//! or `SqlxSqlite::tx` for headless SQLite. Each returns a [`Db`] handle backed by
 //! [`linqr_store`] with full query, join, semi-join, sealed scope,
 //! [`Rows`](linqr::Rows) cursor, and [`Monitor`](linqr::Monitor) support.
 //! Enable LinqR's `guard` feature to use `Permit` on these handles.
 //!
 //! For a caller-owned statement, compile a full query or a filter and use
-//! [`push_postgres`], [`push_postgres_with_tables`], [`push_sqlite`], or
-//! [`push_sqlite_with_tables`] to append structured SQL and typed parameters to a [`QueryBuilder`].
+//! `push_postgres`, `push_postgres_with_tables`, `push_sqlite`, or
+//! `push_sqlite_with_tables` to append structured SQL and typed parameters to a [`QueryBuilder`].
 //!
 //! # Example
 //!
 //! ```
+//! # #[cfg(feature = "postgres")]
+//! # mod example {
 //! use linqr::prelude::*;
 //! use linqr_sqlx::{Postgres, PushFilter};
 //! use sqlx::{PgPool, QueryBuilder};
@@ -42,16 +45,17 @@
 //!
 //!     Ok((count, ids))
 //! }
+//! # }
 //! ```
 
 // The crate README compiles with the documentation tests. Its example needs a server and is not run.
-#[cfg(doctest)]
+#[cfg(all(doctest, feature = "postgres", feature = "sqlite"))]
 #[doc = include_str!("../README.md")]
 struct Readme;
 
 use linqr::{Plan, Queryable};
 use linqr_store::sql::{
-    bind_relational_params, compile_relational, compile_relational_where, SqlPart, BindRecipe,
+    compile_relational, compile_relational_where, SqlPart, BindRecipe,
     ChunkList, CompiledRelational, PlaceholderStyle, RelationalDialect, RelationalShapeRefusal,
     RelationalValue, RelationalValueIssue, SqlChunk,
 };
@@ -59,13 +63,23 @@ use linqr_store::{
     lower_to_physical, ArtifactCache, ArtifactCacheStats, EvalError, PlanCompiler,
     Fetch, ValueType,
 };
-use sqlx::{Postgres as SqlxPostgres, QueryBuilder, Sqlite as SqlxSqliteBackend};
+#[cfg(feature = "sqlite")]
+use linqr_store::sql::bind_relational_params;
+use sqlx::QueryBuilder;
+#[cfg(feature = "postgres")]
+use sqlx::Postgres as SqlxPostgres;
+#[cfg(feature = "sqlite")]
+use sqlx::Sqlite as SqlxSqliteBackend;
 
 mod cursor;
+#[cfg(feature = "postgres")]
 mod pg;
+#[cfg(feature = "postgres")]
 mod pg_types;
+#[cfg(feature = "sqlite")]
 mod sqlite;
 
+#[cfg(feature = "postgres")]
 use pg_types::{bind_postgres_params, push_postgres_array, PgDate, PgTimestamp};
 
 pub use cursor::SqlxCursor;
@@ -73,7 +87,9 @@ pub use linqr_store::{
     Collection, Dataset, Db, ExecutionPlan, PhysicalTemplate, PlanStep, StepKind, StorageError,
     Table,
 };
+#[cfg(feature = "postgres")]
 pub use pg::{Postgres, PostgresDriver};
+#[cfg(feature = "sqlite")]
 pub use sqlite::{SqlxSqlite, SqlxSqliteDriver};
 
 /// Why the SQLx adapter declines a plan shape or bound parameter value.
@@ -189,7 +205,9 @@ pub(crate) fn map_sqlx_error(err: sqlx::Error) -> StorageError {
     StorageError::engine(err)
 }
 
+#[cfg(feature = "sqlite")]
 pub(crate) struct SqliteChunkCompiler;
+#[cfg(feature = "sqlite")]
 impl PlanCompiler for SqliteChunkCompiler {
     type Artifact = CompiledRelational;
     type Refusal = SqlxRefusal;
@@ -200,7 +218,9 @@ impl PlanCompiler for SqliteChunkCompiler {
     }
 }
 
+#[cfg(feature = "postgres")]
 pub(crate) struct PostgresChunkCompiler;
+#[cfg(feature = "postgres")]
 impl PlanCompiler for PostgresChunkCompiler {
     type Artifact = CompiledRelational;
     type Refusal = SqlxRefusal;
@@ -210,7 +230,9 @@ impl PlanCompiler for PostgresChunkCompiler {
     }
 }
 
+#[cfg(feature = "postgres")]
 pub(crate) struct PostgresPgVectorChunkCompiler;
+#[cfg(feature = "postgres")]
 impl PlanCompiler for PostgresPgVectorChunkCompiler {
     type Artifact = CompiledRelational;
     type Refusal = SqlxRefusal;
@@ -221,26 +243,33 @@ impl PlanCompiler for PostgresPgVectorChunkCompiler {
     }
 }
 
+#[cfg(feature = "sqlite")]
 pub(crate) static SQLITE_CACHE: ArtifactCache<CompiledRelational> = ArtifactCache::new();
+#[cfg(feature = "postgres")]
 pub(crate) static POSTGRES_CACHE: ArtifactCache<CompiledRelational> = ArtifactCache::new();
+#[cfg(feature = "postgres")]
 pub(crate) static POSTGRES_PGVECTOR_CACHE: ArtifactCache<CompiledRelational> = ArtifactCache::new();
 
 /// Cache activity for SQLx statements targeting SQLite.
+#[cfg(feature = "sqlite")]
 pub fn sqlite_cache_stats() -> ArtifactCacheStats {
     SQLITE_CACHE.stats()
 }
 
 /// Cache activity for SQLite artifacts that attach exact output totals.
+#[cfg(feature = "sqlite")]
 pub fn counted_sqlite_cache_stats() -> ArtifactCacheStats {
     sqlite::SQLITE_COUNTED_CACHE.stats()
 }
 
 /// Cache activity for ordinary PostgreSQL artifacts used in SQLx.
+#[cfg(feature = "postgres")]
 pub fn postgres_cache_stats() -> ArtifactCacheStats {
     POSTGRES_CACHE.stats()
 }
 
 /// Cache activity for PostgreSQL artifacts that attach exact output totals.
+#[cfg(feature = "postgres")]
 pub fn counted_postgres_cache_stats() -> ArtifactCacheStats {
     pg::POSTGRES_COUNTED_CACHE.stats()
 }
@@ -311,10 +340,13 @@ macro_rules! define_statement {
     };
 }
 
+#[cfg(feature = "sqlite")]
 define_statement!(SqliteStatement, PlaceholderStyle::QuestionNumbered);
+#[cfg(feature = "postgres")]
 define_statement!(PostgresStatement, PlaceholderStyle::DollarNumbered);
 
 /// Compiles a `SELECT` statement for SQLite using cached relational chunks.
+#[cfg(feature = "sqlite")]
 pub fn compile_sqlite<T: Queryable, Out, Mode>(
     plan: &Plan<T, Out, Mode>,
 ) -> Result<SqliteStatement, StorageError> {
@@ -338,6 +370,7 @@ pub trait PushFilter {
     fn push_filter<T: Queryable>(&mut self, rule: &linqr::Rule<T>) -> Result<&mut Self, StorageError>;
 }
 
+#[cfg(feature = "sqlite")]
 impl PushFilter for QueryBuilder<SqlxSqliteBackend> {
     fn push_filter<T: Queryable>(&mut self, rule: &linqr::Rule<T>) -> Result<&mut Self, StorageError> {
         let (chunks, binds, params) = compile_relational_where(rule, RelationalDialect::SqliteHeadless, |e| {
@@ -350,6 +383,7 @@ impl PushFilter for QueryBuilder<SqlxSqliteBackend> {
     }
 }
 
+#[cfg(feature = "postgres")]
 impl PushFilter for QueryBuilder<SqlxPostgres> {
     fn push_filter<T: Queryable>(&mut self, rule: &linqr::Rule<T>) -> Result<&mut Self, StorageError> {
         let (chunks, binds, params) = compile_relational_where(rule, RelationalDialect::Postgres, |e| {
@@ -362,6 +396,7 @@ impl PushFilter for QueryBuilder<SqlxPostgres> {
 }
 
 /// Compiles a `SELECT` statement for PostgreSQL using cached relational chunks.
+#[cfg(feature = "postgres")]
 pub fn compile_postgres<T: Queryable, Out, Mode>(
     plan: &Plan<T, Out, Mode>,
 ) -> Result<PostgresStatement, StorageError> {
@@ -380,6 +415,7 @@ pub fn compile_postgres<T: Queryable, Out, Mode>(
 
 /// Appends a compiled SQLite statement directly to a caller's [`QueryBuilder<Sqlite>`]
 /// by walking its structured [`SqlChunk`]s — with zero SQL text re-lexing.
+#[cfg(feature = "sqlite")]
 pub fn push_sqlite(
     builder: &mut QueryBuilder<SqlxSqliteBackend>,
     statement: &SqliteStatement,
@@ -389,6 +425,7 @@ pub fn push_sqlite(
 
 /// Appends a compiled SQLite statement to a caller's [`QueryBuilder<Sqlite>`], substituting
 /// quoted runtime table names for each [`linqr_store::RelationSlot`] in `tables`.
+#[cfg(feature = "sqlite")]
 pub fn push_sqlite_with_tables(
     builder: &mut QueryBuilder<SqlxSqliteBackend>,
     statement: &SqliteStatement,
@@ -397,6 +434,7 @@ pub fn push_sqlite_with_tables(
     push_sqlite_chunks(builder, &statement.chunks, &statement.values, Some(tables))
 }
 
+#[cfg(feature = "sqlite")]
 pub(crate) fn push_sqlite_chunks(
     builder: &mut QueryBuilder<SqlxSqliteBackend>,
     chunks: &ChunkList,
@@ -440,6 +478,7 @@ pub(crate) fn push_sqlite_chunks(
 
 /// Appends a compiled PostgreSQL statement directly to a caller's [`QueryBuilder<Postgres>`]
 /// by walking its structured [`SqlChunk`]s — renumbering `$n` slots automatically in text order.
+#[cfg(feature = "postgres")]
 pub fn push_postgres(
     builder: &mut QueryBuilder<SqlxPostgres>,
     statement: &PostgresStatement,
@@ -449,6 +488,7 @@ pub fn push_postgres(
 
 /// Appends a compiled PostgreSQL statement to a caller's [`QueryBuilder<Postgres>`], substituting
 /// quoted runtime table names for each [`linqr_store::RelationSlot`] in `tables`.
+#[cfg(feature = "postgres")]
 pub fn push_postgres_with_tables(
     builder: &mut QueryBuilder<SqlxPostgres>,
     statement: &PostgresStatement,
@@ -457,6 +497,7 @@ pub fn push_postgres_with_tables(
     push_postgres_chunks(builder, &statement.chunks, &statement.values, Some(tables))
 }
 
+#[cfg(feature = "postgres")]
 pub(crate) fn push_postgres_chunks(
     builder: &mut QueryBuilder<SqlxPostgres>,
     chunks: &ChunkList,

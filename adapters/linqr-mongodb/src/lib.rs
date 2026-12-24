@@ -1,4 +1,4 @@
-//! Execute LinqR queries on MongoDB via [`Mongo`] (`AsyncAdapter`) and [`MongoSync`] (`SyncAdapter`).
+//! Execute LinqR queries on MongoDB via [`Mongo`] (`AsyncAdapter`) and `MongoSync` (feature `sync`) (`SyncAdapter`).
 //!
 //! `MongoCompiler` shares pipeline compilation and caching with [`linqr_store::doc::DocumentCompiler`],
 //! binding parameters and foreign collection names to BSON (including native `Decimal128` values and
@@ -38,10 +38,9 @@ struct Readme;
 mod driver;
 mod inspect;
 
-pub use driver::{
-    AsyncCollection, Mongo, MongoCursor, MongoDriver, MongoSync, MongoSyncDriver,
-    SyncCollection,
-};
+pub use driver::{AsyncCollection, Mongo, MongoCursor, MongoDriver};
+#[cfg(feature = "sync")]
+pub use driver::{MongoSync, MongoSyncDriver, SyncCollection};
 pub use linqr_store::doc::{
     collection_name, escape_regex_prefix, escape_regex_suffix, DocPipeline, DocShapeRefusal,
     DocVal, SORT_FIELD_PREFIX,
@@ -422,6 +421,7 @@ pub(crate) fn mongo_error(error: mongodb::error::Error) -> StorageError {
 /// The driver's synchronous API must not run on an async runtime's thread.
 /// Outside a Tokio runtime it runs directly on the caller's thread with zero overhead;
 /// inside a Tokio runtime it offloads via a scoped thread.
+#[cfg(feature = "sync")]
 pub(crate) fn off_runtime<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     if tokio::runtime::Handle::try_current().is_err() {
         return f();
@@ -432,6 +432,7 @@ pub(crate) fn off_runtime<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 
 /// Offloads a `'static` synchronous MongoDB operation onto a persistent worker thread when
 /// called from inside a Tokio runtime, avoiding per-query OS thread creation.
+#[cfg(feature = "sync")]
 pub(crate) fn off_runtime_static<R: Send + 'static>(
     f: impl FnOnce() -> Result<R, StorageError> + Send + 'static,
 ) -> Result<R, StorageError> {
@@ -605,6 +606,7 @@ fn vector_binding_reports_the_mongo_refusal() {
     assert!(matches!(err.reason::<MongoRefusal>(), Some(MongoRefusal::Operator("vector column"))));
 }
 
+#[cfg(feature = "sync")]
 #[cfg(test)]
 #[tokio::test]
 async fn a_failed_worker_operation_returns_an_error_and_the_next_job_runs() {

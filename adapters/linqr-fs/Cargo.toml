@@ -27,4 +27,4 @@ notify = "9.0"
 linqr = { workspace = true, features = ["guard"] }
 futures-util = "0.3"
 tempfile = "3"
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["time", "rt-multi-thread", "macros"] }

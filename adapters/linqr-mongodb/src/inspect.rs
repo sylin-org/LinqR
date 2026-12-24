@@ -1,4 +1,4 @@
-use super::{mongo_error, off_runtime, PreparedPipeline};
+use super::{mongo_error, PreparedPipeline};
 use linqr_store::{ExecutionPlan, PlanStep, StepKind, StorageError};
 use mongodb::bson::{doc, Bson, Document};
 
@@ -87,6 +87,7 @@ pub(crate) async fn explain_async(
     })
 }
 
+#[cfg(feature = "sync")]
 pub(crate) fn explain_sync(
     db: &mongodb::sync::Database,
     coll_name: &str,
@@ -101,7 +102,7 @@ pub(crate) fn explain_sync(
     };
     let command = doc! { "explain": aggregate, "verbosity": "queryPlanner" };
     let db = db.clone();
-    let report = off_runtime(move || db.run_command(command).run()).map_err(mongo_error)?;
+    let report = super::off_runtime(move || db.run_command(command).run()).map_err(mongo_error)?;
     let mut steps = Vec::new();
     winning_steps(&report, &mut steps);
     Ok(ExecutionPlan {

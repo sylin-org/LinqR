@@ -16,7 +16,10 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-linqr = { workspace = true, features = ["guard"] }
+linqr.workspace = true
 linqr-wire.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+linqr = { workspace = true, features = ["guard"] }

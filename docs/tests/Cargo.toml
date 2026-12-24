@@ -33,5 +33,5 @@ futures-util = "0.3"
 mongodb.workspace = true
 sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio"] }
 tempfile = "3"
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["time", "rt-multi-thread", "macros"] }
 anyhow.workspace = true

@@ -52,6 +52,7 @@ linqr-sqlx = { path = "adapters/linqr-sqlx", version = "=0.2.0" }
 linqr-jsondoc = { path = "adapters/linqr-jsondoc", version = "=0.2.0" }
 linqr-mongodb = { path = "adapters/linqr-mongodb", version = "=0.2.0" }
 linqr-parquet = { path = "adapters/linqr-parquet", version = "=0.2.0" }
+linqr-qdrant = { path = "adapters/linqr-qdrant", version = "=0.2.0" }
 linqr-redb = { path = "adapters/linqr-redb", version = "=0.2.0" }
 linqr-fs = { path = "adapters/linqr-fs", version = "=0.2.0" }
 linqr-stream = { path = "adapters/linqr-stream", version = "=0.2.0" }
@@ -59,12 +60,12 @@ linqr-cedar = { path = "adapters/linqr-cedar", version = "=0.2.0" }
 linqr-garde = { path = "adapters/linqr-garde", version = "=0.2.0" }
 linqr-wire = { path = "adapters/linqr-wire", version = "=0.2.0" }
 linqr-codec = { path = "adapters/linqr-codec", version = "=0.2.0" }
-mongodb = { version = "3.11", features = ["sync"] }
+mongodb = "3.11"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 rusqlite = { version = "0.43", features = ["bundled"] }
 proptest = "1.5"
-tokio = { version = "1.40", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1.40", default-features = false }
 anyhow = "1.0"
 trybuild = "1"
 

@@ -18,13 +18,14 @@ linqr-live = { workspace = true, features = ["mongo", "postgres"] }
 linqr = { workspace = true, features = ["full"] }
 linqr-cedar.workspace = true
 linqr-garde.workspace = true
-linqr-store = { workspace = true, features = ["sql", "doc", "columnar", "kv"] }
+linqr-store = { workspace = true, features = ["sql", "doc", "columnar", "kv", "vector"] }
 linqr-sqlite.workspace = true
 linqr-sqlx.workspace = true
 linqr-jsondoc.workspace = true
 linqr-mongodb.workspace = true
 linqr-parquet.workspace = true
 linqr-redb.workspace = true
+linqr-qdrant.workspace = true
 rusqlite.workspace = true
 linqr-stream.workspace = true
 linqr-fs.workspace = true
@@ -36,7 +37,7 @@ linqr-conformance = { workspace = true, features = ["proptest"] }
 serde.workspace = true
 serde_json.workspace = true
 proptest.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "rt-multi-thread", "macros"] }
 anyhow.workspace = true
 
 [[bench]]

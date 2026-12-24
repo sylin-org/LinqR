@@ -8,6 +8,8 @@ cargo add linqr linqr-sqlx
 
 Minimum supported Rust version: `1.94` (required by `sqlx`; async execution on `tokio`).
 
+Both backends are enabled by default. For a single backend, set `default-features = false` and enable `postgres` or `sqlite`.
+
 ## Example
 
 Share one `Ticket::rule` between a LinqR count and a handwritten SQLx `SELECT`:

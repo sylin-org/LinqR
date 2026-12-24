@@ -12,6 +12,7 @@ pub trait Load {
     ) -> Result<(Self::Driver, String), StorageError>;
 }
 
+#[cfg(feature = "postgres")]
 impl Load for linqr_live::postgres::Fixture<'_> {
     type Driver = linqr_sqlx::PostgresDriver<'static>;
     const NAME: &'static str = "linqr-sqlx (postgres)";
