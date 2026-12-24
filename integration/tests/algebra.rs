@@ -2067,17 +2067,19 @@ fn proptest_vector_parquet_and_redb_oracles_agree_with_memory() {
             .select(q!(|d| (d.id, d.embedding.l2_distance(probe), d.embedding.inner_product(probe))));
 
         let expected_l2 = l2_c.on(&docs).all().unwrap();
-        if let Some(input) = &live {
+        if let (Some(fixture), Some(input)) = (&qdrant, &live) {
             prop_assert_eq!(&l2_c.on(input).all().unwrap(), &expected_l2);
             prop_assert_eq!(&l2_q.on(input).all().unwrap(), &expected_l2);
-            // A pure nearest-neighbour request is eligible for the vector
-            // endpoint. The distance filter above can require a residual scan.
+            // A secondary key forces an exact scroll. Compare distances so
+            // the native search may return tied neighbours in either order.
+            fixture.0.reset_scan_stats();
             let nearest = VecDoc::plan()
                 .query(|d| d.tenant_id == 1)
-                .order_by(move |d| (d.embedding.l2_distance(probe), d.id))
+                .order_by(move |d| d.embedding.l2_distance(probe))
                 .take(top_k)
-                .select(|d| d.id);
+                .select(move |d| d.embedding.l2_distance(probe));
             prop_assert_eq!(nearest.on(input).all().unwrap(), nearest.on(&docs).all().unwrap());
+            prop_assert_eq!(fixture.0.scan_stats().vector_searches, 1);
         }
         prop_assert_eq!(l2_q.on(&docs).all().unwrap(), expected_l2.clone());
         prop_assert_eq!(l2_c.on(sq_docs).all().unwrap(), expected_l2.clone());
