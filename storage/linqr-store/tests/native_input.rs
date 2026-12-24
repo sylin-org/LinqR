@@ -31,7 +31,9 @@ impl InputRow for Record {
             Ticket::F_OPEN => FieldValue::owned(Scalar::Bool(self.2)),
             Ticket::F_TITLE => FieldValue::Text(
                 std::str::from_utf8(self.3)
-                    .map_err(StorageError::value)?
+                    .map_err(|e| StorageError::Eval(linqr::EvalError::InvalidValue(
+                        linqr::entity::EncodeError(e.to_string()),
+                    )))?
                     .into(),
             ),
             _ => return Err(StorageError::engine("unknown field")),
@@ -190,4 +192,15 @@ fn a_bad_binding_never_opens_a_reader() {
     assert!(source.clone().open_cursor_sync(request).is_err());
     assert_eq!(source.opens.load(Relaxed), 0);
     assert_eq!(source.reads.load(Relaxed), 0);
+}
+
+#[test]
+fn aggregate_classifies_invalid_values_like_other_terminals() {
+    let db = Db::new(Snapshot {
+        records: &[Record(1, 1, true, b"\xff")],
+        opens: Arc::default(),
+        reads: Arc::default(),
+    });
+    let result = db.dataset::<Ticket>().sum(|t| t.title.len());
+    assert!(matches!(result, Err(StorageError::Value(_))), "{result:?}");
 }

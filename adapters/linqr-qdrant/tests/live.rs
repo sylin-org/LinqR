@@ -260,6 +260,13 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
     let approx_db = db.with_search_mode(QdrantSearchMode::Approximate { hnsw_ef: Some(64) });
     let approx_docs = approx_db.collection_named::<EmbeddingDoc>(&coll_name);
     approx_db.reset_scan_stats();
+    // The second row falls outside the nearest one but evaluating its
+    // secondary key must still report division by zero, even in ANN mode.
+    let checked = (&approx_docs)
+        .order_by(|d| (d.embedding.l2_distance(probe), 10 / (2 - d.id)))
+        .take(1);
+    assert!(matches!(checked.all(), Err(StorageError::Eval(linqr::EvalError::DivisionByZero))));
+    assert_eq!(approx_db.scan_stats().vector_searches, 0);
     let approx_plan = plan.on(&approx_docs).explain().unwrap();
     assert!(approx_plan.uses_index());
     assert!(approx_plan.steps[0].operation.contains("approximate"));

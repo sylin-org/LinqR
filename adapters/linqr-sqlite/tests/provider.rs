@@ -505,3 +505,31 @@ async fn mapped_tables_verify_the_live_sqlite_schema() -> anyhow::Result<()> {
     ));
     Ok(())
 }
+
+#[test]
+fn collation_belongs_to_one_exact_identifier() -> anyhow::Result<()> {
+    use linqr_store::SchemaDrift;
+    #[derive(Queryable)]
+    struct Name { name: String }
+    #[derive(Queryable)]
+    struct Alternate { name_alt: String }
+    #[derive(Queryable)]
+    struct Title { title: String }
+    let conn = rusqlite::Connection::open_in_memory()?;
+    conn.execute_batch("CREATE TABLE labels (
+        name TEXT NOT NULL DEFAULT 'COLLATE NOCASE',
+        `name_alt` TEXT NOT NULL COLLATE NOCASE,
+        [title] VARCHAR(40) NOT NULL COLLATE\nNOCASE
+    )")?;
+    let db = Sqlite::from_connection(conn)?.blocking();
+    db.table_named::<Name>("labels").verify()?;
+    for (expected, result) in [
+        ("name_alt", db.table_named::<Alternate>("labels").verify()),
+        ("title", db.table_named::<Title>("labels").verify()),
+    ] {
+        assert!(matches!(result.unwrap_err().reason::<SchemaDrift>(),
+            Some(SchemaDrift::CollationMismatch {column, actual, ..})
+                if column == expected && actual == "NOCASE"));
+    }
+    Ok(())
+}

@@ -20,6 +20,25 @@ pub use linqr::entity::{
     QueryableEnum, RowAccess, Schema, SymVal,
 };
 pub use linqr::ir::*;
+
+// Negating an ordinary comparison accepts null operands. Its complement
+// would discard those rows. Nullable equality already treats null as a value.
+#[cfg(any(feature = "columnar", feature = "vector"))]
+pub(crate) fn filter_comparison(
+    node: &ExprNode, nodes: &[TypedNode], negated: bool,
+) -> Option<FieldComparison> {
+    let mut cmp = node.field_comparison(nodes)?;
+    if negated {
+        if let ExprNode::Cmp(_, a, b) = node
+            && (nodes[a.0 as usize].ty.nullable || nodes[b.0 as usize].ty.nullable)
+        {
+            return None;
+        }
+        cmp.op = cmp.op.complement_non_null();
+    }
+    Some(cmp)
+}
+
 pub use linqr::join::*;
 pub use linqr::query::{AsyncExecutor, BoxFuture, Collect, Executor, Fetch, LinqSource, Query};
 pub use linqr::value::{Date, Decimal, Timestamp, Uuid};

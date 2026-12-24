@@ -397,7 +397,7 @@ impl<T> Topology<'_, T> {
                     let layer = &layers[depth];
                     let matches = layer.matches(if depth == 0 { 0 } else { indices[layer.parent] });
                     if skip > 0 && depth + 1 == layers.len() {
-                        offsets[depth] = std::mem::take(&mut skip) as usize;
+                        offsets[depth] = window_index(std::mem::take(&mut skip));
                     }
                     let Some(&i) = matches.get(offsets[depth]) else {
                         offsets[depth] = 0;

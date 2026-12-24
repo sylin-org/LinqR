@@ -25,9 +25,15 @@ use linqr::ir::{
 use std::convert::Infallible;
 use std::sync::Arc;
 
-/// Default vector collection name for `schema` (snake_case plural of the entity name).
+/// Schema note owner for vector collections.
+pub const OWNER: &str = "vector";
+
+/// Read the vector collection mapping, falling back to the relational table
+/// and then the pluralized entity name.
 pub fn collection_name(schema: &Schema) -> String {
-    crate::default_plural_name(schema.entity)
+    schema.note(OWNER, "collection")
+        .or_else(|| schema.note("relational", "table"))
+        .map_or_else(|| crate::default_plural_name(schema.entity), str::to_owned)
 }
 
 /// Caller-selected execution accuracy mode for vector database adapters.
@@ -55,6 +61,8 @@ pub enum SearchExactness {
 /// compiled [`VectorPlan`]s can be cached safely in [`ArtifactCache`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VectorFilter {
+    /// No row qualifies.
+    AlwaysFalse,
     /// `field == param` (non-null equality on a column).
     Eq(FieldId, ParamId),
     /// `field != param`.
@@ -174,6 +182,11 @@ impl PlanCompiler for VectorCompiler {
 
 static VECTOR_PLAN_CACHE: ArtifactCache<VectorPlan> = ArtifactCache::new();
 
+/// Statistics for the shared vector plan cache.
+pub fn vector_cache_stats() -> crate::cache::ArtifactCacheStats {
+    VECTOR_PLAN_CACHE.stats()
+}
+
 /// Compiles or fetches a cached [`VectorPlan`] for `template`.
 pub fn compile_cached_vector(template: &PhysicalTemplate) -> (Arc<VectorPlan>, bool) {
     VECTOR_PLAN_CACHE
@@ -204,7 +217,7 @@ fn extract_block0_filter(
     let mut pushed = Vec::new();
     let mut all_pushed = true;
     let complete = visit_infallible_prefix(nodes, filter_id, &mut |cid| {
-        if let Some(vf) = lower_infallible_filter(schema, nodes, cid) {
+        if let Some(vf) = lower_infallible_filter(schema, nodes, cid, false) {
             pushed.push(vf);
         } else {
             all_pushed = false;
@@ -222,15 +235,18 @@ fn lower_infallible_filter(
     schema: &'static Schema,
     nodes: &[TypedNode],
     expr: ExprId,
+    negated: bool,
 ) -> Option<VectorFilter> {
     let node = &nodes[expr.0 as usize].op;
     match node {
+        ExprNode::ConstBool(value) => (*value == negated).then_some(VectorFilter::AlwaysFalse),
+        ExprNode::Not(inner) => lower_infallible_filter(schema, nodes, *inner, !negated),
         ExprNode::And(items) | ExprNode::Or(items) => {
             let children = items
                 .iter()
-                .map(|&c| lower_infallible_filter(schema, nodes, c))
+                .map(|&c| lower_infallible_filter(schema, nodes, c, negated))
                 .collect::<Option<Vec<_>>>()?;
-            Some(if matches!(node, ExprNode::And(_)) {
+            Some(if matches!(node, ExprNode::And(_)) != negated {
                 VectorFilter::And(children)
             } else {
                 VectorFilter::Or(children)
@@ -239,32 +255,24 @@ fn lower_infallible_filter(
         ExprNode::Field(fid)
             if schema.col(*fid).ty == ColType::Bool && !schema.col(*fid).nullable =>
         {
-            Some(VectorFilter::BoolEq(*fid, true))
+            Some(VectorFilter::BoolEq(*fid, !negated))
         }
-        ExprNode::Not(inner) => match nodes[inner.0 as usize].op {
-            ExprNode::Field(fid)
-                if schema.col(fid).ty == ColType::Bool && !schema.col(fid).nullable =>
-            {
-                Some(VectorFilter::BoolEq(fid, false))
-            }
-            _ => None,
-        },
-        ExprNode::IsNull(inner) => match nodes[inner.0 as usize].op {
-            ExprNode::Field(fid) => Some(VectorFilter::IsNull(fid)),
-            _ => None,
-        },
-        ExprNode::IsNotNull(inner) => match nodes[inner.0 as usize].op {
-            ExprNode::Field(fid) => Some(VectorFilter::IsNotNull(fid)),
-            _ => None,
-        },
-        ExprNode::InSet(inner, pid) => match nodes[inner.0 as usize].op {
+        ExprNode::IsNull(inner) | ExprNode::IsNotNull(inner) => {
+            let ExprNode::Field(fid) = nodes[inner.0 as usize].op else { return None };
+            Some(if matches!(node, ExprNode::IsNull(_)) != negated {
+                VectorFilter::IsNull(fid)
+            } else {
+                VectorFilter::IsNotNull(fid)
+            })
+        }
+        ExprNode::InSet(inner, pid) if !negated => match nodes[inner.0 as usize].op {
             ExprNode::Field(fid) if is_filterable_payload_col(schema.col(fid).ty) => {
                 Some(VectorFilter::InSet(fid, *pid))
             }
             _ => None,
         },
         _ => {
-            let cmp = node.field_comparison(nodes)?;
+            let cmp = crate::plan::filter_comparison(node, nodes, negated)?;
             let (fid, eff_op, pid) = (cmp.field, cmp.op, cmp.param);
             let ty = schema.col(fid).ty;
             if !is_filterable_payload_col(ty) {
@@ -351,6 +359,11 @@ fn extract_search_op(template: &PhysicalTemplate) -> Option<VectorSearchOp> {
         return None;
     };
     let primary = keys.first()?;
+    // Native ranking checks the primary distance only. Taking a prefix
+    // must not hide errors in another key, even a normalized-away key.
+    if block.order_checks.iter().any(|&id| id != primary.expr) {
+        return None;
+    }
     let ExprNode::VectorDistance { metric, lhs, rhs } = template.nodes[primary.expr.0 as usize].op
     else {
         return None;
@@ -408,6 +421,7 @@ mod tests {
     use linqr::{Fetch, Vector};
 
     #[derive(Queryable)]
+    #[linqr(note("vector", "collection", "articles"))]
     struct Chunk {
         #[linqr(key)]
         id: u64,
@@ -493,5 +507,44 @@ mod tests {
         assert!(vp.relations[0].access.pre_filter.is_none());
         assert!(!vp.relations[0].access.fully_pushed_filter);
         assert!(vp.search.is_none());
+    }
+
+    #[test]
+    fn mapped_collection_name() {
+        assert_eq!(collection_name(Chunk::schema()), "articles");
+    }
+
+    #[test]
+    fn checked_secondary_order_prevents_early_top_k() {
+        let q = Vector::new([1., 0., 0.]);
+        let plan = Chunk::plan()
+            .order_by(|c| (c.embedding.l2_distance(q), 10 / c.tenant_id))
+            .take(1);
+        let (tpl, _) = lower_to_physical(None, &plan, Fetch::All).unwrap();
+        assert!(compile_vector_plan(&tpl).search.is_none());
+    }
+
+    #[test]
+    fn raw_negation_preserves_null_semantics() {
+        let schema = Chunk::schema();
+        let mut arena = crate::plan::PlanArena::for_schema(schema);
+        let id = arena.intern(ExprNode::Field(Chunk::F_ID));
+        let active = arena.intern(ExprNode::Field(Chunk::F_ACTIVE));
+        let zero = arena.bind_param(Scalar::U64(0));
+        let null = arena.bind_param(Scalar::Null);
+        let missing = arena.intern(ExprNode::Cmp(CmpOp::Lt, id, null));
+        let accepts_null = arena.intern(ExprNode::Not(missing));
+        let cmp = arena.intern(ExprNode::Cmp(CmpOp::Gt, id, zero));
+        let and = arena.intern(ExprNode::And(vec![cmp, active]));
+        let or = arena.intern(ExprNode::Or(vec![cmp, active]));
+        let neither = arena.intern(ExprNode::Not(or));
+        let not_both = arena.intern(ExprNode::Not(and));
+        let never = arena.intern(ExprNode::ConstBool(false));
+        let extract = |root| lower_infallible_filter(schema, arena.nodes(), root, false);
+        assert!(extract(accepts_null).is_none());
+        assert!(matches!(extract(neither), Some(VectorFilter::And(items))
+            if matches!(items[0], VectorFilter::Le(..))));
+        assert!(matches!(extract(not_both), Some(VectorFilter::Or(_))));
+        assert!(extract(never).is_some());
     }
 }

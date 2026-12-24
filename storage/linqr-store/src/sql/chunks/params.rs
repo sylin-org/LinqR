@@ -36,15 +36,6 @@ pub enum RelationalValueIssue {
     ExpectedList { param_index: usize },
 }
 
-fn has_embedded_nul(s: &Scalar) -> bool {
-    match s {
-        Scalar::Str(text) => text.contains('\0'),
-        Scalar::Sym(sym) => sym.name().contains('\0'),
-        Scalar::List(items) => items.iter().any(has_embedded_nul),
-        _ => false,
-    }
-}
-
 /// Validates a runtime [`Scalar`] against relational 64-bit signed integer, finite float, and NUL-free text domains.
 pub fn check_relational_scalar(
     value: &Scalar,
@@ -53,7 +44,7 @@ pub fn check_relational_scalar(
     if let Some(err) = value.invalid_reason() {
         return Err(RelationalValueIssue::InvalidScalar(err.clone()));
     }
-    if has_embedded_nul(value) {
+    if crate::contains_nul(value) {
         return Err(RelationalValueIssue::EmbeddedNul { param_index });
     }
     if value.non_finite() {

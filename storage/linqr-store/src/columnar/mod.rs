@@ -195,7 +195,8 @@ fn normalized_bound<'a>(ty: ColType, value: &'a Scalar) -> Option<std::borrow::C
 fn finite_bounds(ty: ColType, cs: &ColumnStats) -> Option<(Scalar, Scalar)> {
     let min = cs.min.as_ref()?;
     let max = cs.max.as_ref()?;
-    if matches!(ty, ColType::F64) && !cs.exact_bounds {
+    // Truncated strings and byte arrays are prefixes, not safe upper bounds.
+    if !cs.exact_bounds && matches!(ty, ColType::F64 | ColType::Text | ColType::Bytes | ColType::Sym) {
         return None;
     }
     let min = normalized_bound(ty, min)?.into_owned();
@@ -429,25 +430,9 @@ fn extract_infallible(
             ExprNode::Field(field) => Some(Filter::InSet { field, param: *p }),
             _ => None,
         },
-        // An ordinary comparison with either operand absent is false. Its
-        // negation accepts that row, which the complementary operator would skip.
-        ExprNode::Cmp(_, a, b)
-            if negated && (nodes[a.0 as usize].ty.nullable || nodes[b.0 as usize].ty.nullable) =>
-        {
-            None
-        }
         _ => {
-            let FieldComparison {
-                field,
-                op,
-                param,
-                null_safe,
-            } = node.field_comparison(nodes)?;
-            let op = if negated {
-                op.complement_non_null()
-            } else {
-                op
-            };
+            let FieldComparison { field, op, param, null_safe } =
+                crate::plan::filter_comparison(node, nodes, negated)?;
             match op {
                 CmpOp::Eq => Some(Filter::Eq {
                     field,
@@ -486,6 +471,29 @@ mod tests {
         }
         fn column_stats(&self, col_idx: usize) -> Option<ColumnStats> {
             self.cols.get(&col_idx).cloned()
+        }
+    }
+
+    #[test]
+    fn truncated_prefixes_cannot_exclude_longer_values() {
+        #[derive(Queryable)]
+        struct Entry { name: String, raw: Vec<u8> }
+        for (field, prefix, value) in [
+            (Entry::F_NAME, Scalar::Str("a".into()), Scalar::Str("abc".into())),
+            (Entry::F_RAW, Scalar::Bytes(vec![1]), Scalar::Bytes(vec![1, 2])),
+        ] {
+            let stats = FakeStats {
+                rows: 1,
+                cols: HashMap::from([(field.0 as usize, ColumnStats {
+                    row_count: 1,
+                    null_count: Some(0),
+                    min: Some(prefix.clone()),
+                    max: Some(prefix),
+                    exact_bounds: false,
+                })]),
+            };
+            assert!(eval_eq(Entry::schema(), field, &value, false, &stats));
+            assert!(eval_cmp(Entry::schema(), field, CmpOp::Ge, &value, &stats));
         }
     }
 

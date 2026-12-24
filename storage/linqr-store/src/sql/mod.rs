@@ -92,6 +92,61 @@ fn sqlite_expected_type(col_ty: linqr::entity::ColType) -> &'static str {
     }
 }
 
+// Only column clauses at depth one matter. Ignore CHECKs and type arguments,
+// and keep commas and keywords inside comments or quoted tokens inert.
+fn sqlite_collations(ddl: &str) -> std::collections::BTreeMap<String, String> {
+    let mut result = std::collections::BTreeMap::new();
+    let mut chars = ddl.chars().peekable();
+    let mut depth = 0usize;
+    let mut name = None::<String>;
+    let mut collate = false;
+    let word = |c: &char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    while let Some(c) = chars.next() {
+        let mut token = String::new();
+        match c {
+            '-' if chars.next_if_eq(&'-').is_some() => {
+                chars.find(|&ch| ch == '\n');
+            }
+            '/' if chars.next_if_eq(&'*').is_some() => {
+                while let Some(ch) = chars.next() {
+                    if ch == '*' && chars.next_if_eq(&'/').is_some() { break; }
+                }
+            }
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 1 => {
+                name = None;
+                collate = false;
+            }
+            '"' | '`' | '[' | '\'' => {
+                let end = if c == '[' { ']' } else { c };
+                while let Some(ch) = chars.next() {
+                    if ch == end && (end == ']' || chars.next_if_eq(&end).is_none()) { break; }
+                    token.push(ch);
+                }
+            }
+            _ if word(&c) => {
+                token.push(c);
+                while let Some(ch) = chars.next_if(word) { token.push(ch); }
+            }
+            _ => continue,
+        }
+        if depth != 1 || token.is_empty() { continue; }
+        token.make_ascii_uppercase();
+        if let Some(column) = &name {
+            if collate {
+                result.insert(column.clone(), token);
+                collate = false;
+            } else {
+                collate = word(&c) && token == "COLLATE";
+            }
+        } else {
+            name = Some(token);
+        }
+    }
+    result
+}
+
 /// Validates live SQLite catalog metadata against `schema`, returning [`crate::SchemaDrift`] on mismatch.
 pub fn verify_sqlite_catalog(
     table: &str,
@@ -106,7 +161,7 @@ pub fn verify_sqlite_catalog(
             table: table.to_owned(),
         }));
     }
-    let ddl_upper = create_sql.map(|s| s.to_ascii_uppercase());
+    let collations = create_sql.map(sqlite_collations).unwrap_or_default();
     for col in &schema.columns {
         let expected_name = column_name(col);
         let Some(actual) = columns
@@ -135,38 +190,16 @@ pub fn verify_sqlite_catalog(
                 actual_nullable: true,
             }));
         }
-        if matches!(
-            col.ty,
-            linqr::entity::ColType::Text | linqr::entity::ColType::Sym
-        ) {
-            if let Some(ddl) = ddl_upper.as_deref() {
-                let col_up = expected_name.to_ascii_uppercase();
-                // Check if the column clause specifies a non-BINARY collation (NOCASE / RTRIM).
-                for part in ddl.split([',', '(', ')']) {
-                    let trimmed = part.trim();
-                    let starts_with_col = trimmed
-                        .trim_start_matches('"')
-                        .trim_start_matches('`')
-                        .starts_with(&col_up);
-                    if starts_with_col {
-                        if let Some(pos) = trimmed.find("COLLATE ") {
-                            let coll = trimmed[pos + 8..]
-                                .split_whitespace()
-                                .next()
-                                .unwrap_or("")
-                                .trim_matches('"');
-                            if !coll.is_empty() && coll != "BINARY" {
-                                return Err(StorageError::engine(SchemaDrift::CollationMismatch {
-                                    table: table.to_owned(),
-                                    column: expected_name,
-                                    expected: "BINARY".to_owned(),
-                                    actual: coll.to_owned(),
-                                }));
-                            }
-                        }
-                    }
-                }
-            }
+        if matches!(col.ty, linqr::entity::ColType::Text | linqr::entity::ColType::Sym)
+            && let Some(actual) = collations.get(&expected_name.to_ascii_uppercase())
+            && actual != "BINARY"
+        {
+            return Err(StorageError::engine(SchemaDrift::CollationMismatch {
+                table: table.to_owned(),
+                column: expected_name,
+                expected: "BINARY".to_owned(),
+                actual: actual.clone(),
+            }));
         }
     }
     if !schema.key.is_empty() {

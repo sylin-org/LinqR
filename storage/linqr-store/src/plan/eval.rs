@@ -128,6 +128,10 @@ fn barrier(block: &QueryBlock) -> bool {
     !block.semi_joins.is_empty() || !local_keys(block).is_empty()
 }
 
+fn window_index(count: u64) -> usize {
+    usize::try_from(count).unwrap_or(usize::MAX)
+}
+
 fn bind_selection<E>(
     blocks: &[QueryBlock],
     params: &[Scalar],
@@ -143,10 +147,10 @@ fn bind_selection<E>(
         }
         let WindowBounds { skip, take } = block.window.resolve(params);
         if skip > 0 {
-            selection.skip(skip as usize);
+            selection.skip(window_index(skip));
         }
         if let Some(n) = take {
-            selection.take(n as usize);
+            selection.take(window_index(n));
         }
     }
     Ok(selection)
@@ -632,7 +636,8 @@ impl crate::PhysicalRequest<'_> {
         };
         if let TerminalDemand::Aggregate(ops) = &tpl.demand {
             let row = Inputs::new(&params, inputs)
-                .root(&tpl, |scan, rows| scan.aggregate(rows, &tpl, ops))?;
+                .root(&tpl, |scan, rows| scan.aggregate(rows, &tpl, ops))
+                .map_err(classify)?;
             return Ok(FusedCursor::buffered(vec![row], exact));
         }
         if tpl.join.is_some() || !tpl.groups.is_empty() || tpl.blocks.iter().any(barrier) {
@@ -799,6 +804,18 @@ mod tests {
     use super::*;
     use linqr::prelude::*;
     use std::cell::Cell;
+
+    #[test]
+    fn window_counts_larger_than_the_address_space_do_not_wrap() {
+        // A physical request can carry wider bindings than a local usize.
+        let rows = [1_u64, 2];
+        let count = |plan: &linqr::Plan<u64>| {
+            let (tpl, _) = lower_to_physical(None, plan, Fetch::All).unwrap();
+            eval_fused_count(&tpl, &[Scalar::U64(1 << 32)], &rows).unwrap()
+        };
+        assert_eq!(count(&u64::plan().skip(1)), 0);
+        assert_eq!(count(&u64::plan().take(1)), 2);
+    }
 
     #[test]
     fn aggregate_refuses_a_row_plan_before_reading_inputs() {

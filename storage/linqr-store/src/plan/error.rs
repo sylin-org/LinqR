@@ -192,6 +192,7 @@ impl std::error::Error for StorageError {
 pub fn contains_nul(value: &Scalar) -> bool {
     match value {
         Scalar::Str(s) => s.contains('\0'),
+        Scalar::Sym(sym) => sym.name().contains('\0'),
         Scalar::List(items) => items.iter().any(contains_nul),
         _ => false,
     }
@@ -235,3 +236,10 @@ pub fn exact_int_to_f64(
     }
 }
 
+
+#[test]
+fn nul_checks_reach_nested_enum_names() {
+    let sym = SymVal { ord: 0, variants: &["bad\0name"] };
+    assert!(contains_nul(&Scalar::List(vec![Scalar::Sym(sym)])));
+    assert!(!contains_nul(&Scalar::Bytes(vec![0])));
+}

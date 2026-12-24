@@ -114,6 +114,7 @@ fn null_test(col: &ColumnDef, negated: bool) -> Value {
 
 fn translate_node(schema: &Schema, node: &VectorFilter, params: &[Scalar]) -> Option<Value> {
     match node {
+        VectorFilter::AlwaysFalse => Some(json!({"has_id": []})),
         VectorFilter::BoolEq(fid, expected) => {
             let col = schema.col(*fid);
             Some(json!({
