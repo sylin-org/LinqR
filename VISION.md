@@ -24,6 +24,11 @@ but no titles in its output. A list may need to own the titles it returns.
 A subscription must distinguish a change to the visible answer from an edit
 to a hidden field. The application should only have to state the rule once.
 
+The [native reader](storage/linqr-store/tests/native_input.rs) exercises the
+first three answers. [Following a permitted queue](examples/review_queue/examples/follow.rs)
+shows how one selection handles a baseline, incoming tickets and a gap in
+the change log.
+
 | Decision | Who has the facts? |
 | --- | --- |
 | What qualifies, in what order, with which observable errors? | The typed logical model and core evaluator |
@@ -67,7 +72,7 @@ Adoption stays incremental: a crate that only wants a filter on a slice stops at
 
 `linqr` owns query composition, expression semantics, domain policies, column and row guards (`Permit<T>`), formal filter verification, standing-query routing (`Router<T>`), lazy execution (`Exec`), pull cursors (`Rows`), execution observation (`Monitor`), and in-memory evaluation.
 
-`linqr-store` lowers a logical plan or multi-relation join DAG into a value-free `PhysicalTemplate` and separates the bound values for each run. Relational adapters share `linqr_store::sql` (including index DDL advice) and document adapters share `linqr_store::doc`, with no runtime dependencies outside the workspace. Each database adapter binds the request, runs it, and decodes the result, leaving index selection, access paths, and join algorithms to the database. Stream sources talk to `linqr` directly.
+`linqr-store` lowers a logical plan or multi-relation join DAG into a value-free `PhysicalTemplate` and separates the bound values for each run. Relational adapters share `linqr_store::sql` (including index DDL advice) and document adapters share `linqr_store::doc`, with no runtime dependencies outside the workspace. A driver can execute a whole query in its database or supply native candidates through `InputDriver`. A candidate can lend its fields to the shared evaluator while its own read guard, batch or JSON point stays alive. Stream sources talk to `linqr` directly.
 
 Third-party adapters get the same lowering and conformance tools as the in-repo providers. See the [architecture](docs/ARCHITECTURE.md) and [adapter guide](docs/ADAPTERS.md).
 

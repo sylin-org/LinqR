@@ -566,6 +566,7 @@ impl ColumnType for char {
     }
 }
 impl ColumnType for Vec<u8> {
+    const SCAN_READ: Option<NativeRead<Self>> = Some(NativeRead::Bytes(Vec::as_slice));
     const VALIDATES: bool = false;
     const COL: ColType = ColType::Bytes;
     const DOMAIN: ScalarDomain = ScalarDomain::Bytes;

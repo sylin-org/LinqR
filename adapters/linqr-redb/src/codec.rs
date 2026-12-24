@@ -3,7 +3,7 @@
 use crate::{KvPlan, RedbRefusal};
 use linqr::ir::{ColType, ColumnDef, FieldId};
 use linqr::{Decimal, DecodeError, Queryable};
-use linqr_store::{enum_value, InputRow, Real, Scalar, StorageError};
+use linqr_store::{enum_value, FieldValue, InputRow, Real, Scalar, StorageError};
 
 const TAG_NULL: u8 = 0;
 const TAG_BOOL: u8 = 1;
@@ -18,29 +18,6 @@ const TAG_TIMESTAMP: u8 = 9;
 const TAG_DATE: u8 = 10;
 const TAG_UUID: u8 = 11;
 const TAG_VECTOR: u8 = 12;
-
-/// Validates bound query parameters for non-finite floats or invalid scalars before execution.
-pub fn validate_params(params: &[Scalar]) -> Result<(), StorageError> {
-    fn check_one(s: &Scalar) -> Result<(), StorageError> {
-        match s {
-            Scalar::F64(r) if !r.is_finite() => {
-                Err(StorageError::value(RedbRefusal::NonFiniteFloat))
-            }
-            Scalar::Invalid(e) => Err(StorageError::value(e.clone())),
-            Scalar::List(items) => {
-                for item in items {
-                    check_one(item)?;
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-    for p in params {
-        check_one(p)?;
-    }
-    Ok(())
-}
 
 /// Encodes an entity's leaf columns into compact binary bytes, validating every cell.
 pub fn encode_entity<T: Queryable>(row: &T) -> Result<Vec<u8>, StorageError> {
@@ -152,7 +129,7 @@ pub(super) struct Entry {
 }
 
 impl InputRow for Entry {
-    fn read(&self, field: FieldId) -> Result<std::borrow::Cow<'_, Scalar>, StorageError> {
+    fn read(&self, field: FieldId) -> Result<FieldValue<'_>, StorageError> {
         let plan = &self.plan.relations[self.slot];
         let value = self.guard.value();
         let idx = usize::from(field.0);
@@ -178,7 +155,7 @@ impl InputRow for Entry {
         self.next.set((idx + 1, value.len() - bytes.len()));
         let Some(raw) = raw else {
             return if col.nullable {
-                Ok(std::borrow::Cow::Owned(Scalar::Null))
+                Ok(FieldValue::owned(Scalar::Null))
             } else {
                 Err(StorageError::engine(DecodeError(format!(
                     "NULL stored in non-nullable redb column '{}'",
@@ -187,7 +164,7 @@ impl InputRow for Entry {
             };
         };
         let mut raw = raw;
-        Ok(std::borrow::Cow::Owned(match col.ty {
+        Ok(FieldValue::owned(match col.ty {
             ColType::Bool => Scalar::Bool(raw[0] != 0),
             ColType::I64 => Scalar::I64(i64::from_le_bytes(read(&mut raw)?)),
             ColType::U64 => Scalar::U64(u64::from_le_bytes(read(&mut raw)?)),
@@ -208,7 +185,7 @@ impl InputRow for Entry {
                     StorageError::engine(DecodeError(format!("invalid UTF-8: {e}")))
                 })?;
                 if col.ty == ColType::Text {
-                    Scalar::Str(text.to_owned())
+                    return Ok(FieldValue::Text(text.into()));
                 } else {
                     enum_value(
                         linqr::ir::EnumMeta {
@@ -224,7 +201,7 @@ impl InputRow for Entry {
                     })?
                 }
             }
-            ColType::Bytes => Scalar::Bytes(raw.to_vec()),
+            ColType::Bytes => return Ok(FieldValue::Bytes(raw.into())),
             ColType::Timestamp => Scalar::Timestamp(i64::from_le_bytes(read(&mut raw)?)),
             ColType::Date => Scalar::Date(i32::from_le_bytes(read(&mut raw)?)),
             ColType::Uuid => Scalar::Uuid(u128::from_le_bytes(read(&mut raw)?)),

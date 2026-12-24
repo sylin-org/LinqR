@@ -17,7 +17,9 @@ The records below link each milestone to its implementation or measurements.
 | M4 | Incremental keyed CDC (`KeyedCdcState`), sealed `Router` subscriptions, shared acquisition benchmarks | Implemented | [ADR 0058](adr/0058-incremental-keyed-cdc-and-sealed-router-subscriptions.md), [measurements](VERIFICATION.md#keyed-subscription-measurements-m4) |
 | M5 | Explicit-time sliding window counts (`Feed::sliding_window_count`) with live/replay parity | Implemented | [ADR 0059](adr/0059-explicit-time-sliding-windows-and-replay.md) |
 | M6 | One visible state for snapshots and ordered changes. The host chooses acquisition. | Implemented | [Mixed traces](VERIFICATION.md#mixed-subscription-traces-m62), [host policy](VERIFICATION.md#host-policy-m64) |
-| M7.1–M7.16 | Demand-driven selection, decoding, join multiplicity, result ownership and borrowed expressions | Implemented | [Execution](ARCHITECTURE.md#ordering-and-selecting-buffered-rows), [allocation checks](VERIFICATION.md#measured-cost-of-capture) |
+| M7.1–M7.17 | Demand-driven selection, decoding, join multiplicity, result ownership and borrowed native fields | Implemented | [Execution](ARCHITECTURE.md#ordering-and-selecting-buffered-rows), [allocation checks](VERIFICATION.md#measured-cost-of-capture) |
+| M8 | Shared execution for synchronous native readers and a provider with no compiler features | Implemented | [Decisions and checks](#m8--thin-adapters) |
+| M9 | One permitted selection across snapshots, routed inserts and recovery | Reference example | [Integration walkthrough](#m9--integration-simplicity) |
 
 <a id="m5-give-time-an-explicit-meaning"></a>
 
@@ -30,33 +32,48 @@ Retain an experiment only when it improves the system as a whole.
 
 ### M7.17 — Native values
 
-Trace a field from native storage through a predicate to an owned result.
-Compare `Operand`, `Key`, `ColumnVisitor`, `RowAccess` and `InputRow` by
-lifetime and purpose. Try lending text directly from Arrow, redb and JSON
-using the existing evaluator. Check skipped and invalid fields, repeated
-reads, nulls, joins and results that outlive the reader. Measure allocations
-with a wide payload and an owned-output control. Leave conversions such as
-hex decoding with the source that understands the encoding.
+**Implemented.** [Field values](ARCHITECTURE.md#borrowing-expression-inputs)
+let one evaluator compare and hash text and bytes borrowed from typed
+entities, scalar cells and native readers. The source owns the lifetime
+and any required conversion. [Allocation controls](VERIFICATION.md#measured-cost-of-capture)
+separate borrowed comparisons from owned output.
 
 ### M8 — Thin adapters
 
-| Step | Experiment | Evidence for keeping it |
+**Implemented for synchronous native candidates.** Keep the shared path where
+the driver supplies candidates for local evaluation. Drivers that execute a
+complete database query still own their native cursors and result decoding.
+
+| Step | Decision | Evidence |
 | --- | --- | --- |
-| M8.1 | Trace one request across the KV, columnar and vector families. Identify each repeated decision and its owner. | An inventory distinguishes portable work from native access, snapshot and error handling. |
-| M8.2 | Share request preparation and relation binding where the same facts are available. | Rebinding parameters and relation names works without retaining either in cached artifacts. Invalid inputs fail before acquisition where possible. |
-| M8.3 | Resolve native access and identify the work still due locally. | Exact and approximate searches, residual filters, ties and windows agree with their declared contracts. A pushed window applies once. |
-| M8.4 | Derive explanations and execution from the same decisions. | Compare reported access with actual field reads, row groups, transfers and fallback. Distinguish estimates from observed work and protect sealed scopes. |
-| M8.5 | Remove repeated decoding, cursor and output plumbing. | Short reads, totals, first failures, cancellation and resource release agree across the affected paths. |
-| M8.6 | Build a provider from scratch against the public interfaces. | Record source-specific code, repeated decisions, dependencies and conformance coverage. Remove any abstraction the exercise fails to justify. |
+| M8.1 | Separate native access and buffer lifetime from portable query operations. | [Source inventory](ARCHITECTURE.md#native-access-and-local-work) |
+| M8.2 | Check binding counts, validate parameters and align enums before opening inputs. Cache the template alone. | [Request preparation](../storage/linqr-store/src/plan/eval.rs), [binding tests](../storage/linqr-store/tests/native_input.rs) |
+| M8.3 | Resolve native access with the current bindings. Consume an offset and limit only after successful native ranking. | [Exact and approximate Qdrant search, secondary ordering and offsets](../adapters/linqr-qdrant/tests/live.rs) |
+| M8.4 | Derive structural explanation from the same access decisions and local barriers. Keep observed reads separate. | [Bound key lookups](../adapters/linqr-redb/tests/provider.rs), [batch and file plans](../adapters/linqr-parquet/tests/provider.rs), [network requests](../adapters/linqr-qdrant/tests/scroll.rs) |
+| M8.5 | Let `InputDriver` inherit short reads, counts, typed decoding and cursor totals. | [Shared implementation](../storage/linqr-store/src/plan/eval.rs), [provider checks](VERIFICATION.md) |
+| M8.6 | Require no storage compiler for native scans or field demand. | [Public single-relation provider](../storage/linqr-store/tests/native_input.rs), [adapter guide](ADAPTERS.md#supplying-native-rows) |
+
+The small provider is an integration test. Full certification, multi-relation
+support and native indexing remain separate claims. Before extending this
+interface to asynchronous drivers, demonstrate a second source with the same
+resource lifetime, cancellation and error requirements.
 
 ### M9 — Integration simplicity
 
-Use one domain rule in an application that registers a source, inspects a
-query, runs a scoped answer and follows permitted changes. Exercise denied
-fields, capability discovery, a refused operation and recovery after a gap.
-Compare how many times a caller states the rule, supplies authority or
-reconstructs an answer. Keep host choices explicit. Use the smallest
-successful example as the entry point for new users.
+**Reference application implemented.** The [short walkthrough](../examples/review_queue/examples/follow.rs)
+registers one ticket schema, defines one permit and states the business rule
+once. Discovery and compilation both receive the permit and capacity.
+A single checked selection serves inspection, the initial snapshot, routed
+inserts and recovery. A hidden edit advances the revision silently. After a
+history gap the host supplies a fresh complete snapshot. One client map
+applies both batches and baselines.
+
+The host still converts presented rows into keyed pairs and chooses when to
+read a complete answer. The example's incremental source emits inserts only.
+Use the [mixed traces](VERIFICATION.md#mixed-subscription-traces-m62) for
+edits, exits and key changes. Before adding a convenience API, find a second
+consumer with the same conversion and authority requirements. Keep acquisition
+and grant changes explicit.
 
 ## Path to 1.0.0
 

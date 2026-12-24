@@ -370,6 +370,25 @@ fn btree_point_get_multi_point_and_composite_key_range_avoid_full_scans() {
     assert_eq!(plan.engine, "redb");
     assert!(plan.uses_index());
     assert!(!plan.scans_table());
+
+    let sealed = tbl.scoped(|e| e.tenant == 4);
+    let access = sealed.query(|e| e.seq == 10).explain().unwrap();
+    assert!(!access.to_string().contains("tenant"));
+    assert_eq!(access.steps[0].operation, "KV_POINT_GET");
+
+    // The same cached membership shape resolves differently at each binding.
+    for (targets, step, reads) in [
+        (vec![-5i64], "KV_POINT_GET", 1),
+        (vec![-5, 0, 10], "KV_MULTI_POINT_GET", 3),
+    ] {
+        db.reset_scan_stats();
+        let query = Entry::plan().query(|e| e.tenant == 4 && e.seq.is_in(&targets));
+        let explanation = tbl.apply(&query).explain().unwrap();
+        assert_eq!(explanation.steps[0].operation, step);
+        assert_eq!(db.scan_stats().point_lookups, 0);
+        assert_eq!(tbl.apply(&query).count().run().unwrap(), reads);
+        assert_eq!(db.scan_stats().point_lookups, reads as u64);
+    }
 }
 
 #[test]
@@ -484,4 +503,52 @@ fn single_file_persistence_and_three_way_redb_parquet_sqlite_seam_join() {
         .run()
         .unwrap();
     assert_eq!(rows, vec![("ada".into(), 12)]);
+}
+
+#[test]
+fn text_and_bytes_borrow_the_guard_across_repeated_reads() {
+    use linqr_store::{FieldValue, InputDriver, InputRow};
+    use std::borrow::Cow;
+    #[derive(Queryable)]
+    struct Doc {
+        #[linqr(key)]
+        id: u64,
+        text: String,
+        bytes: Vec<u8>,
+    }
+    let db = Redb::in_memory().unwrap();
+    db.replace_named(
+        "docs",
+        &[Doc {
+            id: 1,
+            text: "hello".into(),
+            bytes: vec![0, 65],
+        }],
+    )
+    .unwrap();
+    let (template, params) =
+        linqr_store::lower_to_physical(None, Doc::plan().all().plan(), linqr::Fetch::All).unwrap();
+    let mut request = PhysicalRequest {
+        template,
+        params,
+        relations: &["docs".into()],
+        exact_output_total: false,
+    };
+    let mut inputs = db.driver().inputs(&mut request).unwrap();
+    let row = inputs[0].next().unwrap().unwrap();
+    drop(inputs);
+    let FieldValue::Bytes(Cow::Borrowed(b)) = row.read(Doc::F_BYTES).unwrap() else {
+        panic!()
+    };
+    let FieldValue::Text(Cow::Borrowed(t)) = row.read(Doc::F_TEXT).unwrap() else {
+        panic!()
+    };
+    assert_eq!(t, "hello");
+    let FieldValue::Bytes(Cow::Borrowed(again)) = row.read(Doc::F_BYTES).unwrap() else {
+        panic!()
+    };
+    assert!(std::ptr::eq(b, again));
+    let owned = row.read(Doc::F_BYTES).unwrap().into_owned();
+    drop(row);
+    assert_eq!(owned, Scalar::Bytes(vec![0, 65]));
 }

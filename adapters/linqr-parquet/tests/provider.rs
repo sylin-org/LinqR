@@ -351,6 +351,15 @@ fn directory_persistence_external_parquet_files_and_record_batches_work() {
     )
     .unwrap();
     mem.register_record_batches("live_batch", vec![batch]);
+    let explanation = mem
+        .dataset_named::<Item>("live_batch")
+        .query(|i| i.id >= 20)
+        .order_by(|i| i.id)
+        .explain()
+        .unwrap();
+    assert_eq!(explanation.steps[0].operation, "ARROW_SCAN");
+    assert!(!explanation.uses_index());
+    assert!(explanation.sorts());
     let batch_hits: Vec<(i64, String)> = mem
         .dataset_named::<Item>("live_batch")
         .query(|i| i.id >= 20)

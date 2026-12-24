@@ -38,9 +38,12 @@ impl<A> RelationPlan<A> {
 }
 
 impl PhysicalTemplate {
-    // One artifact per real input, indexed by its explicit sidecar slot.
-    // A post-join predicate can never become the base relation's scan filter.
-    pub(crate) fn map_inputs<T>(
+    /// Compile each input's access strategy and collect its required fields in
+    /// relation slot order. Use `|_, _, _| ()` for projection alone. The callback
+    /// receives the local schema, expression arena and first input filter. It
+    /// must preserve possible errors when restricting candidates. A post-join
+    /// or post-group predicate cannot become the base relation's scan filter.
+    pub fn map_inputs<T>(
         &self,
         mut compile: impl FnMut(&'static Schema, &[TypedNode], Option<ExprId>) -> T,
     ) -> Vec<RelationPlan<T>> {

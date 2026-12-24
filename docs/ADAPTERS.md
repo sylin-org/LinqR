@@ -9,7 +9,7 @@ A database adapter connects LinqR's logical query plans to a storage engine. For
 | Concern | Reuse |
 | --- | --- |
 | Query composition, source slots, checked arithmetic, `Exec`, `Rows`, `Monitor`, `seek_after` | `linqr`. Keep account rules and credentials outside the expression. |
-| Universal `Db<D>` / `Dataset<D, T>` handles, shape lowering, parameter positions, relation order, `ArtifactCache`, scalar decoding | `linqr-store`. Implement `DriverBase` plus `SyncDriver`, `AsyncDriver`, or both. Convert normalized rows through `decode_row` or `decode_rows`. |
+| Universal `Db<D>` / `Dataset<D, T>` handles, shape lowering, parameter positions, relation order, `ArtifactCache`, scalar decoding | `linqr-store`. Implement `DriverBase`. Supply native candidates with `InputDriver` or handle execution through `SyncDriver`, `AsyncDriver`, or both. Convert normalized rows through `decode_row` or `decode_rows`. |
 | SQL queries and index DDL advice | `linqr_store::sql` (`default-features = false, features = ["sql"]`). Pass a `RelationalDialect` to `compile_relational`. Use `advise_indexes` with an `IndexDialect` and logical plans. |
 | Document queries | `linqr_store::doc` (`features = ["doc"]`). Read `DocPipeline::result`, `columns()` and `empty_defaults()`. Never infer the result from the spelling of the last stage. |
 | Columnar, KV, and vector engines | `linqr_store::columnar` (`ProjectionMask` & row-group pruning), `linqr_store::kv` (order-preserving key encoding & B-tree ranges), or `linqr_store::vector` (pre-filtered Top-K search). |
@@ -42,7 +42,7 @@ Report unsupported shapes before execution when the limitation is known during c
 | Piece | First implementation | Reference |
 | --- | --- | --- |
 | Adapter crate | Depend on `linqr` (`default-features = false`) and `linqr-store` (`default-features = false, features = ["sql" | "doc" | "columnar" | "kv" | "vector"]`), plus your engine driver. Add `linqr-conformance` under `[dev-dependencies]` (see out-of-tree note below). | [SQLite](../adapters/linqr-sqlite/Cargo.toml) · [MongoDB](../adapters/linqr-mongodb/Cargo.toml) · [Parquet](../adapters/linqr-parquet/Cargo.toml) · [Redb](../adapters/linqr-redb/Cargo.toml) · [Qdrant](../adapters/linqr-qdrant/Cargo.toml) |
-| Driver implementation | Implement `DriverBase` (`default_relation_name`, `same_database`, `explain_request`, `explain_error`) plus `SyncDriver` (`query_rows_sync`, `query_count_sync`, `query_exists_sync`, `open_cursor_sync`) and/or `AsyncDriver`, then wrap it in `linqr_store::Db::new(driver)`. A borrowed `Dataset<D, T>` automatically implements `LinqSource`, `Executor` / `AsyncExecutor`, `JoinSource`, `RowSource`, and `ExplainSource`. | [Store driver shell](../storage/linqr-store/src/driver.rs) |
+| Driver implementation | Implement `DriverBase` (`default_relation_name`, `same_database`, `explain_request`, `explain_error`) plus [`InputDriver`](#supplying-native-rows) for shared execution, or `SyncDriver` (`query_rows_sync`, `query_count_sync`, `query_exists_sync`, `open_cursor_sync`) and/or `AsyncDriver`, then wrap it in `linqr_store::Db::new(driver)`. A borrowed `Dataset<D, T>` automatically implements `LinqSource`, `Executor` / `AsyncExecutor`, `JoinSource`, `RowSource`, and `ExplainSource`. | [Store driver shell](../storage/linqr-store/src/driver.rs) |
 | Compiler | Implement `PlanCompiler::compile(&PhysicalTemplate) -> Result<Self::Artifact, Self::Error>`. | [Store contract](../storage/linqr-store/src/lib.rs) |
 | Database boundary | Bind this invocation's values and relation names, execute the native command, and decode its result into canonical `Scalar`s. | [SQLite driver](../adapters/linqr-sqlite/src/lib.rs) · [MongoDB driver](../adapters/linqr-mongodb/src/driver.rs) |
 | Tests | Implement `ConformanceTarget` backed by the actual engine with reused table/collection fixtures, then call `linqr_conformance::certify`. | [SQLite target](../adapters/linqr-sqlite/tests/provider.rs) · [PostgreSQL live target](../adapters/linqr-sqlx/tests/live_pg.rs) · [MongoDB live target](../adapters/linqr-mongodb/tests/live.rs) |
@@ -97,23 +97,46 @@ for tables, relationships and joins. The driver receives a `PhysicalRequest` wit
 value-free template and this invocation's arguments and relation names. Keep readers,
 queue state and cancellation handles local to the run.
 
-For a synchronous adapter that uses the fused evaluator, pass one `InputRows<T>`
-per relation to `PhysicalRequest::open_inputs` or `count_inputs`. Implement
-[`InputRow`](../storage/linqr-store/src/plan/eval.rs) on a native candidate
-that keeps its backing data alive through sorting and joins. A candidate can
-own a read guard, an Arrow batch handle or a JSON point. It needs only a
-fallible field reader. Use `RelationPlan::demanded_columns`
-to restrict the fetch. Return `Cow::Borrowed` when the candidate already holds
-the requested `Scalar`. Return `Cow::Owned` when the field needs decoding and
-preserve any codec error. Reads can repeat or arrive out of order. Keep the
-result stable for the lifetime of the candidate. A join can reuse one key
-or predicate result across many matches. After checking keys, the evaluator
-can use match counts to answer a count or advance to an offset without
-requesting any projected fields for skipped combinations. When a fold
-depends only on earlier branches, a single operand read can serve a run
-of consecutive matches. Leave
-short-circuiting, windows, join matches and projection checks to the evaluator. See the
-[Arrow implementation](../adapters/linqr-parquet/src/lib.rs).
+### Supplying native rows
+
+The [ticket snapshot](../storage/linqr-store/tests/native_input.rs) is a
+complete single-source reader. Run it without any storage compiler enabled.
+
+```sh
+cargo test --locked -p linqr-store --no-default-features --test native_input
+```
+
+The reader exposes records with a byte buffer for the title. A row in a
+different tenant and a closed ticket both have malformed titles. One rule
+asks for open tickets whose trimmed titles start with `urgent`. The scoped
+existence check reads two records, the count reads all five and the page
+returns one owned title. A scope that reaches the first title gets a decoding
+error. The reader contains no tenant, ordering or predicate logic.
+
+1. Implement `DriverBase` for naming, database identity and explanation. Share
+   your binding checks between explanation and acquisition. Call
+   `request.prepare_inputs(...)` to check binding counts, validate parameters
+   and align enum values. Only the returned template goes into a compiler
+   cache. Resolve access with this request's values and relation names.
+2. Implement [`InputDriver::inputs`](../storage/linqr-store/src/plan/eval.rs).
+   Supply one `InputRows<T>` per relation in slot order. Use
+   `RelationPlan::demanded_columns` to restrict retrieval. For field demand
+   alone, `template.map_inputs(|_, _, _| ())` works with no compiler features.
+   The iterator owns its resources. Candidates retained for sorting or joins
+   must keep their own backing data alive after the iterator drops.
+3. Implement `InputRow::read` on each candidate. Lend a slice with
+   `FieldValue::Text(text.into())` or `FieldValue::Bytes(bytes.into())`.
+   Use `FieldValue::borrowed(&cell)` for existing scalar storage and
+   `FieldValue::owned(cell)` for a decoded value. Reads can repeat or arrive
+   out of order. Keep them stable and return codec errors at the read.
+
+The blanket `SyncDriver` implementation handles typed decoding, counts,
+existence checks and cursor totals. It leaves acquisition and storage-specific
+errors to the driver. A source that pushes a window must consume it exactly
+once and preserve all prior filters, ordering and observable failures.
+See [which decisions stay native](ARCHITECTURE.md#native-access-and-local-work).
+
+### Implementing a terminal directly
 
 Read `LogicalPlan::reduction()` for the terminal operation. One count implementation
 serves `count`, `exists`, `every`, `none`, `at_least` and `is_unique`.
@@ -240,7 +263,7 @@ The expected count is 1: the first block applies the tenant filter, sort, and tw
 
 ## Pull cursors and monitoring
 
-Implement `open_cursor_sync` on `SyncDriver` (`SyncCursor`) or `open_cursor_async` on `AsyncDriver`
+If you supply your own execution, implement `open_cursor_sync` on `SyncDriver` (`SyncCursor`) or `open_cursor_async` on `AsyncDriver`
 (`AsyncCursor`). `linqr-store` wires `Dataset<D, T>` into `linqr::rows::RowSource`, so `.rows()`
 and `.pages(n)` work automatically with `Monitor` hooks (`on_start`, `on_item`, `on_progress`,
 `on_percent`, `on_finish`, `on_error`, `on_cancel`) and cancellation-safe `pull` / `try_for_each`.

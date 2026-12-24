@@ -258,12 +258,19 @@ order can pass the completed rows through unchanged.
 
 ### Borrowing expression inputs
 
-The [expression evaluator](../core/linqr/src/ir/eval.rs) borrows parameters,
-group slots and existing scalar cells for the duration of an expression.
-A native text column can lend a string slice through the same column visitor
-used by [prepared filters](../core/linqr/src/collections/prepared/predicate.rs).
-Those filters keep parameter IDs for text patterns, comparisons and membership
-lists. The plan owns the values.
+[`FieldValue`](../core/linqr/src/ir/eval.rs) lets an expression read a borrowed
+scalar, a native text or byte slice, or an owned scalar. Its constructors put
+text and bytes in the same representation regardless of ownership. A hash join
+can index an owned key and find it with a slice borrowed from another input.
+Null handling stays with the operator.
+
+`ColumnVisitor` locates a typed entity field. `InputRow` reads a field from a
+physical candidate. Both supply the same value to the evaluator. The
+[prepared predicate](../core/linqr/src/collections/prepared/predicate.rs)
+also uses native readers. Its `Key` represents infallible comparisons, including
+enum ranks. It keeps parameter IDs for patterns, comparisons and membership
+lists. The plan owns those values. `RowAccess` consumes ordered output cells
+for typed decoding and can transfer their ownership.
 
 For example, evaluating `name.trim().len()` can count the bytes in a slice of
 the original string. If a reader supplies an owned string, trimming can reuse
@@ -315,7 +322,33 @@ Each input’s `demanded_columns` bounds what the adapter fetches. The [expressi
 
 The fused evaluator can borrow typed entities and scalar rows or consume rows as an adapter decodes them. Filters and windows feed each selected row directly to the projection, count, aggregate or first group fold. A plain count reads no fields. A count over a checked projection evaluates `projection_checks` before adding the contribution of a row or a run of identical operands. An existence request stops after its first accepted row, subject to earlier operations that must finish.
 
-Redb, Parquet and Qdrant supply native candidates through one fallible iterator per input to the [physical evaluator](../storage/linqr-store/src/plan/eval.rs). The same `RowSelection` that applies filters and windows decides when to pull again. For example, `skip(2).take(3).sum(...)` needs five qualifying rows. A limit on raw entries would be wrong whenever a filter rejects a candidate.
+### Native access and local work
+
+[`InputDriver`](../storage/linqr-store/src/plan/eval.rs) connects a synchronous
+source of native candidates to the physical evaluator. The same `RowSelection`
+that applies the filters and windows decides when to pull again. For example,
+`skip(2).take(3).sum(...)` needs five qualifying rows. A limit on raw entries
+would give the wrong answer when the filter rejects a candidate.
+
+| Source | Native decision used by execution and explanation | What keeps the field alive? |
+| --- | --- | --- |
+| [redb](../adapters/linqr-redb/src/lib.rs) | Resolve the bound keys to empty, one or more points, a range or a full scan. Open the relations on one read transaction. | An entry guard lends framed bytes and validated UTF-8. |
+| [Arrow and Parquet](../adapters/linqr-parquet/src/lib.rs) | Resolve the dataset. Only Parquet can prune row groups with file statistics. Both paths can restrict columns. | A record batch lends text and binary slices. |
+| [Qdrant](../adapters/linqr-qdrant/src/lib.rs) | Bind the filter, metric, vector and window. Exact ranking with residual filters or secondary keys falls back to scrolling. Approximate mode is explicit. | A JSON point lends strings. Hexadecimal binary values need decoding. |
+
+Each driver checks bindings before acquisition. The shared implementation
+opens the cursor, counts selected rows and decodes typed outputs. An uncounted
+flat cursor can release its source on early drop. An exact total requires
+finishing the selection before returning the first row. The
+[smallest example](../storage/linqr-store/tests/native_input.rs) uses no
+compiler family or artifact cache.
+
+`explain_inputs` combines structural access steps with local order and group
+barriers. A plan describes intended work under the current bindings. A
+pruning step does not guarantee a skipped group. Use the adapter's scan
+counters to measure actual reads or transfers. A native vector page consumes
+the window only on successful search. A scroll leaves the window for local
+evaluation.
 
 A block's effective ordering includes inherited tie breakers for database
 compilers. Its `local_order_len` records how many leading keys this block

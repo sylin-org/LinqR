@@ -34,7 +34,6 @@ pub use eval::*;
 
 /// Only the first block operating on input rows can restrict a source scan.
 /// A post-group filter applies to group outputs, even when the input has no blocks.
-#[cfg(any(feature = "kv", feature = "columnar", feature = "vector"))]
 pub(crate) fn input_filter(groups: &[GroupSegment], blocks: &[QueryBlock]) -> Option<ExprId> {
     groups.first().map_or(blocks, |g| &g.blocks).first()?.filter
 }
@@ -411,9 +410,7 @@ pub(crate) fn blocks<'a>(
     groups.iter().flat_map(|g| &g.blocks).chain(tail)
 }
 
-#[cfg(any(feature = "kv", feature = "columnar", feature = "vector"))]
 mod inputs;
-#[cfg(any(feature = "kv", feature = "columnar", feature = "vector"))]
 pub use inputs::RelationPlan;
 
 enum LoweredStage {
@@ -1234,7 +1231,6 @@ mod tests {
     use linqr::Decimal;
     use linqr_fixture::{LedgerLine, LedgerOrder, Product, Tier};
 
-    #[cfg(any(feature = "kv", feature = "columnar", feature = "vector"))]
     #[test]
     fn source_filters_do_not_cross_a_group_boundary() {
         let plan = Product::plan()
@@ -1659,7 +1655,7 @@ mod tests {
             reads: Arc<[AtomicUsize; 3]>,
         }
         impl InputRow for Probe {
-            fn read(&self, field: FieldId) -> Result<std::borrow::Cow<'_, Scalar>, StorageError> {
+            fn read(&self, field: FieldId) -> Result<FieldValue<'_>, StorageError> {
                 let (counter, value) = match field.0 {
                     0 => (1, Scalar::U64(self.id as u64)),
                     1 => (0, Scalar::U64(7)),
@@ -1668,7 +1664,7 @@ mod tests {
                     _ => panic!("unrequested field {field:?}"),
                 };
                 self.reads[counter].fetch_add(1, Relaxed);
-                Ok(std::borrow::Cow::Owned(value))
+                Ok(FieldValue::owned(value))
             }
         }
         let counts: Vec<_> = expected

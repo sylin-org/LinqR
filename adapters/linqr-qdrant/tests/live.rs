@@ -298,9 +298,9 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
     let probe = Vector::new([1.0, 0.0, 0.0]);
     let plan = EmbeddingDoc::plan()
         .query(|d| d.tenant_id == 42)
-        .order_by(|d| d.embedding.l2_distance(&probe))
+        .order_by(|d| d.embedding.l2_distance(probe))
         .take(2)
-        .select(|d| (d.id, d.embedding.l2_distance(&probe)));
+        .select(|d| (d.id, d.embedding.l2_distance(probe)));
 
     // 1. Exact pre-filtered Top-2 uses native Qdrant `/points/query` (zero scrolls!).
     let top2 = docs.apply(&plan).all().run().unwrap();
@@ -318,10 +318,53 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
     assert_eq!(explained.engine, "Qdrant");
     assert_eq!(explained.steps[0].kind, StepKind::Index);
 
+    // A native offset is consumed once. A secondary key requires a local window.
+    let visible = EmbeddingDoc::plan().query(|d| d.tenant_id == 42);
+    let page = visible
+        .clone()
+        .order_by(|d| d.embedding.l2_distance(probe))
+        .skip(1)
+        .take(1)
+        .select(|d| d.id);
+    let tied = visible
+        .order_by(|d| (d.embedding.l2_distance(probe), d.id))
+        .skip(1)
+        .take(1)
+        .select(|d| d.id);
+    db.reset_scan_stats();
+    assert!(docs.apply(&page).explain().unwrap().uses_index());
+    let fallback = docs.apply(&tied).explain().unwrap();
+    assert!(fallback.scans_table() && fallback.sorts() && !fallback.uses_index());
+    assert_eq!(db.scan_stats().points_fetched, 0);
+    assert_eq!(docs.apply(&page).all().run().unwrap(), [3]);
+    assert_eq!(db.scan_stats().vector_searches, 1);
+    assert_eq!(db.scan_stats().scrolls, 0);
+    db.reset_scan_stats();
+    assert_eq!(docs.apply(&tied).all().run().unwrap(), [3]);
+    assert_eq!(db.scan_stats().vector_searches, 0);
+    assert!(db.scan_stats().scrolls > 0);
+
+    // The disjunction needs a local field comparison. Its first candidate
+    // fails, so pushing top-1 ahead of the residual would lose the result.
+    let residual = EmbeddingDoc::plan()
+        .query(|d| d.tenant_id == 42 && (d.id > 1 || d.id > d.tenant_id))
+        .order_by(|d| d.embedding.l2_distance(probe))
+        .take(1)
+        .select(|d| d.id);
+    db.reset_scan_stats();
+    assert!(docs.apply(&residual).explain().unwrap().scans_table());
+    assert_eq!(docs.apply(&residual).all().run().unwrap(), [3]);
+    assert_eq!(db.scan_stats().vector_searches, 0);
+    assert!(db.scan_stats().scrolls > 0);
+
     // 2. Opt-in Approximate (HNSW) mode reports `QdrantExactness::Approximate`.
     let approx_db = db.with_search_mode(QdrantSearchMode::Approximate { hnsw_ef: Some(64) });
     let approx_docs = approx_db.collection_named::<EmbeddingDoc>(&coll_name);
     approx_db.reset_scan_stats();
+    let approx_plan = approx_docs.apply(&plan).explain().unwrap();
+    assert!(approx_plan.uses_index());
+    assert!(approx_plan.steps[0].operation.contains("approximate"));
+    assert_eq!(approx_db.scan_stats().vector_searches, 0);
     let approx_top2 = approx_docs.apply(&plan).all().run().unwrap();
     assert_eq!(approx_top2.len(), 2);
     assert_eq!(approx_top2[0].0, 1);
@@ -349,7 +392,7 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
 
     let enriched: Vec<(u64, String)> = docs
         .query(|d| d.tenant_id == 42)
-        .order_by(|d| d.embedding.l2_distance(&probe))
+        .order_by(|d| d.embedding.l2_distance(probe))
         .take(2)
         .seam()
         .inner_join(titles.seam(), |d, t| d.id == t.id)

@@ -211,7 +211,7 @@ impl<'a, E: From<EvalError>> Scan<'a, E> {
         try_retain(rows, |row| {
             key.clear();
             for &(left, _) in &sj.key_pairs {
-                key.push(row.read(left)?.into_owned().checked()?);
+                key.push(row.read(left)?.checked()?.into_owned());
             }
             Ok(keys.contains(&key) == sj.presence)
         })
@@ -326,10 +326,7 @@ impl<'a, E: From<EvalError>> Scan<'a, E> {
         match projection(tpl) {
             None => (0..tpl.schema.columns.len())
                 .map(|i| {
-                    row.read(FieldId(i as u16))?
-                        .into_owned()
-                        .checked()
-                        .map_err(E::from)
+                    Ok(row.read(FieldId(i as u16))?.checked()?.into_owned())
                 })
                 .collect(),
             Some(ids) => ids.iter().map(|&id| self.eval_base(row, id)).collect(),
@@ -403,26 +400,26 @@ impl<'a, E: From<EvalError>> Scan<'a, E> {
 /// joining retain the input. Lend an existing cell, or return a freshly
 /// decoded value by ownership. Several matches can share a single key read.
 pub trait InputRow<E = StorageError> {
-    fn read(&self, field: FieldId) -> Result<Cow<'_, Scalar>, E>;
+    fn read(&self, field: FieldId) -> Result<FieldValue<'_>, E>;
 }
 
 impl<T: Queryable> InputRow<EvalError> for &T {
-    fn read(&self, field: FieldId) -> Result<Cow<'_, Scalar>, EvalError> {
-        Ok(Cow::Owned(self.field_scalar(field)))
+    fn read(&self, field: FieldId) -> Result<FieldValue<'_>, EvalError> {
+        Ok(FieldValue::read(*self, field))
     }
 }
 
 impl InputRow<EvalError> for &[Scalar] {
-    fn read(&self, field: FieldId) -> Result<Cow<'_, Scalar>, EvalError> {
-        Ok(Cow::Borrowed(&self[usize::from(field.0)]))
+    fn read(&self, field: FieldId) -> Result<FieldValue<'_>, EvalError> {
+        Ok(FieldValue::borrowed(&self[usize::from(field.0)]))
     }
 }
 
 impl<T: InputRow<E>, E> InputRow<E> for Row<T> {
-    fn read(&self, field: FieldId) -> Result<Cow<'_, Scalar>, E> {
+    fn read(&self, field: FieldId) -> Result<FieldValue<'_>, E> {
         match self {
             Row::Base(row, _) => row.read(field),
-            Row::Group(_, cells) => Ok(Cow::Borrowed(&cells[usize::from(field.0)])),
+            Row::Group(_, cells) => Ok(FieldValue::borrowed(&cells[usize::from(field.0)])),
         }
     }
 }
@@ -449,7 +446,6 @@ impl linqr::SyncCursor for FusedCursor {
 }
 
 impl FusedCursor {
-    #[cfg(any(feature = "kv", feature = "columnar", feature = "vector"))]
     fn buffered(rows: Vec<Vec<Scalar>>, exact: bool) -> (linqr::RunFacts, Self) {
         let total = exact.then_some(rows.len() as u64);
         let facts = total.map_or_else(linqr::RunFacts::unknown, linqr::RunFacts::output);
@@ -470,8 +466,117 @@ impl FusedCursor {
     }
 }
 
-#[cfg(any(feature = "kv", feature = "columnar", feature = "vector"))]
+/// A synchronous source of native candidates. The shared evaluator owns
+/// terminal dispatch, short reads, typed decoding and exact output totals.
+/// The returned iterators keep their snapshots alive until dropped.
+pub trait InputDriver: crate::DriverBase<Family = linqr::SyncAdapter> {
+    /// Return one iterator per relation in slot order. Call
+    /// [`PhysicalRequest::prepare_inputs`](crate::PhysicalRequest::prepare_inputs)
+    /// before acquiring resources. A source may consume a window only when it
+    /// supplies the corresponding complete ordered page.
+    fn inputs(
+        &self,
+        request: &mut crate::PhysicalRequest<'_>,
+    ) -> Result<Vec<InputRows<impl InputRow + 'static>>, StorageError>;
+
+    /// Map evaluator failures without changing source or decoding errors.
+    fn runtime_error(error: EvalError) -> StorageError {
+        match error {
+            EvalError::InvalidValue(e) => StorageError::value(e),
+            other => StorageError::Eval(other),
+        }
+    }
+}
+
+impl<D: InputDriver> crate::SyncDriver for D {
+    type Cursor<'a>
+        = FusedCursor
+    where
+        Self: 'a;
+
+    fn query_decoded_sync<Out: FromRow>(
+        &self,
+        req: crate::PhysicalRequest<'_>,
+    ) -> Result<Vec<Out>, StorageError> {
+        self.clone().open_cursor_sync(req)?.1.decode()
+    }
+
+    fn query_count_sync(&self, mut req: crate::PhysicalRequest<'_>) -> Result<usize, StorageError> {
+        let inputs = self.inputs(&mut req)?;
+        req.count_inputs(inputs, Self::runtime_error)
+    }
+
+    fn open_cursor_sync<'a>(
+        self,
+        mut req: crate::PhysicalRequest<'_>,
+    ) -> Result<(linqr::RunFacts, Self::Cursor<'a>), StorageError>
+    where
+        Self: 'a,
+    {
+        let inputs = self.inputs(&mut req)?;
+        req.open_inputs(inputs, Self::runtime_error)
+    }
+}
+
 impl crate::PhysicalRequest<'_> {
+    /// Check this run's inputs before acquiring resources. The cached artifact
+    /// sees only the template. Both explanation and execution use this binding.
+    pub fn prepare_inputs(
+        &mut self,
+        invalid: fn(EvalError) -> StorageError,
+    ) -> Result<&PhysicalTemplate, StorageError> {
+        if self.relations.len() != self.template.relation_slots() {
+            return Err(StorageError::engine(
+                "expected one binding per physical relation",
+            ));
+        }
+        if self.params.len() != self.template.param_kinds.len() {
+            return Err(StorageError::engine("expected one value per parameter"));
+        }
+        for value in &self.params {
+            value.validate().map_err(invalid)?;
+        }
+        self.align_enums();
+        Ok(&self.template)
+    }
+
+    /// Report the same local ordering barriers used by selection. Native steps
+    /// describe planned access, without reading the source or exposing values.
+    pub fn explain_inputs(
+        &self,
+        engine: &'static str,
+        logical: String,
+        cache_hit: bool,
+        mut steps: Vec<crate::PlanStep>,
+    ) -> crate::ExecutionPlan {
+        use crate::{PlanStep, StepKind};
+        let mut local = |groups: &[GroupSegment], tail: &[QueryBlock]| {
+            for (blocks, grouped) in groups
+                .iter()
+                .map(|g| (g.blocks.as_slice(), true))
+                .chain(std::iter::once((tail, false)))
+            {
+                for block in blocks {
+                    if !local_keys(block).is_empty() {
+                        steps.push(PlanStep::new("SORT", StepKind::Sort));
+                    }
+                }
+                if grouped {
+                    steps.push(PlanStep::new("GROUP", StepKind::Other));
+                }
+            }
+        };
+        self.template
+            .visit_subqueries(|_, sub| local(&sub.groups, &sub.blocks));
+        local(&self.template.groups, &self.template.blocks);
+        crate::ExecutionPlan {
+            engine,
+            logical,
+            cache_hit,
+            steps,
+        }
+    }
+
     fn check_inputs<T>(&self, inputs: &[InputRows<T>]) -> Result<(), StorageError> {
         if inputs.len() != self.template.relation_slots() {
             return Err(StorageError::engine(
@@ -700,7 +805,6 @@ mod tests {
         ));
     }
 
-    #[cfg(any(feature = "kv", feature = "columnar", feature = "vector"))]
     #[test]
     fn cursor_reads_only_the_selected_arm_and_repeats_explicit_reads() {
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -717,9 +821,9 @@ mod tests {
             id: u64,
         }
         impl InputRow for Probe {
-            fn read(&self, field: FieldId) -> Result<Cow<'_, Scalar>, StorageError> {
+            fn read(&self, field: FieldId) -> Result<FieldValue<'_>, StorageError> {
                 self.reads[usize::from(field.0)].fetch_add(1, Relaxed);
-                Ok(Cow::Owned(match field.0 {
+                Ok(FieldValue::owned(match field.0 {
                     0 => Scalar::U64(self.id),
                     1 => Scalar::Bool(self.id.is_multiple_of(2)),
                     2 => Scalar::U64(10),
@@ -781,10 +885,10 @@ mod tests {
             payload: [u64; 64],
         }
         impl InputRow<EvalError> for Candidate<'_> {
-            fn read(&self, field: FieldId) -> Result<Cow<'_, Scalar>, EvalError> {
+            fn read(&self, field: FieldId) -> Result<FieldValue<'_>, EvalError> {
                 let n = &self.reads[usize::from(field.0)];
                 n.set(n.get() + 1);
-                Ok(Cow::Owned(Scalar::U64(match field.0 {
+                Ok(FieldValue::owned(Scalar::U64(match field.0 {
                     0 => self.id,
                     1 => self.id % 4,
                     2 => self.payload[63],
@@ -828,10 +932,10 @@ mod tests {
         let filter = Record::plan().query(|r| r.id > 0);
         struct Probe(u64, Cell<i32>);
         impl InputRow<EvalError> for &Probe {
-            fn read(&self, field: FieldId) -> Result<Cow<'_, Scalar>, EvalError> {
+            fn read(&self, field: FieldId) -> Result<FieldValue<'_>, EvalError> {
                 assert_eq!(field, FieldId(0));
                 self.1.set(self.1.get() + 1);
-                Ok(Cow::Owned(Scalar::U64(self.0)))
+                Ok(FieldValue::owned(Scalar::U64(self.0)))
             }
         }
         let inputs = [0, 1, 2].map(|id| Probe(id, Cell::new(0)));

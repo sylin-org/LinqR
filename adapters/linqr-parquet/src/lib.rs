@@ -22,12 +22,12 @@ pub use linqr_store::{
 use arrow_array::RecordBatch;
 use bytes::Bytes;
 use codec::{
-    arrow_schema_for, batches_to_parquet_bytes, entities_to_record_batch,
-    parquet_column_name, validate_params,
+    arrow_schema_for, batches_to_parquet_bytes, entities_to_record_batch, parquet_column_name,
 };
-use linqr::{Decimal, Queryable, RunFacts};
+
+use linqr::{Decimal, Queryable};
 use linqr_store::{
-    ColType, EvalError, FieldId, FusedCursor, InputRow, InputRows, PhysicalOrdering, Real, Scalar, Schema,
+    ColType, EvalError, FieldId, FieldValue, InputDriver, InputRow, InputRows, Real, Scalar, Schema,
 };
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
 use parquet::arrow::ProjectionMask;
@@ -304,65 +304,18 @@ impl ParquetDriver {
         Ok(())
     }
 
-    fn resolve_source(&self, name: &str) -> Option<DatasetSource> {
+    fn resolve_source<R>(&self, name: &str, visit: impl FnOnce(&DatasetSource) -> R) -> Option<R> {
         let guard = self.lock();
         if let Some(src) = guard.datasets.get(name) {
-            return Some(src.clone());
+            return Some(visit(src));
         }
         if let Some(dir) = &guard.dir {
             let path = dir.join(format!("{name}.parquet"));
             if path.exists() {
-                return Some(DatasetSource::File(path));
+                return Some(visit(&DatasetSource::File(path)));
             }
         }
         None
-    }
-
-    fn inputs(&self, req: &mut PhysicalRequest<'_>) -> Result<Vec<Rows>, StorageError> {
-        validate_params(&req.params)?;
-        req.align_enums();
-        let (plan, _) = compile_cached_columnar(&req.template);
-        plan.relations
-            .iter()
-            .map(|rel| {
-                let name = req.relations.get(usize::from(rel.slot.0)).ok_or_else(|| {
-                    StorageError::engine(ParquetRefusal::UnknownDataset(format!(
-                        "slot {}",
-                        rel.slot.0
-                    )))
-                })?;
-                let driver = self.clone();
-                let rel = Arc::new(rel.clone());
-                Ok(match self.resolve_source(name) {
-                    None => Box::new(std::iter::empty()) as Rows,
-                    Some(DatasetSource::RecordBatches(batches)) => {
-                        self.lock().stats.row_groups_total += batches.len() as u64;
-                        Box::new(batches.into_iter().flat_map(move |batch| {
-                            driver.visit(&rel);
-                            rows_or_error(batch_rows(batch, rel.clone()))
-                        }))
-                    }
-                    Some(DatasetSource::MemoryParquet(parts)) => {
-                        let params = req.params.to_vec();
-                        Box::new(parts.into_iter().flat_map(move |bytes| {
-                            rows_or_error(driver.parquet_rows(
-                                move || Ok(bytes.clone()),
-                                rel.clone(),
-                                &params,
-                            ))
-                        }))
-                    }
-                    Some(DatasetSource::File(path)) => {
-                        let file = File::open(path).map_err(io_error)?;
-                        driver.parquet_rows(
-                            move || file.try_clone().map_err(io_error),
-                            rel,
-                            &req.params,
-                        )?
-                    }
-                })
-            })
-            .collect()
     }
 
     fn visit(&self, rel: &RelationColumnPlan) {
@@ -513,7 +466,7 @@ struct ArrowRow {
 }
 
 impl InputRow for ArrowRow {
-    fn read(&self, field: FieldId) -> Result<std::borrow::Cow<'_, Scalar>, StorageError> {
+    fn read(&self, field: FieldId) -> Result<FieldValue<'_>, StorageError> {
         let plan = &self.batch.plan;
         let idx = usize::from(field.0);
         let pos = plan
@@ -527,7 +480,6 @@ impl InputRow for ArrowRow {
             arr.as_ref(),
             self.index,
         )
-        .map(std::borrow::Cow::Owned)
     }
 }
 
@@ -735,16 +687,13 @@ fn extract_typed_bounds(
     }
 }
 
-fn eval_err_to_storage(err: EvalError) -> StorageError {
-    match err {
+fn invalid_parameter(error: EvalError) -> StorageError {
+    match error {
+        EvalError::NonFiniteFloat => StorageError::value(ParquetRefusal::NonFiniteFloat),
         EvalError::InvalidValue(e) => StorageError::value(e),
         other => StorageError::Eval(other),
     }
 }
-
-// ============================================================================
-// DriverBase / SyncDriver implementations
-// ============================================================================
 
 impl DriverBase for ParquetDriver {
     type Family = linqr::SyncAdapter;
@@ -762,40 +711,34 @@ impl DriverBase for ParquetDriver {
         StorageError::unsupported(ParquetRefusal::DifferentDatabase)
     }
 
-    fn explain_request(&self, req: PhysicalRequest<'_>, description: String) -> Self::Explanation {
-        validate_params(&req.params)?;
-        let (plan, cache_hit) = compile_cached_columnar(&req.template);
+    fn explain_request(
+        &self,
+        mut req: PhysicalRequest<'_>,
+        description: String,
+    ) -> Self::Explanation {
+        let (plan, cache_hit) = compile_cached_columnar(req.prepare_inputs(invalid_parameter)?);
         // Keep step names structural (no column names or predicate operands, preserving sealed
         // mandatory scope privacy).
         let mut steps = Vec::new();
-        for rel in &plan.relations {
-            if rel.access.is_some() {
+        for (rel, name) in plan.relations.iter().zip(req.relations) {
+            let Some(arrow) = self.resolve_source(name, |source| {
+                matches!(source, DatasetSource::RecordBatches(_))
+            }) else {
+                steps.push(PlanStep::new("EMPTY", StepKind::Other));
+                continue;
+            };
+            if !arrow && rel.access.is_some() {
                 steps.push(PlanStep::new("ROW_GROUP_PRUNE", StepKind::Index));
             }
             if rel.demanded_columns.len() < rel.schema.columns.len() {
                 steps.push(PlanStep::new("COLUMN_PROJECTION", StepKind::Other));
             }
-            steps.push(PlanStep::new("PARQUET_SCAN", StepKind::Scan));
+            steps.push(PlanStep::new(
+                if arrow { "ARROW_SCAN" } else { "PARQUET_SCAN" },
+                StepKind::Scan,
+            ));
         }
-        let has_sort = req
-            .template
-            .groups
-            .iter()
-            .flat_map(|g| &g.blocks)
-            .chain(&req.template.blocks)
-            .any(|b| matches!(b.ordering, PhysicalOrdering::By(_)));
-        if has_sort {
-            steps.push(PlanStep::new("SORT", StepKind::Sort));
-        }
-        if !req.template.groups.is_empty() {
-            steps.push(PlanStep::new("GROUP", StepKind::Other));
-        }
-        Ok(ExecutionPlan {
-            engine: "parquet",
-            logical: description,
-            cache_hit,
-            steps,
-        })
+        Ok(req.explain_inputs("parquet", description, cache_hit, steps))
     }
 
     fn explain_error(error: StorageError) -> Self::Explanation {
@@ -803,29 +746,47 @@ impl DriverBase for ParquetDriver {
     }
 }
 
-impl SyncDriver for ParquetDriver {
-    type Cursor<'a> = FusedCursor;
-
-    fn query_decoded_sync<Out: linqr_store::FromRow>(
+impl InputDriver for ParquetDriver {
+    fn inputs(
         &self,
-        req: PhysicalRequest<'_>,
-    ) -> Result<Vec<Out>, StorageError> {
-        self.clone().open_cursor_sync(req)?.1.decode()
-    }
-
-    fn query_count_sync(&self, mut req: PhysicalRequest<'_>) -> Result<usize, StorageError> {
-        let inputs = self.inputs(&mut req)?;
-        req.count_inputs(inputs, eval_err_to_storage)
-    }
-
-    fn open_cursor_sync<'a>(
-        self,
-        mut req: PhysicalRequest<'_>,
-    ) -> Result<(RunFacts, Self::Cursor<'a>), StorageError>
-    where
-        Self: 'a,
-    {
-        let inputs = self.inputs(&mut req)?;
-        req.open_inputs(inputs, eval_err_to_storage)
+        req: &mut PhysicalRequest<'_>,
+    ) -> Result<Vec<InputRows<impl InputRow + 'static>>, StorageError> {
+        let (plan, _) = compile_cached_columnar(req.prepare_inputs(invalid_parameter)?);
+        plan.relations
+            .iter()
+            .zip(req.relations)
+            .map(|(rel, name)| -> Result<Rows, StorageError> {
+                let driver = self.clone();
+                let rel = Arc::new(rel.clone());
+                Ok(match self.resolve_source(name, Clone::clone) {
+                    None => Box::new(std::iter::empty()) as Rows,
+                    Some(DatasetSource::RecordBatches(batches)) => {
+                        self.lock().stats.row_groups_total += batches.len() as u64;
+                        Box::new(batches.into_iter().flat_map(move |batch| {
+                            driver.visit(&rel);
+                            rows_or_error(batch_rows(batch, rel.clone()))
+                        }))
+                    }
+                    Some(DatasetSource::MemoryParquet(parts)) => {
+                        let params = req.params.to_vec();
+                        Box::new(parts.into_iter().flat_map(move |bytes| {
+                            rows_or_error(driver.parquet_rows(
+                                move || Ok(bytes.clone()),
+                                rel.clone(),
+                                &params,
+                            ))
+                        }))
+                    }
+                    Some(DatasetSource::File(path)) => {
+                        let file = File::open(path).map_err(io_error)?;
+                        driver.parquet_rows(
+                            move || file.try_clone().map_err(io_error),
+                            rel,
+                            &req.params,
+                        )?
+                    }
+                })
+            })
+            .collect()
     }
 }

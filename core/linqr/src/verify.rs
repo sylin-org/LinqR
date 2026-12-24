@@ -1314,7 +1314,7 @@ fn evaluate_filter_row<T: Queryable>(plan: &Filter<T>, row: &[Scalar]) -> Option
             return None;
         };
         match eval_fields(&a.nodes, &a.params, *e, &|f| {
-            std::borrow::Cow::Borrowed(&row[usize::from(f.0)])
+            crate::ir::FieldValue::borrowed(&row[usize::from(f.0)])
         }).ok()? {
             Scalar::Bool(true) => {}
             Scalar::Bool(false) | Scalar::Null => return Some(false),

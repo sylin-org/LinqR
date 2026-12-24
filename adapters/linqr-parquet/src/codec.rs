@@ -17,7 +17,7 @@ use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, TimeUni
 use bytes::Bytes;
 use linqr::ir::{ColType, ColumnDef, FieldId};
 use linqr::{Decimal, DecodeError, Queryable};
-use linqr_store::{enum_value, Real, Scalar, Schema, StorageError};
+use linqr_store::{enum_value, FieldValue, Real, Scalar, Schema, StorageError};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
@@ -72,29 +72,6 @@ pub fn arrow_schema_for(schema: &'static Schema) -> Arc<ArrowSchema> {
         .map(|col| ArrowField::new(parquet_column_name(col), arrow_type_for(col.ty), col.nullable))
         .collect();
     Arc::new(ArrowSchema::new(fields))
-}
-
-/// Validates bound query parameters for non-finite floats or invalid scalars before execution.
-pub fn validate_params(params: &[Scalar]) -> Result<(), StorageError> {
-    fn check_one(s: &Scalar) -> Result<(), StorageError> {
-        match s {
-            Scalar::F64(r) if !r.0.is_finite() => {
-                Err(StorageError::value(ParquetRefusal::NonFiniteFloat))
-            }
-            Scalar::Invalid(e) => Err(StorageError::value(e.clone())),
-            Scalar::List(items) => {
-                for item in items {
-                    check_one(item)?;
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-    for p in params {
-        check_one(p)?;
-    }
-    Ok(())
 }
 
 /// Converts typed entities `rows` into an Arrow [`RecordBatch`], validating every cell.
@@ -329,15 +306,15 @@ pub fn batches_to_parquet_bytes(
 }
 
 /// Validate only the cell reached by the scan, even within a single Arrow batch.
-pub(crate) fn decode_cell(
+pub(crate) fn decode_cell<'a>(
     col_def: &ColumnDef,
     enum_variants: &'static [&'static str],
-    arr: &dyn Array,
+    arr: &'a dyn Array,
     i: usize,
-) -> Result<Scalar, StorageError> {
+) -> Result<FieldValue<'a>, StorageError> {
     if arr.is_null(i) {
         if col_def.nullable {
-            return Ok(Scalar::Null);
+            return Ok(FieldValue::owned(Scalar::Null));
         }
         return Err(StorageError::engine(DecodeError(format!(
             "NULL stored in non-nullable Parquet column `{}`",
@@ -345,7 +322,7 @@ pub(crate) fn decode_cell(
         ))));
     }
 
-    Ok(match col_def.ty {
+    Ok(FieldValue::owned(match col_def.ty {
         ColType::Bool => {
             let a = arr
                 .as_any()
@@ -451,9 +428,9 @@ pub(crate) fn decode_cell(
         }
         ColType::Text => {
             if let Some(a) = arr.as_any().downcast_ref::<StringArray>() {
-                Scalar::Str(a.value(i).to_owned())
+                return Ok(FieldValue::Text(a.value(i).into()))
             } else if let Some(a) = arr.as_any().downcast_ref::<LargeStringArray>() {
-                Scalar::Str(a.value(i).to_owned())
+                return Ok(FieldValue::Text(a.value(i).into()))
             } else {
                 return Err(type_mismatch_err(
                     col_def,
@@ -482,9 +459,9 @@ pub(crate) fn decode_cell(
         }
         ColType::Bytes => {
             if let Some(a) = arr.as_any().downcast_ref::<BinaryArray>() {
-                Scalar::Bytes(a.value(i).to_vec())
+                return Ok(FieldValue::Bytes(a.value(i).into()))
             } else if let Some(a) = arr.as_any().downcast_ref::<LargeBinaryArray>() {
-                Scalar::Bytes(a.value(i).to_vec())
+                return Ok(FieldValue::Bytes(a.value(i).into()))
             } else {
                 return Err(type_mismatch_err(
                     col_def,
@@ -591,7 +568,7 @@ pub(crate) fn decode_cell(
                 format!("{other:?}"),
             )));
         }
-    })
+    }))
 }
 
 fn type_mismatch_err(col_def: &ColumnDef, expected: &str, actual: &DataType) -> StorageError {
@@ -599,4 +576,25 @@ fn type_mismatch_err(col_def: &ColumnDef, expected: &str, actual: &DataType) -> 
         "Parquet column `{}` has Arrow type {actual:?}, expected {expected}",
         col_def.path.join(".")
     )))
+}
+
+#[test]
+fn arrow_lends_slices_until_output_and_checks_nullability() {
+    use std::borrow::Cow;
+    let text = &String::schema().columns[0];
+    let data = &Vec::<u8>::schema().columns[0];
+    let strings = StringArray::from(vec![Some("hello"), None]);
+    let bytes = LargeBinaryArray::from(vec![b"abc".as_slice()]);
+    assert!(decode_cell(text, &[], &strings, 1).is_err());
+    let FieldValue::Text(Cow::Borrowed(s)) = decode_cell(text, &[], &strings, 0).unwrap() else {
+        panic!()
+    };
+    assert!(std::ptr::eq(s, strings.value(0)));
+    let FieldValue::Bytes(Cow::Borrowed(b)) = decode_cell(data, &[], &bytes, 0).unwrap() else {
+        panic!()
+    };
+    assert!(std::ptr::eq(b, bytes.value(0)));
+    let owned = decode_cell(text, &[], &strings, 0).unwrap().into_owned();
+    drop(strings);
+    assert_eq!(owned, Scalar::Str("hello".into()));
 }

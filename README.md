@@ -277,6 +277,21 @@ The five-alert query above parses from the same grammar when wired to the stream
 tickets where open = true and assignee is null and points >= 8 select id, points take 5
 ```
 
+### Following a permitted answer
+
+[Follow a ticket queue](examples/review_queue/examples/follow.rs) uses one
+checked selection to read the current queue, route inserts and recover after a
+missed revision. It also checks what a caller can discover and which fields
+and operations the host refuses.
+
+```sh
+cargo run --locked --manifest-path examples/review_queue/Cargo.toml --example follow
+```
+
+For a new data source, start with the [native reader](docs/ADAPTERS.md#supplying-native-rows).
+It supplies a snapshot and a fallible field reader. LinqR handles filtering,
+sorting, counts and owned results.
+
 ## Routing one stream to multiple handlers
 
 The same streaming model works for any `Queryable` type. If you poll a build API where one subscription watches for unsigned releases and another watches for releases over 100 MB, a single artifact that matches both rules triggers both handlers:

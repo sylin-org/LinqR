@@ -34,8 +34,8 @@ fn count<R>(make: impl Fn(i64) -> R) -> usize {
 }
 
 fn borrowed_expressions() {
+    use linqr::ir::FieldValue;
     use linqr::ir::{CmpOp, ExprNode, FieldId, PlanArena, Scalar, eval_expr, eval_fields};
-    use std::borrow::Cow;
 
     let text = "Δ".repeat(2048);
     let padded = format!("  {text}  ");
@@ -53,7 +53,7 @@ fn borrowed_expressions() {
         );
     });
     let borrowed = count(|_| {
-        let read = |_| Cow::Borrowed(black_box(&cell));
+        let read = |_| FieldValue::borrowed(black_box(&cell));
         assert_eq!(
             eval_fields(a.nodes(), a.params(), equal, &read),
             Ok(Scalar::Bool(true))
@@ -63,6 +63,34 @@ fn borrowed_expressions() {
             Ok(Scalar::U64(4096))
         );
     });
+    let text_slice = count(|_| {
+        let read = |_| FieldValue::Text(black_box(padded.as_str()).into());
+        assert_eq!(
+            eval_fields(a.nodes(), a.params(), equal, &read),
+            Ok(Scalar::Bool(true))
+        );
+    });
+    let bytes = padded.as_bytes();
+    let mut b = PlanArena::for_schema(Vec::<u8>::schema());
+    let column = b.intern(ExprNode::Field(FieldId(0)));
+    let param = b.bind_param(Scalar::Bytes(bytes.to_vec()));
+    let same = b.intern(ExprNode::Cmp(CmpOp::Eq, column, param));
+    let buffer = bytes.to_vec();
+    let binary_entity = count(|_| {
+        assert_eq!(
+            eval_expr(b.nodes(), b.params(), same, black_box(&buffer)),
+            Ok(Scalar::Bool(true))
+        );
+    });
+    let binary_slice = count(|_| {
+        let read = |_| FieldValue::Bytes(black_box(bytes).into());
+        assert_eq!(
+            eval_fields(b.nodes(), b.params(), same, &read),
+            Ok(Scalar::Bool(true))
+        );
+    });
+    println!("Allocations per 1,000 native comparisons: text {text_slice}, binary {binary_slice}, byte vector {binary_entity}");
+    assert_eq!([text_slice, binary_slice, binary_entity], [0, 0, 0]);
     let owned = count(|_| eval_expr(a.nodes(), a.params(), trimmed, black_box(&padded)).unwrap());
     println!(
         "Allocations per 1,000 text evaluations: native {native}, borrowed {borrowed}, owned output {owned}"

@@ -1,7 +1,7 @@
 use linqr::entity::{ColType, ColumnDef, Queryable, Schema};
 use linqr::ir::{EvalError, FieldId, Real, Scalar, VectorData, VectorMetric};
 use linqr::Decimal;
-use linqr_store::{enum_value, vector::RelationVectorPlan, StorageError};
+use linqr_store::{enum_value, vector::RelationVectorPlan, FieldValue, StorageError};
 use serde_json::{json, Map, Number, Value};
 use std::fmt::Write as _;
 use std::str::FromStr;
@@ -189,13 +189,6 @@ pub(crate) fn map_input_err(err: EvalError) -> StorageError {
     }
 }
 
-pub(crate) fn map_runtime_err(err: EvalError) -> StorageError {
-    match err {
-        EvalError::UnsupportedJoin(msg) => StorageError::unsupported(msg),
-        other => StorageError::Eval(other),
-    }
-}
-
 /// Request the stored value and any companion used for lossless round trips.
 pub(crate) fn payload_selector(input: &RelationVectorPlan) -> Value {
     if input.demanded_columns.is_empty() {
@@ -214,30 +207,33 @@ pub(crate) fn payload_selector(input: &RelationVectorPlan) -> Value {
     Value::Array(keys)
 }
 
-pub(crate) fn decode_field(
+pub(crate) fn decode_field<'a>(
     input: &RelationVectorPlan,
-    point: &Value,
+    point: &'a Value,
     idx: usize,
-) -> Result<Scalar, StorageError> {
+) -> Result<FieldValue<'a>, StorageError> {
     let payload = point.get("payload").and_then(Value::as_object);
     let col = &input.schema.columns[idx];
     let payload =
         payload.ok_or_else(|| StorageError::engine("Qdrant point missing payload object"))?;
-    let key = payload_key(col);
-    let val = payload.get(&key).unwrap_or(&Value::Null);
+    let val = match col.path.as_slice() {
+        [key] => payload.get(*key),
+        _ => payload.get(&payload_key(col)),
+    }
+    .unwrap_or(&Value::Null);
 
     if col.ty == ColType::U64
         && let Some(Value::String(s)) = payload.get(&exact_u64_key(col))
     {
         return s
             .parse::<u64>()
-            .map(Scalar::U64)
+            .map(|v| FieldValue::owned(Scalar::U64(v)))
             .map_err(|_| StorageError::engine(format!("invalid u64 payload {s}")));
     }
     if val.is_null() {
-        return Ok(Scalar::Null);
+        return Ok(FieldValue::owned(Scalar::Null));
     }
-    Ok(match col.ty {
+    Ok(FieldValue::owned(match col.ty {
         ColType::Bool => Scalar::Bool(
             val.as_bool()
                 .ok_or_else(|| StorageError::engine("expected bool in Qdrant payload"))?,
@@ -278,11 +274,12 @@ pub(crate) fn decode_field(
                 .map_err(|_| StorageError::engine(format!("invalid decimal `{s}` in Qdrant")))?;
             Scalar::Decimal(d)
         }
-        ColType::Text => Scalar::Str(
-            val.as_str()
-                .ok_or_else(|| StorageError::engine("expected string in Qdrant payload"))?
-                .to_owned(),
-        ),
+        ColType::Text => {
+            let text = val
+                .as_str()
+                .ok_or_else(|| StorageError::engine("expected string in Qdrant payload"))?;
+            return Ok(FieldValue::Text(text.into()));
+        }
         ColType::Sym => {
             let name = val
                 .as_str()
@@ -346,5 +343,29 @@ pub(crate) fn decode_field(
                 "unsupported column type in Qdrant payload",
             ));
         }
-    })
+    }))
+}
+
+#[test]
+fn payload_text_aliases_json_and_hex_requires_decoding() {
+    use linqr::prelude::*;
+    use std::borrow::Cow;
+    #[derive(Queryable)]
+    struct Doc {
+        text: String,
+        bytes: Vec<u8>,
+    }
+    let (tpl, _) =
+        linqr_store::lower_to_physical(None, Doc::plan().all().plan(), linqr::Fetch::All).unwrap();
+    let (plan, _) = linqr_store::vector::compile_cached_vector(&tpl);
+    let rel = &plan.relations[0];
+    let point = json!({"payload":{"text":"hello","bytes":"0041"}});
+    let FieldValue::Text(Cow::Borrowed(s)) = decode_field(rel, &point, 0).unwrap() else {
+        panic!()
+    };
+    assert!(std::ptr::eq(s, point["payload"]["text"].as_str().unwrap()));
+    let FieldValue::Bytes(Cow::Owned(b)) = decode_field(rel, &point, 1).unwrap() else {
+        panic!()
+    };
+    assert_eq!(b, [0, 65]);
 }

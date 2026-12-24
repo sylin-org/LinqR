@@ -993,7 +993,7 @@ fn filter_rows(
     expr: &JoinExpression,
 ) -> Result<Vec<Vec<Scalar>>, EvalError> {
     try_retain(&mut rows, |row| {
-        expr.matches(&|fid| std::borrow::Cow::Borrowed(&row[usize::from(fid.0)]))
+        expr.matches(&|fid| crate::ir::FieldValue::borrowed(&row[usize::from(fid.0)]))
     })?;
     Ok(rows)
 }
@@ -1198,7 +1198,7 @@ fn join_key(
 fn matches_pair(on: &JoinExpression, left: &[Scalar], right: &[Scalar]) -> Result<bool, EvalError> {
     on.matches(&|field| {
         let i = usize::from(field.0);
-        std::borrow::Cow::Borrowed(if i < left.len() {
+        crate::ir::FieldValue::borrowed(if i < left.len() {
             &left[i]
         } else {
             &right[i - left.len()]

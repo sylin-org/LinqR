@@ -15,7 +15,7 @@ mod http;
 
 use codec::{
     collection_create_body, decode_field, encode_point, is_zero_vector, map_input_err,
-    map_runtime_err, payload_selector, vector_slot_name, zero_flag_key,
+    payload_selector, vector_slot_name, zero_flag_key,
 };
 use filter::compile_qdrant_filter;
 use http::HttpClient;
@@ -23,14 +23,14 @@ use http::HttpClient;
 use linqr::entity::{Queryable, Schema};
 use linqr::ir::{EvalError, Scalar, VectorMetric};
 use linqr_store::vector::{
-    collection_name, compile_cached_vector, RelationVectorPlan, SearchExactness, SearchMode, VectorPlan, VectorSearchOp,
+    RelationVectorPlan, SearchExactness, SearchMode, VectorPlan, VectorSearchOp, collection_name,
+    compile_cached_vector,
 };
 use linqr_store::{
-    FieldId, FusedCursor, InputRow, InputRows,
-    Collection, Db, DriverBase, ExecutionPlan,
-    PhysicalRequest, PhysicalWindow, PlanStep, RunFacts, StepKind, StorageError,
-    SyncDriver,
+    Collection, Db, DriverBase, ExecutionPlan, FieldId, FieldValue, InputDriver, InputRow,
+    InputRows, PhysicalRequest, PhysicalWindow, PlanStep, StepKind, StorageError,
 };
+
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::fmt;
@@ -42,6 +42,15 @@ pub use linqr_store::{Dataset, Db as QdrantDb, StorageError as QdrantError};
 
 type Rows = InputRows<Point>;
 
+// A request borrows its query vector. No bindings enter the cached plan.
+struct Search<'a> {
+    metric: VectorMetric,
+    column: &'static linqr::entity::ColumnDef,
+    vector: &'a linqr::VectorData,
+    skip: usize,
+    limit: Option<usize>,
+}
+
 struct Point {
     plan: Arc<VectorPlan>,
     slot: usize,
@@ -49,13 +58,12 @@ struct Point {
 }
 
 impl InputRow for Point {
-    fn read(&self, field: FieldId) -> Result<std::borrow::Cow<'_, Scalar>, StorageError> {
+    fn read(&self, field: FieldId) -> Result<FieldValue<'_>, StorageError> {
         decode_field(
             &self.plan.relations[self.slot],
             &self.value,
             usize::from(field.0),
         )
-        .map(std::borrow::Cow::Owned)
     }
 }
 
@@ -391,55 +399,74 @@ impl QdrantDriver {
         }))
     }
 
-    fn try_vector_query(
+    fn access<'a>(
+        &self,
+        input: &RelationVectorPlan,
+        op: Option<&VectorSearchOp>,
+        params: &'a [Scalar],
+    ) -> (Option<Value>, Option<Search<'a>>) {
+        let filter = compile_qdrant_filter(input.schema, input.access.pre_filter.as_ref(), params);
+        let search = op.and_then(|op| {
+            let column = input.schema.col(op.field);
+            let exact_filter = filter.exact && input.access.fully_pushed_filter;
+            if column.nullable
+                || (matches!(self.mode, SearchMode::Exact)
+                    && (op.has_tie_breakers || !exact_filter))
+            {
+                return None;
+            }
+            let (skip, limit) = op.resolve_window(params)?;
+            let Scalar::Vector(vector) = params.get(usize::from(op.query_param.0))? else {
+                return None;
+            };
+            Some(Search {
+                metric: op.metric,
+                column,
+                vector,
+                skip,
+                limit,
+            })
+        });
+        (filter.filter, search)
+    }
+
+    fn vector_query(
         &self,
         name: &str,
         input: &RelationVectorPlan,
-        params: &[Scalar],
-        op: &VectorSearchOp,
+        search: Search<'_>,
         qfilter: Option<Value>,
-        exact_filter: bool,
-    ) -> Result<Option<Vec<Value>>, StorageError> {
-        let col = input.schema.col(op.field);
-        if col.nullable {
-            return Ok(None);
-        }
-
-        let Some((skip, maybe_limit)) = op.resolve_window(params) else {
-            return Ok(None);
-        };
+    ) -> Result<Vec<Value>, StorageError> {
+        let Search {
+            metric,
+            column: col,
+            vector: qvec,
+            skip,
+            limit: maybe_limit,
+        } = search;
         let is_approx = matches!(self.mode, SearchMode::Approximate { .. });
-
-        // Exact ranking requires a complete filter and no secondary ordering.
-        if !is_approx && (op.has_tie_breakers || !exact_filter) {
-            return Ok(None);
-        }
-
-        let Some(Scalar::Vector(qvec)) = params.get(op.query_param.0 as usize) else {
-            return Ok(None);
-        };
 
         // Determine the Qdrant `limit`. For unbounded exact vector ranking (no `take`), count
         // matching points first so we request the full ranked set cleanly.
         let limit = match maybe_limit {
             Some(0) => {
                 // Still check zero-norm cosine error on matching rows in Exact mode if needed.
-                if !is_approx && op.metric == VectorMetric::Cosine {
+                if !is_approx && metric == VectorMetric::Cosine {
                     self.check_cosine_zero_norm(name, col, qvec, qfilter.as_ref())?;
                 }
-                return Ok(Some(Vec::new()));
+                return Ok(Vec::new());
             }
             Some(n) => n,
             None => {
                 let total = self.count_matching(name, qfilter.clone())?;
                 if total == 0 {
-                    return Ok(Some(Vec::new()));
+                    return Ok(Vec::new());
                 }
                 usize::try_from(total).unwrap_or(10_000)
             }
         };
 
-        if !is_approx && op.metric == VectorMetric::Cosine {
+        if !is_approx && metric == VectorMetric::Cosine {
             self.check_cosine_zero_norm(name, col, qvec, qfilter.as_ref())?;
         }
 
@@ -468,7 +495,7 @@ impl QdrantDriver {
         body.insert("query".to_owned(), Value::Array(query_arr));
         body.insert(
             "using".to_owned(),
-            Value::String(vector_slot_name(col, op.metric)),
+            Value::String(vector_slot_name(col, metric)),
         );
         body.insert("limit".to_owned(), json!(limit));
         if skip > 0 {
@@ -502,7 +529,7 @@ impl QdrantDriver {
             });
         }
 
-        Ok(Some(points))
+        Ok(points)
     }
 
     fn check_cosine_zero_norm(
@@ -532,33 +559,6 @@ impl QdrantDriver {
         Ok(())
     }
 
-    fn validate_params(params: &[Scalar]) -> Result<(), StorageError> {
-        for p in params {
-            p.validate().map_err(map_input_err)?;
-        }
-        Ok(())
-    }
-
-    fn inputs(
-        &self,
-        plan: &Arc<VectorPlan>,
-        relations: &[String],
-        params: &[Scalar],
-    ) -> Result<Vec<Rows>, StorageError> {
-        plan.relations
-            .iter()
-            .enumerate()
-            .map(|(idx, rel_plan)| {
-                let name = relations
-                    .get(idx)
-                    .map(String::as_str)
-                    .ok_or_else(|| StorageError::engine(format!("missing relation slot {idx}")))?;
-                let qf =
-                    compile_qdrant_filter(rel_plan.schema, rel_plan.access.pre_filter.as_ref(), params);
-                Ok(self.scroll_relation(name, plan.clone(), idx, qf.filter))
-            })
-            .collect()
-    }
 }
 
 impl DriverBase for QdrantDriver {
@@ -577,43 +577,40 @@ impl DriverBase for QdrantDriver {
         StorageError::unsupported(QdrantRefusal::CrossDatabaseJoin)
     }
 
-    fn explain_request(&self, req: PhysicalRequest<'_>, description: String) -> Self::Explanation {
-        let (plan, cache_hit) = compile_cached_vector(&req.template);
+    fn explain_request(
+        &self,
+        mut req: PhysicalRequest<'_>,
+        description: String,
+    ) -> Self::Explanation {
+        let (plan, hit) = compile_cached_vector(req.prepare_inputs(map_input_err)?);
         let mut steps = Vec::new();
-        if let Some(op) = &plan.search {
-            let mode_label = match self.mode {
-                SearchMode::Exact => "exact",
-                SearchMode::Approximate { .. } => "approximate (HNSW)",
-            };
-            steps.push(PlanStep::new(
-                format!(
-                    "Qdrant vector search ({:?}, {}, {})",
-                    op.metric,
-                    mode_label,
-                    if plan.relations[0].access.pre_filter.is_some() {
+        for rel in &plan.relations {
+            let (filter, search) = self.access(rel, plan.search.as_ref(), &req.params);
+            let filtered = filter.is_some();
+            steps.push(match search {
+                Some(search) => {
+                    let mode = match self.mode {
+                        SearchMode::Exact => "exact",
+                        SearchMode::Approximate { .. } => "approximate (HNSW)",
+                    };
+                    let scope = if filtered {
                         "pre-filtered"
                     } else {
                         "unfiltered"
-                    }
-                ),
-                StepKind::Index,
-            ));
-        } else {
-            steps.push(PlanStep::new(
-                if plan.relations.iter().any(|r| r.access.pre_filter.is_some()) {
-                    "Qdrant pre-filtered scroll"
-                } else {
-                    "Qdrant full scroll"
-                },
-                StepKind::Scan,
-            ));
+                    };
+                    PlanStep::new(
+                        format!(
+                            "Qdrant vector search ({:?}, {mode}, {scope})",
+                            search.metric
+                        ),
+                        StepKind::Index,
+                    )
+                }
+                None if filtered => PlanStep::new("Qdrant pre-filtered scroll", StepKind::Scan),
+                None => PlanStep::new("Qdrant full scroll", StepKind::Scan),
+            });
         }
-        Ok(ExecutionPlan {
-            engine: "Qdrant",
-            logical: description,
-            cache_hit,
-            steps,
-        })
+        Ok(req.explain_inputs("Qdrant", description, hit, steps))
     }
 
     fn explain_error(error: StorageError) -> Self::Explanation {
@@ -621,63 +618,40 @@ impl DriverBase for QdrantDriver {
     }
 }
 
-impl SyncDriver for QdrantDriver {
-    type Cursor<'a> = FusedCursor;
-
-    fn query_decoded_sync<Out: linqr_store::FromRow>(
-        &self,
-        req: PhysicalRequest<'_>,
-    ) -> Result<Vec<Out>, StorageError> {
-        self.clone().open_cursor_sync(req)?.1.decode()
-    }
-
-    fn query_count_sync(&self, mut req: PhysicalRequest<'_>) -> Result<usize, StorageError> {
-        Self::validate_params(&req.params)?;
-        req.align_enums();
-        let (plan, _) = compile_cached_vector(&req.template);
-        let inputs = self.inputs(&plan, req.relations, &req.params)?;
-        req.count_inputs(inputs, map_runtime_err)
-    }
-
-    fn open_cursor_sync<'a>(
-        self,
-        mut req: PhysicalRequest<'_>,
-    ) -> Result<(RunFacts, Self::Cursor<'a>), StorageError>
-    where
-        Self: 'a,
-    {
-        Self::validate_params(&req.params)?;
-        req.align_enums();
-        let (plan, _) = compile_cached_vector(&req.template);
-        if let Some(op) = &plan.search {
-            let rel_plan = &plan.relations[0];
-            let name = req
-                .relations
-                .first()
-                .map(String::as_str)
-                .ok_or_else(|| StorageError::engine("missing primary Qdrant collection"))?;
-            let qf = compile_qdrant_filter(rel_plan.schema, rel_plan.access.pre_filter.as_ref(), &req.params);
-            if let Some(rows) = self.try_vector_query(
-                name,
-                rel_plan,
-                &req.params,
-                op,
-                qf.filter,
-                qf.exact && rel_plan.access.fully_pushed_filter,
-            )? {
-                // The server applied the window. Recheck and project the returned
-                // candidates through the same field reader as a scroll.
-                req.template.blocks[0].window = PhysicalWindow::Unbounded;
-                let points = rows.into_iter().map(move |value| Ok(Point {
-                    plan: plan.clone(),
-                    slot: 0,
-                    value,
-                }));
-                return req.open_inputs(vec![Box::new(points)], map_runtime_err);
-            }
+impl InputDriver for QdrantDriver {
+    fn runtime_error(error: EvalError) -> StorageError {
+        match error {
+            EvalError::UnsupportedJoin(msg) => StorageError::unsupported(msg),
+            other => StorageError::Eval(other),
         }
+    }
 
-        let inputs = self.inputs(&plan, req.relations, &req.params)?;
-        req.open_inputs(inputs, map_runtime_err)
+    fn inputs(
+        &self,
+        req: &mut PhysicalRequest<'_>,
+    ) -> Result<Vec<InputRows<impl InputRow + 'static>>, StorageError> {
+        let (plan, _) = compile_cached_vector(req.prepare_inputs(map_input_err)?);
+        plan.relations
+            .iter()
+            .zip(req.relations)
+            .map(|(rel, name)| -> Result<Rows, StorageError> {
+                let slot = usize::from(rel.slot.0);
+                let (filter, search) = self.access(rel, plan.search.as_ref(), &req.params);
+                let Some(search) = search else {
+                    return Ok(self.scroll_relation(name, plan.clone(), slot, filter));
+                };
+                let rows = self.vector_query(name, rel, search, filter)?;
+                // Only a single-relation native search has already consumed the window.
+                req.template.blocks[0].window = PhysicalWindow::Unbounded;
+                let plan = plan.clone();
+                Ok(Box::new(rows.into_iter().map(move |value| {
+                    Ok(Point {
+                        plan: plan.clone(),
+                        slot,
+                        value,
+                    })
+                })))
+            })
+            .collect()
     }
 }

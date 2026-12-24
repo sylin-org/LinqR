@@ -60,6 +60,7 @@ pub enum NativeRead<C> {
     Signed(fn(&C) -> i64),
     Unsigned(fn(&C) -> u64),
     Text(fn(&C) -> &str),
+    Bytes(fn(&C) -> &[u8]),
     Enum(fn(&C) -> u16),
     Date(fn(&C) -> i32),
     Timestamp(fn(&C) -> i64),
@@ -120,13 +121,14 @@ fn field_mask<T: Queryable, const ID: u16>(rows: Rows<'_, T>, comparison: Compar
         .expect("the field was bound only after finding its matching native reader")
 }
 
-/// Borrow text from the entity. Only infallible direct readers can be bound.
+/// Borrow text and bytes from the entity. Only infallible direct readers can be bound.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Key<'a> {
     Bool(bool),
     Signed(i64),
     Unsigned(u64),
     Text(&'a str),
+    Bytes(&'a [u8]),
     Enum(u16),
     Date(i32),
     Timestamp(i64),
@@ -143,6 +145,7 @@ impl<'a> Key<'a> {
             Scalar::I64(v) => Self::Signed(*v),
             Scalar::U64(v) => Self::Unsigned(*v),
             Scalar::Str(v) => Self::Text(v),
+            Scalar::Bytes(v) => Self::Bytes(v),
             Scalar::Sym(v) => Self::Enum(v.ord),
             Scalar::Date(v) => Self::Date(*v),
             Scalar::Timestamp(v) => Self::Timestamp(*v),
@@ -161,6 +164,7 @@ impl<C> NativeRead<C> {
             Self::Signed(f) => Key::Signed(f(value)),
             Self::Unsigned(f) => Key::Unsigned(f(value)),
             Self::Text(f) => Key::Text(f(value)),
+            Self::Bytes(f) => Key::Bytes(f(value)),
             Self::Enum(f) => Key::Enum(f(value)),
             Self::Date(f) => Key::Date(f(value)),
             Self::Timestamp(f) => Key::Timestamp(f(value)),

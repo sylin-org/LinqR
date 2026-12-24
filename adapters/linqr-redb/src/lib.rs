@@ -19,11 +19,10 @@ pub use linqr_store::{
     SyncDriver, Table,
 };
 
-use codec::{encode_entity, validate_params, Entry};
-use linqr::{Queryable, RunFacts};
-use linqr_store::{
-    EvalError, FusedCursor, InputRows, PhysicalOrdering, Scalar, Schema,
-};
+use codec::{Entry, encode_entity};
+use linqr::Queryable;
+use linqr_store::{EvalError, InputDriver, InputRow, InputRows, Scalar, Schema};
+
 use redb::{Database, TableDefinition};
 use std::ops::Bound;
 use std::path::Path;
@@ -223,18 +222,83 @@ impl RedbDriver {
         Ok(())
     }
 
-    fn inputs(&self, req: &mut PhysicalRequest<'_>) -> Result<Vec<Rows>, StorageError> {
-        validate_params(&req.params)?;
-        req.align_enums();
-        let (plan, _) = compile_cached_kv(&req.template);
+}
+
+fn bound_as_slice(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
+    match bound {
+        Bound::Included(v) => Bound::Included(v.as_slice()),
+        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
+        Bound::Unbounded => Bound::Unbounded,
+    }
+}
+
+fn redb_err(err: impl std::fmt::Display) -> StorageError {
+    StorageError::engine(RedbRefusal::Storage(err.to_string()))
+}
+
+fn invalid_parameter(error: EvalError) -> StorageError {
+    match error {
+        EvalError::NonFiniteFloat => StorageError::value(RedbRefusal::NonFiniteFloat),
+        EvalError::InvalidValue(e) => StorageError::value(e),
+        other => StorageError::Eval(other),
+    }
+}
+
+impl DriverBase for RedbDriver {
+    type Family = linqr::SyncAdapter;
+    type Explanation = Result<ExecutionPlan, StorageError>;
+
+    fn default_relation_name(&self, schema: &'static Schema) -> String {
+        bucket_name(schema)
+    }
+
+    fn same_database(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    fn cross_database_error() -> StorageError {
+        StorageError::unsupported(RedbRefusal::DifferentDatabase)
+    }
+
+    fn explain_request(
+        &self,
+        mut req: PhysicalRequest<'_>,
+        description: String,
+    ) -> Self::Explanation {
+        let (plan, cache_hit) = compile_cached_kv(req.prepare_inputs(invalid_parameter)?);
+        let mut steps = Vec::new();
+        for rel in &plan.relations {
+            let (label, kind) = match rel.resolve(&req.params) {
+                ResolvedKvAccess::Empty => ("KV_EMPTY", StepKind::Index),
+                ResolvedKvAccess::Points(keys) if keys.len() == 1 => {
+                    ("KV_POINT_GET", StepKind::Index)
+                }
+                ResolvedKvAccess::Points(_) => ("KV_MULTI_POINT_GET", StepKind::Index),
+                ResolvedKvAccess::Range { .. } => ("KV_RANGE_SCAN", StepKind::Index),
+                ResolvedKvAccess::FullScan => ("KV_FULL_SCAN", StepKind::Scan),
+            };
+            steps.push(PlanStep::new(label, kind));
+        }
+        Ok(req.explain_inputs("redb", description, cache_hit, steps))
+    }
+
+    fn explain_error(error: StorageError) -> Self::Explanation {
+        Err(error)
+    }
+}
+
+impl InputDriver for RedbDriver {
+    fn inputs(
+        &self,
+        req: &mut PhysicalRequest<'_>,
+    ) -> Result<Vec<InputRows<impl InputRow + 'static>>, StorageError> {
+        let (plan, _) = compile_cached_kv(req.prepare_inputs(invalid_parameter)?);
         // Every table and range owns a guard on the same read snapshot.
         let txn = self.inner.db.begin_read().map_err(redb_err)?;
         plan.relations
             .iter()
-            .map(|rel| -> Result<Rows, StorageError> {
-                let name = req.relations.get(usize::from(rel.slot.0)).ok_or_else(|| {
-                    StorageError::engine(RedbRefusal::Storage("missing relation slot".into()))
-                })?;
+            .zip(req.relations)
+            .map(|(rel, name)| -> Result<Rows, StorageError> {
                 let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(name);
                 let table = match txn.open_table(def) {
                     Ok(t) => t,
@@ -287,118 +351,5 @@ impl RedbDriver {
                 })))
             })
             .collect()
-    }
-}
-
-fn bound_as_slice(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
-    match bound {
-        Bound::Included(v) => Bound::Included(v.as_slice()),
-        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
-        Bound::Unbounded => Bound::Unbounded,
-    }
-}
-
-fn redb_err(err: impl std::fmt::Display) -> StorageError {
-    StorageError::engine(RedbRefusal::Storage(err.to_string()))
-}
-
-fn eval_err_to_storage(err: EvalError) -> StorageError {
-    match err {
-        EvalError::InvalidValue(e) => StorageError::value(e),
-        other => StorageError::Eval(other),
-    }
-}
-
-// ============================================================================
-// DriverBase / SyncDriver implementations
-// ============================================================================
-
-impl DriverBase for RedbDriver {
-    type Family = linqr::SyncAdapter;
-    type Explanation = Result<ExecutionPlan, StorageError>;
-
-    fn default_relation_name(&self, schema: &'static Schema) -> String {
-        bucket_name(schema)
-    }
-
-    fn same_database(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
-    }
-
-    fn cross_database_error() -> StorageError {
-        StorageError::unsupported(RedbRefusal::DifferentDatabase)
-    }
-
-    fn explain_request(&self, req: PhysicalRequest<'_>, description: String) -> Self::Explanation {
-        validate_params(&req.params)?;
-        let (plan, cache_hit) = compile_cached_kv(&req.template);
-        let mut steps = Vec::new();
-        for rel in &plan.relations {
-            match rel.access {
-                KvAccess::AlwaysEmpty => steps.push(PlanStep::new("KV_EMPTY", StepKind::Index)),
-                KvAccess::PointGet { .. } => {
-                    steps.push(PlanStep::new("KV_POINT_GET", StepKind::Index));
-                }
-                KvAccess::MultiPointGet { .. } => {
-                    steps.push(PlanStep::new("KV_MULTI_POINT_GET", StepKind::Index));
-                }
-                KvAccess::KeyRange { .. } => {
-                    steps.push(PlanStep::new("KV_RANGE_SCAN", StepKind::Index));
-                }
-                KvAccess::FullScan => {
-                    steps.push(PlanStep::new("KV_FULL_SCAN", StepKind::Scan));
-                }
-            }
-        }
-        let has_sort = req
-            .template
-            .groups
-            .iter()
-            .flat_map(|g| &g.blocks)
-            .chain(&req.template.blocks)
-            .any(|b| matches!(b.ordering, PhysicalOrdering::By(_)));
-        if has_sort {
-            steps.push(PlanStep::new("SORT", StepKind::Sort));
-        }
-        if !req.template.groups.is_empty() {
-            steps.push(PlanStep::new("GROUP", StepKind::Other));
-        }
-        Ok(ExecutionPlan {
-            engine: "redb",
-            logical: description,
-            cache_hit,
-            steps,
-        })
-    }
-
-    fn explain_error(error: StorageError) -> Self::Explanation {
-        Err(error)
-    }
-}
-
-impl SyncDriver for RedbDriver {
-    type Cursor<'a> = FusedCursor;
-
-    fn query_decoded_sync<Out: linqr_store::FromRow>(
-        &self,
-        req: PhysicalRequest<'_>,
-    ) -> Result<Vec<Out>, StorageError> {
-        self.clone().open_cursor_sync(req)?.1.decode()
-    }
-
-    fn query_count_sync(&self, mut req: PhysicalRequest<'_>) -> Result<usize, StorageError> {
-        let inputs = self.inputs(&mut req)?;
-        req.count_inputs(inputs, eval_err_to_storage)
-    }
-
-    fn open_cursor_sync<'a>(
-        self,
-        mut req: PhysicalRequest<'_>,
-    ) -> Result<(RunFacts, Self::Cursor<'a>), StorageError>
-    where
-        Self: 'a,
-    {
-        let inputs = self.inputs(&mut req)?;
-        req.open_inputs(inputs, eval_err_to_storage)
     }
 }

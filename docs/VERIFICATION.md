@@ -65,6 +65,10 @@ report a vulnerability in LinqR, see the [security policy](../SECURITY.md).
 | All six raw comparisons in both operand orders, below, at and above the boundary, checked against explicit answers for single rows, prepared scans and routing | [Router tests](../core/linqr/src/router.rs) |
 | A nested conjunction puts an indexable guard before or after division by zero. Row evaluation, prepared execution and routing check the result or error. Key-value, columnar and vector planners check the allowed scan restriction. | [Storage plan tests](../storage/linqr-store/src/plan/mod.rs) |
 | A six-input join checks slot order, column demand, enum order and filter placement across storage planners. Separate cases cover canceled branches, membership before grouping and nested scalar and list parameters. Plain and wrapped leaves must produce identical templates, bindings and errors. | [Physical plan tests](../storage/linqr-store/src/plan/mod.rs) |
+| An independent snapshot provider with no compiler features checks short reads, demand, scoped decoding failures, sorted output and invalid bindings. | [Native input](../storage/linqr-store/tests/native_input.rs) |
+| Arrow strings and binary values alias the array. Repeated redb reads borrow the same guard. Qdrant text borrows the JSON string while hex decoding owns the bytes. | [Arrow](../adapters/linqr-parquet/src/codec.rs), [redb](../adapters/linqr-redb/tests/provider.rs), [Qdrant](../adapters/linqr-qdrant/src/codec.rs) |
+| Exact vector search with a secondary ordering key reports a scan and scrolls. A native page consumes its offset once. A raw batch reports an Arrow scan without file pruning. Bound key lists distinguish a point from multiple points. | [Qdrant](../adapters/linqr-qdrant/tests/live.rs), [Arrow](../adapters/linqr-parquet/tests/provider.rs), [redb](../adapters/linqr-redb/tests/provider.rs) |
+| One authorized selection covers discovery, refusals, scoped rows, inserted rows, a hidden edit and recovery after lost history. | [Runnable example](../examples/review_queue/examples/follow.rs) |
 | A plain count reads no fields and existence stops at the first match. Competing filter and output errors check the order of evaluation with and without sorting and after grouping. | [Read counters](../storage/linqr-store/src/plan/eval.rs), [terminal tests](../storage/linqr-store/src/plan/mod.rs) |
 | All 720 permutations of six identities must match a stable two-key sort with ties. A failed second key leaves the input unchanged. Sorting 65,536 wide candidates by rank, skipping three and sorting by bucket must read 65,536 ranks, 65,533 buckets and just three projected payloads. | [Permutation checks](../core/linqr/src/ir/eval.rs), [read counters](../storage/linqr-store/src/plan/eval.rs) |
 | A sorted window excludes a duplicate membership key, takes five rows, groups them and projects a repeated key slot. Two groups of equal size must keep their first encounter order. | [Membership and grouping](../storage/linqr-store/src/plan/mod.rs) |
@@ -189,7 +193,10 @@ A separate comparison checks that 32 signal-driven refreshes of the saved Vec
 search allocate no more than the initial watch and its collected answer.
 
 The text checks compare a trimmed 4 KiB UTF-8 string with a bound parameter.
-Both the native column and the borrowed scalar must compare without allocating.
+For 1,000 calls each, the native string, borrowed scalar and native text
+slice must compare with zero allocations. The same check covers byte slices
+and `Vec<u8>` columns. These measurements cover the evaluator with the input
+already resident. They exclude retrieval, parsing and decoding the source.
 Measuring the parameter's byte length must also allocate nothing. Returning the
 trimmed string must allocate once per call. [Expression tests](../core/linqr/src/ir/eval.rs)
 check which buffer survives a conditional, a fallback or a trim and which
