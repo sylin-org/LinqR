@@ -125,6 +125,7 @@ fn map_doc_refusal(err: DocShapeRefusal) -> MongoRefusal {
     match err {
         DocShapeRefusal::Operator(what) => MongoRefusal::Operator(what),
         DocShapeRefusal::UnsupportedJoinKey(_) => MongoRefusal::Operator("MongoDB join key type"),
+        _ => MongoRefusal::Operator("unsupported document query shape"),
     }
 }
 

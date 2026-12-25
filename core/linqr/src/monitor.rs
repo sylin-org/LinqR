@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 /// Facts for this execution. Input and result counts refer to different sets of rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RunFacts {
     /// Exact count of input rows for this execution, before its query stages.
     pub input_total: Option<u64>,

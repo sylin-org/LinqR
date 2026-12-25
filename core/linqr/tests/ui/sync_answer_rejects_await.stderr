@@ -1,0 +1,14 @@
+error[E0277]: `Result<Vec<&linqr_fixture::Product>, EvalError>` is not a future
+ --> tests/ui/sync_answer_rejects_await.rs:5:51
+  |
+5 |     let _ = products.query(|p| p.available).all().await;
+  |                                                   ^^^^^ `Result<Vec<&linqr_fixture::Product>, EvalError>` is not a future
+  |
+  = help: the trait `Future` is not implemented for `Result<Vec<&linqr_fixture::Product>, EvalError>`
+  = note: Result<Vec<&linqr_fixture::Product>, EvalError> must be a future or must implement `IntoFuture` to be awaited
+  = note: required for `Result<Vec<&linqr_fixture::Product>, EvalError>` to implement `IntoFuture`
+help: remove the `.await`
+  |
+5 -     let _ = products.query(|p| p.available).all().await;
+5 +     let _ = products.query(|p| p.available).all();
+  |

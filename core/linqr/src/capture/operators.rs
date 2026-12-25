@@ -23,6 +23,23 @@ arithmetic!(Mul, mul);
 arithmetic!(Div, div);
 
 // A foreign operator with the literal on the left needs a concrete Rust type.
+#[doc(hidden)]
+pub fn literal_add<T: NumSem>(lhs: T, rhs: Val<T>) -> Val<T> {
+    build(|a| ops::add(a, Cap(&lhs), rhs))
+}
+#[doc(hidden)]
+pub fn literal_sub<T: NumSem>(lhs: T, rhs: Val<T>) -> Val<T> {
+    build(|a| ops::sub(a, Cap(&lhs), rhs))
+}
+#[doc(hidden)]
+pub fn literal_mul<T: NumSem>(lhs: T, rhs: Val<T>) -> Val<T> {
+    build(|a| ops::mul(a, Cap(&lhs), rhs))
+}
+#[doc(hidden)]
+pub fn literal_div<T: NumSem>(lhs: T, rhs: Val<T>) -> Val<T> {
+    build(|a| ops::div(a, Cap(&lhs), rhs))
+}
+
 macro_rules! literal_arithmetic {
     ($t:ty; $($trait:ident $op:ident),+) => {$(
         impl $trait<Val<$t>> for $t {

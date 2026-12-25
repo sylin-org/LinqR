@@ -77,6 +77,7 @@ mod arbitrary;
 pub use arbitrary::{GeneratedRow, arbitrary_row};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum CapabilityTag {
     BasicFilter,
     /// Membership consumes one bound list, including empty lists and nullable values.

@@ -119,6 +119,7 @@ pub(crate) fn present(x: DocVal) -> DocVal {
 
 /// Why `DocumentCompiler` declined a template shape.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DocShapeRefusal {
     Operator(&'static str),
     UnsupportedJoinKey(ColType),

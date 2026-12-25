@@ -1,0 +1,51 @@
+error[E0271]: type mismatch resolving `<&Vec<Order> as JoinInput>::Row == Customer`
+  --> tests/ui/swapped_rel_roles.rs:21:35
+   |
+21 |     let _ = customers.join(rel.on(&orders));
+   |                                -- ^^^^^^^ expected `Customer`, found `Order`
+   |                                |
+   |                                required by a bound introduced by this call
+   |
+note: required by a bound in `Rel::<L, R>::on`
+  --> src/join/mod.rs
+   |
+   | impl<L: Queryable, R: Queryable> Rel<L, R> {
+...
+   |     pub fn on<I: JoinInput<Row = R>>(&self, input: I) -> Edge<I, L, R::Proxy, bool, (), L> {
+   |                            ^^^^^^^ required by this bound in `Rel::<L, R>::on`
+
+error[E0308]: mismatched types
+  --> tests/ui/swapped_rel_roles.rs:21:28
+   |
+21 |     let _ = customers.join(rel.on(&orders));
+   |                       ---- ^^^^^^^^^^^^^^^ expected `Relationship<_, _, fn(_, _) -> _, (), _>`, found `Relationship<&_, _, _, (), Order>`
+   |                       |
+   |                       arguments to this method are incorrect
+   |
+   = note: expected struct `Relationship<_, _, for<'a, 'b> fn(&'a CustomerProxy, &'b _) -> _, (), _>`
+              found struct `Relationship<&Vec<Order>, CustomerProxy, for<'a, 'b> fn(&'a OrderProxy, &'b CustomerProxy) -> bool, (), Order>`
+help: the return type of this call is `Relationship<&Vec<Order>, CustomerProxy, for<'a, 'b> fn(&'a OrderProxy, &'b CustomerProxy) -> bool, (), Order>` due to the type of the argument passed
+  --> tests/ui/swapped_rel_roles.rs:21:13
+   |
+21 |     let _ = customers.join(rel.on(&orders));
+   |             ^^^^^^^^^^^^^^^---------------^
+   |                            |
+   |                            this argument influences the return type of `join`
+note: method defined here
+  --> src/join/mod.rs
+   |
+   |     fn join(self, relationship: D) -> Self::Output;
+   |        ^^^^
+note: the `join` call is resolved to the method in `linqr::Join`, shadowing the method of the same name on the inherent impl for `std::slice::<impl [T]>`
+  --> tests/ui/swapped_rel_roles.rs:21:23
+   |
+ 1 | use linqr::prelude::*;
+   |     -------------- `linqr::Join` imported here
+...
+21 |     let _ = customers.join(rel.on(&orders));
+   |                       ^^^^ refers to `linqr::Join::join`
+help: you might have meant to call the other method; you can use the fully-qualified path to call it explicitly
+   |
+21 -     let _ = customers.join(rel.on(&orders));
+21 +     let _ = [T]::join(&customers, rel.on(&orders));
+   |

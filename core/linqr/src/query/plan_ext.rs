@@ -345,6 +345,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
 
 /// A condition could not be formed from the supplied expression or stages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PlanAlgebraError {
     Capture(CaptureError),
     ExpectedFilterOnly,
@@ -362,7 +363,14 @@ impl std::fmt::Display for PlanAlgebraError {
         }
     }
 }
-impl std::error::Error for PlanAlgebraError {}
+impl std::error::Error for PlanAlgebraError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Capture(error) => Some(error),
+            Self::ExpectedFilterOnly | Self::ExpectedBooleanExpression => None,
+        }
+    }
+}
 
 impl<T: Queryable> TryFrom<Plan<T>> for Rule<T> {
     type Error = PlanAlgebraError;

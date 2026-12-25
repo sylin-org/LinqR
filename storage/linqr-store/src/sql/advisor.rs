@@ -33,6 +33,7 @@ pub struct IndexAdvice {
 
 /// Classification of non-indexable or suboptimal query patterns detected during analysis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum WarningKind {
     LeadingWildcardScan,
     ExpressionFilter,

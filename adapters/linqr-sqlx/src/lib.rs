@@ -172,6 +172,7 @@ pub(crate) fn map_shape_refusal(reason: RelationalShapeRefusal) -> SqlxRefusal {
         RelationalShapeRefusal::UnsupportedOperator(reason) => {
             SqlxRefusal::UnsupportedOperator(reason)
         }
+        _ => SqlxRefusal::UnsupportedOperator("unsupported relational query shape"),
     }
 }
 

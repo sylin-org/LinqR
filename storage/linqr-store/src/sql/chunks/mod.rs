@@ -234,6 +234,7 @@ impl CompiledRelational {
 
 /// Structural reason why a relational compiler declined a template shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RelationalShapeRefusal {
     UncheckedStandaloneSum,
     SummaryShape,
@@ -243,6 +244,36 @@ pub enum RelationalShapeRefusal {
     FloatMembership,
     UnsupportedOperator(&'static str),
 }
+
+impl std::fmt::Display for RelationalShapeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UncheckedStandaloneSum => {
+                f.write_str("relational dialect does not support checked standalone sum")
+            }
+            Self::SummaryShape => {
+                f.write_str("relational dialect does not support this aggregate summary shape")
+            }
+            Self::TextPattern => {
+                f.write_str("relational dialect does not translate wildcard text patterns")
+            }
+            Self::UncheckedIntegerArithmetic => {
+                f.write_str("relational dialect does not support checked integer arithmetic")
+            }
+            Self::UncheckedDecimalArithmetic => {
+                f.write_str("relational dialect does not support checked decimal arithmetic")
+            }
+            Self::FloatMembership => {
+                f.write_str("relational dialect does not support float membership lists")
+            }
+            Self::UnsupportedOperator(what) => {
+                write!(f, "relational dialect does not translate `{what}`")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RelationalShapeRefusal {}
 
 struct ExprCtx<'a> {
     schema: &'static Schema,

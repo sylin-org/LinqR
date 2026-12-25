@@ -127,6 +127,9 @@ pub(super) fn named_fields(
 }
 
 pub fn queryable(input: &DeriveInput) -> Result<Ts> {
+    if transparent::has_transparent_attr(&input.attrs)? {
+        return transparent::transparent_struct(input);
+    }
     if matches!(input.data, Data::Enum(_)) {
         return queryable_enum(input);
     }

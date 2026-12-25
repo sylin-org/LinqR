@@ -1,0 +1,8 @@
+error: #[linqr(transparent)] requires a tuple struct with exactly one field, e.g. `struct TenantId(u64);`
+ --> tests/ui/transparent_named_struct.rs:5:14
+  |
+5 |   struct Named {
+  |  ______________^
+6 | |     id: u64,
+7 | | }
+  | |_^

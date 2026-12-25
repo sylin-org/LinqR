@@ -537,6 +537,7 @@ impl<T: Queryable> KeyedSelection<T> {
             .map_err(|err| match err {
                 GuardedError::Denied(denied) => WireError::AccessDenied(denied),
                 GuardedError::Source(eval) => WireError::QueryComplexity(eval.to_string()),
+                other => WireError::QueryComplexity(other.to_string()),
             })
     }
 
@@ -582,6 +583,7 @@ fn failure<E>(err: GuardedError<E>) -> WireExecError<E> {
     match err {
         GuardedError::Denied(d) => WireError::AccessDenied(d).into(),
         GuardedError::Source(e) => WireExecError::Source(e),
+        _ => WireError::QueryComplexity("unknown guarded execution error".into()).into(),
     }
 }
 
@@ -590,6 +592,7 @@ fn page_error<E: fmt::Display>(err: GuardedError<SeekError<E>>) -> WireExecError
         GuardedError::Denied(d) => WireError::AccessDenied(d).into(),
         GuardedError::Source(SeekError::Source(e)) => WireExecError::Source(e),
         GuardedError::Source(e) => map_seek_error(e).into(),
+        other => WireError::QueryComplexity(other.to_string()).into(),
     }
 }
 

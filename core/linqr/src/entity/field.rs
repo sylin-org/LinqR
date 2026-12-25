@@ -8,6 +8,11 @@ pub struct NotAColumn;
 
 /// A field contributes one column or the inlined leaves of a nested row.
 /// The Rust type determines its proxy and how each frontend addresses its leaves.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a LinqR field type",
+    label = "this field type cannot be queried as a column or nested struct",
+    note = "add `#[derive(Queryable)]` to nested structs, unit enums, or `#[linqr(transparent)]` newtypes, or annotate non-column fields with `#[linqr(skip)]`"
+)]
 pub trait Field: Sized + 'static {
     /// Native Boolean reads are decisions even when the field uses a type alias.
     #[doc(hidden)]

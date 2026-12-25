@@ -199,6 +199,7 @@ impl From<RelationalShapeRefusal> for SqliteRefusal {
             RelationalShapeRefusal::UnsupportedOperator(op) => {
                 SqliteRefusal::UnsupportedOperator(op)
             }
+            _ => SqliteRefusal::UnsupportedOperator("unsupported relational query shape"),
         }
     }
 }

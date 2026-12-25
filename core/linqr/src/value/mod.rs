@@ -30,6 +30,7 @@ pub use vector::*;
 
 macro_rules! impl_value_type {
     ($($t:ty => $placeholder:expr),+ $(,)?) => {$(
+        #[diagnostic::do_not_recommend]
         impl crate::entity::Field for $t {
             type Proxy = crate::capture::Val<$t>;
             fn direct_field(path: &[&str]) -> Option<crate::ir::FieldId> {

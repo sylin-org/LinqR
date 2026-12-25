@@ -3,6 +3,7 @@
 mod enum_derive;
 mod projection;
 mod struct_derive;
+mod transparent;
 
 use proc_macro2::{Span, TokenStream as Ts};
 use quote::{format_ident, quote};

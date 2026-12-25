@@ -1,0 +1,5 @@
+error: #[linqr(transparent)] can only be used on a single-field tuple struct
+ --> tests/ui/transparent_on_enum.rs:4:1
+  |
+4 | #[linqr(transparent)]
+  | ^

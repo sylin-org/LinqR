@@ -264,6 +264,7 @@ impl<T: Queryable> Rule<T> {
 // ============================================================================
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RuleAuditIssueKind {
     /// This rule alone is unsatisfiable for every possible entity `T`.
     UnsatisfiableRule,

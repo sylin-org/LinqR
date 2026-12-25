@@ -1,0 +1,5 @@
+error: #[linqr(transparent)] requires a tuple struct with exactly one field
+ --> tests/ui/transparent_multi_field.rs:5:12
+  |
+5 | struct Pair(u64, String);
+  |            ^^^^^^^^^^^^^

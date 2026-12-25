@@ -60,6 +60,7 @@ impl std::error::Error for Denied {}
 
 /// Error returned when running a query through a [`Restricted`] boundary.
 #[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GuardedError<E> {
     Denied(Denied),
     Source(E),

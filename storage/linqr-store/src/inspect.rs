@@ -22,6 +22,7 @@ pub struct PlanStep {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StepKind {
     Scan,
     Index,

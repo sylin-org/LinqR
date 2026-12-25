@@ -19,6 +19,7 @@ const MAX_BATCH_RESERVE: usize = 1024;
 
 /// A failed row or page request. Only source errors close the traversal.
 #[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PageError<E> {
     ZeroSize,
     Closed,
