@@ -187,3 +187,183 @@ async fn read(
         .await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Pure-Rust mirror of `Session`'s `Rc<Conn>` + pinned-frame + `Weak<()>`
+    /// cancellation/reap + cross-thread move state machine, runnable under Miri
+    /// without invoking SQLite C FFI.
+    struct MockConn {
+        rows: Vec<Vec<Scalar>>,
+        open_statements: AtomicUsize,
+        dropped: Arc<AtomicUsize>,
+    }
+
+    impl Drop for MockConn {
+        fn drop(&mut self) {
+            assert_eq!(
+                self.open_statements.load(Ordering::SeqCst),
+                0,
+                "connection dropped while statements were still open"
+            );
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct MockStmt<'c> {
+        conn: &'c MockConn,
+        pos: usize,
+    }
+
+    impl<'c> MockStmt<'c> {
+        fn new(conn: &'c MockConn) -> Self {
+            conn.open_statements.fetch_add(1, Ordering::SeqCst);
+            Self { conn, pos: 0 }
+        }
+        fn next_row(&mut self) -> Option<Vec<Scalar>> {
+            let row = self.conn.rows.get(self.pos)?.clone();
+            self.pos += 1;
+            Some(row)
+        }
+    }
+
+    impl Drop for MockStmt<'_> {
+        fn drop(&mut self) {
+            self.conn.open_statements.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    struct MockSession {
+        connection: Rc<MockConn>,
+        readers: HashMap<usize, Active>,
+    }
+
+    // SAFETY: Identical ownership & serialization invariant to `Session`:
+    // every `Rc<MockConn>` and `Rc<RefCell<Batch>>` stays inside `MockSession`
+    // and moves across threads strictly as one owned unit.
+    #[expect(unsafe_code, reason = "Miri verification of Session's Send invariant")]
+    unsafe impl Send for MockSession {}
+
+    impl MockSession {
+        fn new(conn: MockConn) -> Self {
+            Self {
+                connection: Rc::new(conn),
+                readers: HashMap::new(),
+            }
+        }
+
+        fn open(&mut self, key: Weak<()>, batch_cap: usize) -> Batch {
+            let batch = Rc::new(RefCell::new(Batch::default()));
+            let conn = self.connection.clone();
+            let k = key.clone();
+            let b = batch.clone();
+            let task = Box::pin(async move {
+                let mut stmt = MockStmt::new(&conn);
+                let mut first = true;
+                loop {
+                    let limit = if first { 1 } else { batch_cap };
+                    for _ in 0..limit {
+                        if k.strong_count() == 0 {
+                            return Ok(());
+                        }
+                        let Some(row) = stmt.next_row() else {
+                            return Ok(());
+                        };
+                        first = false;
+                        b.borrow_mut().rows.push_back(Ok(row));
+                    }
+                    poll_fn(|_| {
+                        if b.borrow().rows.is_empty() {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                }
+            });
+            self.readers.insert(
+                key.as_ptr() as usize,
+                Active {
+                    key: key.clone(),
+                    batch,
+                    task,
+                },
+            );
+            self.step(&key)
+        }
+
+        fn step(&mut self, key: &Weak<()>) -> Batch {
+            let id = key.as_ptr() as usize;
+            let active = self.readers.get_mut(&id).expect("active reader");
+            let status = active
+                .task
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()));
+            let mut batch = active.batch.take();
+            if let Poll::Ready(res) = status {
+                self.readers.remove(&id);
+                batch.done = true;
+                if let Err(err) = res {
+                    batch.rows.push_back(Err(err));
+                }
+            }
+            batch
+        }
+
+        fn reap(&mut self) {
+            self.readers.retain(|_, a| a.key.strong_count() != 0);
+        }
+    }
+
+    #[test]
+    fn session_pinned_frame_cross_thread_move_and_cancel_drop_order() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let conn = MockConn {
+            rows: (0..10).map(|i| vec![Scalar::I64(i)]).collect(),
+            open_statements: AtomicUsize::new(0),
+            dropped: Arc::clone(&dropped),
+        };
+        let mut session = MockSession::new(conn);
+
+        // Open two concurrent suspended readers on thread 1.
+        let t1 = Arc::new(());
+        let t2 = Arc::new(());
+        let w1 = Arc::downgrade(&t1);
+        let w2 = Arc::downgrade(&t2);
+
+        let b1 = session.open(w1.clone(), 3);
+        assert_eq!(b1.rows.len(), 1);
+        let b2 = session.open(w2.clone(), 3);
+        assert_eq!(b2.rows.len(), 1);
+        assert_eq!(session.connection.open_statements.load(Ordering::SeqCst), 2);
+        assert!(Rc::get_mut(&mut session.connection).is_none());
+
+        // Move the entire session (with 2 live suspended self-borrowing frames!)
+        // to another thread, cancel reader 1 mid-stream, drain reader 2, and drop.
+        let handle = std::thread::spawn(move || {
+            drop(t1);
+            session.reap();
+            assert_eq!(session.connection.open_statements.load(Ordering::SeqCst), 1);
+
+            let mut seen = 1usize;
+            loop {
+                let batch = session.step(&w2);
+                seen += batch.rows.len();
+                if batch.done {
+                    break;
+                }
+            }
+            assert_eq!(seen, 10);
+            assert_eq!(session.connection.open_statements.load(Ordering::SeqCst), 0);
+            assert!(Rc::get_mut(&mut session.connection).is_some());
+            drop(t2);
+            drop(session);
+        });
+        handle.join().unwrap();
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    }
+}
