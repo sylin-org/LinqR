@@ -16,15 +16,15 @@ error[E0277]: `linqr::explicit::Cap<'c, &linqr::Vector<4>>` cannot be used as a 
              `linqr::explicit::Cap<'_, Option<&str>>` implements `linqr::explicit::Operand<Option<String>>`
              `linqr::explicit::Cap<'_, T>` implements `linqr::explicit::Operand<T>`
              `linqr::explicit::Cap<'_, Val<T>>` implements `linqr::explicit::Operand<T>`
-note: required by a bound in `Val::<linqr::Vector<N>>::l2_distance`
-  --> src/capture.rs
+note: required by a bound in `linqr::capture::operators::<impl Val<linqr::Vector<N>>>::l2_distance`
+  --> src/capture/operators.rs
    |
    |         impl<const N: usize> Val<$recv> {
    |             /// Euclidean (L2) distance `sqrt(sum_i (a_i - b_i)^2)`.
    |             pub fn l2_distance<V>(self, target: V) -> Val<$ret>
    |             where
    |                 for<'c> Cap<'c, V>: Operand<crate::value::Vector<N>>,
-   |                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Val::<Vector<N>>::l2_distance`
+   |                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `linqr::capture::operators::<impl Val<Vector<N>>>::l2_distance`
 ...
    | val_vector_distance!(crate::value::Vector<N> => f64);
    | ---------------------------------------------------- in this macro invocation

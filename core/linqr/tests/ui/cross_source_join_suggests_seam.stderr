@@ -17,7 +17,7 @@ error[E0277]: cannot implicitly join sources from different backends (`linqr::jo
    = help: the trait `linqr::join::SameBackend<ForeignBackend>` is not implemented for `linqr::join::MemoryJoin<'_>`
    = note: use locally((left, right), max_rows) to execute an explicit cross-source join with column pruning and key pushdown
 help: the following other types implement trait `linqr::Join<D>`
-  --> src/join.rs
+  --> src/join/mod.rs
    |
    | /         impl<Backend, I, R, P, O, $($ps, $h,)+ $($ty),+> Join<Relationship<I, P, fn($(&$ty::Proxy,)+ &P) -> O>>
    | |             for Joined<Backend, $shape, $arity, ($($ps,)+),($($h,)+)>
