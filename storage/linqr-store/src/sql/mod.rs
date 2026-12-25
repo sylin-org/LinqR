@@ -45,9 +45,13 @@ pub fn column_name(column: &ColumnDef) -> String {
 /// Live SQLite column metadata obtained from `PRAGMA table_xinfo`.
 #[derive(Clone, Debug)]
 pub struct SqliteColumnInfo {
+    /// Column name as reported by SQLite.
     pub name: String,
+    /// Declared SQLite column type string.
     pub decl_type: String,
+    /// Whether the column has a `NOT NULL` constraint.
     pub notnull: bool,
+    /// One-based position in the primary key, or `0` if not part of the primary key.
     pub pk: i64,
 }
 

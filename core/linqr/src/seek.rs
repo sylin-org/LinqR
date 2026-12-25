@@ -44,10 +44,12 @@ const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxy
 pub struct Cursor(String);
 
 impl Cursor {
+    /// Borrows the encoded URL-safe cursor token.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
+    /// Consumes this cursor and returns its encoded URL-safe token string.
     pub fn into_string(self) -> String {
         self.0
     }
@@ -392,8 +394,11 @@ fn decode_token(bytes: &[u8], pos: &mut usize) -> Result<DecodedToken, String> {
 /// One page returned by [`Query::seek_after`](crate::Query::seek_after) or [`PreparedSeek::finish_rows`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeekPage<T> {
+    /// Rows included in this page, in the query's sort order.
     pub items: Vec<T>,
+    /// Opaque cursor pointing to the last row when more rows follow, or `None` at the end.
     pub next_cursor: Option<Cursor>,
+    /// Whether at least one additional row exists after this page.
     pub has_more: bool,
 }
 
@@ -401,11 +406,17 @@ pub struct SeekPage<T> {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SeekError<E = EvalError> {
+    /// The requested page limit was zero.
     ZeroLimit,
+    /// The plan does not end with an `order_by` stage.
     RequiresOrderBy,
+    /// The trailing `order_by` does not include a unique key for a total order.
     RequiresUniqueSortKey,
+    /// The plan already contains a `skip` or `take` stage before `seek_after`.
     WindowBeforeSeek,
+    /// The supplied cursor token was malformed or mismatched the sort keys.
     InvalidCursor(String),
+    /// The underlying source or evaluator returned an error.
     Source(E),
 }
 
@@ -499,6 +510,7 @@ impl<T: Queryable, Out> crate::Question<T, crate::exec::SeekOp<Out>> {
 }
 
 impl<T: Queryable> PreparedSeek<T, T> {
+    /// Converts this prepared seek into a whole-row [`Plan`] truncated to the page window.
     pub fn into_windowed_plan(self) -> Plan<T> {
         Plan::from_logical(self.window(0))
     }
@@ -556,14 +568,17 @@ impl<T: Queryable, Out> PreparedSeek<T, Out> {
         Ok(())
     }
 
+    /// Returns the compiled logical plan including cursor predicate, sort keys, and lookahead limit.
     pub fn logical_plan(&self) -> &LogicalPlan<T> {
         &self.exec_plan
     }
 
+    /// Consumes this prepared seek and returns its compiled [`LogicalPlan`].
     pub fn into_logical_plan(self) -> LogicalPlan<T> {
         self.exec_plan
     }
 
+    /// Returns the caller-requested page size (excluding the extra lookahead row).
     pub fn limit(&self) -> usize {
         self.layout.limit
     }

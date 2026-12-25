@@ -4,9 +4,13 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ColType {
+    /// Unsigned 64-bit integer.
     U64,
+    /// Signed 64-bit integer (also shared by narrower integer types).
     I64,
+    /// Boolean flag.
     Bool,
+    /// UTF-8 text string (also shared by `char`).
     Text,
     /// A unit enum.
     Sym,
@@ -31,8 +35,11 @@ pub enum ColType {
 /// supplies the attribute that writes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Note {
+    /// Adapter or subsystem name that defines the meaning of this note.
     pub owner: &'static str,
+    /// Note key within `owner`'s namespace.
     pub key: &'static str,
+    /// Note value associated with `key`.
     pub value: &'static str,
 }
 
@@ -47,30 +54,51 @@ fn find_note(notes: &[Note], owner: &str, key: &str) -> Option<&'static str> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ScalarDomain {
+    /// Boolean value (`true` or `false`).
     Bool,
+    /// Signed integer bounded inclusively by `min..=max`.
     Signed {
+        /// Minimum representable signed value.
         min: i64,
+        /// Maximum representable signed value.
         max: i64,
     },
+    /// Unsigned integer bounded inclusively by `min..=max`.
     Unsigned {
+        /// Minimum representable unsigned value.
         min: u64,
+        /// Maximum representable unsigned value.
         max: u64,
     },
+    /// Finite 32-bit IEEE 754 float representable without precision loss.
     F32,
+    /// Finite 64-bit IEEE 754 float.
     F64,
+    /// Exact base-10 fixed-point [`Decimal`](crate::Decimal).
     Decimal,
+    /// Single Unicode scalar value (`char`).
     Char,
+    /// Arbitrary UTF-8 string.
     Text,
+    /// Arbitrary byte string.
     Bytes,
+    /// Calendar date bounded inclusively by day offsets `min..=max` from 1970-01-01.
     Date {
+        /// Minimum representable day offset.
         min: i32,
+        /// Maximum representable day offset.
         max: i32,
     },
+    /// UTC timestamp bounded inclusively by microsecond offsets `min..=max` from the Unix epoch.
     Timestamp {
+        /// Minimum representable microsecond offset.
         min: i64,
+        /// Maximum representable microsecond offset.
         max: i64,
     },
+    /// 128-bit UUID.
     Uuid,
+    /// Unit enum whose declared variant names match the slice.
     Enum(&'static [&'static str]),
     /// Fixed-dimension `f32` vector with finite coordinates (`1..=65535`).
     Vector(u16),
@@ -114,12 +142,16 @@ impl ScalarDomain {
     }
 }
 
+/// Schema metadata for a single flattened leaf column of an entity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnDef {
     /// Path from the root entity (`["meta", "priority"]`).
     pub path: Vec<&'static str>,
+    /// Logical column type.
     pub ty: ColType,
+    /// Exact non-null value domain for the leaf's Rust type.
     pub domain: ScalarDomain,
+    /// Whether this column may hold null values.
     pub nullable: bool,
     /// Path depth of the nearest optional object in which this leaf is required.
     /// An independently optional scalar has no such requirement.
@@ -145,6 +177,7 @@ impl ColumnDef {
         }
     }
 
+    /// Looks up an adapter [`Note`] attached to this column by `owner` and `key`.
     pub fn note(&self, owner: &str, key: &str) -> Option<&'static str> {
         find_note(self.notes, owner, key)
     }
@@ -182,16 +215,20 @@ impl ColType {
 pub struct Schema {
     /// The Rust type's name (`SupportTicket`). An adapter derives a storage name from it.
     pub entity: &'static str,
+    /// Flattened leaf column definitions in [`FieldId`] order.
     pub columns: Vec<ColumnDef>,
+    /// Primary key column indices, or empty if no key is declared.
     pub key: &'static [FieldId],
     /// Notes for adapters. See [`Note`].
     pub notes: &'static [Note],
 }
 
 impl Schema {
+    /// Looks up an entity-level adapter [`Note`] by `owner` and `key`.
     pub fn note(&self, owner: &str, key: &str) -> Option<&'static str> {
         find_note(self.notes, owner, key)
     }
+    /// Returns the [`ColumnDef`] for leaf column `f`.
     pub fn col(&self, f: FieldId) -> &ColumnDef {
         &self.columns[f.0 as usize]
     }
@@ -224,10 +261,13 @@ impl std::hash::Hash for Schema {
 /// Ordering is by `ord`, so it matches the Rust enum's derived `Ord`, not the stored text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SymVal {
+    /// Zero-based declaration index of the enum variant.
     pub ord: u16,
+    /// Variant names in declaration order.
     pub variants: &'static [&'static str],
 }
 impl SymVal {
+    /// Returns the declared name of this enum variant.
     pub fn name(&self) -> &'static str {
         self.variants[self.ord as usize]
     }
@@ -238,6 +278,7 @@ impl SymVal {
 pub struct EncodeError(pub String);
 
 impl EncodeError {
+    /// Creates an [`EncodeError`] with the given diagnostic message.
     pub fn new(msg: impl Into<String>) -> Self {
         Self(msg.into())
     }
@@ -256,6 +297,7 @@ impl std::error::Error for EncodeError {}
 pub struct DecodeError(pub String);
 
 impl DecodeError {
+    /// Creates a [`DecodeError`] with the given diagnostic message.
     pub fn new(msg: impl Into<String>) -> Self {
         Self(msg.into())
     }

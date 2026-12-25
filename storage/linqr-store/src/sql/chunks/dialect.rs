@@ -25,6 +25,7 @@ pub enum RelationalDialect {
 /// compilers never infer storage layout from unrelated flags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DialectCapabilities {
+    /// Placeholder syntax used when rendering textual SQL for this dialect.
     pub placeholder_style: PlaceholderStyle,
     /// Booleans are stored as `0`/`1` integers rather than native SQL `BOOLEAN`.
     pub bool_as_integer: bool,
@@ -48,6 +49,7 @@ pub struct DialectCapabilities {
 }
 
 impl RelationalDialect {
+    /// Returns the explicit capability profile for this dialect.
     pub const fn capabilities(self) -> DialectCapabilities {
         match self {
             Self::SqliteHeadless => DialectCapabilities {
@@ -101,10 +103,12 @@ impl RelationalDialect {
         }
     }
 
+    /// Returns the parameter placeholder rendering style for this dialect.
     pub fn placeholder_style(self) -> PlaceholderStyle {
         self.capabilities().placeholder_style
     }
 
+    /// Returns `true` if this dialect stores booleans as `0`/`1` integers.
     pub fn bool_as_integer(self) -> bool {
         self.capabilities().bool_as_integer
     }

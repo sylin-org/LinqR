@@ -506,6 +506,7 @@ impl<'a, Ps: JoinLeaves<H, Backend = MemoryJoin<'a>>, H, A: Queryable, B: Querya
         Ok(out)
     }
 
+    /// Materializes all matching 3-way joined rows as borrowed entity triples.
     pub fn tuples(self) -> Result<Vec<(&'a A, &'a B, &'a C)>, EvalError> {
         self.eval_tuples()
     }
@@ -547,6 +548,7 @@ impl<
         Ok(out)
     }
 
+    /// Materializes all matching 4-way joined rows as borrowed entity 4-tuples.
     pub fn tuples(self) -> Result<Vec<(&'a A, &'a B, &'a C, &'a D)>, EvalError> {
         self.eval_tuples()
     }

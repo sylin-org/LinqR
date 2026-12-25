@@ -12,7 +12,9 @@ use super::*;
     note = "pass a value (or reference / `&str` for `String`, or tuple for composite `#[linqr(key)]`) matching the entity's key type `{K}`"
 )]
 pub trait KeyArg<K> {
+    /// Appends the scalar values composing this lookup key to `out`.
     fn push_key_scalars(self, out: &mut Vec<Scalar>);
+    /// Returns the single scalar value if this key consists of a single column.
     fn single_scalar(&self) -> Option<Scalar> {
         None
     }

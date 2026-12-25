@@ -48,6 +48,18 @@
 //! - [Offer a console or JSON tool](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Build-a-query-language.md) under the caller's permit.
 //!
 //! [Prelude](prelude) · [Ticket tour](https://github.com/sylin-org/LinqR/wiki) · [Recipes](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md) · [Coding agent playbooks](https://github.com/sylin-org/LinqR/blob/main/docs/AGENT-SKILL.md)
+//!
+//! # API organization
+//!
+//! - **Application API**: [`prelude`], [`query`], [`group`], [`join`], [`scoped`],
+//!   `guard` *(feature `guard`)*, `policy` *(feature `policy`)*,
+//!   `router` *(feature `router`)*, `verify` *(feature `verify`)*,
+//!   [`rows`], [`seek`], [`seam`], [`monitor`], [`value`], and [`inspect`].
+//! - **Adapter & Storage SPI**: [`entity`], [`ir`], [`exec`], [`question`],
+//!   [`collections`], and [`streaming`].
+
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![warn(missing_docs)]
 
 // Derive output names `::linqr::..`; this alias lets it compile inside this crate and its tests.
 extern crate self as linqr;
@@ -75,6 +87,7 @@ mod ext_types;
 mod flat;
 pub mod group;
 #[cfg(feature = "guard")]
+#[cfg_attr(docsrs, doc(cfg(feature = "guard")))]
 pub mod guard;
 pub mod inspect;
 pub mod ir;
@@ -82,10 +95,12 @@ pub mod join;
 pub mod monitor;
 mod pattern;
 #[cfg(feature = "policy")]
+#[cfg_attr(docsrs, doc(cfg(feature = "policy")))]
 pub mod policy;
 pub mod query;
 pub mod question;
 #[cfg(feature = "router")]
+#[cfg_attr(docsrs, doc(cfg(feature = "router")))]
 pub mod router;
 pub mod rows;
 pub mod scoped;
@@ -94,6 +109,7 @@ pub mod seek;
 pub mod streaming;
 pub mod value;
 #[cfg(feature = "verify")]
+#[cfg_attr(docsrs, doc(cfg(feature = "verify")))]
 pub mod verify;
 
 /// Import the row derives, query operators, execution handles, and monitors with `use linqr::prelude::*;`.
@@ -106,6 +122,7 @@ pub mod prelude {
     pub use crate::explicit::{Ex, Pred, Q};
     pub use crate::group::{GroupBy, Groups};
     #[cfg(feature = "guard")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "guard")))]
     pub use crate::guard::{Guard, Permit};
     pub use crate::inspect::ExplainSource;
     pub use crate::ir::{
@@ -115,10 +132,12 @@ pub mod prelude {
     pub use crate::join::{AskInputs, IndexRelationships, Join, LeftJoin, On, Rel, With};
     pub use crate::monitor::{Monitor, Observe, Progress, RunFacts, RunReport};
     #[cfg(feature = "policy")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "policy")))]
     pub use crate::policy::{Policy, PolicyExt, Rejected, RuleSeverity, Violation};
     pub use crate::query::{FirstRow, LinqSource, Query, SortDirection};
     pub use crate::question::Question;
     #[cfg(feature = "router")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "router")))]
     pub use crate::router::{Router, SubId};
     pub use crate::rows::{AsyncForEach, ForEach, PageError, Pages, Rows, RowsExt};
     pub use crate::scoped::{ScopeExt, Scoped, Under};
@@ -126,10 +145,13 @@ pub mod prelude {
     pub use crate::seek::{Cursor, SeekError, SeekPage};
     pub use crate::value::{Date, Decimal, Timestamp, Uuid, Vector};
     #[cfg(feature = "verify")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "verify")))]
     pub use crate::verify::{Proof, Satisfiability};
     #[cfg(feature = "guard")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "guard")))]
     pub use linqr_macros::guard;
     #[cfg(feature = "policy")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "policy")))]
     pub use linqr_macros::rules;
     pub use linqr_macros::{Projection, Queryable, q};
 }
@@ -145,8 +167,10 @@ pub use ir::{
 };
 pub use join::{Join, LeftJoin, On, Rel, With};
 #[cfg(feature = "guard")]
+#[cfg_attr(docsrs, doc(cfg(feature = "guard")))]
 pub use linqr_macros::guard;
 #[cfg(feature = "policy")]
+#[cfg_attr(docsrs, doc(cfg(feature = "policy")))]
 pub use linqr_macros::rules;
 pub use linqr_macros::{Projection, Queryable, q};
 pub use monitor::{Monitor, Observe, Progress, RunFacts, RunReport};

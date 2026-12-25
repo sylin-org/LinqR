@@ -61,6 +61,7 @@ impl<I: JoinInput, P, F, Tag> Relationship<I, P, F, (), Tag> {
         self.require(Test::Every(Rule::empty().unless(f)))
     }
 
+    /// Selects a numeric expression on matching child rows to sum and compare per parent.
     pub fn sum<M: IntoSelect<I::Row>>(
         self,
         f: impl Fn(&<I::Row as Queryable>::Proxy) -> M,

@@ -90,8 +90,11 @@ impl RunFacts {
 /// Result rows dispatched so far, and input rows observed when the source exposes them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Progress {
+    /// Static facts known about the execution at start time.
     pub facts: RunFacts,
+    /// Number of input rows inspected so far, when the source reports input counts.
     pub seen: Option<u64>,
+    /// Number of output rows yielded so far.
     pub yielded: u64,
     finished: bool,
 }
@@ -139,9 +142,13 @@ impl Progress {
 /// and include scheduling, backpressure, and any callbacks already run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunReport {
+    /// Final progress snapshot at completion.
     pub progress: Progress,
+    /// Elapsed time until the source opened and was ready to yield rows.
     pub opened_after: Duration,
+    /// Elapsed time until the first output row arrived, if any row was yielded.
     pub first_row_after: Option<Duration>,
+    /// Total elapsed wall-clock duration of the run.
     pub elapsed: Duration,
 }
 
@@ -149,11 +156,17 @@ pub struct RunReport {
 pub trait Observe<Item: ?Sized> {
     #[doc(hidden)]
     const ACTIVE: bool = true;
+    /// Called once when execution begins with the initial run facts.
     fn on_start(&mut self, _facts: RunFacts) {}
+    /// Called for each output item produced during execution.
     fn on_item(&mut self, _item: &Item, _progress: Progress) {}
+    /// Called when progress counters advance without necessarily emitting an item.
     fn on_progress(&mut self, _progress: Progress) {}
+    /// Called once when execution completes successfully.
     fn on_finish(&mut self, _report: RunReport) {}
+    /// Called when execution terminates with an error.
     fn on_error(&mut self, _error: &dyn Display, _progress: Progress) {}
+    /// Called if execution is dropped or cancelled before finishing.
     fn on_cancel(&mut self, _progress: Progress) {}
 }
 
@@ -286,6 +299,7 @@ pub struct Monitor<'a, H = ()> {
 }
 
 impl Monitor<'_> {
+    /// Creates an empty monitor with no registered callbacks.
     pub fn new() -> Self {
         Self::default()
     }

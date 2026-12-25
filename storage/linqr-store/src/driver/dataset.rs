@@ -35,6 +35,7 @@ impl<D> Deref for Db<'_, D> {
 }
 
 impl<D> Db<'_, D> {
+    /// Wraps a concrete storage driver in a [`Db`] handle.
     pub fn new(driver: D) -> Self {
         Self {
             driver,
@@ -42,36 +43,44 @@ impl<D> Db<'_, D> {
         }
     }
 
+    /// Returns a shared reference to the underlying storage driver.
     pub fn driver(&self) -> &D {
         &self.driver
     }
 
+    /// Unwraps this handle and returns the underlying storage driver.
     pub fn into_driver(self) -> D {
         self.driver
     }
 }
 
 impl<'a, D: DriverBase> Db<'a, D> {
+    /// Opens a [`Dataset`] for entity `T` using the driver's default relation name.
     pub fn dataset<T: Queryable>(&self) -> Dataset<'a, D, T> {
         Dataset::new(self.driver.clone())
     }
 
+    /// Opens a [`Dataset`] for entity `T` bound to an explicit relation name.
     pub fn dataset_named<T: Queryable>(&self, name: impl Into<String>) -> Dataset<'a, D, T> {
         Dataset::named(self.driver.clone(), name)
     }
 
+    /// Opens a relational [`Table`] for entity `T` using the driver's default table name.
     pub fn table<T: Queryable>(&self) -> Table<'a, D, T> {
         self.dataset()
     }
 
+    /// Opens a relational [`Table`] for entity `T` bound to an explicit table name.
     pub fn table_named<T: Queryable>(&self, name: impl Into<String>) -> Table<'a, D, T> {
         self.dataset_named(name)
     }
 
+    /// Opens a document [`Collection`] for entity `T` using the driver's default collection name.
     pub fn collection<T: Queryable>(&self) -> Collection<'a, D, T> {
         self.dataset()
     }
 
+    /// Opens a document [`Collection`] for entity `T` bound to an explicit collection name.
     pub fn collection_named<T: Queryable>(&self, name: impl Into<String>) -> Collection<'a, D, T> {
         self.dataset_named(name)
     }
@@ -159,6 +168,7 @@ impl<D: fmt::Debug, T: Queryable, Access> fmt::Debug for Dataset<'_, D, T, Acces
 }
 
 impl<D, T: Queryable> Dataset<'_, D, T, Open> {
+    /// Creates an open [`Dataset`] for entity `T` using the driver's default relation name.
     pub fn new(driver: D) -> Self
     where
         D: DriverBase,
@@ -168,6 +178,7 @@ impl<D, T: Queryable> Dataset<'_, D, T, Open> {
         Self::named(driver, name)
     }
 
+    /// Creates an open [`Dataset`] for entity `T` bound to an explicit relation name.
     pub fn named(driver: D, name: impl Into<String>) -> Self {
         Self::bind(StoreJoin {
             driver,
@@ -177,6 +188,7 @@ impl<D, T: Queryable> Dataset<'_, D, T, Open> {
         })
     }
 
+    /// Returns a handle targeting the given relation name.
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.input.relation = Arc::new(StorageRelation::from_table::<T>(name.into(), None));
         self
@@ -193,12 +205,14 @@ impl<D, T: Queryable> Dataset<'_, D, T, Open> {
             .verify_schema(T::schema(), self.input.relation.meta().clone())
     }
 
+    /// Returns a shared reference to the underlying storage driver.
     pub fn driver(&self) -> &D {
         &self.input.driver
     }
 }
 
 impl<'a, D, T: Queryable, Access> Dataset<'a, D, T, Access> {
+    /// Returns the mapped table or collection name for this dataset.
     pub fn name(&self) -> &str {
         self.input.relation.meta()
     }
@@ -266,6 +280,7 @@ pub type StoreJoinedSource<'a, D, Shape> =
     Dataset<'a, D, Shape, Related, JoinTree<StoreJoin<'a, D>>>;
 
 impl<'a, D, Shape> StoreJoinedSource<'a, D, Shape> {
+    /// Returns the underlying join tree describing the joined relations.
     pub fn tree(&self) -> &JoinTree<StoreJoin<'a, D>> {
         &self.input
     }

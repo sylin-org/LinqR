@@ -5,8 +5,11 @@ use super::*;
 /// the evaluator still needs every field used to check those candidates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelationPlan<A> {
+    /// Relation slot index corresponding to the runtime relation name binding.
     pub slot: RelationSlot,
+    /// Schema of the physical input relation.
     pub schema: &'static Schema,
+    /// Adapter-compiled access strategy for candidate filtering.
     pub access: A,
     /// Sorted, unique leaf indices in the input schema.
     pub demanded_columns: Vec<usize>,

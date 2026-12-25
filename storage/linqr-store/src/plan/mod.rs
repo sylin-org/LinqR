@@ -94,9 +94,12 @@ pub(crate) fn visit_infallible_prefix(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RelationSlot(pub u16);
 
+/// Ordering requirement for a [`QueryBlock`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PhysicalOrdering {
+    /// No specific output ordering is required.
     Unordered,
+    /// Rows must be ordered by these sort keys (guaranteed non-empty).
     By(Vec<SortSpec>), // Guaranteed non-empty when `By`
 }
 
@@ -104,11 +107,17 @@ pub enum PhysicalOrdering {
 /// execution bindings, including windows on joined inputs and before grouping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PhysicalWindow {
+    /// No offset or limit is applied.
     Unbounded,
+    /// Window produces zero rows regardless of input.
     Empty,
+    /// Keeps at most the first `N` rows, where `N` is bound at the parameter slot.
     Take(ParamId),
+    /// Skips `skip` rows and optionally keeps at most `take` rows.
     Offset {
+        /// Parameter slot holding the number of leading rows to skip.
         skip: ParamId,
+        /// Optional parameter slot holding the maximum number of rows to yield.
         take: Option<ParamId>,
     },
 }
@@ -140,7 +149,9 @@ impl PhysicalWindow {
 /// Values of a window for one execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowBounds {
+    /// Number of leading rows to skip.
     pub skip: u64,
+    /// Maximum number of rows to return, or `None` if unbounded.
     pub take: Option<u64>,
 }
 
@@ -167,9 +178,13 @@ fn next_slot(existing: usize, additional: usize) -> Result<ParamId, EvalError> {
 /// Every [`ParamId`] inside `nodes` indexes into the enclosing [`PhysicalTemplate`]'s `param_kinds`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PhysicalSubquery {
+    /// Schema of the input relation.
     pub schema: &'static Schema,
+    /// Interned typed expression nodes referenced by `groups` and `blocks`.
     pub nodes: Vec<TypedNode>,
+    /// Grouped pipeline segments executed before `blocks`.
     pub groups: Vec<GroupSegment>,
+    /// Ungrouped or post-group query blocks for this subquery.
     pub blocks: Vec<QueryBlock>,
 }
 
@@ -178,9 +193,13 @@ pub struct PhysicalSubquery {
 /// Parameter IDs point into the root [`PhysicalTemplate`]'s shared parameter list.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PhysicalResidual {
+    /// Combined schema covering left and right columns.
     pub schema: &'static Schema,
+    /// Number of leaf columns belonging to the enclosing (left) relation.
     pub left_width: u16,
+    /// Interned typed expression nodes for the residual predicate.
     pub nodes: Vec<TypedNode>,
+    /// Root boolean expression node in `nodes`.
     pub root: ExprId,
 }
 
@@ -188,12 +207,15 @@ pub struct PhysicalResidual {
 /// (`presence == false`, `.without(..)`) semi-join predicate evaluated within a [`QueryBlock`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PhysicalSemiJoin {
+    /// Sidecar relation slot identifying the right-hand input relation.
     pub relation_slot: RelationSlot,
+    /// `true` for `EXISTS` (`.with`), `false` for `NOT EXISTS` (`.without`).
     pub presence: bool,
     /// Non-null equijoin key pairs `(left_key_in_enclosing_relation, right_key_in_right_schema)`.
     pub key_pairs: Vec<(FieldId, FieldId)>,
     /// Optional correlated residual predicate evaluated alongside `key_pairs`.
     pub residual: Option<PhysicalResidual>,
+    /// Lowered physical subquery for the right-hand relation.
     pub right: PhysicalSubquery,
 }
 
@@ -208,17 +230,23 @@ impl PhysicalSemiJoin {
     }
 }
 
+/// Join semantics for a [`PhysicalJoinStep`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PhysicalJoinKind {
+    /// Emits rows only when matching rows exist on both sides.
     Inner,
+    /// Preserves unmatched left rows with null-padded right columns.
     Left,
 }
 
 /// One `INNER JOIN` or `LEFT JOIN` step appending `right` onto the accumulated left relation.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PhysicalJoinStep {
+    /// Whether this step is an inner or left outer join.
     pub kind: PhysicalJoinKind,
+    /// Sidecar relation slot identifying the right-hand relation.
     pub relation_slot: RelationSlot,
+    /// Lowered physical subquery for the right-hand relation.
     pub right: PhysicalSubquery,
     /// Non-null equijoin key pairs `(left_key_in_0..left_width, right_key_in_right_schema)`.
     pub key_pairs: Vec<(FieldId, FieldId)>,
@@ -251,18 +279,26 @@ impl PhysicalJoinSpec {
     }
 }
 
+/// Per-group partition, ordering, and slice specification (`group_by(..).top(..)`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PhysicalGroupWindow {
+    /// Partition key expressions grouping input rows.
     pub keys: Vec<ExprId>,
+    /// Intra-partition ordering keys.
     pub order: Vec<SortSpec>,
+    /// Offset and limit applied independently within each partition.
     pub window: PhysicalWindow,
 }
 
+/// One fused pipeline block combining optional filtering, semi-joins, ordering,
+/// windowing, and per-group slicing.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct QueryBlock {
     /// A preceding stage must finish even when this block produces no rows.
     pub requires_input: bool,
+    /// Optional filter predicate applied before ordering and windowing.
     pub filter: Option<ExprId>,
+    /// Correlated semi-join predicates evaluated within this block.
     pub semi_joins: Vec<PhysicalSemiJoin>,
     /// Expressions this stage must evaluate in order, even if the ordering is redundant.
     /// Inherited tie breakers belong to their original stage.
@@ -270,33 +306,46 @@ pub struct QueryBlock {
     /// Prefix of the effective ordering introduced here. Stable executors
     /// already preserve the remaining keys through filters and windows.
     pub local_order_len: usize,
+    /// Effective row ordering after this block.
     pub ordering: PhysicalOrdering,
+    /// Offset and limit window applied to this block's output.
     pub window: PhysicalWindow,
     /// Optional per-group partition-order-slice window (`group_by(..).top(..)` / `.order_by(..).take(..)`).
     pub group_window: Option<PhysicalGroupWindow>,
 }
 
+/// Output column layout requested by a row-producing terminal.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ProjectionShape {
+    /// Selects all columns of the active entity or last group output in schema order.
     AllEntityColumns,
+    /// Selects the specified list of projected expressions.
     Exprs(Vec<ExprId>),
 }
 
+/// Terminal operation requested at the end of a [`PhysicalTemplate`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TerminalDemand {
+    /// Return all matching rows with the given projection shape.
     Rows(ProjectionShape),
+    /// Return at most the first matching row with the given projection shape.
     First(ProjectionShape),
+    /// Compute one row of whole-query aggregate measures.
     Aggregate(Vec<AggregateOp>),
+    /// Return the total count of matching rows.
     Count,
+    /// Return whether at least one matching row exists.
     Exists,
 }
 
 impl QueryBlock {
+    /// Returns `true` if this block's filter predicate contains a fallible expression.
     pub fn checked_filter(&self, nodes: &[TypedNode]) -> bool {
         self.filter
             .is_some_and(|id| expression_is_fallible(nodes, id))
     }
 
+    /// Returns `true` if this block has fallible ordering expressions that must be evaluated.
     pub fn checked_order(&self) -> bool {
         !self.order_checks.is_empty()
     }
@@ -324,7 +373,9 @@ impl QueryBlock {
 /// A pipeline of fused [`QueryBlock`]s feeding a [`GroupSpec`] partition-and-fold barrier.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct GroupSegment {
+    /// Query blocks executed before partitioning into groups.
     pub blocks: Vec<QueryBlock>,
+    /// Partition keys and aggregate definitions applied at the group barrier.
     pub group: GroupSpec,
     /// Consume the entire partition and fold before a later stage can discard results.
     pub must_evaluate: bool,
@@ -345,8 +396,11 @@ impl GroupSegment {
 /// therefore cannot retain stale parameter values.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)] // comparable, so it can key the artifact cache
 pub struct PhysicalTemplate {
+    /// Root output relation schema (entity schema or synthetic joined schema).
     pub schema: &'static Schema,
+    /// Interned typed expression arena referenced by `groups`, `blocks`, and `demand`.
     pub nodes: Vec<TypedNode>,
+    /// Expected [`ScalarKind`] of each runtime parameter slot.
     pub param_kinds: Vec<ScalarKind>,
     /// Present when lowered from a join (`Joined` / `JoinedSource`).
     pub join: Option<PhysicalJoinSpec>,
@@ -356,6 +410,7 @@ pub struct PhysicalTemplate {
     pub blocks: Vec<QueryBlock>,
     /// Fallible outputs consumed by a reduction after all windows.
     pub projection_checks: Vec<ExprId>,
+    /// Terminal result shape demanded by the caller.
     pub demand: TerminalDemand,
 }
 
@@ -371,6 +426,7 @@ impl PhysicalTemplate {
             .chain(ops.iter().filter_map(|op| op.expr()))
     }
 
+    /// Returns the expression node at `id`.
     pub fn node(&self, id: ExprId) -> &ExprNode {
         &self.nodes[id.0 as usize].op
     }
@@ -531,10 +587,12 @@ impl<Meta> StorageRelation<Meta> {
         !self.mandatory_scope.is_empty()
     }
 
+    /// Returns the adapter-specific relation metadata (such as a table or collection name).
     pub fn meta(&self) -> &Meta {
         &self.meta
     }
 
+    /// Returns the entity schema of this relation.
     pub fn schema(&self) -> &'static Schema {
         self.schema
     }
@@ -551,6 +609,7 @@ impl<Meta> StorageRelation<Meta> {
         }
     }
 
+    /// Appends all logical stages from `plan` to this relation.
     pub fn push_plan<T: Queryable>(&mut self, plan: &LogicalPlan<T>) {
         debug_assert_eq!(self.schema, T::schema());
         self.capture_error = self.capture_error.or_else(|| plan.capture_error());
@@ -569,11 +628,13 @@ impl<Meta> StorageRelation<Meta> {
         }
     }
 
+    /// Appends all logical stages from `plan` and returns the updated relation.
     pub fn with_plan<T: Queryable>(mut self, plan: &LogicalPlan<T>) -> Self {
         self.push_plan(plan);
         self
     }
 
+    /// Appends a correlated semi-join (`presence == true` for `.with`, `false` for `.without`).
     pub fn push_semi_join(
         &mut self,
         right: StorageRelation<Meta>,
@@ -587,6 +648,7 @@ impl<Meta> StorageRelation<Meta> {
         });
     }
 
+    /// Appends a correlated semi-join and returns the updated relation.
     pub fn with_semi_join(
         mut self,
         right: StorageRelation<Meta>,
@@ -604,6 +666,7 @@ impl<Meta> StorageRelation<Meta> {
 
 /// Compiles a value-free template into an artifact in the adapter's own form.
 pub trait PlanCompiler {
+    /// Compiled representation cached and reused across executions of the same template.
     type Artifact: Send + Sync + 'static;
     /// Why this adapter declines a template.
     type Refusal: std::error::Error + Send + Sync + 'static;

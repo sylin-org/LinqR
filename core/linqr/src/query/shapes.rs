@@ -1,12 +1,14 @@
 use super::*;
 
 impl<T: ColumnType> Val<T> {
+    /// Marks this column expression as an ascending sort key.
     pub fn asc(self) -> SortSpec {
         SortSpec {
             expr: self.id(),
             dir: SortDir::Asc,
         }
     }
+    /// Marks this column expression as a descending sort key.
     pub fn desc(self) -> SortSpec {
         SortSpec {
             expr: self.id(),
@@ -20,14 +22,17 @@ impl<T: ColumnType> Val<T> {
 
 /// Direction for a sort key, including fields of non-Copy enums.
 pub trait SortDirection: Leaf {
+    /// Produces a descending sort key for this field or expression.
     fn desc(&self) -> DirectedKey {
         DirectedKey(self.term(), SortDir::Desc)
     }
+    /// Produces an ascending sort key for this field or expression.
     fn asc(&self) -> DirectedKey {
         DirectedKey(self.term(), SortDir::Asc)
     }
 }
 impl<T: Leaf> SortDirection for T {}
+/// Sort key pairing a captured leaf expression with an explicit [`SortDir`].
 pub struct DirectedKey(LeafTerm, SortDir);
 impl SingleSortKey for DirectedKey {
     fn key(&self) -> (LeafTerm, SortDir) {
@@ -35,7 +40,9 @@ impl SingleSortKey for DirectedKey {
     }
 }
 
+/// One sort key expression together with its sort direction.
 pub trait SingleSortKey {
+    /// Returns the captured leaf term and sort direction for this key.
     fn key(&self) -> (LeafTerm, SortDir);
 }
 impl<L: Leaf> SingleSortKey for L {
@@ -54,8 +61,11 @@ impl SingleSortKey for SortSpec {
     }
 }
 
+/// One sort key or a tuple of up to eight sort keys returned from an `order_by` closure.
 pub trait IntoSortKeys {
+    /// Number of sort keys in this tuple or single key.
     const ARITY: usize;
+    /// Collects all `(term, direction)` pairs in primary-to-secondary order.
     fn keys(&self) -> Vec<(LeafTerm, SortDir)>;
     /// Hands each key to `sink`, primary first. Tuples override this to avoid allocating.
     fn visit(&self, sink: &mut dyn FnMut(LeafTerm, SortDir)) {
@@ -102,8 +112,11 @@ tuple_sort_keys!(8; K1.0, K2.1, K3.2, K4.3, K5.4, K6.5, K7.6, K8.7);
 /// What an unadorned projection closure returns: one leaf, a tuple of up to eight, or a
 /// `#[derive(Projection)]` struct's `..Proj { .. }` literal.
 pub trait SelectShape {
+    /// Decoded Rust output type for each projected row.
     type Out: FromRow;
+    /// Number of projected output columns.
     const ARITY: usize;
+    /// Collects the captured leaf terms for every projected column in order.
     fn terms(&self) -> Vec<LeafTerm>;
     /// Hands each slot to `sink` in order. Tuples override this to avoid allocating.
     fn visit(&self, sink: &mut dyn FnMut(LeafTerm)) {
@@ -169,6 +182,7 @@ pub trait IntoFilter<T: Queryable>: Sized {
     fn initial<F: Fn(&T::Proxy) -> Self>(f: F) -> Initial<F> {
         Initial::Original(f)
     }
+    /// Captures and lowers the predicate closure `f` into `arena`.
     fn lower<F: Fn(&T::Proxy) -> Self>(arena: &mut PlanArena, f: F) -> ExprId;
 }
 #[doc(hidden)]
@@ -235,6 +249,7 @@ impl<T: Queryable> IntoFilter<T> for Q<Ex<bool>> {
     message = "`{Self}` is not a sort key: return a column, `(column, SortDir)`, or a tuple of up to eight of those"
 )]
 pub trait IntoOrder<T: Queryable>: Sized {
+    /// Captures and lowers the sort-key closure `f` into `arena`.
     fn lower<F: Fn(&T::Proxy) -> Self>(arena: &mut PlanArena, f: F) -> Vec<SortSpec>;
 }
 impl<T: Queryable, K: IntoSortKeys> IntoOrder<T> for K {
@@ -281,7 +296,9 @@ pub trait IntoSelect<T: Queryable>: Sized {
     fn capture_selector<F: Fn(&T::Proxy) -> Self>(f: F) -> Initial<F> {
         Initial::Original(f)
     }
+    /// Decoded Rust output type produced by this projection.
     type Out: FromRow;
+    /// Captures and lowers the projection closure `f` into `arena`.
     fn lower<F: Fn(&T::Proxy) -> Self>(arena: &mut PlanArena, f: F) -> Vec<ExprId>;
 }
 pub(crate) enum MeasureExpr {

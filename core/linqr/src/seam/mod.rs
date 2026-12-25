@@ -52,12 +52,16 @@ pub const SEAM_IN_BATCH: usize = 512;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum SeamError {
+    /// Evaluating a join predicate or expression failed.
     Eval(EvalError),
+    /// Decoding a row from a branch source failed.
     Decode(DecodeError),
     /// Admitting another source row would exceed the local join budget.
     RowLimit {
+        /// Configured maximum number of admitted rows.
         limit: usize,
     },
+    /// An underlying branch source returned a backend-specific error.
     Branch(Box<dyn std::error::Error + Send + Sync + 'static>),
 }
 

@@ -57,10 +57,14 @@ pub struct AsyncAdapter;
     note = "finish a `Rule` or `Plan` with a terminal such as `.all()`, `.first()`, or `.count()` before calling `.ask(...)`, or bind it with `rule.on(source)`"
 )]
 pub trait ExecSync<S, Mon = ()> {
+    /// Item type observed by `Mon` during execution.
     type Item: ?Sized;
+    /// Result value produced when execution succeeds.
     type Output;
+    /// Error type returned if execution fails.
     type Error: Display;
 
+    /// Executes this operation synchronously against `source`, reporting progress to `monitor`.
     fn exec_sync(self, source: S, monitor: Mon) -> Result<(Self::Output, RunReport), Self::Error>
     where
         Mon: Observe<Self::Item>;
@@ -72,11 +76,16 @@ pub trait ExecSync<S, Mon = ()> {
     note = "finish a `Rule` or `Plan` with a terminal such as `.all()`, `.first()`, or `.count()` before calling `.ask(...)`, or bind it with `rule.on(source)`"
 )]
 pub trait ExecAsync<S, Mon = ()> {
+    /// Item type observed by `Mon` during execution.
     type Item: ?Sized;
+    /// Result value produced when execution succeeds.
     type Output;
+    /// Error type returned if execution fails.
     type Error: Display;
+    /// Future driving the asynchronous execution.
     type Fut: Future<Output = Result<(Self::Output, RunReport), Self::Error>> + Unpin;
 
+    /// Starts asynchronous execution of this operation against `source`, reporting to `monitor`.
     fn exec_async(self, source: S, monitor: Mon) -> Self::Fut
     where
         Mon: Observe<Self::Item>;
@@ -84,10 +93,14 @@ pub trait ExecAsync<S, Mon = ()> {
 
 /// Family-dispatched synchronous execution of a [`Question`] terminal `Self`.
 pub trait QuestionSync<S: LinqSource, Mon, Family>: Sized {
+    /// Item type observed by `Mon` during execution.
     type Item: ?Sized;
+    /// Result value produced when execution succeeds.
     type Output;
+    /// Error type returned if execution fails.
     type Error: Display;
 
+    /// Answers `question` synchronously against `source`, reporting progress to `monitor`.
     fn answer_sync(
         question: &Question<S::Entity, Self>,
         source: S,
@@ -278,6 +291,7 @@ impl<Out, Mode> Default for AllOp<Out, Mode> {
 }
 
 impl<Out, Mode> AllOp<Out, Mode> {
+    /// Creates a new `AllOp` terminal marker.
     pub fn new() -> Self {
         Self(PhantomData)
     }
@@ -306,6 +320,7 @@ impl<Out, Mode> Default for FirstOp<Out, Mode> {
 }
 
 impl<Out, Mode> FirstOp<Out, Mode> {
+    /// Creates a new `FirstOp` terminal marker.
     pub fn new() -> Self {
         Self(PhantomData)
     }
@@ -340,6 +355,7 @@ impl<Out, Dest, Mode> Default for CollectOp<Out, Dest, Mode> {
 }
 
 impl<Out, Dest, Mode> CollectOp<Out, Dest, Mode> {
+    /// Creates a new `CollectOp` terminal marker.
     pub fn new() -> Self {
         Self(PhantomData)
     }

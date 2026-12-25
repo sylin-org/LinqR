@@ -34,7 +34,9 @@ pub enum PlaceholderStyle {
 /// Declarative parameter binding recipe. Stores no runtime [`linqr::ir::Scalar`] values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BindRecipe {
+    /// Binds the parameter slot directly as a single SQL parameter.
     Direct(ParamId),
+    /// Encodes a list parameter as an RFC-8259 JSON array text value.
     JsonArray(ParamId),
     /// A native array with a known element type even if every member is null.
     Array(ParamId, ColType),
@@ -44,10 +46,15 @@ pub enum BindRecipe {
 /// `binds`, or a relation table placeholder keyed by [`RelationSlot`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SqlChunk {
+    /// Literal SQL text.
     Raw(String),
+    /// Zero-based index into the compiled statement's `binds` list.
     Bind(usize),
+    /// Quoted table-name placeholder resolved at execution time.
     Table {
+        /// Relation slot index for the runtime table binding.
         slot: RelationSlot,
+        /// Default table name derived from the entity schema.
         default_name: String,
     },
 }
@@ -57,10 +64,12 @@ pub enum SqlChunk {
 pub struct ChunkList(Vec<SqlChunk>);
 
 impl ChunkList {
+    /// Creates an empty chunk list.
     pub fn new() -> Self {
         Self(Vec::new())
     }
 
+    /// Creates a chunk list containing a single raw SQL fragment, or empty if `s` is empty.
     pub fn from_raw(s: impl Into<String>) -> Self {
         let s = s.into();
         if s.is_empty() {
@@ -70,18 +79,22 @@ impl ChunkList {
         }
     }
 
+    /// Returns `true` if this list contains no chunks.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
+    /// Returns the underlying slice of [`SqlChunk`]s.
     pub fn as_slice(&self) -> &[SqlChunk] {
         &self.0
     }
 
+    /// Consumes this list and returns the underlying vector of [`SqlChunk`]s.
     pub fn into_vec(self) -> Vec<SqlChunk> {
         self.0
     }
 
+    /// Appends literal SQL text, coalescing with a trailing [`SqlChunk::Raw`] chunk.
     pub fn push_raw(&mut self, text: &str) {
         if text.is_empty() {
             return;
@@ -93,10 +106,12 @@ impl ChunkList {
         }
     }
 
+    /// Appends a bind placeholder referencing 0-based `slot`.
     pub fn push_bind(&mut self, slot: usize) {
         self.0.push(SqlChunk::Bind(slot));
     }
 
+    /// Appends a table-name placeholder for `slot` with its schema-derived `default_name`.
     pub fn push_table(&mut self, slot: RelationSlot, default_name: impl Into<String>) {
         self.0.push(SqlChunk::Table {
             slot,
@@ -104,6 +119,7 @@ impl ChunkList {
         });
     }
 
+    /// Appends all chunks from `other`, coalescing adjacent raw SQL fragments.
     pub fn append(&mut self, other: ChunkList) {
         for chunk in other.0 {
             match chunk {
@@ -114,6 +130,7 @@ impl ChunkList {
         }
     }
 
+    /// Concatenates `lists` with `sep` inserted between adjacent items.
     pub fn join(lists: Vec<ChunkList>, sep: &str) -> Self {
         let mut out = Self::new();
         for (idx, item) in lists.into_iter().enumerate() {
@@ -178,6 +195,7 @@ impl ChunkList {
             .expect("schema names need no slot mapping")
     }
 
+    /// Renders SQL using explicit runtime table names for each relation slot.
     pub fn render_with_tables<S: AsRef<str>>(
         &self,
         style: PlaceholderStyle,
@@ -206,23 +224,30 @@ impl ChunkList {
 
 /// A fragment with all relation names resolved. Values remain separate.
 pub enum SqlPart<'a> {
+    /// Literal SQL fragment (including resolved quoted table identifiers).
     Sql(&'a str),
+    /// Zero-based index into the compiled statement's `binds` list.
     Bind(usize),
 }
 
 /// Value-free compiled relational template ready for caching and binding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledRelational {
+    /// Compiled SQL fragments and placeholders.
     pub chunks: ChunkList,
+    /// Parameter binding recipes indexed by [`SqlChunk::Bind`].
     pub binds: Vec<BindRecipe>,
+    /// Output column value types expected from each result row.
     pub outputs: Vec<ValueType>,
 }
 
 impl CompiledRelational {
+    /// Renders the SQL statement using schema-default table names.
     pub fn render_sql(&self, style: PlaceholderStyle) -> String {
         self.chunks.render(style)
     }
 
+    /// Renders the SQL statement substituting explicit runtime table names.
     pub fn render_sql_with_tables<S: AsRef<str>>(
         &self,
         style: PlaceholderStyle,
@@ -236,12 +261,19 @@ impl CompiledRelational {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RelationalShapeRefusal {
+    /// Dialect cannot perform checked standalone `SUM` without overflowing silently.
     UncheckedStandaloneSum,
+    /// Dialect does not support the requested aggregate summary shape.
     SummaryShape,
+    /// Dialect does not translate wildcard text patterns.
     TextPattern,
+    /// Dialect cannot guarantee checked integer arithmetic semantics.
     UncheckedIntegerArithmetic,
+    /// Dialect cannot guarantee checked `Decimal` arithmetic semantics.
     UncheckedDecimalArithmetic,
+    /// Dialect does not support floating-point membership lists.
     FloatMembership,
+    /// Dialect does not translate the named operator.
     UnsupportedOperator(&'static str),
 }
 

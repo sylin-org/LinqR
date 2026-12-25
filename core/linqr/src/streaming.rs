@@ -8,8 +8,11 @@ use crate::collections::prepared::ScanPosition;
 /// The first operation that requires state beyond a single-row scan.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StreamBarrier {
+    /// A sort stage requires buffering rows before emitting output.
     Sort,
+    /// A grouping stage requires accumulating per-group state across rows.
     Group,
+    /// A distinct stage requires tracking previously seen rows.
     Distinct,
 }
 
@@ -21,6 +24,7 @@ pub struct StreamingStages<T: Queryable> {
 }
 
 impl<T: Queryable> StreamingStages<T> {
+    /// Prepares `plan` for incremental row-by-row evaluation, rejecting plans with a [`StreamBarrier`].
     pub fn new(plan: LogicalPlan<T>) -> Result<Self, StreamBarrier> {
         for stage in plan.stages() {
             match stage {
@@ -39,6 +43,7 @@ impl<T: Queryable> StreamingStages<T> {
         })
     }
 
+    /// Returns `true` once a limit has been reached or an evaluation error has latched.
     pub fn is_done(&self) -> bool {
         self.errored || self.position.as_ref().is_ok_and(|p| p.done)
     }
@@ -48,6 +53,7 @@ impl<T: Queryable> StreamingStages<T> {
         self.errored = true;
     }
 
+    /// Evaluates the streaming stages on one arriving `row`, returning whether it survives.
     pub fn accept(&mut self, row: &T) -> Result<bool, EvalError> {
         let res = match &mut self.position {
             Ok(pos) => pos.accept(&self.plan, row),
@@ -87,10 +93,12 @@ pub struct StreamingSelection<T: Queryable, Out, M> {
 }
 
 impl<T: Queryable, Out: FromRow, M> StreamingSelection<T, Out, M> {
+    /// Prepares a typed [`Plan`] for incremental row-by-row selection and projection.
     pub fn new(plan: Plan<T, Out, M>) -> Result<Self, StreamBarrier> {
         Self::from_logical(plan.logical)
     }
 
+    /// Prepares a [`LogicalPlan`] for incremental row-by-row selection and projection.
     pub fn from_logical(plan: LogicalPlan<T>) -> Result<Self, StreamBarrier> {
         Ok(Self {
             stages: StreamingStages::new(plan)?,
@@ -99,6 +107,7 @@ impl<T: Queryable, Out: FromRow, M> StreamingSelection<T, Out, M> {
         })
     }
 
+    /// Returns `true` once a limit has been reached or an evaluation error has latched.
     pub fn is_done(&self) -> bool {
         self.stages.is_done()
     }

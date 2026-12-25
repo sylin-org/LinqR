@@ -45,13 +45,18 @@ pub enum SearchMode {
     Exact,
     /// Approximate nearest-neighbor (ANN) search using the engine's vector index (for example,
     /// HNSW with optional `hnsw_ef` search effort).
-    Approximate { hnsw_ef: Option<u32> },
+    Approximate {
+        /// Optional HNSW `ef` search effort override.
+        hnsw_ef: Option<u32>,
+    },
 }
 
 /// Whether an executed query used exact scoring or approximate nearest-neighbor retrieval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchExactness {
+    /// Exhaustive exact distance evaluation.
     Exact,
+    /// Approximate nearest-neighbor index retrieval.
     Approximate,
 }
 
@@ -162,6 +167,7 @@ pub type RelationVectorPlan = crate::RelationPlan<VectorAccess>;
 /// Value-free compiled artifact for dedicated vector database adapters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VectorPlan {
+    /// Per-relation column demand and pre-filter coverage in relation slot order.
     pub relations: Vec<RelationVectorPlan>,
     /// Pushable top-level vector similarity search when relation 0 is a single-block, ungrouped,
     /// non-joined query ordered primarily by a supported vector distance expression.

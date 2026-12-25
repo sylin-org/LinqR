@@ -84,10 +84,12 @@ pub trait BaseMemSource: MemSource {}
 
 /// An already scoped handle can only narrow its input.
 pub trait NarrowScope {
+    /// Entity type produced by this scoped handle.
     type Entity: Queryable;
     #[doc(hidden)]
     type OwnedSource: LinqSource<Entity = Self::Entity>;
 
+    /// Intersects the sealed mandatory row filter with `filter`.
     fn narrow(self, filter: &Rule<Self::Entity>) -> Self;
 
     #[doc(hidden)]
@@ -152,8 +154,10 @@ impl<S: LinqSource + Clone> ReusableScope for Scoped<S> {
 /// Shared capture and validation for a sealed source. Each provider
 /// determines where its private filter belongs (for example, on a join input).
 pub trait ScopeExt: LinqSource {
+    /// Scoped handle type returned after sealing a mandatory row filter.
     type Scoped: NarrowScope<Entity = Self::Entity>;
 
+    /// Seals `self` with a mandatory row filter captured from `f`.
     fn scoped<R, F>(self, f: F) -> Self::Scoped
     where
         R: IntoFilter<Self::Entity>,
@@ -183,7 +187,9 @@ pub trait ScopeExt: LinqSource {
     note = "pass a `&Rule<T>`, `&Permit<T>`, or `guard.on(&ctx)` to a base source or `Question`; staged windows and derived joins cannot acquire a new scope mid-pipeline"
 )]
 pub trait Under<G>: Sized {
+    /// Restricted handle or checked question produced by applying `G`.
     type Output;
+    /// Applies the row rule or permit `grant` to `self`.
     fn under(self, grant: G) -> Self::Output;
 }
 

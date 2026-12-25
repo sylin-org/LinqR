@@ -30,6 +30,7 @@ pub struct Rel<L, R> {
 }
 
 impl<L: Queryable, R: Queryable> Rel<L, R> {
+    /// Captures a reusable join predicate between a left entity `L` and a right entity `R`.
     pub fn new<O: IntoFilter<Pair<L, R>>>(f: impl Fn(&L::Proxy, &R::Proxy) -> O) -> Self {
         Self {
             on: predicate::<Pair<L, R>, O>(|p| f(&p.0, &p.1)),
@@ -81,7 +82,9 @@ impl<I, P, F, C, Tag> Relationship<I, P, F, C, Tag> {
     }
 }
 
+/// Attaches an inline join predicate to a right-hand join input.
 pub trait On: JoinInput + Sized {
+    /// Pairs this input with a join predicate `predicate` to form a [`Relationship`].
     fn on<F>(self, predicate: F) -> Relationship<Self, <Self::Row as Queryable>::Proxy, F> {
         Relationship {
             input: self,
@@ -96,20 +99,27 @@ impl<I: JoinInput> On for I {}
 
 /// Emit one result per matching pair.
 pub trait Join<D>: Sized {
+    /// Resulting joined query or plan.
     type Output;
+    /// Performs an inner join with `relationship`.
     fn join(self, relationship: D) -> Self::Output;
 }
 
 /// Keep unmatched left rows with an absent right side.
 pub trait LeftJoin<D>: Sized {
+    /// Resulting left-joined query or plan.
     type Output;
+    /// Performs a left outer join with `relationship`.
     fn left_join(self, relationship: D) -> Self::Output;
 }
 
 /// Filter left rows by a relationship without multiplying them.
 pub trait With<D>: Sized {
+    /// Resulting semi-joined or anti-joined query or plan.
     type Output;
+    /// Keeps left rows that satisfy `relationship` (semi-join).
     fn with(self, relationship: D) -> Self::Output;
+    /// Keeps left rows that do not satisfy `relationship` (anti-join).
     fn without(self, relationship: D) -> Self::Output;
 }
 
@@ -360,6 +370,7 @@ impl<B, T, const N: usize, Ps, H> Joined<B, T, N, Ps, H> {
 macro_rules! joined_scope {
     ($arity:literal, $shape:ty; $($ty:ident => $($field:tt),+);+) => {
         impl<Backend: JoinBackend, Ps: JoinLeaves<H,Backend=Backend>, H, $($ty: Queryable),+> Joined<Backend, $shape, $arity, Ps,H> {
+            /// Filters joined rows using a predicate over each joined side's proxy.
             pub fn query<Out: IntoFilter<$shape>>(self, f: impl Fn($(&$ty::Proxy),+) -> Out) -> Self {
                 self.filter(predicate::<$shape, Out>(|p| f($(&p$(.$field)+),+)))
             }
@@ -395,6 +406,7 @@ macro_rules! joined_scope {
                 Backend::into_source::<$shape>(self.into_tree()).sum(|p| f($(&p$(.$field)+),+))
             }
 
+            /// Counts matching joined rows.
             pub fn count(
                 self,
             ) -> AnswerOf<Backend::Source<$shape>, crate::Question<$shape, crate::question::RowCount>>
@@ -404,6 +416,7 @@ macro_rules! joined_scope {
                 Backend::into_source::<$shape>(self.into_tree()).count()
             }
 
+            /// Returns whether at least one matching joined row exists.
             pub fn exists(
                 self,
             ) -> AnswerOf<Backend::Source<$shape>, crate::Question<$shape, crate::question::Exists>>

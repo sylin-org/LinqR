@@ -66,24 +66,29 @@ pub struct Groups<K, M> {
 }
 
 impl<K, M> Groups<K, M> {
+    /// Returns the number of distinct groups.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    /// Returns `true` if there are no groups.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
+    /// Iterates over the group keys in order of first appearance.
     pub fn keys(&self) -> impl Iterator<Item = &K> {
         self.entries.iter().map(|(k, _)| k)
     }
 
+    /// Iterates over `(key, members)` pairs in order of first appearance.
     pub fn iter(&self) -> GroupsIter<'_, K, M> {
         GroupsIter(self.entries.iter())
     }
 }
 
 impl<K: GroupKey, M> Groups<K, M> {
+    /// Returns the members belonging to `key`, or an empty slice if absent.
     pub fn get(&self, key: &K) -> Members<'_, M> {
         Members(
             self.index
@@ -92,6 +97,7 @@ impl<K: GroupKey, M> Groups<K, M> {
         )
     }
 
+    /// Returns `true` if a group with `key` is present.
     pub fn contains_key(&self, key: &K) -> bool {
         self.index.contains_key(&scalars(key))
     }

@@ -98,6 +98,7 @@ impl<T: Queryable, K> Question<T, K> {
         }
     }
 
+    /// Returns the underlying logical plan for this question.
     pub fn plan(&self) -> &LogicalPlan<T> {
         match &self.input {
             Input::Direct(plan) => plan,
@@ -105,10 +106,12 @@ impl<T: Queryable, K> Question<T, K> {
         }
     }
 
+    /// Returns a reference to this question's terminal operation.
     pub fn terminal(&self) -> &K {
         &self.terminal
     }
 
+    /// Consumes this question and returns its `(LogicalPlan, terminal)` components.
     pub fn into_parts(self) -> (LogicalPlan<T>, K) {
         let plan = match self.input {
             Input::Direct(plan) => plan,
@@ -129,6 +132,7 @@ impl<T: Queryable, K> Question<T, K> {
         }
     }
 
+    /// Describes the plan and terminal operation with captured values redacted.
     pub fn describe(&self) -> String
     where
         K: Terminal,
@@ -164,6 +168,7 @@ pub trait Terminal: Clone {
         crate::query::Fetch::All
     }
 
+    /// Formats a short human-readable description of this terminal operation.
     fn describe<T: Queryable>(&self, plan: &LogicalPlan<T>) -> String;
 
     /// Uses in the answer itself, in addition to those in the selection plan.
@@ -197,11 +202,15 @@ enum Ops {
 /// Its operands use the same arena as every preceding stage.
 #[derive(Clone)]
 pub enum Reduction {
+    /// Yield selected rows without a global fold.
     Rows,
+    /// Count surviving rows, optionally stopping once the given cap is reached.
     Count(Option<usize>),
+    /// Evaluate a sequence of global aggregate measures over surviving rows.
     Measures(Operations),
 }
 
+/// Ordered sequence of global aggregate operations evaluated by [`Reduction::Measures`].
 #[derive(Clone)]
 pub struct Operations(Ops);
 
@@ -222,6 +231,7 @@ impl Operations {
         Self(ops)
     }
 
+    /// Returns the aggregate operations in declaration order.
     pub fn as_slice(&self) -> &[AggregateOp] {
         match &self.0 {
             Ops::Inline { values, len } => &values[..*len],
@@ -298,7 +308,9 @@ impl Terminal for NotExists {
 /// A question that can be answered from a bounded count of selected rows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Cardinality {
+    /// Satisfied when at least `n` rows survive.
     AtLeast(usize),
+    /// Satisfied when exactly `n` rows survive.
     Exactly(usize),
 }
 
@@ -367,18 +379,22 @@ impl<T: Queryable, O, M> Plan<T, O, M> {
         Question::new(self.logical.counting(answer.limit()), answer)
     }
 
+    /// Builds a question that counts surviving rows.
     pub fn count(&self) -> Question<T, RowCount> {
         self.clone().tally(RowCount)
     }
 
+    /// Builds a question that tests whether at least one row survives.
     pub fn exists(&self) -> Question<T, Exists> {
         self.clone().tally(Exists)
     }
 
+    /// Builds a question that tests whether at least `n` rows survive.
     pub fn at_least(&self, n: usize) -> Question<T, Cardinality> {
         self.clone().tally(Cardinality::AtLeast(n))
     }
 
+    /// Builds a question that tests whether exactly `n` rows survive.
     pub fn exactly(&self, n: usize) -> Question<T, Cardinality> {
         self.clone().tally(Cardinality::Exactly(n))
     }

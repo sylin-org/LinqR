@@ -79,20 +79,26 @@ impl U192 {
 }
 
 impl Decimal {
+    /// Maximum base-10 fractional scale (`28`).
     pub const MAX_SCALE: u8 = 28;
+    /// Maximum 96-bit signed mantissa magnitude (`2^96 - 1`).
     pub const MAX_MANTISSA: i128 = (1i128 << 96) - 1;
+    /// Minimum representable [`Decimal`] (`-(2^96 - 1)`).
     pub const MIN: Self = Self {
         mantissa: -Self::MAX_MANTISSA,
         scale: 0,
     };
+    /// Maximum representable [`Decimal`] (`2^96 - 1`).
     pub const MAX: Self = Self {
         mantissa: Self::MAX_MANTISSA,
         scale: 0,
     };
+    /// Additive identity (`0`).
     pub const ZERO: Self = Self {
         mantissa: 0,
         scale: 0,
     };
+    /// Multiplicative identity (`1`).
     pub const ONE: Self = Self {
         mantissa: 1,
         scale: 0,
@@ -211,26 +217,32 @@ impl Decimal {
         Self { mantissa: m, scale }
     }
 
+    /// Constructs an exact integer [`Decimal`] from an `i64`.
     pub const fn from_i64(n: i64) -> Self {
         Self::new(n, 0)
     }
 
+    /// Returns the normalized signed mantissa.
     pub const fn mantissa(self) -> i128 {
         self.mantissa
     }
 
+    /// Returns the normalized base-10 scale (`0..=28`).
     pub const fn scale(self) -> u8 {
         self.scale
     }
 
+    /// Returns `true` if `self` is zero.
     pub const fn is_zero(self) -> bool {
         self.mantissa == 0
     }
 
+    /// Returns `true` if `self` is strictly negative.
     pub const fn is_negative(self) -> bool {
         self.mantissa < 0
     }
 
+    /// Converts `self` to `f64`, potentially losing precision beyond 53 significand bits.
     pub fn to_f64_lossy(self) -> f64 {
         (self.mantissa as f64) / 10f64.powi(i32::from(self.scale))
     }
@@ -304,6 +316,7 @@ impl Decimal {
         Self::from_signed_192(U192([w0, w1, w2]))
     }
 
+    /// Checked negation, returning `Some(-self)`.
     pub fn checked_neg(self) -> Option<Self> {
         Some(Self {
             mantissa: -self.mantissa,
@@ -311,11 +324,13 @@ impl Decimal {
         })
     }
 
+    /// Checked addition, returning `None` if the sum exceeds [`Decimal`] range or precision.
     pub fn checked_add(self, rhs: Self) -> Option<Self> {
         let sum = self.to_signed_192().wrapping_add(rhs.to_signed_192());
         Self::from_signed_192(sum)
     }
 
+    /// Checked subtraction, returning `None` if the difference exceeds [`Decimal`] range or precision.
     pub fn checked_sub(self, rhs: Self) -> Option<Self> {
         self.checked_add(Self {
             mantissa: -rhs.mantissa,
@@ -323,6 +338,7 @@ impl Decimal {
         })
     }
 
+    /// Checked multiplication, returning `None` if the exact product exceeds [`Decimal`] range or precision.
     pub fn checked_mul(self, rhs: Self) -> Option<Self> {
         if self.mantissa == 0 || rhs.mantissa == 0 {
             return Some(Self::ZERO);

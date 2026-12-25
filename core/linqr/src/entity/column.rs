@@ -12,10 +12,15 @@ pub trait ColumnType: Sized + 'static {
     /// True unless every Rust value encodes as a valid scalar. Custom columns
     /// are conservative by default, including when their storage kind is numeric.
     const VALIDATES: bool = true;
+    /// Logical column type shared by Rust types that compare alike.
     const COL: ColType;
+    /// Exact non-null value domain for this Rust type.
     const DOMAIN: ScalarDomain = ScalarDomain::Custom;
+    /// Whether this column permits `None` / null values.
     const NULLABLE: bool = false;
+    /// Variant names in declaration order for unit-enum columns, or `None` otherwise.
     const VARIANTS: Option<&'static [&'static str]> = None;
+    /// Encodes `self` into a [`Scalar`], returning [`Scalar::Invalid`] if out of domain.
     fn to_scalar(&self) -> Scalar;
     /// Fallible conversion into a [`Scalar`], returning [`EncodeError`] when `self` cannot be
     /// represented in the column's domain (such as a sub-microsecond timestamp).
@@ -450,8 +455,11 @@ pub trait QueryableEnum: Sized + 'static {
     const VARIANTS: &'static [&'static str];
     /// Every variant, in declaration order.
     const ALL: &'static [Self];
+    /// Zero-based declaration index of this variant.
     fn index(&self) -> usize;
+    /// Constructs the variant at declaration index `i`, panicking if out of range.
     fn from_index(i: usize) -> Self;
+    /// Fallibly constructs the variant at declaration index `i`.
     fn try_from_index(i: usize) -> Result<Self, DecodeError> {
         if i < Self::VARIANTS.len() {
             Ok(Self::from_index(i))
@@ -461,15 +469,18 @@ pub trait QueryableEnum: Sized + 'static {
             )))
         }
     }
+    /// Returns the declared name of this variant.
     fn as_str(&self) -> &'static str {
         Self::VARIANTS[self.index()]
     }
+    /// Converts this variant into its [`SymVal`] representation.
     fn to_sym(&self) -> SymVal {
         SymVal {
             ord: self.index() as u16,
             variants: Self::VARIANTS,
         }
     }
+    /// Fallibly looks up a variant by its declared name.
     fn try_from_name(name: &str) -> Result<Self, DecodeError> {
         match Self::VARIANTS.iter().position(|v| *v == name) {
             Some(i) => Self::try_from_index(i),

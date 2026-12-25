@@ -1,3 +1,5 @@
+//! Lock-striped LRU cache for compiled physical artifacts.
+
 use crate::plan::PhysicalTemplate;
 pub use crate::plan::PlanCompiler;
 use std::collections::hash_map::DefaultHasher;
@@ -15,10 +17,15 @@ const SHARD_COUNT: usize = 16;
 /// instance, including lookups against a cache with zero capacity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ArtifactCacheStats {
+    /// Maximum number of retained artifact shapes.
     pub capacity: usize,
+    /// Number of artifact shapes currently retained in the cache.
     pub entries: usize,
+    /// Cumulative number of cache hits.
     pub hits: u64,
+    /// Cumulative number of cache misses.
     pub misses: u64,
+    /// Cumulative number of entries evicted to make room for new shapes.
     pub evictions: u64,
     /// Misses whose compiler returned an error.
     pub compile_failures: u64,
@@ -76,6 +83,7 @@ pub struct ArtifactCache<A> {
 }
 
 impl<A> ArtifactCache<A> {
+    /// Creates an artifact cache with the default capacity.
     pub const fn new() -> Self {
         Self::with_capacity(DEFAULT_CAPACITY)
     }

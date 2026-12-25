@@ -136,6 +136,7 @@ impl<'g, T: Queryable> Columns<'g, T> {
         self.0.iter().try_for_each(|g| g.check(column, usage))
     }
 
+    /// Returns `true` if `usage` on `column` is allowed by all bound guards.
     pub fn allows(&self, column: &ColumnDef, usage: ColumnUsage) -> bool {
         self.check_column(column, usage).is_ok()
     }
@@ -243,6 +244,7 @@ impl<T: Queryable> From<Rule<T>> for Permit<'_, T> {
 }
 
 impl<'g, T: Queryable> Permit<'g, T> {
+    /// Creates a permit with no row restriction and no column guards.
     pub fn unrestricted() -> Self {
         Self {
             parts: Vec::new(),
@@ -251,6 +253,7 @@ impl<'g, T: Queryable> Permit<'g, T> {
         }
     }
 
+    /// Creates a permit combining a mandatory row `filter` with an owned column `guard` and `context`.
     pub fn new<Ctx>(filter: Rule<T>, guard: Guard<Ctx>, context: Ctx) -> Self
     where
         Ctx: Send + Sync + 'static,
@@ -263,6 +266,7 @@ impl<'g, T: Queryable> Permit<'g, T> {
         access
     }
 
+    /// Creates a permit enforcing only the owned column `guard` and `context`, without a row filter.
     pub fn from_guard<Ctx>(guard: Guard<Ctx>, context: Ctx) -> Self
     where
         Ctx: Send + Sync + 'static,
@@ -316,6 +320,7 @@ impl<'g, T: Queryable> Permit<'g, T> {
         self.columns.check_access(plan)
     }
 
+    /// Formats `value` for `column` according to this permit's presentation rules.
     pub fn present(&self, column: &ColumnDef, value: &Scalar) -> String {
         self.scalar(Some(column), value)
     }

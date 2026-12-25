@@ -1,4 +1,5 @@
 #![cfg(any(feature = "postgres", feature = "sqlite"))]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 //! Run LinqR queries on PostgreSQL and SQLite pools and caller-owned uncommitted transactions,
 //! or embed compiled SQL fragments into existing [`sqlx::QueryBuilder`] statements.
 //!
@@ -88,8 +89,10 @@ pub use linqr_store::{
     Table,
 };
 #[cfg(feature = "postgres")]
+#[cfg_attr(docsrs, doc(cfg(feature = "postgres")))]
 pub use pg::{Postgres, PostgresDriver};
 #[cfg(feature = "sqlite")]
+#[cfg_attr(docsrs, doc(cfg(feature = "sqlite")))]
 pub use sqlite::{SqlxSqlite, SqlxSqliteDriver};
 
 /// Why the SQLx adapter declines a plan shape or bound parameter value.

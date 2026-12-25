@@ -41,6 +41,7 @@ pub fn decode_from_access<Out: FromRow, R: RowAccess>(access: &mut R) -> Result<
 /// A value a query can yield per row: an entity, one column value, a tuple of up to eight column
 /// values, or a `#[derive(Projection)]` struct. Decoded from the row's scalars, left to right.
 pub trait FromRow: Sized + 'static {
+    /// Number of scalar columns consumed when decoding one value of `Self`.
     const WIDTH: usize;
     /// Fallible row decoding, returning [`DecodeError`] when a scalar is missing or out of domain.
     fn try_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Self, DecodeError>;
@@ -116,11 +117,13 @@ impl ProxyCtx {
 /// The proxy type handed to query closures. Generated; `Fields` is the typed column-accessor
 /// value `q!` builds from.
 pub trait QProxy {
+    /// Typed column-accessor value used by the `q!` macro.
     type Fields: Copy;
     #[doc(hidden)]
     fn direct_field(_path: &[&str]) -> Option<FieldId> {
         None
     }
+    /// Constructs `Self::Fields` rooted at flattened column index `base`.
     fn fields_at(base: u16) -> Self::Fields;
     /// The first column of this input, checked against the active capture.
     #[doc(hidden)]
@@ -133,21 +136,27 @@ pub type ProxyOf<T> = <T as Queryable>::Proxy;
 /// A row type queries can be captured over and evaluated in memory.
 /// Implemented by `#[derive(Queryable)]`, for root entities and for nested value structs alike.
 pub trait Queryable: FromRow + 'static {
+    /// Generated proxy type passed to query closures.
     type Proxy: QProxy;
     /// The type's name.
     const NAME: &'static str;
     /// Leaf columns, nested structs included.
     const LEAVES: usize;
+    /// Primary key column indices, or empty if no key is declared.
     const KEY: &'static [FieldId];
 
+    /// Appends this entity's flattened leaf column definitions under `prefix`.
     fn push_columns(prefix: &[&'static str], out: &mut Vec<ColumnDef>);
+    /// Returns the static value-free [`Schema`] describing this entity.
     fn schema() -> &'static Schema;
 
     /// Both frontends use this layout. Only ordinary closures supply probe decisions.
     fn make_proxy_at(probe: crate::capture::Probe, field_base: u16) -> Self::Proxy;
+    /// Constructs a capture proxy starting at column `0`.
     fn make_proxy(probe: crate::capture::Probe) -> Self::Proxy {
         Self::make_proxy_at(probe, 0)
     }
+    /// Reads leaf column `f` from `self` as a [`Scalar`].
     fn field_scalar(&self, f: FieldId) -> Scalar;
     /// Optional native selection primitive for this column.
     #[doc(hidden)]
@@ -164,6 +173,7 @@ pub trait Queryable: FromRow + 'static {
     /// An equal row, built column by column. Entities are not required to be `Clone`.
     fn duplicate(&self) -> Self;
 
+    /// Starts an empty logical [`Plan`](crate::ir::Plan) over `Self`.
     fn plan() -> crate::ir::Plan<Self> {
         crate::ir::Plan::new()
     }
@@ -188,17 +198,20 @@ pub trait Queryable: FromRow + 'static {
         f
     }
 
+    /// Encodes all leaf columns of `self` in [`FieldId`] order.
     fn leaf_scalars(&self) -> Vec<Scalar> {
         (0..Self::LEAVES)
             .map(|i| self.field_scalar(FieldId(i as u16)))
             .collect()
     }
+    /// Fallibly reads leaf column `f`, returning [`EncodeError`] if out of domain.
     fn try_field_scalar(&self, f: FieldId) -> Result<Scalar, EncodeError> {
         match self.field_scalar(f) {
             Scalar::Invalid(e) => Err(e),
             ok => Ok(ok),
         }
     }
+    /// Fallibly encodes all leaf columns of `self` in [`FieldId`] order.
     fn try_leaf_scalars(&self) -> Result<Vec<Scalar>, EncodeError> {
         (0..Self::LEAVES)
             .map(|i| self.try_field_scalar(FieldId(i as u16)))
@@ -228,7 +241,9 @@ tuple_primary_key!(K1, K2, K3, K4, K5, K6, K7, K8);
     note = "name a column `id` or annotate one or more key fields with `#[linqr(key)]`"
 )]
 pub trait HasKey: Queryable {
+    /// Rust type of the primary key (a single column or tuple of key columns).
     type Key: PrimaryKey;
+    /// Column indices making up the primary key, in key order.
     const KEY_FIELDS: &'static [FieldId];
 
     /// The declared identity of this row, in key field order.

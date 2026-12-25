@@ -74,14 +74,23 @@ pub(super) fn add_copies(total: i128, value: i128, copies: u64) -> Result<i128, 
 /// Shared reference accumulator for [`AggregateOp`] across collections, streams, and reference evaluators.
 #[derive(Clone, Debug)]
 pub enum AggregateAcc {
+    /// Failed accumulator carrying an upfront configuration error.
     Invalid(EvalError),
+    /// Row-count accumulator.
     Count(u64),
+    /// Associative signed-integer sum accumulator, range-checked into `i64` on finish.
     SumI64(i128),
+    /// Associative unsigned-integer sum accumulator, range-checked into `u64` on finish.
     SumU64(u128),
+    /// Checked `f64` sum accumulator.
     SumF64(f64),
+    /// Checked exact [`Decimal`](crate::value::Decimal) sum accumulator.
     SumDecimal(crate::value::Decimal),
+    /// Minimum non-null scalar seen so far.
     Min(Option<Scalar>),
+    /// Maximum non-null scalar seen so far.
     Max(Option<Scalar>),
+    /// Arithmetic mean accumulator.
     Avg(Mean),
 }
 
@@ -134,6 +143,7 @@ impl AggregateAcc {
         Ok(())
     }
 
+    /// Initializes an empty accumulator for `op`.
     pub fn from_op(op: AggregateOp) -> Self {
         match op {
             AggregateOp::Count => Self::Count(0),
@@ -162,6 +172,7 @@ impl AggregateAcc {
         }
     }
 
+    /// Incorporates a single evaluated [`Scalar`] into this accumulator.
     #[inline]
     pub fn step_scalar(&mut self, value: Scalar) -> Result<(), EvalError> {
         self.step_copies(value, 1)
@@ -235,6 +246,7 @@ impl AggregateAcc {
         Ok(())
     }
 
+    /// Finalizes this accumulator into its output [`Scalar`], checking range bounds.
     pub fn finish(self) -> Result<Scalar, EvalError> {
         Ok(match self {
             Self::Invalid(err) => return Err(err),
@@ -265,6 +277,7 @@ pub struct GroupFold<'a> {
 }
 
 impl<'a> GroupFold<'a> {
+    /// Creates an empty [`GroupFold`] for `spec` evaluated against `nodes` and `params`.
     pub fn new(nodes: &'a [TypedNode], params: &'a [Scalar], spec: &'a GroupSpec) -> Self {
         let agg_ops = spec.aggregates().collect();
         Self {
@@ -278,6 +291,7 @@ impl<'a> GroupFold<'a> {
         }
     }
 
+    /// Evaluates group keys and measures for `row` and updates the matching group.
     pub fn observe_entity<R: Queryable>(&mut self, row: &R) -> Result<(), EvalError> {
         let (nodes, params) = (self.nodes, self.params);
         self.observe_by(|id| eval_expr(nodes, params, id, row))
@@ -331,6 +345,7 @@ impl<'a> GroupFold<'a> {
         )
     }
 
+    /// Finalizes all groups in first-seen encounter order into slot rows.
     pub fn finish(self) -> Result<Vec<Vec<Scalar>>, EvalError> {
         // The index owns each key once. Its insertion position is also the
         // output position, including when finishing an aggregate can fail.
@@ -526,6 +541,7 @@ pub(crate) fn projector<'a>(
     }
 }
 
+/// Projects finalized group slot `rows` through `projections` for `generation`.
 pub fn project_group_rows(
     nodes: &[TypedNode],
     params: &[Scalar],

@@ -7,6 +7,16 @@
 //! `linqr-qdrant` implement [`InputDriver`] to share query execution over native rows.
 //! Drivers inherit joins, mandatory row scopes, keyset pagination and [`Monitor`](linqr::Monitor).
 //! The only dependencies are `linqr` and optional `linqr-store-macros`.
+//!
+//! # Crate organization
+//!
+//! - **Driver Shell & Lowering**: [`driver`], [`plan`], [`cache`], [`inspect`].
+//! - **Compiler Families**: `sql` *(feature `sql`)*, `doc` *(feature `doc`)*,
+//!   `columnar` *(feature `columnar`)*, `kv` *(feature `kv`)*, and
+//!   `vector` *(feature `vector`)*.
+
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![warn(missing_docs)]
 
 pub mod cache;
 pub mod driver;
@@ -14,18 +24,23 @@ pub mod inspect;
 pub mod plan;
 
 #[cfg(feature = "sql")]
+#[cfg_attr(docsrs, doc(cfg(feature = "sql")))]
 pub mod sql;
 
 #[cfg(feature = "doc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "doc")))]
 pub mod doc;
 
 #[cfg(feature = "columnar")]
+#[cfg_attr(docsrs, doc(cfg(feature = "columnar")))]
 pub mod columnar;
 
 #[cfg(feature = "kv")]
+#[cfg_attr(docsrs, doc(cfg(feature = "kv")))]
 pub mod kv;
 
 #[cfg(feature = "vector")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vector")))]
 pub mod vector;
 
 pub use cache::{ArtifactCache, ArtifactCacheStats, PlanCompiler};
@@ -39,6 +54,7 @@ pub use linqr::{AsyncCursor, ReadyCursor, RunFacts, SyncCursor};
 pub use plan::*;
 
 #[cfg(feature = "sql")]
+#[cfg_attr(docsrs, doc(cfg(feature = "sql")))]
 pub use linqr_store_macros::{relational, sql};
 
 /// Converts a PascalCase entity name into snake_case with a plain English plural

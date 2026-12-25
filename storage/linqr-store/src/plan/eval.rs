@@ -491,6 +491,7 @@ impl<'a, E: From<EvalError>> Scan<'a, E> {
 /// joining retain the input. Lend an existing cell, or return a freshly
 /// decoded value by ownership. Several matches can share a single key read.
 pub trait InputRow<E = StorageError> {
+    /// Reads the value of physical leaf `field` from this row.
     fn read(&self, field: FieldId) -> Result<FieldValue<'_>, E>;
 }
 

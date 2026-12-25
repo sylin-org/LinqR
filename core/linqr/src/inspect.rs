@@ -7,6 +7,7 @@ use crate::{LinqSource, Query, Queryable};
 
 /// A source chooses its own evidence, error type and sync or async delivery.
 pub trait ExplainSource: LinqSource {
+    /// Source-defined explanation result (value or future).
     type Explanation;
 
     /// Explain the actual terminal, using the same scope, bindings and compiler as execution.
@@ -24,8 +25,10 @@ pub trait ExplainSource: LinqSource {
         )
     }
 
+    /// Produces an explanation carrying a question preparation error.
     fn explain_error(error: crate::question::PreparationError) -> Self::Explanation;
 
+    /// Explains how this source would execute `plan` for the given `fetch` mode.
     fn explain_plan(
         self,
         plan: LogicalPlan<Self::Entity>,

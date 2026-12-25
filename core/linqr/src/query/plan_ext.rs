@@ -160,6 +160,7 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
             FieldMap::Projection(&data.projections),
         ))
     }
+    /// Appends a projection stage selecting the fields or tuple returned by `f`.
     pub fn select<P: IntoSelect<Out>>(
         &self,
         f: impl Fn(&Out::Proxy) -> P,
@@ -178,6 +179,7 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
         plan.projections = projections;
         Plan::from_logical(self.logical)
     }
+    /// Appends an ordered filter stage built from `f`.
     pub fn query<R: IntoFilter<Out>>(&self, f: impl Fn(&Out::Proxy) -> R) -> Self {
         self.clone().filter_by(f)
     }
@@ -271,6 +273,7 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
         let neg = self.logical.data_mut().arena.mk_negated(e);
         self.with_filter(Ok(neg))
     }
+    /// Appends a stable sort stage ordered by the keys returned by `f`.
     pub fn order_by<K: IntoOrder<Out>>(
         &self,
         f: impl Fn(&Out::Proxy) -> K,
@@ -347,8 +350,11 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PlanAlgebraError {
+    /// Capturing a constituent predicate failed.
     Capture(CaptureError),
+    /// A set-algebra operation received a plan containing non-filter stages.
     ExpectedFilterOnly,
+    /// A filter was constructed from an expression that does not yield a Boolean value.
     ExpectedBooleanExpression,
 }
 

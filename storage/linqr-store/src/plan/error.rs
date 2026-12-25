@@ -8,33 +8,56 @@ use std::fmt;
 /// and inspectable via `err.reason::<SchemaDrift>()`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SchemaDrift {
+    /// Expected table or collection does not exist in the live database.
     MissingTable {
+        /// Name of the missing table.
         table: String,
     },
+    /// Expected column does not exist on the live table.
     MissingColumn {
+        /// Name of the table containing the drift.
         table: String,
+        /// Name of the missing column.
         column: String,
     },
+    /// Live column's storage type does not match the entity's expected type.
     TypeMismatch {
+        /// Name of the table containing the column.
         table: String,
+        /// Name of the mismatched column.
         column: String,
+        /// Expected type description.
         expected: String,
+        /// Actual type reported by the database.
         actual: String,
     },
+    /// Live column's nullability disagrees with the entity schema.
     NullabilityMismatch {
+        /// Name of the table containing the column.
         table: String,
+        /// Name of the mismatched column.
         column: String,
+        /// Whether the entity schema expects the column to be nullable.
         expected_nullable: bool,
+        /// Whether the live database column is nullable.
         actual_nullable: bool,
     },
+    /// Live column's collation does not provide the expected binary UTF-8 ordering.
     CollationMismatch {
+        /// Name of the table containing the column.
         table: String,
+        /// Name of the mismatched column.
         column: String,
+        /// Expected collation name.
         expected: String,
+        /// Actual collation reported by the database.
         actual: String,
     },
+    /// Live table lacks a primary key or unique index covering the required key columns.
     MissingUniqueKey {
+        /// Name of the table missing the unique key.
         table: String,
+        /// Column names expected to be uniquely constrained.
         columns: Vec<String>,
     },
 }
@@ -117,12 +140,15 @@ pub enum StorageError {
 }
 
 impl StorageError {
+    /// Constructs a [`StorageError::Unsupported`] refusal from an adapter reason.
     pub fn unsupported(reason: impl Into<Reason>) -> Self {
         StorageError::Unsupported(reason.into())
     }
+    /// Constructs a [`StorageError::Value`] refusal from an adapter reason.
     pub fn value(reason: impl Into<Reason>) -> Self {
         StorageError::Value(reason.into())
     }
+    /// Constructs a [`StorageError::Engine`] failure from an adapter reason.
     pub fn engine(reason: impl Into<Reason>) -> Self {
         StorageError::Engine(reason.into())
     }

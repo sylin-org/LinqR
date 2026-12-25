@@ -4,6 +4,7 @@ use std::fmt::{self, Write};
 
 /// Controls how plan and expression diagnostics display fields and scalar values.
 pub trait ScalarPresenter {
+    /// Formats a column reference for display.
     fn field(&self, column: &ColumnDef) -> String {
         column.path.join(".")
     }
@@ -11,6 +12,7 @@ pub trait ScalarPresenter {
     fn replacement(&self, _column: Option<&ColumnDef>, _value: &Scalar) -> Option<String> {
         Some("[REDACTED]".into())
     }
+    /// Formats a scalar value, applying [`Self::replacement`] when present.
     fn scalar(&self, column: Option<&ColumnDef>, value: &Scalar) -> String {
         self.replacement(column, value)
             .unwrap_or_else(|| value.display_human())
@@ -86,6 +88,7 @@ impl<T: Queryable> LogicalPlan<T> {
         format_arena_expr(self.arena(), self.schema(), root, field, parameter)
     }
 
+    /// Formats the plan using custom field and parameter formatters.
     pub fn describe_with(
         &self,
         field: impl Fn(&ColumnDef) -> String,

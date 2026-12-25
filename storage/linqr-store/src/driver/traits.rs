@@ -7,9 +7,13 @@ use super::*;
 /// Value-free physical template paired with runtime parameter values and relation bindings.
 #[derive(Clone, Debug)]
 pub struct PhysicalRequest<'a> {
+    /// Value-free physical query template.
     pub template: PhysicalTemplate,
+    /// Runtime parameter values corresponding to template parameter slots.
     pub params: Vec<Scalar>,
+    /// Relation names bound to each relation slot in the template.
     pub relations: &'a [String],
+    /// Whether the caller requests an exact total output row count on cursors when available.
     pub exact_output_total: bool,
 }
 
@@ -41,12 +45,15 @@ pub trait DriverBase: Clone {
 
 /// Check the mapped relation against its entity using the driver's native timing.
 pub trait VerifySchema: DriverBase {
+    /// Return type of [`verify_schema`](Self::verify_schema) (direct `Result` or future).
     type Verification;
+    /// Verifies that the live relation matches `schema`.
     fn verify_schema(self, schema: &'static Schema, relation: String) -> Self::Verification;
 }
 
 /// Synchronous physical execution contract.
 pub trait SyncDriver: DriverBase<Family = SyncAdapter> {
+    /// Pull-based row cursor yielded by [`open_cursor_sync`](Self::open_cursor_sync).
     type Cursor<'a>: SyncCursor<Item = Vec<Scalar>, Error = StorageError>
     where
         Self: 'a;
@@ -68,11 +75,14 @@ pub trait SyncDriver: DriverBase<Family = SyncAdapter> {
     ) -> Result<Vec<Out>, StorageError> {
         decode_rows(self.query_rows_sync(req)?)
     }
+    /// Executes a count query synchronously and returns the matching row count.
     fn query_count_sync(&self, req: PhysicalRequest<'_>) -> Result<usize, StorageError>;
+    /// Executes an existence check synchronously.
     fn query_exists_sync(&self, req: PhysicalRequest<'_>) -> Result<bool, StorageError> {
         self.query_count_sync(req).map(|count| count != 0)
     }
 
+    /// Opens a synchronous pull-based row cursor along with its execution [`RunFacts`].
     fn open_cursor_sync<'a>(
         self,
         req: PhysicalRequest<'_>,
@@ -83,10 +93,12 @@ pub trait SyncDriver: DriverBase<Family = SyncAdapter> {
 
 /// Asynchronous physical execution contract for `AsyncAdapter` drivers.
 pub trait AsyncDriver<'a>: DriverBase<Family = AsyncAdapter> + Send + Sync {
+    /// Asynchronous row cursor yielded by [`open_cursor_async`](Self::open_cursor_async).
     type Cursor<'c>: AsyncCursor<Item = Vec<Scalar>, Error = StorageError> + Send
     where
         Self: 'c;
 
+    /// Executes a row query asynchronously and collects all resulting rows.
     fn query_rows_async(
         self,
         template: PhysicalTemplate,
@@ -111,6 +123,7 @@ pub trait AsyncDriver<'a>: DriverBase<Family = AsyncAdapter> + Send + Sync {
         Box::pin(async move { decode_rows(fut.await?) })
     }
 
+    /// Executes a count query asynchronously and returns the matching row count.
     fn query_count_async(
         self,
         template: PhysicalTemplate,
@@ -118,6 +131,7 @@ pub trait AsyncDriver<'a>: DriverBase<Family = AsyncAdapter> + Send + Sync {
         relations: Vec<String>,
     ) -> BoxFuture<'a, Result<usize, StorageError>>;
 
+    /// Executes an existence check asynchronously.
     fn query_exists_async(
         self,
         template: PhysicalTemplate,
@@ -125,6 +139,7 @@ pub trait AsyncDriver<'a>: DriverBase<Family = AsyncAdapter> + Send + Sync {
         relations: Vec<String>,
     ) -> BoxFuture<'a, Result<bool, StorageError>>;
 
+    /// Opens an asynchronous row cursor along with its execution [`RunFacts`].
     fn open_cursor_async<'c>(
         self,
         template: PhysicalTemplate,

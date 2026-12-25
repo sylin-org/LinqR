@@ -13,6 +13,7 @@ pub use pipeline::*;
 // Expression evaluator and the reference meaning of a plan
 // ============================================================================
 
+/// Evaluates expression `id` against a [`Queryable`] entity `row`.
 pub fn eval_expr<R: Queryable>(
     nodes: &[TypedNode],
     params: &[Scalar],
@@ -22,6 +23,7 @@ pub fn eval_expr<R: Queryable>(
     eval_fields(nodes, params, id, &|field| FieldValue::read(row, field))
 }
 
+/// Evaluates expression `id` using an infallible field reader closure.
 pub fn eval_fields<'a>(
     nodes: &[TypedNode],
     params: &'a [Scalar],
@@ -42,6 +44,7 @@ pub fn try_eval_fields<'a, E: From<EvalError>>(
     eval_row(nodes, params, id, row, None).map(FieldValue::into_owned)
 }
 
+/// Evaluates a post-grouping expression `id` against group `slots` of `generation`.
 pub fn eval_group_row(
     nodes: &[TypedNode],
     params: &[Scalar],
@@ -83,17 +86,22 @@ impl ExprNode {
 #[derive(Debug, Eq, PartialEq, Hash)]
 #[non_exhaustive]
 pub enum FieldValue<'a> {
+    /// Borrowed or owned UTF-8 text value.
     Text(Cow<'a, str>),
+    /// Borrowed or owned raw byte-string value.
     Bytes(Cow<'a, [u8]>),
+    /// Any non-text, non-bytes [`Scalar`] value (including `Null`).
     #[non_exhaustive]
     Cell(Cow<'a, Scalar>),
 }
 
 impl<'a> FieldValue<'a> {
+    /// Reads `field` from `row`, borrowing native text or byte slices when possible.
     pub fn read<T: Queryable>(row: &'a T, field: FieldId) -> Self {
         T::visit_column(field, Read(row))
     }
 
+    /// Wraps a borrowed [`Scalar`] as a normalized [`FieldValue`].
     pub fn borrowed(value: &'a Scalar) -> Self {
         Self::cell(Cow::Borrowed(value))
     }
@@ -108,6 +116,7 @@ impl<'a> FieldValue<'a> {
         }
     }
 
+    /// Wraps an owned [`Scalar`] as a normalized [`FieldValue`].
     pub fn owned(value: Scalar) -> Self {
         Self::cell(Cow::Owned(value))
     }
@@ -120,6 +129,7 @@ impl<'a> FieldValue<'a> {
         }
     }
 
+    /// Validates that `self` is a legal value (rejecting non-finite floats and invalid scalars).
     pub fn checked(self) -> Result<Self, EvalError> {
         if let Self::Cell(value) = &self {
             value.validate()?;
@@ -127,6 +137,7 @@ impl<'a> FieldValue<'a> {
         Ok(self)
     }
 
+    /// Converts `self` into an owned [`Scalar`].
     pub fn into_owned(self) -> Scalar {
         match self {
             Self::Text(s) => Scalar::Str(s.into_owned()),
@@ -135,6 +146,7 @@ impl<'a> FieldValue<'a> {
         }
     }
 
+    /// Returns `true` if `self` represents [`Scalar::Null`].
     pub fn is_null(&self) -> bool {
         matches!(self, Self::Cell(v) if **v == Scalar::Null)
     }

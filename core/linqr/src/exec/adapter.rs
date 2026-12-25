@@ -250,6 +250,7 @@ where
     }
 }
 
+/// Future returned by asynchronous policy-audit explanation queries.
 #[cfg(feature = "policy")]
 pub struct ExplainAuditFuture<Fut, T: Queryable> {
     fut: Fut,

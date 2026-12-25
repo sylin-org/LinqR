@@ -119,6 +119,7 @@ pub fn window_by_group<I, E: From<EvalError>>(
     Ok(out)
 }
 
+/// Partitions `items` by `spec.keys`, optionally sorts each bucket, and slices each bucket's window.
 pub fn window_rows_by_group<R: Queryable, I: std::borrow::Borrow<R>>(
     items: Vec<I>,
     nodes: &[TypedNode],
@@ -130,6 +131,7 @@ pub fn window_rows_by_group<R: Queryable, I: std::borrow::Borrow<R>>(
     })
 }
 
+/// Evaluates `plan` (and optional `mandatory_scope`) unfused over `dataset`, duplicating surviving rows.
 pub fn eval_unfused_rows<T: Queryable>(
     mandatory_scope: Option<&Plan<T>>,
     plan: &LogicalPlan<T>,

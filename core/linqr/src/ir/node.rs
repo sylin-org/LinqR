@@ -1,46 +1,79 @@
 use super::*;
 
+/// Logical expression AST node stored inside a [`PlanArena`].
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ExprNode<E = ExprId, P = ParamId> {
+    /// Constant boolean literal.
     ConstBool(bool),
+    /// Reference to a flattened leaf column of the input entity.
     Field(FieldId),
+    /// Reference to a bound scalar parameter slot.
     Param(P),
+    /// Two-valued logical negation.
     Not(E),
+    /// Short-circuit logical conjunction of two or more boolean expressions.
     And(Vec<E>),
+    /// Short-circuit logical disjunction of two or more boolean expressions.
     Or(Vec<E>),
+    /// Two-valued comparison (returns `false` when either operand is null).
     Cmp(CmpOp, E, E),
+    /// Checked binary arithmetic operation (propagates null).
     Arith(ArithOp, E, E),
+    /// Null check (`true` when the operand is null).
     IsNull(E),
+    /// Non-null check (`true` when the operand is not null).
     IsNotNull(E),
+    /// Null-safe equality (`None == None` is `true`).
     EqNullable(E, E),
+    /// Null-safe inequality (`None != Some(x)` is `true`).
     NeNullable(E, E),
+    /// Returns the first operand if non-null, otherwise evaluates and returns the second.
     Coalesce(E, E),
+    /// Strips leading and trailing Unicode whitespace from a string.
     Trim(E),
+    /// Converts a string to lowercase using Unicode case mapping.
     Lower(E),
+    /// Converts a string to uppercase using Unicode case mapping.
     Upper(E),
-    ByteLen(E),   // Rust `str::len()` (UTF-8 octets: "é".len() == 2)
-    CharCount(E), // Rust `str::chars().count()` (Unicode scalar values: "é" == 1, "a\0b" == 3)
+    /// UTF-8 byte length of a string (`str::len`).
+    ByteLen(E),
+    /// Unicode scalar value count of a string (`str::chars().count`).
+    CharCount(E),
+    /// Prefix check against a string parameter (`false` on null).
     StartsWith(E, P),
+    /// Suffix check against a string parameter (`false` on null).
     EndsWith(E, P),
+    /// Substring check against a string parameter (`false` on null).
     Contains(E, P),
+    /// Glob/wildcard match against a string parameter with optional path separator (`false` on null).
     Matches(E, P, Option<char>),
-    InSet(E, P), // Single `P` holding `Scalar::List`
+    /// Membership test against a parameter holding [`Scalar::List`].
+    InSet(E, P),
+    /// Multi-branch conditional expression evaluating `(condition, value)` arms in order.
     CaseWhen {
+        /// Ordered `(condition, result)` pairs evaluated until the first `true` condition.
         arms: Vec<(E, E)>,
+        /// Fallback expression evaluated when no arm condition matches.
         else_expr: E,
     },
     /// Exact distance or inner product between two equal-dimension vectors, yielding `f64`
     /// (or `Option<f64>` when either operand is nullable).
     VectorDistance {
+        /// Distance or similarity metric to evaluate.
         metric: VectorMetric,
+        /// Left-hand vector expression.
         lhs: E,
+        /// Right-hand vector expression.
         rhs: E,
     },
     /// Reference to an output slot of a preceding [`LogicalStage::Group`].
     GroupSlot {
+        /// Grouping stage generation number that produced this slot.
         generation: u16,
+        /// Zero-based slot index within the group's output layout.
         slot: u16,
+        /// Static value type of the referenced group slot.
         ty: ValueType,
     },
 }
@@ -107,11 +140,30 @@ impl<E, P> ExprNode<E, P> {
 /// One scalar aggregate fold over a whole query or one group's members.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AggregateOp {
+    /// Counts all surviving rows in the partition (`u64`).
     Count,
-    Sum { expr: ExprId, total: ValueKind },
-    Min { expr: ExprId },
-    Max { expr: ExprId },
-    Avg { expr: ExprId },
+    /// Sums non-null values of `expr` into numeric kind `total`.
+    Sum {
+        /// Numeric expression to sum.
+        expr: ExprId,
+        /// Target numeric [`ValueKind`] of the accumulated total.
+        total: ValueKind,
+    },
+    /// Minimum non-null value of `expr`, or null if no non-null values exist.
+    Min {
+        /// Ordered expression to minimize.
+        expr: ExprId,
+    },
+    /// Maximum non-null value of `expr`, or null if no non-null values exist.
+    Max {
+        /// Ordered expression to maximize.
+        expr: ExprId,
+    },
+    /// Arithmetic mean of non-null values of `expr` as `Option<f64>`.
+    Avg {
+        /// Numeric expression to average.
+        expr: ExprId,
+    },
 }
 
 impl AggregateOp {
@@ -132,6 +184,7 @@ impl AggregateOp {
         )
     }
 
+    /// Returns the operand expression folded by this aggregate, or `None` for [`Self::Count`].
     #[inline]
     pub fn expr(self) -> Option<ExprId> {
         match self {
@@ -143,6 +196,7 @@ impl AggregateOp {
         }
     }
 
+    /// Computes the output [`ValueType`] of this aggregate using raw arena `nodes`.
     pub fn output_type_nodes(self, nodes: &[TypedNode]) -> ValueType {
         match self {
             Self::Count => ValueType::of(ValueKind::U64, false),
@@ -154,6 +208,7 @@ impl AggregateOp {
         }
     }
 
+    /// Computes the output [`ValueType`] of this aggregate in `arena`.
     pub fn output_type(self, arena: &PlanArena) -> ValueType {
         self.output_type_nodes(&arena.nodes)
     }
@@ -176,6 +231,7 @@ impl AggregateOp {
         }
     }
 
+    /// Imports this aggregate's operand expression from `src` into `dst`.
     pub fn import_into(self, dst: &mut PlanArena, src: &PlanArena) -> Self {
         self.remap(&mut |id| dst.import_expr(src, id))
     }
@@ -184,11 +240,14 @@ impl AggregateOp {
 /// One scalar output column produced by [`GroupSpec`]: either a group key component or an aggregate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GroupSlot {
+    /// Emits the `usize`-th grouping key from [`GroupSpec::keys`].
     Key(usize),
+    /// Emits the finalized result of the given [`AggregateOp`].
     Aggregate(AggregateOp),
 }
 
 impl GroupSlot {
+    /// Computes the output [`ValueType`] of this slot using raw arena `nodes` and group `keys`.
     pub fn output_type_nodes(self, nodes: &[TypedNode], keys: &[ExprId]) -> ValueType {
         match self {
             Self::Key(idx) => nodes[keys[idx].0 as usize].ty,
@@ -196,6 +255,7 @@ impl GroupSlot {
         }
     }
 
+    /// Computes the output [`ValueType`] of this slot in `arena` given group `keys`.
     pub fn output_type(self, arena: &PlanArena, keys: &[ExprId]) -> ValueType {
         self.output_type_nodes(&arena.nodes, keys)
     }
@@ -204,8 +264,11 @@ impl GroupSlot {
 /// Stage descriptor partitioning surviving rows by `keys` and folding each partition into `slots`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct GroupSpec {
+    /// Monotonic grouping generation referenced by downstream [`ExprNode::GroupSlot`] nodes.
     pub generation: u16,
+    /// Expressions forming the composite partition key.
     pub keys: Vec<ExprId>,
+    /// Output columns produced per group, combining keys and aggregates.
     pub slots: Vec<GroupSlot>,
     /// True when lowered from `.distinct()` (all slots are `GroupSlot::Key(0..keys.len())`).
     pub distinct: bool,
@@ -250,13 +313,18 @@ impl GroupSpec {
 /// Partitioned per-group ordering and window (`group_by(..).order_by(..).skip(..).take(..)` / `top` / `bottom`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct GroupWindowSpec {
+    /// Partition key expressions grouping input rows into buckets.
     pub keys: Vec<ExprId>,
+    /// Ordering applied within each partition before slicing.
     pub order: Vec<SortSpec>,
+    /// Number of leading rows skipped in each partition.
     pub skip: usize,
+    /// Optional maximum number of rows kept from each partition after `skip`.
     pub take: Option<usize>,
 }
 
 impl GroupWindowSpec {
+    /// Returns `true` if any partition key or order expression can return an evaluation error.
     pub fn can_error(&self, arena: &PlanArena) -> bool {
         self.keys.iter().any(|&k| arena.can_error(k))
             || self.order.iter().any(|s| arena.can_error(s.expr))
@@ -284,6 +352,7 @@ impl GroupWindowSpec {
 /// The variant table of a unit enum, in declaration order. Type information, never a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct EnumMeta {
+    /// Declared variant names in declaration order.
     pub variants: &'static [&'static str],
 }
 
@@ -294,40 +363,57 @@ impl EnumMeta {
     }
 }
 
+/// Static non-null type category of an IR expression node.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ValueKind {
     /// The type of a bare `NULL` (a `None` parameter).
     Null,
+    /// Boolean (`bool`).
     Bool,
+    /// Signed 64-bit integer (`i64` and narrower integers).
     I64,
+    /// Unsigned 64-bit integer (`u64`, `usize`).
     U64,
+    /// UTF-8 string (`String`, `char`).
     Str,
+    /// Unit enum carrying its declared variant table.
     Enum(EnumMeta),
     /// A parameter holding a list (the right-hand side of `InSet`).
     List,
+    /// Byte string (`Vec<u8>`).
     Bytes,
+    /// 64-bit IEEE 754 float (`f64`, widened `f32`).
     F64,
+    /// UTC timestamp in microseconds since the Unix epoch.
     Timestamp,
+    /// Calendar date in days since 1970-01-01.
     Date,
+    /// 128-bit UUID.
     Uuid,
+    /// Exact base-10 fixed-point [`Decimal`](crate::value::Decimal).
     Decimal,
+    /// Fixed-dimension `f32` embedding vector (`1..=65535`).
     Vector(u16),
 }
 
 /// The static type of an expression: what it is, and whether it can be null.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ValueType {
+    /// Underlying non-null value category.
     pub kind: ValueKind,
+    /// Whether this expression may evaluate to [`Scalar::Null`].
     pub nullable: bool,
 }
 
 impl ValueType {
+    /// Non-nullable boolean type (`ValueKind::Bool`, `nullable = false`).
     pub const BOOL: ValueType = ValueType {
         kind: ValueKind::Bool,
         nullable: false,
     };
 
+    /// Constructs a [`ValueType`] with the given `kind` and `nullable` flag.
     pub const fn of(kind: ValueKind, nullable: bool) -> Self {
         Self { kind, nullable }
     }
@@ -338,6 +424,7 @@ impl ValueType {
             _ => None,
         }
     }
+    /// Returns `true` if `self.kind` is [`ValueKind::Enum`].
     pub fn is_enum(&self) -> bool {
         matches!(self.kind, ValueKind::Enum(_))
     }
@@ -347,8 +434,11 @@ impl ValueType {
 /// reader gets it in constant time and never infers it from a subtree.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TypedNode {
+    /// Static type assigned when this node was interned.
     pub ty: ValueType,
+    /// Expression operator and child references.
     pub op: ExprNode,
+    /// Static evaluation effects (fallibility, validation, field mask).
     pub effects: Effects,
 }
 
@@ -364,8 +454,11 @@ pub struct Effects {
 /// expression, evaluation order and parameter slots stay unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FieldComparison {
+    /// Leaf column being compared.
     pub field: FieldId,
+    /// Comparison operator oriented with `field` on the left-hand side.
     pub op: CmpOp,
+    /// Bound parameter compared against `field`.
     pub param: ParamId,
     /// Nullable equality and inequality compare nulls as values.
     /// Ordinary comparisons return false if either operand is null.
@@ -489,13 +582,16 @@ impl ExprNode {
 #[derive(Debug, Clone, Copy)]
 pub struct ScopedId<'id, I>(pub(super) I, PhantomData<fn(&'id ()) -> &'id ()>);
 
+/// Expression identifier scoped to a single [`PredicateBuilder`] session.
 pub type PredicateExpr<'id> = ScopedId<'id, ExprId>;
+/// Parameter identifier scoped to a single [`PredicateBuilder`] session.
 pub type PredicateParam<'id> = ScopedId<'id, ParamId>;
 
 /// Adapter entry point for constructing a predicate from dynamic input.
 pub struct PredicateBuilder<'id>(pub(super) &'id mut PlanArena);
 
 impl<'id> PredicateBuilder<'id> {
+    /// Interns an [`ExprNode`] using handles scoped to this builder.
     pub fn intern(
         &mut self,
         node: ExprNode<PredicateExpr<'id>, PredicateParam<'id>>,
@@ -514,42 +610,52 @@ impl<'id> PredicateBuilder<'id> {
         ScopedId(self.0.compare_literal(op, left.0, value), PhantomData)
     }
 
+    /// Builds a case-insensitive equality check (`lower(text) == value.to_lowercase()`).
     pub fn ieq(&mut self, text: PredicateExpr<'id>, value: &str) -> PredicateExpr<'id> {
         ScopedId(self.0.ieq(text.0, value), PhantomData)
     }
 
+    /// Builds a case-insensitive substring check.
     pub fn icontains(&mut self, text: PredicateExpr<'id>, value: &str) -> PredicateExpr<'id> {
         ScopedId(self.0.icontains(text.0, value), PhantomData)
     }
 
+    /// Builds a case-insensitive prefix check.
     pub fn istarts_with(&mut self, text: PredicateExpr<'id>, value: &str) -> PredicateExpr<'id> {
         ScopedId(self.0.istarts_with(text.0, value), PhantomData)
     }
 
+    /// Builds a case-insensitive suffix check.
     pub fn iends_with(&mut self, text: PredicateExpr<'id>, value: &str) -> PredicateExpr<'id> {
         ScopedId(self.0.iends_with(text.0, value), PhantomData)
     }
 
+    /// Binds `value` as a parameter and returns an expression referencing it.
     pub fn bind_param(&mut self, value: Scalar) -> PredicateExpr<'id> {
         ScopedId(self.0.bind_param(value), PhantomData)
     }
 
+    /// Interns `value` as a parameter slot and returns its scoped parameter handle.
     pub fn alloc_param_id(&mut self, value: Scalar) -> PredicateParam<'id> {
         ScopedId(self.0.alloc_param_id(value), PhantomData)
     }
 
+    /// Returns the static [`ValueType`] of expression `id`.
     pub fn ty(&self, id: PredicateExpr<'id>) -> ValueType {
         self.0.ty(id.0)
     }
 
+    /// Builds the logical conjunction `a && b`.
     pub fn mk_and(&mut self, a: PredicateExpr<'id>, b: PredicateExpr<'id>) -> PredicateExpr<'id> {
         ScopedId(self.0.mk_and(a.0, b.0), PhantomData)
     }
 
+    /// Builds the logical disjunction `a || b`.
     pub fn mk_or(&mut self, a: PredicateExpr<'id>, b: PredicateExpr<'id>) -> PredicateExpr<'id> {
         ScopedId(self.0.mk_or(a.0, b.0), PhantomData)
     }
 
+    /// Builds the two-valued logical negation `!id`.
     pub fn mk_negated(&mut self, id: PredicateExpr<'id>) -> PredicateExpr<'id> {
         ScopedId(self.0.mk_negated(id.0), PhantomData)
     }

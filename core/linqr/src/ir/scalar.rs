@@ -1,22 +1,35 @@
 use super::*;
 
+/// Maximum number of interned expression nodes or parameter slots allowed in one [`PlanArena`].
 pub const MAX_ARENA_NODES: usize = 1_024;
+/// Maximum number of branch decisions recorded during a single closure capture probe.
 pub const MAX_DECISIONS_PER_PROBE: usize = 64;
+/// Maximum total branch decisions explored across all probes of one closure capture.
 pub const MAX_TOTAL_DECISIONS: usize = 2_048;
 
 /// Why LinqR could not safely finish capturing an expression.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureError {
+    /// Expression graph exceeded [`MAX_ARENA_NODES`] interned nodes.
     ArenaNodes,
+    /// Expression graph exceeded [`MAX_ARENA_NODES`] bound parameters.
     ArenaParameters,
+    /// A single closure probe exceeded [`MAX_DECISIONS_PER_PROBE`] branch decisions.
     DecisionsPerProbe,
+    /// Total branch decisions across probes exceeded [`MAX_TOTAL_DECISIONS`].
     TotalDecisions,
+    /// The closure made inconsistent branch decisions when replayed.
     ReplayDrift,
+    /// An expression or proxy from a different query capture was mixed into this builder.
     ForeignCapture,
+    /// A node referenced a field, expression, parameter, or group slot that does not exist.
     InvalidReference,
+    /// Operator operands had incompatible static [`ValueType`]s.
     InvalidOperands,
+    /// Decision-diagram reduction exceeded its internal budget.
     DecisionDiagram,
+    /// A sort direction depended on a row value rather than being constant.
     RowDependentDirection,
 }
 
@@ -39,14 +52,19 @@ impl fmt::Display for CaptureError {
 
 impl std::error::Error for CaptureError {}
 
+/// Runtime or capture error produced while evaluating a logical plan.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvalError {
+    /// Expression capture failed before evaluation could begin.
     Capture(CaptureError),
+    /// Checked division by zero.
     DivisionByZero,
     /// The quotient requires more fractional digits than an exact decimal can hold.
     InexactDivision,
+    /// Checked integer, decimal, or floating-point arithmetic overflowed.
     ArithmeticOverflow,
+    /// A join form or condition is not supported by the evaluator.
     UnsupportedJoin(&'static str),
     /// A float that is NaN or infinite was read. Neither is a value of a float column.
     NonFiniteFloat,
@@ -95,38 +113,59 @@ impl From<EncodeError> for EvalError {
     }
 }
 
+/// Index of an interned [`TypedNode`] inside a [`PlanArena`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExprId(pub u16);
 
+/// Zero-based index of a flattened leaf column inside a [`Schema`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FieldId(pub u16);
 
+/// Index of a bound parameter [`Scalar`] inside a [`PlanArena`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ParamId(pub u16);
 
+/// Sort ordering direction for a [`SortSpec`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SortDir {
+    /// Ascending order (smallest values first; nulls first).
     Asc,
+    /// Descending order (largest values first; nulls last).
     Desc,
 }
 
+/// Value-free discriminant tag for a [`Scalar`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScalarKind {
+    /// Null (`Scalar::Null`).
     Null,
+    /// Boolean (`Scalar::Bool`).
     Bool,
+    /// Signed 64-bit integer (`Scalar::I64`).
     I64,
+    /// Unsigned 64-bit integer (`Scalar::U64`).
     U64,
+    /// UTF-8 string (`Scalar::Str`).
     Str,
     /// A unit enum; carries the variant table (type information, not a value).
     Sym(&'static [&'static str]),
+    /// Heterogeneous list of scalars (`Scalar::List`).
     List,
+    /// Byte string (`Scalar::Bytes`).
     Bytes,
+    /// 64-bit IEEE 754 float (`Scalar::F64`).
     F64,
+    /// UTC microsecond timestamp (`Scalar::Timestamp`).
     Timestamp,
+    /// Calendar day offset (`Scalar::Date`).
     Date,
+    /// 128-bit UUID (`Scalar::Uuid`).
     Uuid,
+    /// Exact base-10 fixed-point decimal (`Scalar::Decimal`).
     Decimal,
+    /// Fixed-dimension `f32` embedding vector (`Scalar::Vector`).
     Vector(u16),
+    /// Deferred encoding refusal (`Scalar::Invalid`).
     Invalid,
 }
 
@@ -137,6 +176,7 @@ pub enum ScalarKind {
 pub struct VectorData(pub Arc<[f32]>);
 
 impl VectorData {
+    /// Creates a [`VectorData`] from `coords`, normalizing `-0.0` to `0.0`.
     #[inline]
     pub fn from_slice(coords: &[f32]) -> Self {
         let normalized: Vec<f32> = coords
@@ -146,6 +186,7 @@ impl VectorData {
         Self(Arc::from(normalized))
     }
 
+    /// Returns `true` if every coordinate in this vector is finite.
     #[inline]
     pub fn is_finite(&self) -> bool {
         self.0.iter().all(|c| c.is_finite())
@@ -201,6 +242,7 @@ impl std::hash::Hash for VectorData {
 #[derive(Clone, Copy, Debug)]
 pub struct Real(pub f64);
 impl Real {
+    /// Returns `true` if the underlying `f64` is neither NaN nor infinite.
     pub fn is_finite(self) -> bool {
         self.0.is_finite()
     }
@@ -232,16 +274,23 @@ impl std::hash::Hash for Real {
     }
 }
 
+/// Dynamically typed logical value carried in parameters, rows, and expression evaluation.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Scalar {
+    /// Absent (`None`) value.
     Null,
+    /// Boolean flag.
     Bool(bool),
+    /// Signed 64-bit integer (also represents narrower integer columns).
     I64(i64),
+    /// Unsigned 64-bit integer.
     U64(u64),
+    /// UTF-8 string (also represents `char` columns).
     Str(String),
     /// A unit-enum value. Ordered by declaration
     /// position, like the Rust enum's derived `Ord`.
     Sym(SymVal),
+    /// Ordered list of scalars (used as the right-hand side of [`ExprNode::InSet`]).
     List(Vec<Scalar>),
     /// A byte string. Ordered byte-wise; a prefix sorts before a longer string.
     Bytes(Vec<u8>),
@@ -262,6 +311,7 @@ pub enum Scalar {
 }
 
 impl Scalar {
+    /// Returns the value-free [`ScalarKind`] tag of `self`.
     pub fn kind(&self) -> ScalarKind {
         match self {
             Scalar::Null => ScalarKind::Null,
@@ -303,6 +353,7 @@ impl Scalar {
         }
     }
 
+    /// Validates that `self` contains no deferred encoding error or non-finite float.
     #[inline]
     pub fn validate(&self) -> Result<(), EvalError> {
         if let Some(err) = self.invalid_reason() {
@@ -314,6 +365,7 @@ impl Scalar {
         Ok(())
     }
 
+    /// Consumes and validates `self`, returning `Ok(self)` if valid or an [`EvalError`].
     #[inline]
     pub fn checked(self) -> Result<Scalar, EvalError> {
         self.validate()?;
@@ -368,13 +420,20 @@ impl Scalar {
     }
 }
 
+/// Binary comparison operator used in [`ExprNode::Cmp`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CmpOp {
+    /// Equal (`==`).
     Eq,
+    /// Not equal (`!=`).
     Ne,
+    /// Strictly less than (`<`).
     Lt,
+    /// Less than or equal (`<=`).
     Le,
+    /// Strictly greater than (`>`).
     Gt,
+    /// Greater than or equal (`>=`).
     Ge,
 }
 
@@ -477,11 +536,16 @@ impl KnownExpr {
     }
 }
 
+/// Checked binary arithmetic operator used in [`ExprNode::Arith`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ArithOp {
+    /// Checked addition (`+`).
     Add,
+    /// Checked subtraction (`-`).
     Sub,
+    /// Checked multiplication (`*`).
     Mul,
+    /// Checked division (`/`).
     Div,
 }
 
@@ -525,6 +589,7 @@ impl ArithOp {
         Ok(res)
     }
 
+    /// Evaluates this operator on two [`Decimal`](crate::value::Decimal) operands without rounding.
     #[inline]
     pub fn checked_decimal(
         self,

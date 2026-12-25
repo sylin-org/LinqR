@@ -37,17 +37,25 @@ pub use linqr_macros::guard;
 
 pub use crate::ir::ColumnUsage;
 
+/// Outcome returned by a [`GuardContributor`] when evaluating a column access.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccessDecision {
+    /// This contributor makes no ruling on the access.
     Abstain,
+    /// This contributor explicitly allows the access.
     Permit,
+    /// This contributor refuses the access with an explanation.
     Deny(String),
 }
 
+/// Details of a column access refused by a [`Guard`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Denied {
+    /// Dot-separated path of the denied column.
     pub field: String,
+    /// Kind of access that was attempted on the column.
     pub usage: ColumnUsage,
+    /// Human-readable reason for the denial.
     pub reason: String,
 }
 
@@ -62,7 +70,9 @@ impl std::error::Error for Denied {}
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GuardedError<E> {
+    /// Access was refused by the column guard before or during execution.
     Denied(Denied),
+    /// The underlying source or executor returned an error.
     Source(E),
 }
 
@@ -90,9 +100,12 @@ impl<E: std::error::Error + 'static> std::error::Error for GuardedError<E> {
     }
 }
 
+/// Function that masks or formats a scalar column value under a guard context.
 pub type Veil<Ctx> = fn(&Scalar, &Ctx) -> String;
 
+/// Policy participant consulted by a [`Guard`] for column authorization, masking, and auditing.
 pub trait GuardContributor<Ctx> {
+    /// Evaluates whether `context` may access `column` for `usage`.
     fn check_column(
         &self,
         _column: &ColumnDef,
@@ -105,6 +118,7 @@ pub trait GuardContributor<Ctx> {
     fn veil(&self, _column: &ColumnDef, _context: &Ctx) -> Option<Veil<Ctx>> {
         None
     }
+    /// Notification invoked after a column access is permitted.
     fn on_access(&self, _column: &ColumnDef, _usage: ColumnUsage, _context: &Ctx) {}
 }
 
@@ -124,6 +138,7 @@ fn collect_plan_touches<T: Queryable>(plan: &LogicalPlan<T>) -> BTreeSet<(u16, C
 // Flat boundary `Guard<Ctx>`
 // ============================================================================
 
+/// Column access and presentation policy composed of [`GuardContributor`]s.
 pub struct Guard<Ctx> {
     strict: bool,
     contributors: Arc<Vec<Arc<dyn GuardContributor<Ctx> + Send + Sync>>>,

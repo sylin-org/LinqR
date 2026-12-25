@@ -4,30 +4,44 @@ use super::*;
 // Ordered logical stages, `OrderState` and `Plan`
 // ============================================================================
 
+/// One key expression and sort direction within a [`LogicalStage::Sort`] or [`GroupWindowSpec`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SortSpec {
+    /// Expression producing the sort key.
     pub expr: ExprId,
+    /// Ascending or descending sort direction.
     pub dir: SortDir,
 }
 
 /// How a plan or diagnostic uses an input column. Access decisions belong to the binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ColumnUsage {
+    /// Read inside a filter predicate.
     Filter,
+    /// Read as a sort, grouping, or partition key.
     Sort,
+    /// Read for row projection or aggregate output.
     Project,
     /// Value included in a resumable cursor, independent of row presentation.
     Cursor,
+    /// Referenced in query explanation or diagnostics.
     Explain,
 }
 
+/// One ordered logical pipeline stage in a [`LogicalPlan`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LogicalStage {
+    /// Retains rows for which the boolean expression evaluates to `true`.
     Filter(ExprId),
+    /// Stably orders surviving rows by one or more [`SortSpec`] keys.
     Sort(Vec<SortSpec>),
+    /// Discards the first `usize` surviving rows.
     Skip(usize),
+    /// Retains at most `usize` surviving rows.
     Take(usize),
+    /// Partitions rows by key and folds each partition into group slots.
     Group(GroupSpec),
+    /// Partitions rows by key, optionally sorts each partition, and slices a per-group window.
     GroupWindow(GroupWindowSpec),
 }
 
@@ -128,8 +142,16 @@ pub type Rule<T> = Plan<T, T, Predicate>;
 /// A change between two visible answers. See [`Delta::matching`] and [`Delta::between`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Delta<R> {
+    /// A row was absent before and is now visible.
     Entered(R),
-    Modified { before: R, after: R },
+    /// A row remained visible with a changed value.
+    Modified {
+        /// Previously visible value.
+        before: R,
+        /// Newly visible value.
+        after: R,
+    },
+    /// A previously visible row is no longer present or no longer matches.
     Exited(R),
 }
 
@@ -206,21 +228,27 @@ impl<R> Delta<R> {
 pub struct ScalarRow(pub Vec<Scalar>);
 
 impl ScalarRow {
+    /// Wraps a vector of column [`Scalar`] values as a [`ScalarRow`].
     pub fn new(values: Vec<Scalar>) -> Self {
         Self(values)
     }
+    /// Returns the number of columns in this row.
     pub fn len(&self) -> usize {
         self.0.len()
     }
+    /// Returns `true` if this row has zero columns.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+    /// Borrows the underlying slice of [`Scalar`] column values.
     pub fn as_slice(&self) -> &[Scalar] {
         &self.0
     }
+    /// Consumes `self` and returns the underlying `Vec<Scalar>`.
     pub fn into_vec(self) -> Vec<Scalar> {
         self.0
     }
+    /// Returns a reference to the column value at `index`, if in bounds.
     pub fn get(&self, index: usize) -> Option<&Scalar> {
         self.0.get(index)
     }
@@ -361,10 +389,15 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
 /// Dynamic aggregate specification over entity leaf fields (used by dynamic wire/analytics builders).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldAggregate {
+    /// Row count (`u64`).
     Count,
+    /// Checked sum of the given numeric column.
     Sum(FieldId),
+    /// Arithmetic mean of the given numeric column (`Option<f64>`).
     Avg(FieldId),
+    /// Minimum non-null value of the given column.
     Min(FieldId),
+    /// Maximum non-null value of the given column.
     Max(FieldId),
 }
 
@@ -553,6 +586,7 @@ impl<T: Queryable> Default for Plan<T> {
     }
 }
 impl<T: Queryable> Plan<T> {
+    /// Creates an empty whole-row [`Plan`] with no stages or projections.
     pub fn new() -> Self {
         Self::from_logical(LogicalPlan {
             reduction: crate::question::Reduction::Rows,
@@ -569,6 +603,7 @@ impl<T: Queryable> Default for Rule<T> {
     }
 }
 impl<T: Queryable> Rule<T> {
+    /// Creates an unconstrained [`Rule`] matching every row.
     pub fn empty() -> Self {
         Self::from_logical(Plan::new().logical)
     }
@@ -665,6 +700,7 @@ impl<T: Queryable> fmt::Debug for LogicalPlan<T> {
 pub struct PreparedPlan<'a, T: Queryable>(&'a LogicalPlan<T>);
 
 impl<'a, T: Queryable> PreparedPlan<'a, T> {
+    /// Returns the validated [`LogicalPlan`] wrapped by this handle.
     pub fn plan(&self) -> &'a LogicalPlan<T> {
         self.0
     }
@@ -695,6 +731,7 @@ impl From<CaptureError> for EvalError {
 }
 
 impl<T: Queryable> LogicalPlan<T> {
+    /// Returns the static [`Schema`] of entity `T`.
     pub fn schema(&self) -> &'static Schema {
         T::schema()
     }
@@ -741,10 +778,12 @@ impl<T: Queryable> LogicalPlan<T> {
         }
     }
 
+    /// Returns the terminal reduction requested for this plan (rows, count, or measures).
     pub fn reduction(&self) -> &crate::question::Reduction {
         &self.reduction
     }
 
+    /// Returns the aggregate measures requested by this plan, or an empty slice for row/count plans.
     pub fn measures(&self) -> &[AggregateOp] {
         match &self.reduction {
             crate::question::Reduction::Measures(ops) => ops.as_slice(),
@@ -758,6 +797,7 @@ impl<T: Queryable> LogicalPlan<T> {
         self
     }
 
+    /// Returns the optional upper bound on a count reduction, or `None` if unbounded or not a count.
     pub fn count_limit(&self) -> Option<usize> {
         match self.reduction {
             crate::question::Reduction::Count(limit) => limit,
@@ -802,10 +842,12 @@ impl<T: Queryable> LogicalPlan<T> {
             .chain(self.measures().iter().filter_map(|op| op.expr()))
     }
 
+    /// Returns the ordered sequence of [`LogicalStage`]s in this plan.
     pub fn stages(&self) -> &[LogicalStage] {
         &self.data().stages
     }
 
+    /// Returns the bound parameter [`Scalar`] values without redaction (for execution engines).
     pub fn params_unredacted(&self) -> &[Scalar] {
         &self.data().arena.params
     }
@@ -901,6 +943,7 @@ impl<T: Queryable> LogicalPlan<T> {
         }
     }
 
+    /// Returns `true` if any stage, cursor key, projection, or measure references column `fid`.
     pub fn mentions(&self, fid: FieldId) -> bool {
         let mut found = false;
         self.visit_columns(false, |field, _| found |= field == fid);
@@ -1017,7 +1060,9 @@ impl<T: Queryable> LogicalPlan<T> {
 /// Uniqueness domain governing when a composite sort key establishes a [`OrderState::TotalOrder`].
 #[derive(Clone, Copy, Debug)]
 pub enum UniqueDomain<'a> {
+    /// Uniqueness determined by the entity's declared primary key columns.
     Entity(&'a [FieldId]),
+    /// Uniqueness determined by the grouping keys of a [`GroupSpec`].
     Group(&'a GroupSpec),
 }
 
@@ -1074,6 +1119,7 @@ pub fn normalize_sort_keys_with_uniqueness(
 /// Authoritative ordering summary of a [`LogicalPlan`] from an `initial` source order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectiveOrder {
+    /// Resulting semantic [`OrderState`] after all stages in the plan.
     pub state: OrderState,
     /// Inherited composite sort keys in the plan's final row domain (`[primary, ..., tie_breaker]`).
     pub keys: Vec<SortSpec>,

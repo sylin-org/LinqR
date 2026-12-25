@@ -92,6 +92,7 @@ pub struct MultiPlan<P, Q> {
 
 /// Ask a question that needs each of the named input roles.
 pub trait AskInputs: Sized {
+    /// Answers a multi-input question using `self` as its bound inputs.
     fn ask<'q, P, T: Queryable, K>(
         self,
         question: &'q MultiPlan<P, Question<T, K>>,
@@ -113,6 +114,7 @@ impl<P: InputPlan, T: Queryable, O, M> MultiPlan<P, Plan<T, O, M>> {
         }
     }
 
+    /// Appends a filter stage to this multi-input plan.
     pub fn query<R: IntoFilter<O>>(&self, f: impl Fn(&O::Proxy) -> R) -> Self
     where
         O: Queryable,
@@ -120,6 +122,7 @@ impl<P: InputPlan, T: Queryable, O, M> MultiPlan<P, Plan<T, O, M>> {
         self.map(|p| p.query(f))
     }
 
+    /// Appends a sort stage to this multi-input plan.
     pub fn order_by<K: IntoOrder<O>>(
         &self,
         f: impl Fn(&O::Proxy) -> K,
@@ -131,6 +134,7 @@ impl<P: InputPlan, T: Queryable, O, M> MultiPlan<P, Plan<T, O, M>> {
         self.map(|p| p.order_by(f))
     }
 
+    /// Appends an offset stage skipping `n` rows to this multi-input plan.
     pub fn skip(&self, n: impl Into<Option<usize>>) -> MultiPlan<P, Plan<T, O, M::Staged>>
     where
         M: StagedMode,
@@ -138,6 +142,7 @@ impl<P: InputPlan, T: Queryable, O, M> MultiPlan<P, Plan<T, O, M>> {
         self.map(|p| p.skip(n))
     }
 
+    /// Appends a limit stage capping results at `n` rows to this multi-input plan.
     pub fn take(&self, n: impl Into<Option<usize>>) -> MultiPlan<P, Plan<T, O, M::Staged>>
     where
         M: StagedMode,
@@ -145,10 +150,12 @@ impl<P: InputPlan, T: Queryable, O, M> MultiPlan<P, Plan<T, O, M>> {
         self.map(|p| p.take(n))
     }
 
+    /// Turns this multi-input plan into a question fetching at most the first matching row.
     pub fn first(&self) -> MultiPlan<P, Question<T, FirstOp<O, M>>> {
         self.map(Plan::first)
     }
 
+    /// Turns this multi-input plan into a question summing the expression selected by `f`.
     pub fn sum<V: IntoSelect<O>>(
         &self,
         f: impl Fn(&O::Proxy) -> V,
@@ -161,6 +168,7 @@ impl<P: InputPlan, T: Queryable, O, M> MultiPlan<P, Plan<T, O, M>> {
         self.map(|p| p.sum(f))
     }
 
+    /// Turns this multi-input plan into a question computing aggregate measures built by `build`.
     pub fn aggregate<Sh: PortableGroupShape>(
         &self,
         build: impl Fn(Group<O>) -> Sh,
@@ -171,6 +179,7 @@ impl<P: InputPlan, T: Queryable, O, M> MultiPlan<P, Plan<T, O, M>> {
         self.map(|p| p.aggregate(build))
     }
 
+    /// Appends a projection stage to this multi-input plan.
     pub fn select<V: IntoSelect<O>>(
         &self,
         f: impl Fn(&O::Proxy) -> V,
@@ -181,14 +190,17 @@ impl<P: InputPlan, T: Queryable, O, M> MultiPlan<P, Plan<T, O, M>> {
         self.map(|p| p.select(f))
     }
 
+    /// Turns this multi-input plan into a question fetching all matching rows.
     pub fn all(&self) -> MultiPlan<P, Question<T, AllOp<O, M>>> {
         self.map(Plan::all)
     }
 
+    /// Turns this multi-input plan into a question counting matching rows.
     pub fn count(&self) -> MultiPlan<P, Question<T, RowCount>> {
         self.map(Plan::count)
     }
 
+    /// Turns this multi-input plan into a question testing whether any matching row exists.
     pub fn exists(&self) -> MultiPlan<P, Question<T, Exists>> {
         self.map(Plan::exists)
     }

@@ -108,6 +108,7 @@ impl PlanCompiler for CountedDocumentCompiler {
 }
 
 impl DocumentCompiler {
+    /// Compiles `tpl` for [`DocDialect::JSONDOC`], optionally wrapping output rows with an exact total count.
     pub fn compile_with_output_total(
         tpl: &PhysicalTemplate,
         exact_output_total: bool,
@@ -115,6 +116,7 @@ impl DocumentCompiler {
         Self::compile_with_dialect(tpl, DocDialect::JSONDOC, exact_output_total)
     }
 
+    /// Compiles `tpl` for the given [`DocDialect`], optionally attaching an exact output total.
     pub fn compile_with_dialect(
         tpl: &PhysicalTemplate,
         dialect: DocDialect,

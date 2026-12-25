@@ -21,8 +21,11 @@ const MAX_BATCH_RESERVE: usize = 1024;
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PageError<E> {
+    /// A batch or page size of zero was requested.
     ZeroSize,
+    /// The cursor was already closed after a previous source error.
     Closed,
+    /// The underlying row source returned an error.
     Source(E),
 }
 
@@ -47,7 +50,9 @@ impl<E: std::error::Error + 'static> std::error::Error for PageError<E> {
 
 /// Synchronous row-by-row cursor produced by a [`SyncRowSource`].
 pub trait SyncCursor {
+    /// Row item yielded by this cursor.
     type Item;
+    /// Error type returned if reading the next item fails.
     type Error: fmt::Display;
 
     /// Returns an exact output total learned after opening, if known.
@@ -66,7 +71,9 @@ pub trait SyncCursor {
 
 /// Asynchronous row-by-row cursor produced by a [`RowSource`].
 pub trait AsyncCursor {
+    /// Row item yielded by this cursor.
     type Item;
+    /// Error type returned if polling the next item fails.
     type Error: fmt::Display;
     /// Returns an exact output total learned after opening, if known.
     fn output_total(&self) -> Option<u64> {
@@ -135,8 +142,11 @@ impl<C: SyncCursor> AsyncCursor for ReadyCursor<C> {
 
 /// A source capable of opening an asynchronous pull cursor for a logical plan.
 pub trait RowSource<Out, Mode>: LinqSource {
+    /// Row item yielded by cursors opened from this source.
     type Item;
+    /// Error type returned when opening or reading from this source fails.
     type Error: fmt::Display;
+    /// Asynchronous cursor type returned when opening this source.
     type Cursor<'a>: AsyncCursor<Item = Self::Item, Error = Self::Error>
     where
         Self: 'a,
@@ -174,6 +184,7 @@ pub trait RowSource<Out, Mode>: LinqSource {
     note = "use `.next().await`, `.pull(size).await`, or `.try_for_each(async |item| ..).await` inside an `async` context"
 )]
 pub trait SyncRowSource<Out, Mode>: RowSource<Out, Mode> {
+    /// Opens a cursor synchronously, computing an exact selected total only when `with_total` is requested.
     fn open_rows_sync<'a>(
         self,
         plan: Plan<Self::Entity, Out, Mode>,
@@ -500,10 +511,12 @@ impl<S: LinqSource, O, M, I: QueryInput<S>, D: crate::exec::Delivery> Query<S, O
 }
 
 impl<S: LinqSource, O, M, I: QueryInput<S>> Query<S, O, M, I, WithTotal<()>> {
+    /// Attaches an observer to a total-tracking query.
     pub fn observe<D>(self, observer: D) -> Query<S, O, M, I, WithTotal<Reporting<D>>> {
         self.map_delivery(|_| WithTotal(Reporting(observer)))
     }
 
+    /// Registers a progress callback on a total-tracking query.
     pub fn on_progress<'p>(
         self,
         f: impl FnMut(Progress) + Send + 'p,
@@ -561,6 +574,7 @@ where
 pub trait RowsExt<E: crate::entity::Queryable>:
     RowSource<E, WholeRow, Entity = E, Family: RowFamily>
 {
+    /// Opens a lazy row traversal over all rows of this source.
     fn rows<'a>(self) -> Rows<'a, Self, E>
     where
         Self: 'a,
@@ -569,6 +583,7 @@ pub trait RowsExt<E: crate::entity::Queryable>:
         Query::start(self, Plan::new()).rows()
     }
 
+    /// Opens a lazy paged traversal yielding batches of up to `size` rows.
     fn pages<'a>(self, size: usize) -> Result<Pages<'a, Self, E>, PageError<Self::Error>>
     where
         Self: 'a,
@@ -577,6 +592,7 @@ pub trait RowsExt<E: crate::entity::Queryable>:
         Query::start(self, Plan::new()).pages(size)
     }
 
+    /// Requests an exact selected total on an unfiltered query over this source.
     fn with_total(self) -> Query<Self, E, WholeRow, Self, WithTotal<()>> {
         Query::start(self, Plan::new()).with_total()
     }
@@ -658,12 +674,16 @@ macro_rules! traversal {
         /// Consume a query one row at a time, without collecting its answer.
         #[allow(async_fn_in_trait)]
         pub trait $each: Sized {
+            /// Row item delivered to the consumer callback.
             type Item;
+            /// Source error type returned if reading fails.
             type Error;
+            /// Feeds each surviving row to `f`, stopping early on the first error.
             $($async)* fn try_for_each<E: From<Self::Error>, F: $callback(Self::Item) -> Result<(), E>>(
                 self, f: F,
             ) -> Result<RunReport, E>;
 
+            /// Feeds each surviving row to `f` until the query is exhausted.
             $($async)* fn for_each<F: $callback(Self::Item)>(self, f: F) -> Result<RunReport, Self::Error>;
         }
 

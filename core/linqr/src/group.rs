@@ -259,6 +259,7 @@ impl<T: Queryable, O: Queryable> Plan<T, O, Projected> {
 }
 
 impl<T: Queryable, O: Queryable, K> ProjectedPlanGrouped<T, O, K> {
+    /// Projects each group using a portable group shape, producing a projected plan on `T`.
     pub fn select<Sh, F>(self, f: F) -> Plan<T, Sh::Out, Projected>
     where
         Sh: PortableGroupShape,
@@ -445,6 +446,7 @@ where
 
 /// `source.group_by(|t| key)` on any [`LinqSource`].
 pub trait GroupBy: LinqSource {
+    /// Partitions rows from this source into groups keyed by `f`.
     fn group_by<P, F>(self, f: F) -> Grouped<Self, P::Out>
     where
         P: IntoSelect<Self::Entity>,
@@ -542,6 +544,8 @@ where
 }
 
 impl<S: LinqSource, O: Queryable, K, I: QueryInput<S>> ProjectedGrouped<S, O, K, I> {
+    /// Projects each group using `f`, fusing portable shapes into the query plan or
+    /// evaluating member-retaining shapes in memory.
     pub fn select<Sh, F>(
         mut self,
         f: F,

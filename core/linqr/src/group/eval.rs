@@ -10,6 +10,7 @@ use crate::question::Operations;
 pub type TotalOf<C> = <<C as Measure>::Base as Summable>::Total;
 
 impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
+    /// Builds a question that sums the expression selected by `f` across matching rows.
     pub fn sum<P, F>(&self, f: F) -> Question<T, Measures<TotalOf<P::Out>>>
     where
         P: IntoSelect<O>,
@@ -23,6 +24,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         })
     }
 
+    /// Builds a question that computes the arithmetic mean of the expression selected by `f`.
     pub fn avg<P, F>(&self, f: F) -> Question<T, Measures<Option<f64>>>
     where
         P: IntoSelect<O>,
@@ -33,6 +35,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         self.clone().single(f, |expr| AggregateOp::Avg { expr })
     }
 
+    /// Builds a question that finds the minimum value of the expression selected by `f`.
     pub fn min<P, F>(&self, f: F) -> Question<T, Measures<Option<<P::Out as Measure>::Base>>>
     where
         P: IntoSelect<O>,
@@ -42,6 +45,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         self.clone().single(f, |expr| AggregateOp::Min { expr })
     }
 
+    /// Builds a question that finds the maximum value of the expression selected by `f`.
     pub fn max<P, F>(&self, f: F) -> Question<T, Measures<Option<<P::Out as Measure>::Base>>>
     where
         P: IntoSelect<O>,

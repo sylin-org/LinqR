@@ -1,9 +1,13 @@
 use super::*;
 
+/// Captured logical expression evaluated against a composite joined schema.
 #[derive(Clone)]
 pub struct JoinExpression {
+    /// Composite schema covering the joined row shape.
     pub schema: &'static Schema,
+    /// Expression arena containing the captured nodes and parameters.
     pub arena: Arc<PlanArena>,
+    /// Root expression node within `arena`.
     pub root: ExprId,
 }
 

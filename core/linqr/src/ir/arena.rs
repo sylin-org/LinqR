@@ -1,5 +1,6 @@
 use super::*;
 
+/// Hash-consed expression arena storing typed [`ExprNode`]s and bound [`Scalar`] parameters for a plan.
 #[derive(Clone, Default)]
 pub struct PlanArena {
     // Dynamic arguments form a prefix. Equal initial values must never intern
@@ -38,6 +39,7 @@ impl PlanArena {
         build(&mut PredicateBuilder(self)).map(|id| id.0)
     }
 
+    /// Creates an empty composition arena typed against `schema`.
     pub fn for_schema(schema: &'static Schema) -> Self {
         Self {
             schema: Some(schema),
@@ -54,6 +56,7 @@ impl PlanArena {
         }
     }
 
+    /// Returns the static [`ValueType`] of expression `id`.
     pub fn ty(&self, id: ExprId) -> ValueType {
         self.nodes[id.0 as usize].ty
     }
@@ -199,9 +202,11 @@ impl PlanArena {
         self.field_ids.get(field.0 as usize).copied().flatten()
     }
 
+    /// Returns all interned [`TypedNode`]s indexed by [`ExprId`].
     pub fn nodes(&self) -> &[TypedNode] {
         &self.nodes
     }
+    /// Returns all bound parameter [`Scalar`] values indexed by [`ParamId`].
     pub fn params(&self) -> &[Scalar] {
         &self.params
     }
@@ -218,6 +223,7 @@ impl PlanArena {
         Ok(ParamId(index))
     }
 
+    /// Validates, types, and hash-conses `node` into this arena, returning its [`ExprId`].
     pub fn intern(&mut self, node: ExprNode) -> ExprId {
         use ExprNode::*;
         let mut valid = match &node {
@@ -276,6 +282,7 @@ impl PlanArena {
         id
     }
 
+    /// Interns `val` as a parameter slot and returns its [`ParamId`].
     pub fn alloc_param_id(&mut self, val: Scalar) -> ParamId {
         if let Some(pos) = self.params[self.arguments..].iter().position(|p| *p == val) {
             ParamId((self.arguments + pos) as u16)
@@ -301,19 +308,23 @@ impl PlanArena {
         crate::expression::Ex::new(self.intern(ExprNode::Param(slot)))
     }
 
+    /// Binds `val` as a parameter and returns an [`ExprNode::Param`] expression referencing it.
     pub fn bind_param(&mut self, val: Scalar) -> ExprId {
         let pid = self.alloc_param_id(val);
         self.intern(ExprNode::Param(pid))
     }
 
+    /// Returns the [`ExprNode`] for `id`.
     pub fn node(&self, id: ExprId) -> &ExprNode {
         &self.nodes[id.0 as usize].op
     }
 
+    /// Returns the bound [`Scalar`] value for parameter `pid`.
     pub fn param(&self, pid: ParamId) -> &Scalar {
         &self.params[pid.0 as usize]
     }
 
+    /// Returns the 64-bit bitmask of leaf fields `< 64` referenced anywhere in `root`.
     #[inline]
     pub fn field_mask(&self, root: ExprId) -> u64 {
         self.nodes[root.0 as usize].effects.field_mask
@@ -328,6 +339,7 @@ impl PlanArena {
         node.visit_children(|child| self.visit_fields(child, visit));
     }
 
+    /// Returns `true` if `id` contains a checked operation whose evaluation order must be preserved.
     pub fn is_fallible(&self, id: ExprId) -> bool {
         expression_is_fallible(&self.nodes, id)
     }
@@ -342,6 +354,7 @@ impl PlanArena {
         effects.checked || effects.validates
     }
 
+    /// Returns the lowest-index field bit referenced by `id`, or `u16::MAX` if none.
     pub fn primary_field(&self, id: ExprId) -> u16 {
         let m = self.field_mask(id);
         if m == 0 {
@@ -539,10 +552,12 @@ impl PlanArena {
         flat.dedup();
     }
 
+    /// Builds the logical disjunction `a || b`, flattening and simplifying constants.
     pub fn mk_or(&mut self, a: ExprId, b: ExprId) -> ExprId {
         self.mk_connective(a, b, false)
     }
 
+    /// Builds the two-valued logical negation `!id`, pushing negation through connectives and comparisons.
     pub fn mk_negated(&mut self, id: ExprId) -> ExprId {
         if self.ty(id) != ValueType::BOOL {
             return self.refuse(CaptureError::InvalidOperands);
@@ -601,6 +616,7 @@ impl PlanArena {
         }
     }
 
+    /// Builds the logical conjunction `a && b`, flattening and simplifying constants.
     pub fn mk_and(&mut self, a: ExprId, b: ExprId) -> ExprId {
         self.mk_connective(a, b, true)
     }
@@ -646,6 +662,7 @@ impl PlanArena {
         }
     }
 
+    /// Recursively imports expression `id` and its referenced parameters from `other` into `self`.
     pub fn import_expr(&mut self, other: &PlanArena, id: ExprId) -> ExprId {
         self.import_mapped(other, id, FieldMap::Offset(0))
     }

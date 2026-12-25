@@ -65,25 +65,39 @@ pub enum RowGroupFilter {
     IsNotNull(FieldId),
     /// `col == param` (`nullable_eq = true` for `EqNullable`, `false` for non-null `Cmp(Eq)`).
     Eq {
+        /// Leaf column being compared.
         field: FieldId,
+        /// Parameter slot holding the target value.
         param: ParamId,
+        /// `true` for two-valued nullable equality (`None == None`), `false` for non-null equality.
         nullable_eq: bool,
     },
     /// `col != param` (`nullable_ne = true` for `NeNullable`, `false` for non-null `Cmp(Ne)`).
     Ne {
+        /// Leaf column being compared.
         field: FieldId,
+        /// Parameter slot holding the target value.
         param: ParamId,
+        /// `true` for two-valued nullable inequality, `false` for non-null inequality.
         nullable_ne: bool,
     },
     /// Ordered comparison `col <op> param` (`Lt`, `Le`, `Gt`, `Ge`) on a column whose stored
     /// statistics order agrees with LinqR's `Scalar` order (never emitted for [`ColType::Sym`]).
     Cmp {
+        /// Leaf column being compared.
         field: FieldId,
+        /// Ordered comparison operator (`Lt`, `Le`, `Gt`, or `Ge`).
         op: CmpOp,
+        /// Parameter slot holding the comparison bound.
         param: ParamId,
     },
     /// `col IN param` where `param` holds a `Scalar::List`.
-    InSet { field: FieldId, param: ParamId },
+    InSet {
+        /// Leaf column tested for membership.
+        field: FieldId,
+        /// Parameter slot holding the `Scalar::List` of candidate values.
+        param: ParamId,
+    },
 }
 
 /// Column-level statistics for a single columnar block or Parquet row group.

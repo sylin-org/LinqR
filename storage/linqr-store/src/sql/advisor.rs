@@ -15,19 +15,28 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Target SQL dialect for DDL generation and dialect-specific features (such as `INCLUDE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IndexDialect {
+    /// PostgreSQL index syntax (supports `INCLUDE`, `NULLS LAST`, and `pgvector` HNSW).
     Postgres,
+    /// SQLite index syntax.
     Sqlite,
 }
 
 /// Recommended B-tree index synthesized from one or more observed LinqR query plans.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexAdvice {
+    /// Target table name.
     pub table: String,
+    /// Synthesized index identifier.
     pub index_name: String,
+    /// Indexed key columns and their sort directions in ESR order.
     pub columns: Vec<(String, SortDir)>,
+    /// Non-key covering columns (`INCLUDE`), when supported by the dialect.
     pub include: Vec<String>,
+    /// Optional `WHERE` predicate for a partial index.
     pub partial_where: Option<String>,
+    /// Complete `CREATE INDEX` DDL statement.
     pub ddl: String,
+    /// Human-readable rationale explaining why this index was recommended.
     pub reason: String,
 }
 
@@ -35,9 +44,13 @@ pub struct IndexAdvice {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum WarningKind {
+    /// Substring or suffix match (`contains` / `ends_with`) that cannot use a leading B-tree range.
     LeadingWildcardScan,
+    /// Filter predicate computed over a non-column expression.
     ExpressionFilter,
+    /// Ordering key computed over a non-column expression.
     ExpressionSort,
+    /// Join key column lacking a matching primary or unique index recommendation.
     UnindexedJoinKey,
 }
 
@@ -45,15 +58,20 @@ pub enum WarningKind {
 /// index or lacks a declared key index.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexWarning {
+    /// Table associated with the warning.
     pub table: String,
+    /// Category of the detected issue.
     pub kind: WarningKind,
+    /// Human-readable description of the warning.
     pub message: String,
 }
 
 /// Combined index recommendations and scan warnings produced by [`IndexAdvisor::finish`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AdviceReport {
+    /// Deduplicated index recommendations.
     pub indexes: Vec<IndexAdvice>,
+    /// Actionable warnings for patterns that cannot be indexed directly.
     pub warnings: Vec<IndexWarning>,
 }
 

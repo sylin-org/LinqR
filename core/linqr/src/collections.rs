@@ -72,12 +72,14 @@ impl<T: Queryable> MemItem<T> for T {
 
 /// A source whose rows are in memory.
 pub trait MemSource: LinqSource {
+    /// Item yielded for each row of this source.
     type Item: MemItem<Self::Entity>;
     /// What is known about the source's row order before any `order_by`: `TotalOrder` for
     /// sequences and ordered collections (iteration order is deterministic), `UnorderedBag` for
     /// hash-based ones. A window over an unordered source without a total `order_by` selects
     /// arbitrary rows; `Plan::has_nondeterministic_window(S::ORDER)` reports it.
     const ORDER: OrderState;
+    /// Consumes this source and materializes all items into a vector.
     fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError>;
 
     /// Validate any upstream capture before demand can discard all rows.
@@ -218,10 +220,13 @@ borrowed_source! {
 
 /// A vector can hold either declared rows or references to them. Both expose the same entity.
 pub trait VecElement {
+    /// Underlying queryable entity type exposed by each element.
     type Row: Queryable;
+    /// Borrowed item representation produced from a reference to this element.
     type Borrowed<'a>: MemItem<Self::Row>
     where
         Self: 'a;
+    /// Borrows this element as a row item.
     fn row(&self) -> Self::Borrowed<'_>;
     #[doc(hidden)]
     fn as_rows(_items: &[Self]) -> Option<prepared::Rows<'_, Self::Row>>
@@ -311,6 +316,7 @@ impl<C> crate::FirstRow for Owned<C> where Self: LinqSource {}
 /// `vec.into_source()`. A named method, because `vec.query(..)` already means "query by
 /// reference" and must keep leaving the collection usable.
 pub trait IntoSource: Sized {
+    /// Wraps this collection as an owned in-memory source.
     fn into_source(self) -> Owned<Self>;
 }
 
@@ -786,7 +792,9 @@ impl<S: MemSource, O: Queryable> MemSource for ProjectedMembers<S, O> {
 
 /// Destination collection adapter for in-memory queries.
 pub trait MemCollect<S: MemSource, Out, Mode>: Sized {
+    /// Element type observed and collected into the destination.
     type Item;
+    /// Executes `plan` over `source` and collects the resulting items into `Self`.
     fn collect_mem<Mon: Observe<Self::Item>>(
         source: S,
         plan: LogicalPlan<S::Entity>,

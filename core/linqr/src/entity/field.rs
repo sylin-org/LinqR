@@ -23,30 +23,44 @@ pub trait Field: Sized + 'static {
     /// False only for `Option<Nested>` when `Nested` contains exclusively nullable columns.
     #[doc(hidden)]
     const VALID_FIELD: bool = true;
+    /// Closure-capture proxy type for this field.
     type Proxy;
     /// `q!` navigation into a nested struct.
     type Fields: Copy;
-    /// `q!` column handle, or `NotAColumn` for nested rows.
+    /// `q!` column handle, or [`NotAColumn`] for nested rows.
     type Leaf;
+    /// Closure-capture proxy type when this field is inside an optional parent.
     type NullableProxy;
+    /// `q!` navigation type when this field is inside an optional parent.
     type NullableFields: Copy;
+    /// `q!` column handle when this field is inside an optional parent.
     type NullableLeaf;
+    /// Number of flattened leaf columns contributed by this field.
     const LEAVES: usize;
     #[doc(hidden)]
     fn direct_field(_path: &[&str]) -> Option<FieldId> {
         None
     }
+    /// Appends this field's leaf [`ColumnDef`] entries under `prefix` and `name`.
     fn push_columns(prefix: &[&'static str], name: &'static str, out: &mut Vec<ColumnDef>);
+    /// Constructs a capture proxy starting at flattened column index `field_base`.
     fn make_proxy_at(probe: crate::capture::Probe, field_base: u16) -> Self::Proxy;
+    /// Constructs the `q!` nested-field accessor starting at column index `base`.
     fn fields_at(base: u16) -> Self::Fields;
+    /// Constructs the `q!` leaf handle in `arena` at column index `base`.
     fn leaf_at(arena: &mut PlanArena, base: u16) -> Self::Leaf;
+    /// Constructs a nullable capture proxy starting at column index `field_base`.
     fn make_nullable_proxy_at(probe: crate::capture::Probe, field_base: u16)
     -> Self::NullableProxy;
+    /// Constructs the nullable `q!` nested-field accessor starting at column index `base`.
     fn nullable_fields_at(base: u16) -> Self::NullableFields;
+    /// Constructs the nullable `q!` leaf handle in `arena` at column index `base`.
     fn nullable_leaf_at(arena: &mut PlanArena, base: u16) -> Self::NullableLeaf;
     /// The value of this field's `i`-th leaf.
     fn scalar_at(&self, i: usize) -> Scalar;
+    /// Returns an equal copy of this field without requiring `Clone`.
     fn duplicate(&self) -> Self;
+    /// Decodes this field from the next `Self::LEAVES` scalars of `it`.
     fn try_field_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Self, DecodeError>;
     #[doc(hidden)]
     fn scan_leaf<Root: Queryable, const BASE: u16>(
@@ -222,22 +236,34 @@ val_column_field!(@body [<E: QueryableEnum + ColumnType>] E);
 /// A field type that can be wrapped in `Option<Self>`: both leaf column types and
 /// `#[derive(Queryable)]` structs.
 pub trait OptionalField: Sized + 'static {
+    /// Closure-capture proxy type for `Option<Self>`.
     type OptProxy;
+    /// `q!` navigation type for `Option<Self>`.
     type OptFields: Copy;
+    /// `q!` leaf handle for `Option<Self>`.
     type OptLeaf;
+    /// Number of flattened leaf columns contributed by `Option<Self>`.
     const LEAVES: usize;
     /// Guaranteed non-nullable leaf index inside `Self` distinguishing `Some(Self)` from `None`.
     #[doc(hidden)]
     const WITNESS_LEAF: Option<usize> = Some(0);
+    /// Resolves a relative field path to its leaf [`FieldId`] inside `Option<Self>`.
     fn opt_direct_field(_path: &[&str]) -> Option<FieldId> {
         None
     }
+    /// Appends nullable leaf [`ColumnDef`] entries for `Option<Self>`.
     fn push_opt_columns(prefix: &[&'static str], name: &'static str, out: &mut Vec<ColumnDef>);
+    /// Constructs a capture proxy for `Option<Self>` starting at column index `field_base`.
     fn make_opt_proxy_at(probe: crate::capture::Probe, field_base: u16) -> Self::OptProxy;
+    /// Constructs the `q!` nested-field accessor for `Option<Self>` starting at `base`.
     fn opt_fields_at(base: u16) -> Self::OptFields;
+    /// Constructs the `q!` leaf handle for `Option<Self>` in `arena` at `base`.
     fn opt_leaf_at(arena: &mut PlanArena, base: u16) -> Self::OptLeaf;
+    /// Returns the `i`-th leaf scalar of `val`, or [`Scalar::Null`] when `val` is `None`.
     fn opt_scalar_at(val: &Option<Self>, i: usize) -> Scalar;
+    /// Duplicates `val` without requiring `Clone`.
     fn opt_duplicate(val: &Option<Self>) -> Option<Self>;
+    /// Decodes `Option<Self>` from the next `Self::LEAVES` scalars of `it`.
     fn opt_try_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Option<Self>, DecodeError>;
     #[doc(hidden)]
     fn opt_scan_leaf<Root: Queryable, const BASE: u16>(

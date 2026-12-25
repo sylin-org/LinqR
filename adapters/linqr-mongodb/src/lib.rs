@@ -30,6 +30,8 @@
 //! }
 //! ```
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 // The crate README compiles with the documentation tests. Its example needs a server and is not run.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
@@ -40,6 +42,7 @@ mod inspect;
 
 pub use driver::{AsyncCollection, Mongo, MongoCursor, MongoDriver};
 #[cfg(feature = "sync")]
+#[cfg_attr(docsrs, doc(cfg(feature = "sync")))]
 pub use driver::{MongoSync, MongoSyncDriver, SyncCollection};
 pub use linqr_store::doc::{
     DocPipeline, DocShapeRefusal, DocVal, SORT_FIELD_PREFIX, collection_name, escape_regex_prefix,

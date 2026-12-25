@@ -137,6 +137,7 @@ impl<C: Measure> Val<C> {
 
 /// A value an aggregate can be taken over: a column type, or `Option` of one.
 pub trait Measure: ColumnType {
+    /// Non-optional underlying column type.
     type Base: ColumnType;
 }
 macro_rules! measure {
@@ -153,6 +154,7 @@ impl<C: ColumnType> Measure for Option<C> {
 
 /// A numeric type `sum` and `avg` can fold. Narrower integers total as `i64`.
 pub trait Summable: ColumnType {
+    /// Widened total type produced by summing values of this column type.
     type Total: SumTotal;
 }
 impl Summable for i64 {
@@ -184,10 +186,15 @@ impl Summable for crate::value::Decimal {
 
 /// The type a sum is held in.
 pub trait SumTotal: ColumnType + Copy {
+    /// Intermediate accumulator type used while folding rows.
     type Acc: Copy;
+    /// Identity value for starting an empty accumulation.
     const ZERO_ACC: Self::Acc;
+    /// Logical scalar kind of the finished total.
     const KIND: ValueKind;
+    /// Folds one scalar value into `acc`, returning `None` on overflow or non-finite results.
     fn add_acc(acc: Self::Acc, value: &Scalar) -> Option<Self::Acc>;
+    /// Finalizes the accumulator into `Self`, checking for range overflow.
     fn finish_acc(acc: Self::Acc) -> Result<Self, EvalError>;
 }
 impl SumTotal for i64 {
@@ -264,6 +271,7 @@ impl SumTotal for crate::value::Decimal {
 
 /// Portable group projection shape lowerable into [`GroupSlot`]s for in-memory and server pushdown.
 pub trait PortableGroupShape: SlotKind<Kind = PortableKind> {
+    /// Output row type decoded from the emitted group slots.
     type Out: FromRow;
     #[doc(hidden)]
     fn push_slots(&self, emit: &mut dyn FnMut(GroupSlot));
@@ -272,11 +280,17 @@ pub trait PortableGroupShape: SlotKind<Kind = PortableKind> {
 /// One slot of an in-memory group projection, or a tuple of slots. `Acc` is the state kept per
 /// group while rows are read; only `Rows` keeps the items themselves.
 pub trait GroupShape<T: Queryable, I> {
+    /// Per-group accumulator state maintained while scanning rows.
     type Acc;
+    /// Final projected output produced for each group.
     type Out;
+    /// Creates the initial accumulator state for a new group.
     fn init(&self) -> Self::Acc;
+    /// Incorporates one row into a group's accumulator.
     fn observe(&self, acc: &mut Self::Acc, arena: &PlanArena, row: &T) -> Result<(), EvalError>;
+    /// Optionally retains the row item itself (used by member-collecting slots).
     fn keep(&self, _acc: &mut Self::Acc, _item: &mut Option<I>) {}
+    /// Finalizes the group accumulator and key scalars into the output value.
     fn finish(&self, acc: Self::Acc, key: &[Scalar]) -> Result<Self::Out, EvalError>;
 }
 

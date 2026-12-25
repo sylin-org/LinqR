@@ -65,13 +65,21 @@ impl DocDialect {
 /// a runtime [`Scalar`] value or collection name string.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DocVal {
+    /// Document `null` literal.
     Null,
+    /// Document boolean literal.
     Bool(bool),
+    /// Signed 32-bit integer literal.
     I32(i32),
+    /// Signed 64-bit integer literal.
     I64(i64),
+    /// 64-bit floating-point literal.
     F64(f64),
+    /// UTF-8 string literal (or field path / operator name).
     Str(String),
+    /// Ordered key-value document object.
     Doc(Vec<(Cow<'static, str>, DocVal)>),
+    /// Ordered array of document values.
     Arr(Vec<DocVal>),
     /// Runtime query parameter hole (bound from `&[Scalar]` at execution time).
     Param(ParamId),
@@ -121,7 +129,9 @@ pub(crate) fn present(x: DocVal) -> DocVal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DocShapeRefusal {
+    /// Document pipeline dialect does not translate the named operator.
     Operator(&'static str),
+    /// Document equijoin does not support joining on this column type.
     UnsupportedJoinKey(ColType),
 }
 
@@ -142,6 +152,7 @@ impl std::error::Error for DocShapeRefusal {}
 /// Value-free, collection-name-free compiled document aggregation pipeline.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DocPipeline {
+    /// Ordered aggregation pipeline stage documents.
     pub stages: Vec<DocVal>,
     /// Result contract emitted alongside the stages. Consumers never infer it from operator names.
     pub result: DocumentResult,
@@ -157,10 +168,15 @@ pub struct DocPipeline {
 /// The shape of one execution. Aggregate defaults apply only to empty aggregate results.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DocumentResult {
+    /// Whole entity documents decoded via entity column mapping.
     Documents,
+    /// Projected documents carrying ordered fields `c0`, `c1`, ...
     Projected,
+    /// Single aggregate summary document with default scalar values when the input is empty.
     Aggregate(Vec<Scalar>),
+    /// Count summary document.
     Count,
+    /// Existence probe returning zero or one document.
     Exists,
 }
 

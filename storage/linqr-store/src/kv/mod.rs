@@ -181,6 +181,7 @@ pub fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
 /// Value-free KV execution plan for every relation slot in a [`PhysicalTemplate`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KvPlan {
+    /// Per-relation column demand and B-tree access plan in relation slot order.
     pub relations: Vec<RelationKvPlan>,
 }
 
@@ -193,17 +194,25 @@ pub enum KvAccess {
     /// Leading infallible predicate is `ConstBool(false)` or empty `IN` on a key column.
     AlwaysEmpty,
     /// Exact equality on all key fields (`schema.key[0..len]`).
-    PointGet { key_params: Vec<ParamId> },
+    PointGet {
+        /// Parameter slots matching every primary key column in declaration order.
+        key_params: Vec<ParamId>,
+    },
     /// Exact equality on leading key fields `0..prefix_params.len()` plus `IN` on the final key field.
     MultiPointGet {
+        /// Parameter slots matching the leading equality-constrained key prefix.
         prefix_params: Vec<ParamId>,
+        /// Parameter slot holding the `Scalar::List` of candidate values for the final key column.
         in_param: ParamId,
     },
     /// Exact equality on leading key fields `0..prefix_params.len()` plus optional lower/upper
     /// range bounds on `schema.key[prefix_params.len()]`.
     KeyRange {
+        /// Parameter slots matching the leading equality-constrained key prefix.
         prefix_params: Vec<ParamId>,
+        /// Optional lower bound `(param_id, inclusive)` on the next key column.
         lower: Option<(ParamId, bool)>,
+        /// Optional upper bound `(param_id, inclusive)` on the next key column.
         upper: Option<(ParamId, bool)>,
     },
     /// Scan every key in the bucket.
@@ -213,12 +222,18 @@ pub enum KvAccess {
 /// Concrete byte-key lookup or range resolved against runtime query parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolvedKvAccess {
+    /// Query is statically or dynamically unsatisfiable; read zero keys.
     Empty,
+    /// Exact encoded keys to fetch via point lookups.
     Points(Vec<Vec<u8>>),
+    /// Contiguous encoded key range to scan.
     Range {
+        /// Lower byte-key bound of the scan.
         start: Bound<Vec<u8>>,
+        /// Upper byte-key bound of the scan.
         end: Bound<Vec<u8>>,
     },
+    /// Scan all keys in the table or bucket.
     FullScan,
 }
 

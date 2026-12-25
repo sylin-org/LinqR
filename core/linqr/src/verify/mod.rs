@@ -118,12 +118,16 @@ impl<T: Queryable> Witness<T> {
 
 /// Whether some row of `T` satisfies a filter, with an example row when one was found.
 pub enum Satisfiability<T> {
+    /// A satisfying row exists, demonstrated by the contained [`Witness`].
     Satisfiable(Witness<T>),
+    /// No possible row of `T` can satisfy the filter.
     Unsatisfiable,
+    /// The verifier could not decide satisfiability within its search strategy.
     Unknown,
 }
 
 impl<T> Satisfiability<T> {
+    /// Returns the witness if `self` is [`Satisfiability::Satisfiable`].
     pub fn witness(&self) -> Option<&Witness<T>> {
         match self {
             Self::Satisfiable(w) => Some(w),
@@ -152,12 +156,16 @@ impl<T: Queryable> Satisfiability<T> {
 
 /// Whether a claim about rows of `T` holds, with a row that refutes it when one was found.
 pub enum Proof<T> {
+    /// The claim holds for every possible row of `T`.
     Proven,
+    /// The claim is refuted by the contained counterexample [`Witness`].
     Counterexample(Witness<T>),
+    /// The verifier could not decide the claim within its search strategy.
     Unknown,
 }
 
 impl<T> Proof<T> {
+    /// Returns the counterexample witness if `self` is [`Proof::Counterexample`].
     pub fn counterexample(&self) -> Option<&Witness<T>> {
         match self {
             Self::Counterexample(w) => Some(w),
@@ -248,12 +256,15 @@ impl<T: Queryable> Rule<T> {
     pub fn is_satisfiable(&self) -> Satisfiability<T> {
         search(self, &Rule::empty(), |a, _| a)
     }
+    /// Checks whether every row satisfying `self` also satisfies `other`.
     pub fn implies(&self, other: &Self) -> Proof<T> {
         search(self, other, |a, b| a && !b).absence()
     }
+    /// Checks whether no row can satisfy both `self` and `other`.
     pub fn is_disjoint(&self, other: &Self) -> Proof<T> {
         search(self, other, |a, b| a && b).absence()
     }
+    /// Checks whether `self` and `other` match the exact same set of rows.
     pub fn equivalent(&self, other: &Self) -> Proof<T> {
         search(self, other, |a, b| a != b).absence()
     }
@@ -263,6 +274,7 @@ impl<T: Queryable> Rule<T> {
 // Policy Static Rule Auditor (`Policy<T>::audit_rules`)
 // ============================================================================
 
+/// Kind of static anomaly detected while auditing rules in a [`Policy`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RuleAuditIssueKind {
@@ -271,20 +283,32 @@ pub enum RuleAuditIssueKind {
     /// This rule holds for every possible entity `T` (tautology).
     Tautology,
     /// Conjoining this `Must` rule with preceding `Must` rules makes the policy unsatisfiable.
-    ContradictsPriorMust { prior_codes: Vec<String> },
+    ContradictsPriorMust {
+        /// Codes of the preceding `Must` rules that conflict with this rule.
+        prior_codes: Vec<String>,
+    },
     /// Preceding rules already imply this rule (`prior => rule`), making it redundant.
-    RedundantWithPrior { implied_by_codes: Vec<String> },
+    RedundantWithPrior {
+        /// Codes of the preceding rules whose conjunction implies this rule.
+        implied_by_codes: Vec<String>,
+    },
 }
 
+/// A single static audit finding for a rule in a [`Policy`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuleAuditIssue {
+    /// Code of the rule that triggered this finding.
     pub code: String,
+    /// Severity of the audited rule.
     pub severity: RuleSeverity,
+    /// Specific static anomaly detected for this rule.
     pub kind: RuleAuditIssueKind,
 }
 
+/// Summary produced by statically auditing a [`Policy`] with `Policy::audit_rules`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicyAuditReport {
+    /// Static rule anomalies discovered during the audit.
     pub issues: Vec<RuleAuditIssue>,
     /// Codes of the rules for which at least one check could not be decided (`Unknown`).
     pub unchecked_codes: Vec<String>,

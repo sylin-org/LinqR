@@ -7,8 +7,10 @@ const MICROS_PER_DAY: i64 = 86_400_000_000;
 pub struct Timestamp(i64);
 
 impl Timestamp {
+    /// The Unix epoch (`1970-01-01T00:00:00Z`).
     pub const EPOCH: Timestamp = Timestamp(0);
 
+    /// Constructs a [`Timestamp`] from signed microseconds since the Unix epoch.
     pub const fn from_micros(micros: i64) -> Self {
         Timestamp(micros)
     }
@@ -20,6 +22,7 @@ impl Timestamp {
     pub fn from_secs(secs: i64) -> Option<Self> {
         secs.checked_mul(1_000_000).map(Timestamp)
     }
+    /// Returns signed microseconds since the Unix epoch.
     pub const fn micros(self) -> i64 {
         self.0
     }
@@ -77,9 +80,11 @@ impl fmt::Display for Timestamp {
 pub struct Date(i32);
 
 impl Date {
+    /// Constructs a [`Date`] from signed days since `1970-01-01`.
     pub const fn from_days(days: i32) -> Self {
         Date(days)
     }
+    /// Returns signed days since `1970-01-01`.
     pub const fn days(self) -> i32 {
         self.0
     }
@@ -149,17 +154,22 @@ impl fmt::Display for Date {
 pub struct Uuid(u128);
 
 impl Uuid {
+    /// The all-zero nil UUID (`00000000-0000-0000-0000-000000000000`).
     pub const NIL: Uuid = Uuid(0);
 
+    /// Constructs a [`Uuid`] from a big-endian 128-bit integer.
     pub const fn from_u128(value: u128) -> Self {
         Uuid(value)
     }
+    /// Returns this UUID as a big-endian 128-bit integer.
     pub const fn as_u128(self) -> u128 {
         self.0
     }
+    /// Constructs a [`Uuid`] from 16 raw bytes in canonical network byte order.
     pub const fn from_bytes(bytes: [u8; 16]) -> Self {
         Uuid(u128::from_be_bytes(bytes))
     }
+    /// Returns the 16 raw bytes in canonical network byte order.
     pub const fn to_bytes(self) -> [u8; 16] {
         self.0.to_be_bytes()
     }

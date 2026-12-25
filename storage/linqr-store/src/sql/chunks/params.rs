@@ -10,30 +10,57 @@ use std::fmt::Write as _;
 /// Driver-neutral bound relational parameter value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RelationalValue {
+    /// SQL `NULL`.
     Null,
+    /// Native SQL boolean value.
     Bool(bool),
+    /// Signed 64-bit integer value.
     I64(i64),
+    /// Finite 64-bit floating-point value.
     F64(f64),
+    /// UTF-8 text value.
     Text(String),
+    /// Raw binary blob value.
     Bytes(Vec<u8>),
     /// Days since 1970-01-01.
     Date(i32),
     /// Microseconds since 1970-01-01T00:00:00Z.
     Timestamp(i64),
+    /// 128-bit UUID value.
     Uuid(u128),
+    /// Native typed array parameter carrying element column type and items.
     Array(ColType, Vec<Scalar>),
 }
 
 /// Reason a runtime [`Scalar`] cannot be bound into a signed-64-bit relational parameter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RelationalValueIssue {
+    /// Scalar carried an upstream encoding error.
     InvalidScalar(EncodeError),
-    EmbeddedNul { param_index: usize },
+    /// String or enum parameter contained an embedded NUL byte (`'\0'`).
+    EmbeddedNul {
+        /// Zero-based index of the offending runtime parameter.
+        param_index: usize,
+    },
+    /// Floating-point parameter was `NaN` or infinite.
     NonFiniteFloat,
-    UnsignedOverflow { value: u64 },
+    /// Unsigned 64-bit parameter exceeded `i64::MAX`.
+    UnsignedOverflow {
+        /// Out-of-range unsigned integer value.
+        value: u64,
+    },
+    /// List scalar appeared where a single scalar value was expected.
     UnexpectedList,
-    InvalidBindSlot { param_index: usize },
-    ExpectedList { param_index: usize },
+    /// Binding recipe referenced a parameter slot out of bounds.
+    InvalidBindSlot {
+        /// Out-of-bounds parameter index.
+        param_index: usize,
+    },
+    /// Array or JSON-array binding recipe received a non-list parameter.
+    ExpectedList {
+        /// Parameter index where a list scalar was expected.
+        param_index: usize,
+    },
 }
 
 /// Validates a runtime [`Scalar`] against relational 64-bit signed integer, finite float, and NUL-free text domains.
@@ -66,12 +93,18 @@ pub fn check_relational_scalar(
 
 /// Adapter-owned parameter encoding hook for relational SQL dialects.
 pub trait RelationalValueEncoder {
+    /// Error returned when validation or encoding fails.
     type Error;
 
+    /// Validates a runtime parameter before binding.
     fn validate_scalar(&self, value: &Scalar, param_index: usize) -> Result<(), Self::Error>;
+    /// Encodes a single scalar parameter into a [`RelationalValue`].
     fn encode_scalar(&self, value: &Scalar) -> Result<RelationalValue, Self::Error>;
+    /// Encodes a list of scalars into a JSON array string.
     fn encode_json_array(&self, items: &[Scalar]) -> Result<String, Self::Error>;
+    /// Builds an error for an out-of-bounds parameter slot.
     fn invalid_bind_slot(&self, param_index: usize) -> Self::Error;
+    /// Builds an error when a non-list parameter is passed to a list binding recipe.
     fn expected_list(&self, param_index: usize) -> Self::Error;
 }
 

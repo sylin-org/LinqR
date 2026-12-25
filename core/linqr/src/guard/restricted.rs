@@ -270,6 +270,7 @@ impl<T: Queryable, K: Terminal> Question<T, K> {
 }
 
 impl<T: Queryable, K: Terminal> Checked<'_, T, K> {
+    /// Describes the underlying checked question with captured parameters redacted.
     pub fn describe(&self) -> String {
         self.question.describe()
     }

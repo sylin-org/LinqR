@@ -12,12 +12,18 @@ use crate::plan::{
 use std::borrow::Cow;
 use std::cell::RefCell;
 
+/// Sentinel tag emitted in document pipelines when checked integer or decimal arithmetic overflows.
 pub const OVERFLOW_TAG: &str = "linqr.sum.overflow:";
+/// Sentinel tag emitted in document pipelines when checked division encounters a zero divisor.
 pub const ZERO_DIVISOR_TAG: &str = "linqr.sum.zero-divisor:";
+/// Sentinel tag emitted in document pipelines when checked floating-point math produces a non-finite result.
 pub const NON_FINITE_TAG: &str = "linqr.sum.non-finite:";
+/// Sentinel tag emitted in document pipelines when an input column contains an invalid value.
 pub const INVALID_COLUMN_TAG: &str = "linqr.sum.invalid-column:";
 
+/// Wrapper field name holding each row document in a counted-total pipeline output.
 pub const COUNTED_ROW_FIELD: &str = "row";
+/// Field name holding the exact total matching row count in a counted-total pipeline output.
 pub const COUNTED_TOTAL_FIELD: &str = "total";
 
 const DECIMAL_MAX_STR: &str = "79228162514264337593543950335";

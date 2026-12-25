@@ -72,6 +72,7 @@ impl<S: LinqSource, Out, M, I: QueryInput<S>> Query<S, Out, M, I> {
         }
     }
 
+    /// Appends an offset stage skipping `n` rows, or leaves the query unchanged when `None`.
     pub fn skip(self, n: impl Into<Option<usize>>) -> Query<S, Out, M::Staged, I>
     where
         M: StagedMode,
@@ -82,6 +83,7 @@ impl<S: LinqSource, Out, M, I: QueryInput<S>> Query<S, Out, M, I> {
         )
     }
 
+    /// Appends a limit stage capping results at `n` rows, or leaves the query unchanged when `None`.
     pub fn take(self, n: impl Into<Option<usize>>) -> Query<S, Out, M::Staged, I>
     where
         M: StagedMode,
@@ -93,7 +95,9 @@ impl<S: LinqSource, Out, M, I: QueryInput<S>> Query<S, Out, M, I> {
     }
 }
 
+/// Any collection, database handle, stream, or scoped view that can answer LinqR queries.
 pub trait LinqSource: Sized {
+    /// Queryable row entity exposed by this source.
     type Entity: Queryable;
 
     /// Execution family marker for coherence-safe sync/async dispatch.
@@ -150,6 +154,7 @@ pub trait LinqSource: Sized {
         Ok(Query::start(self, Self::Entity::try_rule(f)?.into()))
     }
 
+    /// Starts a query excluding rows that match `f`.
     fn unless<R, F>(self, f: F) -> Query<Self, Self::Entity>
     where
         R: IntoFilter<Self::Entity>,
@@ -158,6 +163,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new().unless(f))
     }
 
+    /// Starts a query applying `f` only when `cond` is `true`.
     fn when<R, F>(self, cond: bool, f: F) -> Query<Self, Self::Entity>
     where
         R: IntoFilter<Self::Entity>,
@@ -166,6 +172,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).when(cond, f)
     }
 
+    /// Starts a query applying `f` with the unwrapped value when `value` is `Some`.
     fn when_some<V: Clone, R: IntoFilter<Self::Entity>, F>(
         self,
         value: Option<V>,
@@ -177,6 +184,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).when_some(value, f)
     }
 
+    /// Starts a query sorted by the keys returned by `f`.
     fn order_by<K, F>(self, f: F) -> Query<Self, Self::Entity>
     where
         K: IntoOrder<Self::Entity>,
@@ -185,6 +193,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new().sort(f))
     }
 
+    /// Starts a query projecting each row using `f`.
     fn select<P, F>(self, f: F) -> Query<Self, P::Out, Projected>
     where
         P: IntoSelect<Self::Entity>,
@@ -193,20 +202,24 @@ pub trait LinqSource: Sized {
         Query::<Self, Self::Entity>::start(self, Plan::new()).select(f)
     }
 
+    /// Starts a query deduplicating equal rows.
     fn distinct(self) -> Query<Self, Self::Entity, Projected> {
         Query::start(self, Plan::new().distinct())
     }
 
+    /// Starts a query capped at `n` rows when `Some`.
     fn take(self, n: impl Into<Option<usize>>) -> Query<Self, Self::Entity> {
         Query::start(self, Plan::new().take(n))
     }
 
+    /// Starts a query skipping `n` rows when `Some`.
     fn skip(self, n: impl Into<Option<usize>>) -> Query<Self, Self::Entity> {
         Query::start(self, Plan::new().skip(n))
     }
 
     // --- Direct terminals on `LinqSource` (delegating to canonical `Query` terminals) ---
 
+    /// Materializes all rows from this source.
     fn all(self) -> SourceAnswer<Self, AllOp<Self::Entity, WholeRow>>
     where
         (): Answer<Self, Question<Self::Entity, AllOp<Self::Entity, WholeRow>>>,
@@ -214,6 +227,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).all()
     }
 
+    /// Collects all rows from this source into `Dest`.
     fn collect<Dest>(self) -> SourceAnswer<Self, CollectOp<Self::Entity, Dest, WholeRow>>
     where
         (): Answer<Self, Question<Self::Entity, CollectOp<Self::Entity, Dest, WholeRow>>>,
@@ -221,6 +235,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).collect()
     }
 
+    /// Counts all rows in this source.
     fn count(self) -> SourceAnswer<Self, RowCount>
     where
         (): Answer<Self, Question<Self::Entity, RowCount>>,
@@ -228,6 +243,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).count()
     }
 
+    /// Tests whether this source contains at least one row.
     fn exists(self) -> SourceAnswer<Self, Exists>
     where
         (): Answer<Self, Question<Self::Entity, Exists>>,
@@ -235,6 +251,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).exists()
     }
 
+    /// Tests whether this source contains at least `n` rows.
     fn at_least(self, n: usize) -> SourceAnswer<Self, Cardinality>
     where
         (): Answer<Self, Question<Self::Entity, Cardinality>>,
@@ -242,6 +259,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).at_least(n)
     }
 
+    /// Tests whether this source contains exactly `n` rows.
     fn exactly(self, n: usize) -> SourceAnswer<Self, Cardinality>
     where
         (): Answer<Self, Question<Self::Entity, Cardinality>>,
@@ -249,6 +267,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).exactly(n)
     }
 
+    /// Looks up a single row matching the entity's declared `#[linqr(key)]`.
     fn find<K: KeyArg<<Self::Entity as HasKey>::Key>>(
         self,
         key: K,
@@ -260,6 +279,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).find(key)
     }
 
+    /// Tests whether every row in this source satisfies `f`.
     fn every<R, F>(self, f: F) -> SourceAnswer<Self, NotExists>
     where
         R: IntoFilter<Self::Entity>,
@@ -269,6 +289,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).every(f)
     }
 
+    /// Tests whether no row in this source satisfies `f`.
     fn none<R, F>(self, f: F) -> SourceAnswer<Self, NotExists>
     where
         R: IntoFilter<Self::Entity>,
@@ -278,6 +299,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).none(f)
     }
 
+    /// Fetches the top `n` rows ordered descending by `f`.
     fn top<K, F>(self, n: usize, f: F) -> SourceAnswer<Self, AllOp<Self::Entity, WholeRow>>
     where
         K: IntoOrder<Self::Entity>,
@@ -287,6 +309,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).top(n, f)
     }
 
+    /// Fetches the bottom `n` rows ordered ascending by `f`.
     fn bottom<K, F>(self, n: usize, f: F) -> SourceAnswer<Self, AllOp<Self::Entity, WholeRow>>
     where
         K: IntoOrder<Self::Entity>,
@@ -296,6 +319,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).bottom(n, f)
     }
 
+    /// Computes the checked sum of the expression selected by `f`.
     fn sum<P, F>(self, f: F) -> SourceMeasure<Self, crate::group::TotalOf<P::Out>>
     where
         P: IntoSelect<Self::Entity>,
@@ -307,6 +331,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).sum(f)
     }
 
+    /// Computes the arithmetic mean of the expression selected by `f`.
     fn avg<P, F>(self, f: F) -> SourceMeasure<Self, Option<f64>>
     where
         P: IntoSelect<Self::Entity>,
@@ -318,6 +343,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).avg(f)
     }
 
+    /// Computes the minimum value of the expression selected by `f`.
     fn min<P, F>(self, f: F) -> SourceExtrema<Self, P>
     where
         P: IntoSelect<Self::Entity>,
@@ -331,6 +357,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).min(f)
     }
 
+    /// Computes the maximum value of the expression selected by `f`.
     fn max<P, F>(self, f: F) -> SourceExtrema<Self, P>
     where
         P: IntoSelect<Self::Entity>,
@@ -344,6 +371,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).max(f)
     }
 
+    /// Computes a composite global aggregate shape built by `build`.
     fn aggregate<Sh: crate::group::PortableGroupShape>(
         self,
         build: impl Fn(crate::group::Group<Self::Entity>) -> Sh,
@@ -354,6 +382,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).aggregate(build)
     }
 
+    /// Fetches a keyset-paginated page of up to `limit` rows strictly after `cursor`.
     fn seek_after(
         self,
         cursor: Option<&Cursor>,
@@ -366,6 +395,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).seek_after(cursor, limit)
     }
 
+    /// Evaluates `policy` against every row in this source and returns violating rows with reasons.
     #[cfg(feature = "policy")]
     fn audit(
         self,
@@ -426,6 +456,7 @@ impl<S: LinqSource, O: Queryable, M, I: QueryInput<S>> Query<S, O, M, I> {
         Ok(self)
     }
 
+    /// Appends the two-valued negation of `f` as an ordered filter stage.
     pub fn unless<R, F>(mut self, f: F) -> Self
     where
         R: IntoFilter<O>,
@@ -435,6 +466,7 @@ impl<S: LinqSource, O: Queryable, M, I: QueryInput<S>> Query<S, O, M, I> {
         self
     }
 
+    /// Conditionally appends filter `f` when `cond` is `true`.
     pub fn when<R, F>(self, cond: bool, f: F) -> Self
     where
         R: IntoFilter<O>,
@@ -443,6 +475,7 @@ impl<S: LinqSource, O: Queryable, M, I: QueryInput<S>> Query<S, O, M, I> {
         if cond { self.query(f) } else { self }
     }
 
+    /// Conditionally appends filter `f` with the unwrapped value when `opt` is `Some`.
     pub fn when_some<V, R, F>(self, opt: Option<V>, f: F) -> Self
     where
         V: Clone,
@@ -465,6 +498,7 @@ impl<S: LinqSource, O: Queryable, M, I: QueryInput<S>> Query<S, O, M, I> {
         Query::from_input(self.source, self.plan.sort(f))
     }
 
+    /// Appends a projection stage selecting the fields or tuple returned by `f`.
     pub fn select<P, F>(self, f: F) -> Query<S, P::Out, Projected, I>
     where
         P: IntoSelect<O>,
@@ -473,10 +507,12 @@ impl<S: LinqSource, O: Queryable, M, I: QueryInput<S>> Query<S, O, M, I> {
         Query::from_input(self.source, self.plan.project(f))
     }
 
+    /// Appends a deduplication stage removing duplicate output rows.
     pub fn distinct(self) -> Query<S, O, Projected, I> {
         Query::from_input(self.source, self.plan.deduplicate())
     }
 
+    /// Appends a detached [`Plan`] written against the current output type `O`.
     pub fn then<N, Next: ComposeMode<M>>(
         self,
         spec: &Plan<O, N, Next>,
@@ -495,7 +531,9 @@ impl<S: LinqSource, O: Queryable, M, I: QueryInput<S>> Query<S, O, M, I> {
 /// How many rows a query is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fetch {
+    /// Fetch all matching rows.
     All,
+    /// Fetch at most the first matching row.
     First,
 }
 
@@ -504,8 +542,10 @@ pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a
 
 /// Synchronous execution contract for sources that run a finished plan themselves.
 pub trait Executor: LinqSource {
+    /// Error type returned by this executor.
     type Error: Display;
 
+    /// Executes `plan` and decodes up to `fetch` rows as `Out`.
     fn exec_fetch<Out: FromRow>(
         &self,
         plan: &LogicalPlan<Self::Entity>,
@@ -516,6 +556,7 @@ pub trait Executor: LinqSource {
     /// materialization boundaries and checked output expressions.
     fn exec_count(&self, plan: &LogicalPlan<Self::Entity>) -> Result<usize, Self::Error>;
 
+    /// Executes a global aggregate `question` and decodes its single output row as `Out`.
     fn exec_aggregate<Out: FromRow>(
         &self,
         question: &Question<Self::Entity, Measures<Out>>,
@@ -530,11 +571,16 @@ pub trait Executor: LinqSource {
 /// pin it at the source (for example with `Pin<Box<F>>`). A ready answer
 /// can use [`std::future::Ready`] inline, even for a `!Unpin` output.
 pub trait AsyncExecutor: LinqSource {
+    /// Error type returned by this async executor.
     type Error: Display;
+    /// Future resolving a row fetch into `Vec<Out>`.
     type FetchFuture<Out: FromRow>: Future<Output = Result<Vec<Out>, Self::Error>> + Unpin;
+    /// Future resolving a row count into `usize`.
     type CountFuture: Future<Output = Result<usize, Self::Error>> + Unpin;
+    /// Future resolving a global aggregate into `Out`.
     type AggregateFuture<Out: FromRow>: Future<Output = Result<Out, Self::Error>> + Unpin;
 
+    /// Starts an asynchronous row fetch for `plan` with the given `fetch` mode.
     fn fetch_async<Out: FromRow + Send>(
         self,
         plan: LogicalPlan<Self::Entity>,
@@ -545,6 +591,7 @@ pub trait AsyncExecutor: LinqSource {
     /// consume [`LogicalPlan::into_count_input`] through its usual stage evaluator.
     fn count_async(self, plan: LogicalPlan<Self::Entity>) -> Self::CountFuture;
 
+    /// Starts an asynchronous global aggregate evaluation for `question`.
     fn aggregate_async<Out: FromRow + Send>(
         self,
         question: Question<Self::Entity, Measures<Out>>,
@@ -557,6 +604,7 @@ pub trait AsyncExecutor: LinqSource {
     note = "collect into `Vec<_>`, `VecDeque<_>`, `HashSet<_>`, `BTreeSet<_>`, `HashMap<_, _>`, `BTreeMap<_, _>`, or `Groups<_, _>`; for an optional row call `.first()`"
 )]
 pub trait Collect<Out>: Sized {
+    /// Constructs `Self` from the materialized vector of rows.
     fn from_vec(rows: Vec<Out>) -> Self;
 }
 

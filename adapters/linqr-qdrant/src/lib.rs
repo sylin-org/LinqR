@@ -5,6 +5,8 @@
 //! REST API (`/points/query`), while supporting exact fallback scrolling for general relational,
 //! grouped, and joined queries so the full LinqR query surface works seamlessly.
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct Readme;

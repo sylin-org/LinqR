@@ -17,39 +17,59 @@ use std::sync::Arc;
 pub use crate::ScalarPresenter;
 pub use linqr_macros::rules;
 
+/// Enforcement level of a rule inside a [`Policy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuleSeverity {
+    /// Failure rejects the row during validation and triage.
     Must,
+    /// Failure is reported during explanation and audit without rejecting validation.
     Warn,
 }
 
+/// Diagnostic record for a single failed policy rule on a row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Violation {
+    /// Zero-based index of the row within a validated batch, if applicable.
     pub index: Option<usize>,
+    /// Unique identifier code of the rule that failed.
     pub code: String,
+    /// Severity level of the rule.
     pub severity: RuleSeverity,
+    /// Human-readable description of the rule.
     pub description: String,
+    /// Evaluated sub-clauses and observed field values explaining the failure.
     pub clauses: Vec<Clause>,
+    /// Evaluation error encountered while checking this rule, if any.
     pub error: Option<EvalError>,
 }
 
+/// One evaluated predicate clause captured during policy explanation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Clause {
+    /// Formatted expression text for this clause.
     pub expression: String,
+    /// Whether this clause evaluated to `true`.
     pub passed: bool,
     /// Structural schema definitions of the columns referenced by this clause.
     pub columns: Vec<&'static ColumnDef>,
+    /// Formatted `(field_label, field_value)` pairs observed on the row.
     pub actual: Vec<(String, String)>,
 }
 
 /// Keeps the original input on either a failed decision or an evaluation error.
 pub enum Rejected<S> {
+    /// One or more required rules failed on the input.
     Violations {
+        /// Original submitted value returned to the caller.
         value: S,
+        /// Violations collected for the rejected input.
         violations: Vec<Violation>,
     },
+    /// Evaluating a rule produced a runtime evaluation error.
     Evaluation {
+        /// Original submitted value returned to the caller.
         value: S,
+        /// Evaluation error that prevented a policy decision.
         error: EvalError,
     },
 }
@@ -103,11 +123,15 @@ impl<T: Queryable> RuleEntry<T> {
     }
 }
 
+/// Error returned when adding a rule to a [`Policy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RuleError {
+    /// Capturing the rule's predicate closure failed.
     Capture(CaptureError),
+    /// Another rule with the same code is already registered in this policy.
     DuplicateCode,
+    /// Another rule with an identical predicate is already registered in this policy.
     DuplicatePredicate,
 }
 impl std::fmt::Display for RuleError {
@@ -167,12 +191,14 @@ impl<T: Queryable> Default for Policy<T> {
 
 /// Starts a [`Policy`] directly from an entity type (`Order::policy()`), mirroring `Order::plan()`.
 pub trait PolicyExt: Queryable {
+    /// Creates an empty [`Policy`] for `Self`.
     fn policy() -> Policy<Self> {
         Policy::new()
     }
 }
 impl<T: Queryable> PolicyExt for T {}
 
+/// Convenience re-exports for declaring and evaluating policies.
 pub mod prelude {
     pub use super::{
         Clause, Policy, PolicyExt, Rejected, RuleError, RuleSeverity, Triage, Violation, rules,
@@ -193,16 +219,19 @@ impl ScalarPresenter for FieldLabels {
 }
 
 impl<T: Queryable> Policy<T> {
+    /// Creates an empty policy containing no rules.
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
         }
     }
 
+    /// Returns the number of rules registered in this policy.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    /// Returns `true` if this policy contains no rules.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -340,6 +369,7 @@ impl<T: Queryable> Policy<T> {
         self.explain_with(row, &FieldLabels)
     }
 
+    /// Explains all failed rules on `row`, formatting fields and values with `presenter`.
     pub fn explain_with(&self, row: &T, presenter: &impl ScalarPresenter) -> Vec<Violation> {
         self.explain_at(row, None, presenter, false).collect()
     }
@@ -399,6 +429,7 @@ impl<T: Queryable> Policy<T> {
             .collect()
     }
 
+    /// Partitions `rows` into accepted rows, rejected rows with indices, and their violations.
     pub fn triage<'a>(&self, rows: &'a [T]) -> Result<Triage<'a, T>, EvalError> {
         let mut output = Triage {
             accepted: Vec::new(),
@@ -502,9 +533,13 @@ fn trace<T: Queryable>(
     result.map(|_| passed)
 }
 
+/// Result of partitioning a slice of rows with [`Policy::triage`].
 pub struct Triage<'a, T> {
+    /// References to rows that satisfied every required rule.
     pub accepted: Vec<&'a T>,
+    /// `(index, row)` pairs for rows that failed at least one required rule.
     pub rejected: Vec<(usize, &'a T)>,
+    /// All required-rule violations collected across the rejected rows.
     pub violations: Vec<Violation>,
 }
 

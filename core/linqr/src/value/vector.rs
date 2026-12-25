@@ -116,16 +116,19 @@ impl<const N: usize> Vector<N> {
         N as u16
     }
 
+    /// Borrows the coordinates as a slice of length `N`.
     #[inline]
     pub fn as_slice(&self) -> &[f32] {
         &self.0
     }
 
+    /// Borrows the underlying `[f32; N]` coordinate array.
     #[inline]
     pub fn as_array(&self) -> &[f32; N] {
         &self.0
     }
 
+    /// Consumes `self` and returns the underlying `[f32; N]` coordinate array.
     #[inline]
     pub fn into_array(self) -> [f32; N] {
         self.0

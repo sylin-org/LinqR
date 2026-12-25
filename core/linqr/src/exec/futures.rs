@@ -75,6 +75,7 @@ pub struct ObserveScalarFuture<Fut, Out, Mon: Observe<Out>> {
 }
 
 impl<Fut, Out, Mon: Observe<Out>> ObserveScalarFuture<Fut, Out, Mon> {
+    /// Wraps a scalar future with execution monitoring and run facts.
     pub fn new(fut: Fut, monitor: Mon, dispatch_start: Instant, facts: RunFacts) -> Self {
         let run = Mon::ACTIVE.then(|| ActiveRun::begin(monitor, dispatch_start, facts));
         Self { fut, run }
@@ -107,6 +108,7 @@ pub struct ObserveRowsFuture<Fut, Out, Dest, Mon: Observe<Out>, Map> {
 }
 
 impl<Fut, Out, Dest, Mon: Observe<Out>, Map> ObserveRowsFuture<Fut, Out, Dest, Mon, Map> {
+    /// Wraps a row-fetching future with execution monitoring and a final mapping step.
     pub fn new(fut: Fut, monitor: Mon, dispatch_start: Instant, facts: RunFacts, map: Map) -> Self {
         let run = Mon::ACTIVE.then(|| ActiveRun::begin(monitor, dispatch_start, facts));
         Self {
