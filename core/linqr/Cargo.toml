@@ -44,5 +44,5 @@ jiff = { version = "1", default-features = false, optional = true }
 rust_decimal = { version = "1.36", default-features = false, optional = true }
 
 [dev-dependencies]
-linqr-fixture.workspace = true
+linqr-fixture = { path = "../linqr-fixture" }
 trybuild.workspace = true

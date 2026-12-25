@@ -22,6 +22,24 @@ pub(crate) fn encode_clauses(codec: &Codec, decoded: &DecodedQuery) -> String {
         parts.push(format!("where {}", format_filter(filter, 0)));
     }
 
+    if let Some(pg) = &q.per_group {
+        let keys = pg.group_by.join(", ");
+        let order: Vec<String> = pg
+            .order_by
+            .iter()
+            .map(|s| match s.dir {
+                WireSortDir::Asc => s.field.clone(),
+                WireSortDir::Desc => format!("{} desc", s.field),
+            })
+            .collect();
+        let mut clause = format!("per_group {keys} orderby {}", order.join(", "));
+        if let Some(skip) = pg.skip {
+            clause.push_str(&format!(" skip {skip}"));
+        }
+        clause.push_str(&format!(" take {}", pg.take));
+        parts.push(clause);
+    }
+
     if !q.order_by.is_empty() {
         let items: Vec<String> = q
             .order_by

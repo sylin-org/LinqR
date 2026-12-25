@@ -45,9 +45,32 @@ use std::fmt;
 /// Host clauses (and their aliases) may not collide with any keyword in this
 /// list; collisions are rejected eagerly by [`CodecBuilder::build`].
 pub const RESERVED_KEYWORDS: &[&str] = &[
-    "where", "orderby", "order_by", "sortby", "sort_by", "select", "fields", "distinct", "skip",
-    "offset", "take", "limit", "top", "page", "cursor", "count", "exists", "and", "or", "not",
-    "is", "null", "asc", "desc",
+    "where",
+    "per_group",
+    "pergroup",
+    "orderby",
+    "order_by",
+    "sortby",
+    "sort_by",
+    "select",
+    "fields",
+    "distinct",
+    "skip",
+    "offset",
+    "take",
+    "limit",
+    "top",
+    "page",
+    "cursor",
+    "count",
+    "exists",
+    "and",
+    "or",
+    "not",
+    "is",
+    "null",
+    "asc",
+    "desc",
 ];
 
 /// Returns `true` if `word` matches a reserved LinqR relational keyword

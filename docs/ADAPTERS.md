@@ -324,6 +324,45 @@ the managed SQLite functions. See the [capability definitions](../storage/linqr-
 
 Attach the adapter's concrete error as the reason; callers recover it with `error.reason::<YourError>()`.
 
+## Out-of-tree adapter certification
+
+`linqr-conformance` and `linqr-fixture` are published crates so third-party
+adapters outside this repository can certify against every semantic capability
+and all 30+ deliberate mutant drivers without copying test harnesses.
+
+Add both as `[dev-dependencies]`:
+
+```toml
+[dev-dependencies]
+linqr-conformance = "0.2"
+linqr-fixture = "0.2"
+```
+
+Implement `StoreFixture` (sync) or `AsyncStoreFixture` (async) on a disposable
+test handle and invoke `certify` / `certify_async`:
+
+```text
+use linqr_conformance::{StoreFixture, certify};
+use linqr_store::{Dataset, Queryable, StorageError};
+
+struct MyFixture { /* reusable engine handle */ }
+
+impl StoreFixture for MyFixture {
+    type Driver = MyDriver;
+
+    fn load<T: Queryable>(&mut self, slot: usize, rows: &[T]) -> Result<Dataset<'_, Self::Driver, T>, StorageError> {
+        // Create or clear the slot's table/collection and insert `rows`.
+        todo!()
+    }
+}
+
+#[test]
+fn certifies_my_adapter() {
+    let report = certify(|| MyFixture::new());
+    assert!(report.all_passed(), "{report}");
+}
+```
+
 ## Verify before claiming support
 
 Run the adapter conformance suites from the repository root:

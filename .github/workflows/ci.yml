@@ -58,6 +58,8 @@ jobs:
         run: python3 -B .github/render_wiki.py "$RUNNER_TEMP/linqr-wiki"
       - name: Verify the publishable workspace without credentials
         run: python3 -B .github/check_packages.py
+      - name: Check allocation regression bounds
+        run: cargo bench --locked -p linqr-integration --bench capture_allocations -- --check
 
   advisories:
     runs-on: ubuntu-latest
@@ -66,7 +68,9 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup update stable --no-self-update
-      - run: cargo +stable install --locked cargo-audit
+      - run: cargo +stable install --locked cargo-audit cargo-deny
+      - name: Check licenses, advisories, bans, and sources with cargo-deny
+        run: cargo deny check
       - name: Refuse a locked dependency with a known vulnerability
         run: |
           cargo audit

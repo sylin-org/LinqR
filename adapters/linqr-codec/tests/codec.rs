@@ -983,3 +983,72 @@ fn console_preserves_exact_float_precision_matching_json() {
     assert!(console.parse("m where narrow = 16777216").is_ok());
     assert!(console.parse("m where narrow = 16777217").is_err());
 }
+
+#[test]
+fn codec_parses_executes_and_roundtrips_per_group_clause() {
+    #[derive(Queryable, Clone)]
+    struct Job {
+        id: u64,
+        queue: String,
+        priority: i64,
+    }
+
+    let permit = Permit::<Job>::unrestricted();
+    let answers = permit.answers(WireLimits::default()).with_max_per_group(2);
+    let codec = linqr_codec::Codec::builder()
+        .questions("jobs", &[], &answers)
+        .build()
+        .unwrap();
+
+    let decoded = codec
+        .decode(
+            "jobs per_group queue orderby priority desc skip 0 take 1 orderby id select id, queue",
+        )
+        .unwrap();
+    let pg = decoded.query.per_group.as_ref().unwrap();
+    assert_eq!(pg.group_by, vec!["queue"]);
+    assert_eq!(pg.take, 1);
+    assert_eq!(pg.skip, Some(0));
+
+    let formatted = codec.encode(&decoded);
+    assert!(formatted.contains("per_group queue orderby priority desc skip 0 take 1"));
+    let reparsed = codec.decode(&formatted).unwrap();
+    assert_eq!(reparsed.query, decoded.query);
+
+    let jobs = vec![
+        Job {
+            id: 1,
+            queue: "a".into(),
+            priority: 10,
+        },
+        Job {
+            id: 2,
+            queue: "a".into(),
+            priority: 50,
+        },
+        Job {
+            id: 3,
+            queue: "b".into(),
+            priority: 20,
+        },
+        Job {
+            id: 4,
+            queue: "b".into(),
+            priority: 5,
+        },
+    ];
+    let console = linqr_codec::Console::new("jobs", &answers).unwrap();
+    let question = console
+        .parse("jobs per_group queue orderby priority desc take 1 orderby id select id, queue")
+        .unwrap();
+    let linqr_wire::WireResponse::Rows(rows) = jobs.ask(&question).unwrap() else {
+        panic!("expected rows");
+    };
+    assert_eq!(
+        rows,
+        vec![
+            serde_json::json!({"id": 2, "queue": "a"}),
+            serde_json::json!({"id": 3, "queue": "b"}),
+        ]
+    );
+}

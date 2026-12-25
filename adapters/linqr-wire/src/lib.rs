@@ -148,6 +148,8 @@ pub enum WireError {
     ValueOutOfRange { field: String, detail: String },
     /// The requested `take` limit exceeded [`WireLimits::max_take`].
     TakeExceedsLimit { requested: usize, max: usize },
+    /// The requested `per_group.take` limit exceeded the configured per-group maximum.
+    PerGroupExceedsLimit { requested: usize, max: usize },
     /// No columns were selected or permitted for projection.
     EmptyProjection,
     /// `select` named the same field more than once.
@@ -199,6 +201,12 @@ impl fmt::Display for WireError {
             }
             Self::TakeExceedsLimit { requested, max } => {
                 write!(f, "requested take {requested} exceeds max_take {max}")
+            }
+            Self::PerGroupExceedsLimit { requested, max } => {
+                write!(
+                    f,
+                    "requested per_group.take {requested} exceeds max_per_group {max}"
+                )
             }
             Self::EmptyProjection => {
                 f.write_str("projection requires at least one permitted column")
@@ -371,12 +379,29 @@ pub enum WireResponse {
     Groups(Vec<Value>),
 }
 
+/// Bounded per-group Top-K window in a [`WireQuery`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireGroupWindow {
+    /// Partition key columns (1 to 8 non-veiled, non-float, non-vector columns).
+    pub group_by: Vec<String>,
+    /// Per-group sort keys (non-empty, non-veiled, non-vector columns).
+    pub order_by: Vec<WireSort>,
+    /// Optional rows skipped per group before retaining `take`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip: Option<usize>,
+    /// Maximum rows retained per group (capped by `max_per_group` and `max_take`).
+    pub take: usize,
+}
+
 /// Untrusted JSON wire query payload for MCP tools, agents, and REST endpoints.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WireQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filter: Option<WireFilter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub per_group: Option<WireGroupWindow>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub order_by: Vec<WireSort>,
     #[serde(skip_serializing_if = "Option::is_none")]

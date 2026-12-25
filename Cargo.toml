@@ -20,6 +20,7 @@ members = [
     "adapters/linqr-garde",
     "adapters/linqr-wire",
     "adapters/linqr-codec",
+    "adapters/linqr-tracing",
     "integration",
     "integration/live",
     "integration/edition-2021",
@@ -43,10 +44,10 @@ unsafe_code = "forbid"
 linqr-live = { path = "integration/live" }
 linqr = { path = "core/linqr", version = "=0.2.0", default-features = false }
 linqr-macros = { path = "core/linqr-macros", version = "=0.2.0" }
-linqr-fixture = { path = "core/linqr-fixture" }
+linqr-fixture = { path = "core/linqr-fixture", version = "=0.2.0" }
 linqr-store = { path = "storage/linqr-store", version = "=0.2.0", default-features = false }
 linqr-store-macros = { path = "storage/linqr-store-macros", version = "=0.2.0" }
-linqr-conformance = { path = "storage/linqr-conformance" }
+linqr-conformance = { path = "storage/linqr-conformance", version = "=0.2.0" }
 linqr-sqlite = { path = "adapters/linqr-sqlite", version = "=0.2.0" }
 linqr-sqlx = { path = "adapters/linqr-sqlx", version = "=0.2.0" }
 linqr-jsondoc = { path = "adapters/linqr-jsondoc", version = "=0.2.0" }

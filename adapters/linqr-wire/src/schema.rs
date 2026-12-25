@@ -343,13 +343,16 @@ pub(crate) fn describe_answers(
     description: &str,
     access: &dyn ColumnAccess,
     max_take: usize,
+    max_per_group: usize,
 ) -> Value {
     let entity_name = schema.entity;
     let mut filter_branches = Vec::new();
     let mut sort_fields = Vec::new();
+    let mut non_veiled_sort_fields = Vec::new();
     let mut cursor_sort_fields = Vec::new();
     let mut project_fields = Vec::new();
     let mut group_fields = Vec::new();
+    let mut per_group_key_fields = Vec::new();
     let mut numeric_agg_fields = Vec::new();
     let mut order_agg_fields = Vec::new();
     let mut row = Map::new();
@@ -362,6 +365,9 @@ pub(crate) fn describe_answers(
         }
         if field.sort {
             sort_fields.push(Value::String(name.clone()));
+            if !access.veils(col) {
+                non_veiled_sort_fields.push(Value::String(name.clone()));
+            }
             if access.allows(col, ColumnUsage::Cursor) {
                 cursor_sort_fields.push(Value::String(name.clone()));
             }
@@ -384,6 +390,9 @@ pub(crate) fn describe_answers(
                 let ordered = !matches!(col.ty, ColType::Vector(_));
                 if field.sort || (!ordered && access.allows(col, ColumnUsage::Sort)) {
                     group_fields.push(Value::String(name.clone()));
+                    if !matches!(col.ty, ColType::F64 | ColType::Vector(_)) {
+                        per_group_key_fields.push(Value::String(name.clone()));
+                    }
                 }
                 if ordered {
                     order_agg_fields.push(Value::String(name.clone()));
@@ -601,6 +610,44 @@ pub(crate) fn describe_answers(
         }
     ]);
 
+    let per_group_schema = if per_group_key_fields.is_empty()
+        || non_veiled_sort_fields.is_empty()
+        || max_per_group == 0
+    {
+        json!({ "not": {} })
+    } else {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["group_by", "order_by", "take"],
+            "properties": {
+                "group_by": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": per_group_key_fields.len().min(8),
+                    "uniqueItems": true,
+                    "items": { "type": "string", "enum": per_group_key_fields }
+                },
+                "order_by": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": non_veiled_sort_fields.len(),
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["field"],
+                        "properties": {
+                            "field": { "type": "string", "enum": non_veiled_sort_fields },
+                            "dir": { "type": "string", "enum": ["asc", "desc"], "default": "asc" }
+                        }
+                    }
+                },
+                "skip": { "type": "integer", "minimum": 0 },
+                "take": { "type": "integer", "minimum": 1, "maximum": max_per_group }
+            }
+        })
+    };
+
     json!({
     "name": tool_name,
     "description": description,
@@ -611,6 +658,7 @@ pub(crate) fn describe_answers(
         "allOf": analytical_constraints,
         "properties": {
             "filter": { "$ref": "#/$defs/filter" },
+            "per_group": per_group_schema,
             "order_by": order_by_schema,
             "select": select_schema,
             "distinct": { "type": "boolean", "default": false },

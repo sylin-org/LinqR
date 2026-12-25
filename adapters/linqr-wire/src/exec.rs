@@ -38,6 +38,7 @@ pub trait Questions {
         Requests {
             permit: self.borrow().clone(),
             limit,
+            max_per_group: None,
         }
     }
 
@@ -82,6 +83,21 @@ pub trait Questions {
 pub struct Requests<T: Queryable, L> {
     permit: Permit<'static, T>,
     limit: L,
+    max_per_group: Option<usize>,
+}
+
+impl<T: Queryable> Requests<T, WireLimits> {
+    /// Caps `per_group.take` independently of [`WireLimits::max_take`].
+    /// Values above `max_take` are clamped to `max_take`.
+    pub fn with_max_per_group(mut self, max: usize) -> Self {
+        self.max_per_group = Some(max);
+        self
+    }
+
+    fn effective_max_per_group(&self) -> usize {
+        self.max_per_group
+            .map_or(self.limit.max_take, |max| max.min(self.limit.max_take))
+    }
 }
 
 /// An untrusted predicate cannot be separated from its mandatory scope.
@@ -275,6 +291,7 @@ impl<T: Queryable> Questions for Requests<T, WireLimits> {
             description,
             self.permit.columns(),
             self.limit.max_take,
+            self.effective_max_per_group(),
         )
     }
 
@@ -328,6 +345,14 @@ impl<T: Queryable> Questions for Requests<T, WireLimits> {
                 None,
             )
         } else {
+            let plan = if let Some(pg) = &request.per_group {
+                let (keys, pg_order, pg_skip, pg_take) =
+                    resolve_group_window(schema, pg, &mut rec, self.effective_max_per_group())?;
+                plan.group_window_fields(&keys, &pg_order, pg_skip, pg_take)
+                    .map_err(|e| WireError::QueryComplexity(e.to_string()))?
+            } else {
+                plan
+            };
             let order = resolve_sort_specs(schema, &request.order_by, &mut rec)?;
             let plan = if order.is_empty() {
                 plan

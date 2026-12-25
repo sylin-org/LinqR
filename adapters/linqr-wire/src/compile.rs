@@ -509,6 +509,7 @@ pub(crate) fn resolve_projection(
 pub(crate) fn validate(wire: &WireQuery, delivery: WireDelivery) -> Result<(), WireError> {
     let WireQuery {
         filter: _,
+        per_group,
         order_by,
         select,
         distinct,
@@ -522,16 +523,25 @@ pub(crate) fn validate(wire: &WireQuery, delivery: WireDelivery) -> Result<(), W
     } = wire;
     let answer = delivery == WireDelivery::Answer;
     let grouped = group_by.is_some();
-    if answer && terminal.is_some() && (aggregate.is_some() || grouped) {
+    let has_per_group = per_group.is_some();
+    if answer && terminal.is_some() && (aggregate.is_some() || grouped || has_per_group) {
         return Err(WireError::TypeMismatch {
             field: "query".into(),
             expected: "terminal alone or measures with optional grouping".into(),
-            detail: "terminal excludes aggregate and group_by".into(),
+            detail: "terminal excludes aggregate, group_by, and per_group".into(),
+        });
+    }
+    if answer && has_per_group && (aggregate.is_some() || grouped || *distinct) {
+        return Err(WireError::TypeMismatch {
+            field: "per_group".into(),
+            expected: "per_group without aggregate, group_by, or distinct".into(),
+            detail: "per_group cannot be combined with aggregate, group_by, or distinct".into(),
         });
     }
     let window = answer && terminal.is_none() && (grouped || aggregate.is_none());
     let rows = window && !grouped;
     for (operation, refused) in [
+        ("per_group", has_per_group && !rows),
         ("order_by", !order_by.is_empty() && !window),
         (
             "select",
@@ -553,9 +563,9 @@ pub(crate) fn validate(wire: &WireQuery, delivery: WireDelivery) -> Result<(), W
             });
         }
     }
-    if (*page || cursor.is_some()) && (*distinct || skip.is_some()) {
+    if (*page || cursor.is_some()) && (*distinct || skip.is_some() || has_per_group) {
         return Err(WireError::InvalidCursor(
-            "pagination excludes distinct and skip".into(),
+            "pagination excludes distinct, skip, and per_group".into(),
         ));
     }
     Ok(())
@@ -817,6 +827,93 @@ pub(crate) fn resolve_group_specs(
 
     let take = resolve_take(wire.take, limits)?;
     Ok((key_ids, aggs, order, out_names, take))
+}
+
+pub(crate) type ResolvedGroupWindow = (Vec<FieldId>, Vec<(FieldId, SortDir)>, usize, usize);
+
+pub(crate) fn resolve_group_window(
+    schema: &'static Schema,
+    window: &WireGroupWindow,
+    rec: &mut DemandRecorder<'_>,
+    max_per_group: usize,
+) -> Result<ResolvedGroupWindow, WireError> {
+    if window.group_by.is_empty() || window.group_by.len() > 8 {
+        return Err(WireError::TypeMismatch {
+            field: "per_group.group_by".into(),
+            expected: "1..=8 columns".into(),
+            detail: format!("got {} per_group keys", window.group_by.len()),
+        });
+    }
+    if window.order_by.is_empty() {
+        return Err(WireError::TypeMismatch {
+            field: "per_group.order_by".into(),
+            expected: "at least one sort column".into(),
+            detail: "per_group requires non-empty order_by".into(),
+        });
+    }
+    if window.take == 0 {
+        return Err(WireError::TypeMismatch {
+            field: "per_group.take".into(),
+            expected: "positive integer".into(),
+            detail: "per_group.take must be at least 1".into(),
+        });
+    }
+    if window.take > max_per_group {
+        return Err(WireError::PerGroupExceedsLimit {
+            requested: window.take,
+            max: max_per_group,
+        });
+    }
+
+    let mut key_ids = Vec::with_capacity(window.group_by.len());
+    for name in &window.group_by {
+        let (fid, col) = lookup_column(schema, name)?;
+        rec.require(WireColumnDemand {
+            col,
+            usages: GROUP_KEY_USAGES,
+            veil_refusal: Some(VeilRefusal::AccessDenied(
+                ColumnUsage::Filter,
+                "veiled columns cannot be used as per_group keys",
+            )),
+        })?;
+        if matches!(col.ty, ColType::F64 | ColType::Vector(_)) {
+            return Err(WireError::TypeMismatch {
+                field: name.clone(),
+                expected: "groupable non-float, non-vector column".into(),
+                detail: "per_group partition keys cannot be float or vector columns".into(),
+            });
+        }
+        if key_ids.contains(&fid) {
+            return Err(WireError::DuplicateProjection(name.clone()));
+        }
+        key_ids.push(fid);
+    }
+
+    let mut order = Vec::with_capacity(window.order_by.len());
+    for sort in &window.order_by {
+        let (fid, col) = lookup_column(schema, &sort.field)?;
+        rec.require(WireColumnDemand {
+            col,
+            usages: SORT_ONLY_USAGES,
+            veil_refusal: Some(VeilRefusal::AccessDenied(
+                ColumnUsage::Sort,
+                "veiled columns cannot be used to sort per_group windows",
+            )),
+        })?;
+        if matches!(col.ty, ColType::Vector(_)) {
+            return Err(WireError::TypeMismatch {
+                field: sort.field.clone(),
+                expected: "ordered column".into(),
+                detail: "vector columns cannot be sorted directly".into(),
+            });
+        }
+        if order.iter().any(|&(seen, _)| seen == fid) {
+            return Err(WireError::DuplicateSort(sort.field.clone()));
+        }
+        order.push((fid, SortDir::from(sort.dir)));
+    }
+
+    Ok((key_ids, order, window.skip.unwrap_or(0), window.take))
 }
 
 pub(crate) fn encode_summary_row(names: Vec<String>, row: &ScalarRow) -> WireResponse {

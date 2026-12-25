@@ -33,5 +33,5 @@ linqr-store-macros = { workspace = true, optional = true }
 
 [dev-dependencies]
 linqr = { workspace = true, features = ["full"] }
-linqr-fixture.workspace = true
+linqr-fixture = { path = "../../core/linqr-fixture" }
 trybuild.workspace = true

@@ -579,6 +579,80 @@ impl<T: Queryable, M: WholeRowMode> Plan<T, T, M> {
         }
         Ok(Plan::from_logical(self.logical))
     }
+
+    /// Partitions rows by runtime-selected leaf `keys`, orders each partition by `order`,
+    /// skips `skip` rows per partition, and retains at most `take` rows per partition.
+    pub fn group_window_fields(
+        mut self,
+        keys: &[FieldId],
+        order: &[(FieldId, SortDir)],
+        skip: usize,
+        take: usize,
+    ) -> Result<Plan<T>, DecodeError> {
+        if keys.is_empty() || keys.len() > 8 {
+            return Err(DecodeError::new(
+                "group_window_fields requires between 1 and 8 partition key columns",
+            ));
+        }
+        if order.is_empty() {
+            return Err(DecodeError::new(
+                "group_window_fields requires at least one sort column",
+            ));
+        }
+        let schema = T::schema();
+        for &fid in keys {
+            if usize::from(fid.0) >= T::LEAVES {
+                return Err(DecodeError::new(format!(
+                    "field index {} is out of range for {} ({} columns)",
+                    fid.0,
+                    T::NAME,
+                    T::LEAVES
+                )));
+            }
+            if matches!(schema.col(fid).ty, ColType::F64 | ColType::Vector(_)) {
+                return Err(DecodeError::new(
+                    "group_window_fields partition keys cannot be float or vector columns",
+                ));
+            }
+        }
+        for &(fid, _) in order {
+            if usize::from(fid.0) >= T::LEAVES {
+                return Err(DecodeError::new(format!(
+                    "field index {} is out of range for {} ({} columns)",
+                    fid.0,
+                    T::NAME,
+                    T::LEAVES
+                )));
+            }
+            if matches!(schema.col(fid).ty, ColType::Vector(_)) {
+                return Err(DecodeError::new(
+                    "group_window_fields sort keys cannot be vector columns",
+                ));
+            }
+        }
+        if self.logical.capture_error().is_some() {
+            return Ok(Plan::from_logical(self.logical));
+        }
+        let data = self.logical.data_mut();
+        let key_exprs = keys
+            .iter()
+            .map(|&fid| data.arena.intern(ExprNode::Field(fid)))
+            .collect();
+        let order_specs = order
+            .iter()
+            .map(|&(fid, dir)| SortSpec {
+                expr: data.arena.intern(ExprNode::Field(fid)),
+                dir,
+            })
+            .collect();
+        data.stages.push(LogicalStage::GroupWindow(GroupWindowSpec {
+            keys: key_exprs,
+            order: order_specs,
+            skip,
+            take: Some(take),
+        }));
+        Ok(Plan::from_logical(self.logical))
+    }
 }
 impl<T: Queryable> Default for Plan<T> {
     fn default() -> Self {

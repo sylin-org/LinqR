@@ -3818,3 +3818,156 @@ fn grouped_order_by_rejects_vector_group_key() {
         matches!(answers.compile(&req), Err(WireError::TypeMismatch { ref field, .. }) if field == "embedding")
     );
 }
+
+#[test]
+fn per_group_top_k_respects_bounds_veils_and_tool_schema() {
+    let permit = support_permit();
+    let answers = permit
+        .answers(WireLimits {
+            default_take: 10,
+            max_take: 20,
+        })
+        .with_max_per_group(2);
+
+    // Tool schema exposes per_group with bounded take maximum and non-veiled fields only.
+    let tool = answers.describe_tool("query_tickets");
+    let pg_schema = &tool["inputSchema"]["properties"]["per_group"];
+    assert_eq!(pg_schema["properties"]["take"]["maximum"], json!(2));
+    let pg_keys = pg_schema["properties"]["group_by"]["items"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(pg_keys.contains(&json!("state")));
+    assert!(!pg_keys.contains(&json!("customer_email")));
+    assert!(!pg_keys.contains(&json!("secret_token")));
+    let pg_sort = pg_schema["properties"]["order_by"]["items"]["properties"]["field"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(!pg_sort.contains(&json!("customer_email")));
+
+    let tickets = vec![
+        Ticket {
+            id: 1,
+            tenant_id: 42,
+            title: "a".into(),
+            priority: 1,
+            state: TicketState::Open,
+            secret_token: "s1".into(),
+            customer_email: "a@x.test".into(),
+            note: None,
+            meta: Meta {
+                region: "us".into(),
+            },
+        },
+        Ticket {
+            id: 2,
+            tenant_id: 42,
+            title: "b".into(),
+            priority: 5,
+            state: TicketState::Open,
+            secret_token: "s2".into(),
+            customer_email: "b@x.test".into(),
+            note: None,
+            meta: Meta {
+                region: "us".into(),
+            },
+        },
+        Ticket {
+            id: 3,
+            tenant_id: 42,
+            title: "c".into(),
+            priority: 9,
+            state: TicketState::Open,
+            secret_token: "s3".into(),
+            customer_email: "c@x.test".into(),
+            note: None,
+            meta: Meta {
+                region: "us".into(),
+            },
+        },
+        Ticket {
+            id: 4,
+            tenant_id: 42,
+            title: "d".into(),
+            priority: 4,
+            state: TicketState::Closed,
+            secret_token: "s4".into(),
+            customer_email: "d@x.test".into(),
+            note: None,
+            meta: Meta {
+                region: "eu".into(),
+            },
+        },
+        Ticket {
+            id: 5,
+            tenant_id: 99,
+            title: "other-tenant".into(),
+            priority: 99,
+            state: TicketState::Open,
+            secret_token: "s5".into(),
+            customer_email: "e@x.test".into(),
+            note: None,
+            meta: Meta {
+                region: "us".into(),
+            },
+        },
+    ];
+
+    // Valid bounded per_group top-2 by priority desc per state, ordered by id asc.
+    let q = answers
+        .json(json!({
+            "per_group": {
+                "group_by": ["state"],
+                "order_by": [{ "field": "priority", "dir": "desc" }],
+                "take": 2
+            },
+            "order_by": [{ "field": "id", "dir": "asc" }],
+            "select": ["id", "state", "priority"]
+        }))
+        .unwrap();
+    let rows = items(tickets.ask(&q).unwrap());
+    assert_eq!(
+        rows,
+        vec![
+            json!({"id": 2, "state": "Open", "priority": 5}),
+            json!({"id": 3, "state": "Open", "priority": 9}),
+            json!({"id": 4, "state": "Closed", "priority": 4}),
+        ]
+    );
+
+    // Exceeding max_per_group is refused upfront.
+    assert!(matches!(
+        answers.json(json!({
+            "per_group": {
+                "group_by": ["state"],
+                "order_by": [{ "field": "priority", "dir": "desc" }],
+                "take": 3
+            }
+        })),
+        Err(WireError::PerGroupExceedsLimit {
+            requested: 3,
+            max: 2
+        })
+    ));
+
+    // Veiled column refused as partition key AND as sort key.
+    assert!(matches!(
+        answers.json(json!({
+            "per_group": {
+                "group_by": ["customer_email"],
+                "order_by": [{ "field": "priority", "dir": "desc" }],
+                "take": 1
+            }
+        })),
+        Err(WireError::AccessDenied(_))
+    ));
+    assert!(matches!(
+        answers.json(json!({
+            "per_group": {
+                "group_by": ["state"],
+                "order_by": [{ "field": "customer_email", "dir": "asc" }],
+                "take": 1
+            }
+        })),
+        Err(WireError::AccessDenied(_))
+    ));
+}

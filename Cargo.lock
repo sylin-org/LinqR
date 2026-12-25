@@ -2129,6 +2129,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "linqr-tracing"
+version = "0.2.0"
+dependencies = [
+ "linqr",
+ "tracing",
+]
+
+[[package]]
 name = "linqr-wire"
 version = "0.2.0"
 dependencies = [

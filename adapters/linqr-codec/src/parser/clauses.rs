@@ -24,6 +24,10 @@ impl<'a> Parser<'a> {
                             once(query.filter.is_some())?;
                             query.filter = Some(self.parse_or_expr(1)?);
                         }
+                        "per_group" => {
+                            once(query.per_group.is_some())?;
+                            query.per_group = Some(self.parse_per_group(tok.span)?);
+                        }
                         "orderby" => {
                             once(!query.order_by.is_empty())?;
                             query.order_by = self.parse_orderby(tok.span)?;
@@ -304,6 +308,61 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_per_group(
+        &mut self,
+        kw_span: Span,
+    ) -> Result<linqr_wire::WireGroupWindow, CodecError> {
+        let group_by = self.parse_select(kw_span)?;
+        let Some(ob_tok) = self.peek() else {
+            return Err(CodecError::Syntax {
+                message: "per_group requires `orderby <columns> take <n>`".into(),
+                span: kw_span,
+                hint: Some("write `per_group <key> orderby <col desc> take <n>`".into()),
+            });
+        };
+        if ob_tok.quoted || relational_clause(&ob_tok.text) != Some("orderby") {
+            return Err(CodecError::Syntax {
+                message: "expected `orderby` after `per_group` keys".into(),
+                span: ob_tok.span,
+                hint: Some("write `per_group <key> orderby <col desc> take <n>`".into()),
+            });
+        }
+        let ob_span = self.next().unwrap().span;
+        let order_by = self.parse_orderby(ob_span)?;
+
+        let mut skip = None;
+        if let Some(tok) = self.peek()
+            && !tok.quoted
+            && relational_clause(&tok.text) == Some("skip")
+        {
+            let skip_span = self.next().unwrap().span;
+            skip = Some(self.parse_usize_arg("skip", skip_span)?);
+        }
+
+        let Some(take_tok) = self.peek() else {
+            return Err(CodecError::Syntax {
+                message: "per_group requires `take <n>`".into(),
+                span: kw_span,
+                hint: Some("write `per_group <key> orderby <col desc> take <n>`".into()),
+            });
+        };
+        if take_tok.quoted || relational_clause(&take_tok.text) != Some("take") {
+            return Err(CodecError::Syntax {
+                message: "expected `take <n>` in `per_group` clause".into(),
+                span: take_tok.span,
+                hint: Some("write `per_group <key> orderby <col desc> take <n>`".into()),
+            });
+        }
+        let take_span = self.next().unwrap().span;
+        let take = self.parse_usize_arg("take", take_span)?;
+        Ok(linqr_wire::WireGroupWindow {
+            group_by,
+            order_by,
+            skip,
+            take,
+        })
+    }
+
     fn parse_select(&mut self, span: Span) -> Result<Vec<String>, CodecError> {
         self.field_list(
             "select",
@@ -449,6 +508,7 @@ impl<'a> Parser<'a> {
 pub(crate) fn relational_clause(word: &str) -> Option<&'static str> {
     Some(match word.to_ascii_lowercase().as_str() {
         "where" => "where",
+        "per_group" | "pergroup" => "per_group",
         "orderby" | "order_by" | "sortby" | "sort_by" => "orderby",
         "select" | "fields" => "select",
         "distinct" => "distinct",

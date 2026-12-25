@@ -121,35 +121,64 @@ fn borrowed_expressions() {
 }
 
 fn main() {
+    let check_mode = std::env::args().any(|arg| arg == "--check");
     borrowed_expressions();
     println!("Heap allocations per 1,000 plans (plain / q!)");
     macro_rules! report {
-        ($name:literal, $plain:expr, $explicit:expr) => {{
+        ($name:literal, $plain:expr, $explicit:expr, $max_plain:expr, $max_explicit:expr) => {{
             let plain = count($plain);
             let explicit = count($explicit);
             println!("{:<23} {plain} / {explicit}", $name);
+            if check_mode {
+                assert!(
+                    plain <= $max_plain,
+                    "{} plain allocations {plain} exceeded ceiling {}",
+                    $name,
+                    $max_plain
+                );
+                assert!(
+                    explicit <= $max_explicit,
+                    "{} q! allocations {explicit} exceeded ceiling {}",
+                    $name,
+                    $max_explicit
+                );
+            }
         }};
     }
-    report!("flag", |_| Product::rule(|p| p.available), |_| {
-        Product::rule(q!(|p| p.available))
-    });
+    report!(
+        "flag",
+        |_| Product::rule(|p| p.available),
+        |_| Product::rule(q!(|p| p.available)),
+        0,
+        1_000
+    );
     report!(
         "integer comparison",
         |min| Product::rule(|p| p.price >= min),
-        |min| Product::rule(q!(|p| p.price >= min))
+        |min| Product::rule(q!(|p| p.price >= min)),
+        0,
+        1_000
     );
     report!(
         "compound predicate",
         |min| Product::rule(|p| p.available && p.price >= min),
-        |min| Product::rule(q!(|p| p.available && p.price >= min))
+        |min| Product::rule(q!(|p| p.available && p.price >= min)),
+        12_000,
+        11_000
     );
-    report!("sum", |_| Product::plan().sum(|p| p.price), |_| {
-        Product::plan().sum(q!(|p| p.price))
-    });
+    report!(
+        "sum",
+        |_| Product::plan().sum(|p| p.price),
+        |_| Product::plan().sum(q!(|p| p.price)),
+        4_000,
+        5_000
+    );
     report!(
         "flag then sum",
         |_| Product::rule(|p| p.available).sum(|p| p.price),
-        |_| Product::rule(q!(|p| p.available)).sum(q!(|p| p.price))
+        |_| Product::rule(q!(|p| p.available)).sum(q!(|p| p.price)),
+        5_000,
+        7_000
     );
 
     #[derive(Queryable)]
@@ -243,4 +272,19 @@ fn main() {
     println!(
         "Allocations per 1,000 warm adapter calls: Sqlite saved first {sql_one}, Sqlite saved sum {sql_sum}, JsonDoc saved first {doc_one}"
     );
+    if check_mode {
+        assert!(
+            sql_one <= 20_000,
+            "Sqlite saved first allocations {sql_one} exceeded ceiling 20000"
+        );
+        assert!(
+            sql_sum <= 16_000,
+            "Sqlite saved sum allocations {sql_sum} exceeded ceiling 16000"
+        );
+        assert!(
+            doc_one <= 50_000,
+            "JsonDoc saved first allocations {doc_one} exceeded ceiling 50000"
+        );
+        println!("capture_allocations --check: OK");
+    }
 }

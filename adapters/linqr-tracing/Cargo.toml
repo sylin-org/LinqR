@@ -1,0 +1,20 @@
+[package]
+name = "linqr-tracing"
+description = "Structured tracing subscriber bridge for LinqR query execution monitors and lifecycle reports."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = ["crates-io"]
+readme = "README.md"
+keywords = ["linq", "query", "tracing", "observability", "monitoring"]
+categories = ["database", "development-tools::debugging"]
+exclude.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+linqr.workspace = true
+tracing = "0.1"

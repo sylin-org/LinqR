@@ -5,7 +5,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-publish.workspace = true
+publish = ["crates-io"]
+readme = "README.md"
+keywords = ["linq", "query", "database", "conformance", "testing"]
+categories = ["database", "development-tools::testing"]
+exclude.workspace = true
 license.workspace = true
 
 [lints]
