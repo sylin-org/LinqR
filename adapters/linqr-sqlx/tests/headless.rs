@@ -83,6 +83,9 @@ fn sqlx_sqlite_certifies_the_headless_subset() -> anyhow::Result<()> {
                     | UnsignedAndFloatArith
                     | VectorDistance
                     | WholeQueryExtremesAndAvg
+                    | NonEquiOuterJoin
+                    | DurationColumn
+                    | AnalyticWindow
             )
         })
         .collect();

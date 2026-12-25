@@ -437,6 +437,6 @@ MongoDB (sync and async) and Qdrant measure execution against live servers. (`Te
 | `VectorDistance` |  | verified | refused | refused | verified | verified | refused | verified | verified | verified |
 | `GroupWindow` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
 | `ArrayColumn` |  | verified | refused | verified | verified | verified | verified | verified | verified | verified |
-| `NonEquiOuterJoin` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `NonEquiOuterJoin` |  | verified | refused | verified | verified | verified | verified | verified | verified | verified |
 | `DurationColumn` |  | verified | refused | verified | verified | verified | verified | verified | verified | verified |
 | `AnalyticWindow` |  | verified | refused | verified | verified | verified | verified (single-key `rank`/`dense_rank`) | verified | verified | verified |

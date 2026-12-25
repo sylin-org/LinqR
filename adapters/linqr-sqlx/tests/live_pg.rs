@@ -294,7 +294,12 @@ async fn live_pg_database_supports_row_scopes_joins_semi_joins_grouping_rows_and
         .join(lines.on(|o, l| o.id < l.order_id))
         .sum(|_, l| l.qty * l.unit_price)
         .await?;
-    assert_eq!(theta_gross, Decimal::new(200, 0));
+    let expected_theta_gross: Decimal = (&orders_seed)
+        .scoped(|o| o.tenant_id == 10)
+        .join(lines_seed.on(|o, l| o.id < l.order_id))
+        .sum(|_, l| l.qty * l.unit_price)?;
+    assert_eq!(theta_gross, expected_theta_gross);
+    assert_eq!(theta_gross, Decimal::new(19980, 0));
 
     // The same selected total is available to callbacks and pages.
     let mut seen_total = None;

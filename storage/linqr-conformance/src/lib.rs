@@ -160,7 +160,7 @@ pub enum CapabilityTag {
     /// Non-equijoin inner and left outer joins (`on` predicates with inequalities, ranges, or mixed
     /// equijoin + residual predicates evaluated before `LEFT JOIN` null-padding).
     NonEquiOuterJoin,
-    /// Signed microsecond [`Duration`](linqr::Duration) columns, ordering, checked `Duration` and
+    /// Signed microsecond [`Duration`] columns, ordering, checked `Duration` and
     /// `Timestamp` arithmetic, aggregates, and `Vec<Duration>`.
     DurationColumn,
     /// Row-preserving analytic window functions (`.window()` / `.window_by(..)` with `row_number`,
