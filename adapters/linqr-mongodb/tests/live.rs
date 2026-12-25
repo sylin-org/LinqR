@@ -640,3 +640,107 @@ fn a_scope_decides_the_same_rows_in_every_query_and_refuses_what_it_cannot_read(
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn live_mongo_non_default_collation_and_replica_set_topology() -> anyhow::Result<()> {
+    use mongodb::bson::doc;
+
+    #[derive(Queryable, Clone, Debug, PartialEq, Eq)]
+    struct Token {
+        id: i64,
+        code: String,
+        score: i64,
+    }
+
+    let uri = std::env::var("LINQR_TEST_MONGODB_RS_URI")
+        .ok()
+        .or_else(discover_uri);
+    let Some(uri) = uri else {
+        return Ok(());
+    };
+    let db_name = format!("linqr_m13_topo_{}", std::process::id());
+    let db = Mongo::connect(&uri, &db_name).await?;
+
+    let rows = vec![
+        Token {
+            id: 1,
+            code: "b".into(),
+            score: 10,
+        },
+        Token {
+            id: 2,
+            code: "B".into(),
+            score: 20,
+        },
+        Token {
+            id: 3,
+            code: "a".into(),
+            score: 30,
+        },
+        Token {
+            id: 4,
+            code: "A".into(),
+            score: 40,
+        },
+    ];
+
+    // Create a collection with a case-insensitive English collation (`strength: 2`).
+    let coll_name = "ci_tokens";
+    let _ = db.raw_collection(coll_name).drop().await;
+    let ci = Collation::builder()
+        .locale("en")
+        .strength(CollationStrength::Secondary)
+        .build();
+    db.database()
+        .create_collection(coll_name)
+        .collation(ci)
+        .await?;
+    db.insert_ordered_named(coll_name, &rows).await?;
+
+    let coll = db.collection_named::<Token>(coll_name);
+
+    // Ordering, range filter, `group_by`, and analytic `window` must all use LinqR's
+    // exact binary (`simple`) collation despite the collection default.
+    let ord_plan = Token::plan().order_by(|t| t.code).select(|t| t.code);
+    assert_eq!(ord_plan.on(&coll).all().await?, ord_plan.on(&rows).all()?);
+
+    let grp_plan = Token::plan()
+        .group_by(|t| t.code)
+        .select(|g| (g.key(), g.score.sum()))
+        .order_by(|r| r.0);
+    assert_eq!(grp_plan.on(&coll).all().await?, grp_plan.on(&rows).all()?);
+
+    let win_plan = Token::plan()
+        .window()
+        .order_by(|t| (t.code, t.id))
+        .select(|w| (w.code, w.row_number(), w.running_sum(w.score)))
+        .order_by(|r| r.1);
+    assert_eq!(win_plan.on(&coll).all().await?, win_plan.on(&rows).all()?);
+
+    // If connected to a replica set (e.g. `LINQR_TEST_MONGODB_RS_URI` with `rs0`), verify
+    // `hello` reports the replica set and multi-collection `$lookup` + `$setWindowFields` succeed.
+    let hello = db.database().run_command(doc! { "hello": 1 }).await?;
+    if std::env::var_os("LINQR_TEST_MONGODB_RS_URI").is_some() {
+        assert!(
+            hello.get_str("setName").is_ok(),
+            "LINQR_TEST_MONGODB_RS_URI must target an initialized replica set, got {hello:?}"
+        );
+    }
+    let join_coll_name = "rs_right";
+    let _ = db.raw_collection(join_coll_name).drop().await;
+    db.insert_ordered_named(join_coll_name, &rows).await?;
+    let right = db.collection_named::<Token>(join_coll_name);
+    let theta_cnt = (&coll)
+        .left_join(right.on(|l, r| l.score < r.score))
+        .select(|l, r| (l.id, r.id))
+        .count()
+        .await?;
+    let expected_cnt = (&rows)
+        .left_join((&rows).on(|l, r| l.score < r.score))
+        .select(|l, r| (l.id, r.id))
+        .count()?;
+    assert_eq!(theta_cnt, expected_cnt);
+
+    let _ = db.database().drop().await;
+    Ok(())
+}

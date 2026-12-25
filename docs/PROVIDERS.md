@@ -178,11 +178,11 @@ read and write through the schema without `serde`. Document field renaming is un
 
 ### Storage types
 
-SQLite uses `INTEGER`, `REAL`, `TEXT`, and `BLOB`: timestamps are microseconds, dates are days, UUIDs are 16 bytes, `Vector<N>` is a `4 * N`-byte `BLOB` of packed little-endian finite `f32` coordinates, `Vec<T>` array columns (for `T: ArrayElem`, keeping `Vec<u8>` as `BLOB`) are stored as canonical JSON `TEXT` queried via `json_each`/`json_array_length`, and `Decimal` is stored as a 24-byte `BLOB` via `Decimal::to_ordered_bytes()` (decoded with `Decimal::from_ordered_bytes`), preserving numeric order and equality. Managed SQLite registers custom functions for checked integer, float, and decimal arithmetic, Unicode case folding, exact vector distances (`VEC_L2`, `VEC_COSINE`, `VEC_INNER`), and exact float `IN` membership (using compact binary payloads without `serde_json`).
+SQLite uses `INTEGER`, `REAL`, `TEXT`, and `BLOB`: timestamps and signed `Duration` values are microseconds (`INTEGER`), dates are days, UUIDs are 16 bytes, `Vector<N>` is a `4 * N`-byte `BLOB` of packed little-endian finite `f32` coordinates, `Vec<T>` array columns (for `T: ArrayElem`, keeping `Vec<u8>` as `BLOB`) are stored as canonical JSON `TEXT` queried via `json_each`/`json_array_length`, and `Decimal` is stored as a 24-byte `BLOB` via `Decimal::to_ordered_bytes()` (decoded with `Decimal::from_ordered_bytes`), preserving numeric order and equality. Managed SQLite registers custom window and scalar functions for checked integer, float, and decimal arithmetic and sliding-window sums/averages, Unicode case folding, exact vector distances (`VEC_L2`, `VEC_COSINE`, `VEC_INNER`), and exact float `IN` membership (using compact binary payloads without `serde_json`).
 
-Headless SQLite (`compile_sqlite`, `SqliteStatement::predicate`, and `SqlxSqlite`) cannot assume those functions are registered on the connection, so it refuses checked arithmetic, checked sums, floating-point `IN` sets, vector distance operators, array columns, and Unicode case conversion (including `ieq` and `icontains`, even for ASCII search terms). Both SQLite modes store signed 64-bit integers; add a unique final sort key for stable paging.
+Headless SQLite (`compile_sqlite`, `SqliteStatement::predicate`, and `SqlxSqlite`) cannot assume those functions are registered on the connection, so it refuses checked arithmetic, checked sums, checked analytic window aggregates, floating-point `IN` sets, vector distance operators, array columns, and Unicode case conversion (including `ieq` and `icontains`, even for ASCII search terms). Both SQLite modes store signed 64-bit integers; add a unique final sort key for stable paging.
 
-PostgreSQL (`linqr-sqlx`) uses `BOOLEAN`, `BIGINT`, `DOUBLE PRECISION`, `NUMERIC` (for `Decimal`),
+PostgreSQL (`linqr-sqlx`) uses `BOOLEAN`, `BIGINT` (including signed microsecond `Duration` columns with checked `make_interval(secs => ...)` / `EXTRACT(EPOCH FROM ...)` temporal arithmetic), `DOUBLE PRECISION`, `NUMERIC` (for `Decimal`),
 `TEXT COLLATE "C"` (with ICU `"und-x-icu"` for Unicode `LOWER`/`UPPER` case folding), `BYTEA`
 (for byte strings), and native typed arrays (`TEXT[]`, `BIGINT[]`, `BOOLEAN[]`, `DOUBLE PRECISION[]`,
 `NUMERIC[]`, `UUID[]`, `DATE[]`, `TIMESTAMPTZ[]` with `cardinality`, `= ANY`, and `unnest` pushdown). Map `Uuid` to `UUID`, `Date` to `DATE` and `Timestamp` to `TIMESTAMPTZ`.
@@ -209,7 +209,7 @@ with non-finite zero-norm guards), and `inner_product` (`-(a <#> b)` with HNSW-f
 and recommends HNSW indexes via `IndexDialect::Postgres.advise_indexes`.
 
 Parquet (`linqr-parquet`) maps columns to native Arrow/Parquet types: `Boolean`, `Int64`, `UInt64`,
-`Float64`, `Utf8`, `Binary`, `Date32`, `Timestamp(Microsecond, UTC)`, `FixedSizeBinary(16)` for
+`Float64`, `Utf8`, `Binary`, `Date32`, `Timestamp(Microsecond, UTC)`, `Duration(Microsecond)`, `FixedSizeBinary(16)` for
 `Uuid`, `FixedSizeBinary(24)` (`Decimal::to_ordered_bytes()`) for `Decimal`, and
 `FixedSizeList<Float32>` for `Vector<N>`. `linqr_store::columnar` projects only referenced leaf
 columns via Parquet `ProjectionMask` and prunes row groups using infallible stage-0 and
@@ -380,7 +380,7 @@ Use `reason::<T>()` to inspect a nested cause such as `SqliteRefusal`, `SqlxRefu
 ## Conformance matrix
 
 Each column below represents an execution mode. `certify` checks its results and
-runs 31 deliberately altered implementations to test the suite itself. Each mode
+runs 34 deliberately altered implementations to test the suite itself. Each mode
 must pass all six mandatory capabilities. A refusal means the mode cannot cover
 the entire capability. Individual queries in that category may still work.
 For instance, a simple distinct projection can work on SQLx SQLite even though
@@ -437,3 +437,6 @@ MongoDB (sync and async) and Qdrant measure execution against live servers. (`Te
 | `VectorDistance` |  | verified | refused | refused | verified | verified | refused | verified | verified | verified |
 | `GroupWindow` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
 | `ArrayColumn` |  | verified | refused | verified | verified | verified | verified | verified | verified | verified |
+| `NonEquiOuterJoin` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `DurationColumn` |  | verified | refused | verified | verified | verified | verified | verified | verified | verified |
+| `AnalyticWindow` |  | verified | refused | verified | verified | verified | verified (single-key `rank`/`dense_rank`) | verified | verified | verified |

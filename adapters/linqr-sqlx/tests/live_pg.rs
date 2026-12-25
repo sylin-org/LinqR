@@ -838,3 +838,200 @@ async fn checked_values_round_trip_without_replacing_a_table() -> anyhow::Result
     db.drop_table(&name).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_non_c_collation_column_preserves_binary_semantics() -> anyhow::Result<()> {
+    let Some(uri) = discover_uri() else {
+        return Ok(());
+    };
+    let db = Postgres::connect(&uri).await?;
+    let pool = db.pool().unwrap();
+    let table_name = next_table_name("non_c_coll");
+
+    #[derive(Queryable, Clone, Debug, PartialEq, Eq)]
+    struct Token {
+        id: i64,
+        code: String,
+        score: i64,
+    }
+
+    // Create a table whose `code` column uses a locale collation (`und-x-icu` orders `'a' < 'B'`,
+    // opposite to byte/codepoint `COLLATE "C"` where `'B' < 'a'`). Fall back to `en_US.utf8`
+    // only if ICU collations are absent.
+    let create_icu = format!(
+        "CREATE TABLE \"{table_name}\" (id BIGINT NOT NULL, code TEXT COLLATE \"und-x-icu\" NOT NULL, score BIGINT NOT NULL)"
+    );
+    if sqlx::query(sqlx::AssertSqlSafe(create_icu))
+        .execute(pool)
+        .await
+        .is_err()
+    {
+        let create_utf8 = format!(
+            "CREATE TABLE \"{table_name}\" (id BIGINT NOT NULL, code TEXT COLLATE \"en_US.utf8\" NOT NULL, score BIGINT NOT NULL)"
+        );
+        if sqlx::query(sqlx::AssertSqlSafe(create_utf8))
+            .execute(pool)
+            .await
+            .is_err()
+        {
+            // Minimal Alpine/musl PostgreSQL without ICU or locale collations.
+            return Ok(());
+        }
+    }
+
+    let rows = vec![
+        Token {
+            id: 1,
+            code: "b".into(),
+            score: 10,
+        },
+        Token {
+            id: 2,
+            code: "B".into(),
+            score: 20,
+        },
+        Token {
+            id: 3,
+            code: "a".into(),
+            score: 30,
+        },
+        Token {
+            id: 4,
+            code: "A".into(),
+            score: 40,
+        },
+        Token {
+            id: 5,
+            code: "Ab".into(),
+            score: 50,
+        },
+        Token {
+            id: 6,
+            code: "aa".into(),
+            score: 60,
+        },
+    ];
+    for r in &rows {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO \"{table_name}\" (id, code, score) VALUES ($1, $2, $3)"
+        )))
+        .bind(r.id)
+        .bind(&r.code)
+        .bind(r.score)
+        .execute(pool)
+        .await?;
+    }
+
+    let tbl = db.table_named::<Token>(&table_name);
+
+    // 1. Order by `code`: byte-wise `"A" < "Ab" < "B" < "a" < "aa" < "b"` (unlike ICU `'a' < 'A'`).
+    let order_plan = Token::plan().order_by(|t| t.code).select(|t| t.code);
+    assert_eq!(
+        order_plan.on(&tbl).all().await?,
+        order_plan.on(&rows).all()?
+    );
+
+    // 2. Range comparison `code < "a"` selects uppercase `"A"`, `"Ab"`, `"B"` only.
+    let range_plan = Token::plan()
+        .query(|t| t.code < "a")
+        .order_by(|t| t.id)
+        .select(|t| t.id);
+    assert_eq!(
+        range_plan.on(&tbl).all().await?,
+        range_plan.on(&rows).all()?
+    );
+
+    // 3. `group_by` and `window_by` preserve exact case-sensitive groups/partitions.
+    let grp_plan = Token::plan()
+        .group_by(|t| t.code)
+        .select(|g| (g.key(), g.score.sum()))
+        .order_by(|r| r.0);
+    assert_eq!(grp_plan.on(&tbl).all().await?, grp_plan.on(&rows).all()?);
+
+    let win_plan = Token::plan()
+        .window()
+        .order_by(|t| t.code)
+        .select(|w| (w.code, w.row_number(), w.running_sum(w.score)))
+        .order_by(|r| r.1);
+    assert_eq!(win_plan.on(&tbl).all().await?, win_plan.on(&rows).all()?);
+
+    db.drop_table(&table_name).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_tight_pool_saturation_recovers_after_cancellation() -> anyhow::Result<()> {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::task::{Context, Waker};
+
+    let Some(uri) = discover_uri() else {
+        return Ok(());
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&uri)
+        .await?;
+    let db = Arc::new(Postgres::from_pool(pool));
+    let tname = next_table_name("pool_sat");
+
+    #[derive(Queryable, Clone, Debug, PartialEq, Eq)]
+    struct BucketRow {
+        #[linqr(key)]
+        id: i64,
+        bucket: i64,
+        amount: i64,
+    }
+
+    let rows: Vec<BucketRow> = (1..=400)
+        .map(|i| BucketRow {
+            id: i,
+            bucket: i % 16,
+            amount: i * 3,
+        })
+        .collect();
+    db.create_table_named(&tname, &rows).await?;
+
+    let mut handles = Vec::new();
+    for worker in 0..24usize {
+        let db = Arc::clone(&db);
+        let tname = tname.clone();
+        handles.push(tokio::spawn(async move {
+            let tbl = db.table_named::<BucketRow>(tname);
+            if worker.is_multiple_of(2) {
+                let mut fut = pin!(
+                    tbl.window_by(|r| r.bucket)
+                        .order_by(|r| r.id)
+                        .select(|w| (w.id, w.running_sum(w.amount)))
+                        .all()
+                );
+                for _ in 0..(1 + (worker % 3)) {
+                    let ready = {
+                        let mut cx = Context::from_waker(Waker::noop());
+                        fut.as_mut().poll(&mut cx).is_ready()
+                    };
+                    if ready {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            } else {
+                let count = tbl
+                    .query(|r| r.bucket == (worker as i64 % 16))
+                    .count()
+                    .await
+                    .unwrap();
+                assert_eq!(count, 25);
+            }
+        }));
+    }
+    for h in handles {
+        h.await?;
+    }
+
+    let tbl = db.table_named::<BucketRow>(&tname);
+    assert_eq!(tbl.count().await?, 400);
+    db.drop_table(&tname).await?;
+    Ok(())
+}

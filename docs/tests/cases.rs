@@ -577,6 +577,17 @@ mod reference {
         example!(measures);
         example!(group_window);
         assert_eq!(ids(top_per_tenant), [1, 2, 5]);
+        example!(analytic_window);
+        assert_eq!(
+            ranked,
+            [
+                (1, 3, Some(3), 9),
+                (2, 4, Some(5), 17),
+                (3, 1, None, 1),
+                (4, 2, Some(1), 4),
+                (5, 1, None, 13),
+            ]
+        );
         example!(watch);
         Ok(())
     }

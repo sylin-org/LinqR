@@ -143,6 +143,7 @@ jobs:
       - run: cargo +stable test --locked --release -p linqr-qdrant --tests -- --include-ignored
       - run: cargo +stable test --locked --release -p linqr-sqlx --tests -- --include-ignored
       - run: cargo +stable test --locked --release -p linqr-mongodb --test live -- --include-ignored
+      - run: cargo +stable test --locked --release -p linqr-integration --test cancellation_stress --test resource_limits
       - run: cargo +stable run --locked --release --manifest-path examples/eligibility/Cargo.toml
       - run: cargo +stable test --locked --release -p linqr-doc-tests
       - name: Verify keyed subscription strategies against the independent oracle

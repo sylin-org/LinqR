@@ -74,7 +74,8 @@ idiomatic `PascalCase` Rust variants and declaration-order comparison. See
 | `Decimal` | exact base-10 fixed-point (96-bit, scale 0..=28) | `==` `<` | `linqr::Decimal` (or optional `rust_decimal::Decimal`) supports checked `+ - * /`, `sum`, `min`, `max`, `avg`, and `group_by` keys |
 | `String`, `char` | text | `==` `<` | `String` supports `starts_with`, `ends_with`, `contains`, `to_lowercase`, `to_uppercase`, `istarts_with`, `iends_with`, `icontains`, `ieq`, `len`, `chars().count()` and Unicode whitespace `trim` |
 | `Vec<u8>` | byte string | `==` `<` | sorts byte-wise, a prefix first |
-| `Timestamp` | an instant, to the microsecond, UTC | `==` `<` | `linqr::Timestamp` (optional `chrono::DateTime<Utc>`, `time::OffsetDateTime`, `jiff::Timestamp`) |
+| `Timestamp` | an instant, to the microsecond, UTC | `==` `<` | `linqr::Timestamp` (optional `chrono::DateTime<Utc>`, `time::OffsetDateTime`, `jiff::Timestamp`). Supports checked `Timestamp +/- Duration -> Timestamp` and `Timestamp - Timestamp -> Duration`. |
+| `Duration` | signed microsecond span (`i64`) | `==` `<` | `linqr::Duration` (`ISO-8601` display). Supports checked `Duration +/- Duration`, unary `-Duration`, `.sum()`, `.min()`, `.max()`, `group_by` keys, and `Vec<Duration>`. |
 | `Date` | a calendar day | `==` `<` | `linqr::Date` (optional `chrono::NaiveDate`, `time::Date`, `jiff::civil::Date`) |
 | `Uuid` | 16 bytes | `==` `<` | `linqr::Uuid` sorts byte-wise (optional `uuid::Uuid`) |
 | `Vector<N>` | fixed-dimension `f32` vector (`1 <= N <= 65535`) | `==` | Finite coordinates (`-0.0 == 0.0`). Supports exact `l2_distance`, `cosine_distance` and `inner_product` returning `f64` (orderable for exact Top-K) in both closures and `q!`. |
@@ -464,12 +465,30 @@ let top_per_tenant = tickets
 
 Per-group windows emit rows in unspecified cross-partition order (like `group_by`), so append `.order_by(..)` when a total delivery order is needed. They push down across SQLite, PostgreSQL, JsonDoc, MongoDB, Parquet, Redb, and Qdrant.
 
+### Row-preserving analytic windows
+
+Unlike `group_by(..).select(..)`, which collapses each group into one summary row, `.window()` and `.window_by(|t| key)` preserve every surviving row and attach window columns: `row_number()`, `rank()`, `dense_rank()`, `lag(val, offset)`, `lead(val, offset)`, running aggregates (`running_count()`, `running_sum(val)`, `running_min(val)`, `running_max(val)`, `running_avg(val)`), full-partition frames (`partition().sum(val)`), and explicit row frames (`rows(FrameBound::Preceding(1), FrameBound::CurrentRow).sum(val)`).
+
+<!-- example: analytic_window -->
+```rust
+let ranked = tickets
+    .window_by(|t| t.tenant_id)
+    .order_by(|t| (t.points, t.id))
+    .select(|w| (w.id, w.row_number(), w.lag(w.points, 1), w.running_sum(w.points)))
+    .order_by(|r| r.0)
+    .all()?;
+```
+
+Analytic windows compose cleanly with downstream `.query(..)`, `.order_by(..)`, `.skip(..)`, `.take(..)`, and `q!` selectors (`w.value(q!(|t| t.points))`), and push down to SQL `OVER (PARTITION BY ... ORDER BY ... ROWS BETWEEN ...)` (with checked window functions on managed SQLite and PostgreSQL) and document `$setWindowFields`.
+
 ## Joins and relationships
 
 Name the two roles once. `join` emits each matching pair. `left_join` also
 keeps unmatched parents, with optional right fields. `with` and `without`
 keep each qualifying parent occurrence once. Combine equalities with `&&`
-for a composite key.
+for a composite key, or write arbitrary cross-entity non-equijoin (theta)
+predicates (`o.id == i.order_id && i.qty > o.min_qty`, range checks, or pure
+inequalities), which evaluate before `left_join` null-padding across all tiers.
 
 For one use, write `orders.join(items.on(|o, i| o.id == i.order_id))`.
 The enclosing join supplies the row types. Inline keys are noncapturing.

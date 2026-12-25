@@ -70,6 +70,7 @@ Read each row independently. `open` stands for `tickets.query(|t| t.open)`.
 | `select_fields` | Import `linqr_wire::SelectFields` to present permitted paths as JSON. A trusted plan takes `&[FieldId]` for `ScalarRow` output. | `table.under(&permit).select_fields(&["id", "title"])?.all()?` |
 | `distinct` | Deduplicate rows or projected values. | `open.select(\|t\| t.owner).distinct()` |
 | `group_by` + `top` / `bottom` | Keep the highest or lowest `n` rows per partition (or `.order_by(..).skip(..).take(..)`). | `tickets.group_by(\|t\| t.owner).top(3, \|t\| (t.points, t.id))` |
+| `window` / `window_by` | Row-preserving analytic windows (`row_number`, `rank`, `dense_rank`, `lag`, `lead`, `running_sum`/`count`/`min`/`max`/`avg`, `rows(start, end)`, `partition()`). | `txs.window_by(\|t\| t.acct).order_by(\|t\| (t.ts, t.id)).select(\|w\| (w.id, w.row_number(), w.running_sum(w.amount)))` |
 ## Control access
 
 | Use | What it does | Example |
@@ -120,7 +121,7 @@ On vectors whose elements implement `Ord`, call `LinqSource::max(&tickets, |t| t
 
 | Use | What it does | Example |
 | --- | --- | --- |
-| `join` / `left_join` | Inner and left outer joins within one database (`NullableRow<R>` on the right of `left_join`, multi-row `q!(\|a, b\| ..)` supported). | `orders.join(items.on(\|o, i\| o.id == i.order_id))` |
+| `join` / `left_join` | Inner and left outer joins within one database, supporting equijoin, composite, and non-equijoin (theta) `on` predicates (`NullableRow<R>` on the right of `left_join`, multi-row `q!(\|a, b\| ..)` supported). | `orders.left_join(items.on(\|o, i\| o.id == i.order_id && i.qty > o.min_qty))` |
 | `locally` | Join different sources under one input row budget. Each branch keeps its scope. | `let (o, t) = locally((&orders, &tiers), 500); o.join(t.on(\|o, t\| o.tier_id == t.id))` |
 | `with` / `without` | Keep each parent once if the relationship holds / fails. Supports correlated `on` residuals and `at_least(n)`, `at_most(n)`, `exactly(n)`, `every(rule.test())`, `every_with(\|o, i\| ...)`, or `sum(value).{above, at_least, below, at_most}(n)`. | `orders.with(items.on(\|o, i\| o.id == i.order_id && i.price > o.limit))` |
 

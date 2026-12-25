@@ -45,6 +45,10 @@ The records below link each milestone to its implementation or measurements.
 | M12.2 | Count rows and reduce values in totals and groups | Implemented | [Measures on values](#m122--measures-on-values), [query guide](QUERY.md#group-members-or-compute-measures) |
 | M12.3 | Start with the business request and add concepts as the request grows | Implemented | [Business workflows](#m123--business-workflows), [20 requests](../integration/tests/business_flows.rs) |
 | M12.4 | Select rows with one verb and keep untyped Rust closures | Implemented | [One predicate vocabulary](#m124--one-predicate-vocabulary), [conditions](QUERY.md#rules-plans-and-questions) |
+| M13.1 | Non-equijoin inner and left outer joins across SQL, document, columnar, KV, and vector tiers | Implemented | [Joins](QUERY.md#joins-and-relationships), [provider matrix](PROVIDERS.md#conformance-matrix) |
+| M13.2 | Signed microsecond `Duration` column type, checked temporal arithmetic, and `Vec<Duration>` | Implemented | [Column types](QUERY.md#column-types), [provider matrix](PROVIDERS.md#conformance-matrix) |
+| M13.3 | Row-preserving analytic windows (`.window()` / `.window_by(..)`: ranking, `lag`/`lead`, running & row-framed aggregates) | Implemented | [Analytic windows](QUERY.md#row-preserving-analytic-windows), [provider matrix](PROVIDERS.md#conformance-matrix) |
+| M13.4 | Multi-version PG 16/17, MongoDB `rs0` replica-set & non-default collation verification, 64-column & 10k-group resource limits | Implemented | [`resource_limits.rs`](../integration/tests/resource_limits.rs), [`live_pg.rs`](../adapters/linqr-sqlx/tests/live_pg.rs), [`live.rs`](../adapters/linqr-mongodb/tests/live.rs) |
 
 <a id="m5-give-time-an-explicit-meaning"></a>
 
@@ -1291,8 +1295,8 @@ These open questions will be prioritized as concrete workloads require them:
 | --- | --- |
 | How can capture stay cheap on small inputs? | Measure fresh and saved predicates over nullable fields and text alongside the [native loop](VERIFICATION.md#the-open-tickets-benchmark). A reused closure site must observe current values. |
 | Which combinations of fields establish a unique order after projection and grouping? | Composite `#[linqr(key)]` establishes entity sort and `seek_after` uniqueness; extend proof coverage to projected and grouped shapes across consecutive pages with ties and missing values. |
-| How should queries over group members and related rows compose? | Per-group Top-K windows (`group_by(..).top`/`bottom`/`order_by(..).skip(..).take(..)`) and correlated semi-joins (`on` residuals, `every_with`, `at_most`, `exactly`, `RelatedSum` bounds) are implemented and certified; remaining work covers analytic window frames (`LAG`/`LEAD`/running sums) and non-equijoin outer joins. |
-| Which field types merit a portable representation? | `#[linqr(transparent)]` newtypes and homogeneous `Vec<T>` (`T: ArrayElem`) array columns (`contains`, `len`, `is_empty`, `any`, `all`) are implemented and certified across SQL, document, columnar, KV, and vector engines; remaining candidates are `Duration` and `SystemTime`. |
+| How should queries over group members and related rows compose? | Per-group Top-K windows (`group_by(..).top`/`bottom`/`order_by(..).skip(..).take(..)`), row-preserving analytic windows (`.window()` / `.window_by(..)`), correlated semi-joins, and non-equijoin inner/left outer joins are implemented and certified across all tiers. |
+| Which field types merit a portable representation? | `#[linqr(transparent)]` newtypes, homogeneous `Vec<T>` (`T: ArrayElem`) array columns, and signed microsecond `Duration` columns with checked temporal arithmetic are implemented and certified across SQL, document, columnar, KV, and vector engines. |
 | Which collection queries can yield earlier? | Compare time to first row and retained memory for incremental traversal, owned sets, and maps while preserving the first observable error on short reads. |
 
 ## Live subscriptions
@@ -1315,7 +1319,7 @@ acquisition costs. Neither rule belongs in the library.
 
 - Exact arithmetic: extend provider support for decimal division only where exact quotients, division by zero, inexact results, and overflow stay distinct, and benchmark ordered reductions on large groups before changing execution strategies.
 - Relational plans: compare index advice against actual query plans under repeated sorts, windows, and declaration-ordered enums, and check when a mapped column should vary between two bindings of the same Rust entity.
-- Documents: measure index use for expressions and enum ordering, test MongoDB replica sets, sharded clusters, and non-default collations, and require a stable unique order before comparing paged results.
+- Documents: measure index use for expressions and enum ordering, extend replica-set coverage (`rs0` and non-default collations are verified) to sharded clusters, and require a stable unique order before comparing paged results.
 - Validation: evaluate a bridge for the Rust `validator` crate that keeps rule definitions, severities, and field paths in one policy.
 
 <a id="8-horizon"></a>
@@ -1325,8 +1329,8 @@ See [M8](#m8--thin-adapters) for the comparison of planned and observed work.
 
 | Area | Next check |
 | --- | --- |
-| Live databases | CI requires live Qdrant, PostgreSQL with `pgvector` and MongoDB. Extend coverage to other server versions, deployment topologies and collations. |
-| Resource limits | Vary group size, document width, and connection budgets. Cancel reads while waiting for a connection or refill and confirm subsequent reads succeed. |
+| Live databases | CI requires live Qdrant, PostgreSQL 17 with `pgvector`, and MongoDB 9.0; local/release runs also verify PostgreSQL 16, MongoDB `rs0` replica sets, and non-default collations. Remaining work: sharded MongoDB clusters and non-x86 architectures. |
+| Resource limits | Wide 64-column entities, 10,000-group aggregations, 10,000-row analytic windows, and tight-pool mid-wait cancellation are verified; remaining work covers multi-GB out-of-core streaming benchmarks. |
 | Optimizations | Test proposed caches against updates and changed parameter bindings. Cross-run totals require an immutable snapshot or an explicit version contract. |
 | Portability | Reuse the same datasets across execution modes, comparing values, ordering, and first observable error. |
 
