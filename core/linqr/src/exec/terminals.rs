@@ -7,6 +7,10 @@ use super::*;
 
 /// Argument conversion for `.find(key)` preserving integer literal inference (`orders.find(42)`,
 /// `tenant_orders.find((42, 1))`) while accepting `&K` and `&str` for `String` keys.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be used as a lookup key for `{K}` in `.find(key)`",
+    note = "pass a value (or reference / `&str` for `String`, or tuple for composite `#[linqr(key)]`) matching the entity's key type `{K}`"
+)]
 pub trait KeyArg<K> {
     fn push_key_scalars(self, out: &mut Vec<Scalar>);
     fn single_scalar(&self) -> Option<Scalar> {
@@ -58,21 +62,28 @@ tuple_key_arg!(K1: A1.0, K2: A2.1, K3: A3.2, K4: A4.3, K5: A5.4, K6: A6.5);
 tuple_key_arg!(K1: A1.0, K2: A2.1, K3: A3.2, K4: A4.3, K5: A5.4, K6: A6.5, K7: A7.6);
 tuple_key_arg!(K1: A1.0, K2: A2.1, K3: A3.2, K4: A4.3, K5: A5.4, K6: A6.5, K7: A7.6, K8: A8.7);
 
-fn append_top_order<T: Queryable, O: Queryable, M: StagedMode, K: IntoOrder<O>, F: Fn(&O::Proxy) -> K>(
+fn append_top_order<
+    T: Queryable,
+    O: Queryable,
+    M: StagedMode,
+    K: IntoOrder<O>,
+    F: Fn(&O::Proxy) -> K,
+>(
     plan: Plan<T, O, M>,
     n: usize,
     f: F,
 ) -> Plan<T, O, M::Staged> {
     let had_error = plan.capture_error().is_some();
     let mut ordered = plan.sort(f);
-    if !had_error && ordered.capture_error().is_none() {
-        if let Some(LogicalStage::Sort(keys)) = ordered.logical.data_mut().stages.last_mut() {
-            for spec in keys {
-                spec.dir = match spec.dir {
-                    SortDir::Asc => SortDir::Desc,
-                    SortDir::Desc => SortDir::Asc,
-                };
-            }
+    if !had_error
+        && ordered.capture_error().is_none()
+        && let Some(LogicalStage::Sort(keys)) = ordered.logical.data_mut().stages.last_mut()
+    {
+        for spec in keys {
+            spec.dir = match spec.dir {
+                SortDir::Asc => SortDir::Desc,
+                SortDir::Desc => SortDir::Asc,
+            };
         }
     }
     ordered.take(n)
@@ -111,7 +122,12 @@ impl<T: Queryable, Out, M> Plan<T, Out, M> {
     where
         Out: FromRow,
     {
-        Question::page(self.logical.clone(), cursor.cloned(), limit, SeekOp(PhantomData))
+        Question::page(
+            self.logical.clone(),
+            cursor.cloned(),
+            limit,
+            SeekOp(PhantomData),
+        )
     }
 }
 
@@ -121,16 +137,13 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
     where
         O: HasKey,
     {
-        if self.logical.is_empty_plan() && O::KEY_FIELDS.len() == 1 {
-            if let Some(val) = key.single_scalar() {
-                if let Some(known) = crate::ir::KnownExpr::integer(
-                    O::KEY_FIELDS[0],
-                    crate::ir::CmpOp::Eq,
-                    &val,
-                ) {
-                    return Plan::from_logical(LogicalPlan::from_known_filter(known)).first();
-                }
-            }
+        if self.logical.is_empty_plan()
+            && O::KEY_FIELDS.len() == 1
+            && let Some(val) = key.single_scalar()
+            && let Some(known) =
+                crate::ir::KnownExpr::integer(O::KEY_FIELDS[0], crate::ir::CmpOp::Eq, &val)
+        {
+            return Plan::from_logical(LogicalPlan::from_known_filter(known)).first();
         }
         let mut values = Vec::with_capacity(O::KEY_FIELDS.len());
         key.push_key_scalars(&mut values);
@@ -174,7 +187,6 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
     {
         self.clone().sort(f).take(n).all()
     }
-
 }
 
 /// A saved row decoder inherits ownership from the prefix just like `Plan::then`.
@@ -216,7 +228,9 @@ impl<M, O> After<M> for Measures<O> {
 }
 impl<M, O> After<M> for SeekOp<O> {
     type Decoder = Self;
-    fn after(&self) -> Self { self.clone() }
+    fn after(&self) -> Self {
+        self.clone()
+    }
 }
 #[cfg(feature = "policy")]
 impl<M: WholeRowMode, T: Queryable> After<M> for Policy<T> {
@@ -226,22 +240,42 @@ impl<M: WholeRowMode, T: Queryable> After<M> for Policy<T> {
     }
 }
 
-impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>, D> Query<S, O, M, I, D> {
-    /// Compose the saved question with the current output before opening the source.
-    pub fn ask<K: After<M>>(
-        self,
-        suffix: &Question<O, K>,
-    ) -> AnswerOf<S, Question<S::Entity, K::Decoder>, D>
-    where
-        D: Answer<S, Question<S::Entity, K::Decoder>>,
-    {
-        self.delivery.answer(self.source.resolve(), suffix.prepend(self.plan))
+/// Target accepted by [`Query::ask`]: a saved [`Question`] or a reviewed [`Checked`](crate::guard::Checked) question.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a saved question that can be passed to `.ask(...)`",
+    note = "finish a `Rule` or `Plan` with a terminal such as `.all()`, `.first()`, or `.count()`, or use `.query(rule.test())`"
+)]
+pub trait AskTarget<S: LinqSource, O: Queryable, M, D> {
+    type Output;
+    fn ask_on(self, source: S, plan: Plan<S::Entity, O, M>, delivery: D) -> Self::Output;
+}
+
+impl<S: LinqSource, O: Queryable, M, D, K: After<M>> AskTarget<S, O, M, D> for &Question<O, K>
+where
+    D: Answer<S, Question<S::Entity, K::Decoder>>,
+{
+    type Output = AnswerOf<S, Question<S::Entity, K::Decoder>, D>;
+    fn ask_on(self, source: S, plan: Plan<S::Entity, O, M>, delivery: D) -> Self::Output {
+        delivery.answer(source, self.prepend(plan))
     }
 }
 
+impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>, D> Query<S, O, M, I, D> {
+    /// Compose the saved question with the current output before opening the source.
+    pub fn ask<Q: AskTarget<S, O, M, D>>(self, suffix: Q) -> Q::Output {
+        suffix.ask_on(self.source.resolve(), self.plan, self.delivery)
+    }
+}
+
+type QueryAnswer<S, Op, D = ()> = AnswerOf<S, Question<<S as LinqSource>::Entity, Op>, D>;
+type MeasureAnswer<S, Out, D = ()> = QueryAnswer<S, Measures<Out>, D>;
+type ExtremaAnswer<S, O, P, D = ()> =
+    MeasureAnswer<S, Option<<<P as IntoSelect<O>>::Out as crate::group::Measure>::Base>, D>;
+
 impl<S: LinqSource, Out, M, I: crate::join::QueryInput<S>, D> Query<S, Out, M, I, D> {
     /// Fetches all selected rows.
-    pub fn all(self) -> AnswerOf<S, Question<S::Entity, AllOp<Out, M>>, D>
+    pub fn all(self) -> QueryAnswer<S, AllOp<Out, M>, D>
     where
         D: Answer<S, Question<S::Entity, AllOp<Out, M>>>,
     {
@@ -249,124 +283,129 @@ impl<S: LinqSource, Out, M, I: crate::join::QueryInput<S>, D> Query<S, Out, M, I
     }
 
     /// Fetches at most the first selected row.
-    pub fn first(self) -> AnswerOf<S, Question<S::Entity, FirstOp<Out, M>>, D>
+    pub fn first(self) -> QueryAnswer<S, FirstOp<Out, M>, D>
     where
         D: Answer<S, Question<S::Entity, FirstOp<Out, M>>>,
     {
-        self.delivery.answer(self.source.resolve(), self.plan.first())
+        self.delivery
+            .answer(self.source.resolve(), self.plan.first())
     }
 
     /// Collects selected rows into `Dest` (`HashSet`, `BTreeSet`, `HashMap`, `BTreeMap`, `VecDeque`, `Vec`).
-    pub fn collect<Dest>(self) -> AnswerOf<S, Question<S::Entity, CollectOp<Out, Dest, M>>, D>
+    pub fn collect<Dest>(self) -> QueryAnswer<S, CollectOp<Out, Dest, M>, D>
     where
         D: Answer<S, Question<S::Entity, CollectOp<Out, Dest, M>>>,
     {
-        self.delivery.answer(self.source.resolve(), self.plan.collect())
+        self.delivery
+            .answer(self.source.resolve(), self.plan.collect())
     }
 
     /// Counts the surviving rows (after `skip` / `take` windows).
-    pub fn count(self) -> AnswerOf<S, Question<S::Entity, RowCount>, D>
+    pub fn count(self) -> QueryAnswer<S, RowCount, D>
     where
         D: Answer<S, Question<S::Entity, RowCount>>,
     {
-        self.delivery.answer(self.source.resolve(), self.plan.count())
+        self.delivery
+            .answer(self.source.resolve(), self.plan.count())
     }
 
     /// Tests whether at least one row survives.
-    pub fn exists(self) -> AnswerOf<S, Question<S::Entity, Exists>, D>
+    pub fn exists(self) -> QueryAnswer<S, Exists, D>
     where
         D: Answer<S, Question<S::Entity, Exists>>,
     {
-        self.delivery.answer(self.source.resolve(), self.plan.exists())
+        self.delivery
+            .answer(self.source.resolve(), self.plan.exists())
     }
 
     /// Tests whether at least `n` rows survive.
-    pub fn at_least(self, n: usize) -> AnswerOf<S, Question<S::Entity, Cardinality>, D>
+    pub fn at_least(self, n: usize) -> QueryAnswer<S, Cardinality, D>
     where
         D: Answer<S, Question<S::Entity, Cardinality>>,
     {
-        self.delivery.answer(self.source.resolve(), self.plan.at_least(n))
+        self.delivery
+            .answer(self.source.resolve(), self.plan.at_least(n))
     }
 
     /// Tests whether exactly `n` rows survive.
-    pub fn exactly(self, n: usize) -> AnswerOf<S, Question<S::Entity, Cardinality>, D>
+    pub fn exactly(self, n: usize) -> QueryAnswer<S, Cardinality, D>
     where
         D: Answer<S, Question<S::Entity, Cardinality>>,
     {
-        self.delivery.answer(self.source.resolve(), self.plan.exactly(n))
+        self.delivery
+            .answer(self.source.resolve(), self.plan.exactly(n))
     }
 
     /// Executes stateless keyset pagination after `cursor` for up to `limit` items.
-    pub fn seek_after(
-        self,
-        cursor: Option<&Cursor>,
-        limit: usize,
-    ) -> AnswerOf<S, Question<S::Entity, SeekOp<Out>>, D>
+    pub fn seek_after(self, cursor: Option<&Cursor>, limit: usize) -> QueryAnswer<S, SeekOp<Out>, D>
     where
         Out: FromRow,
         D: Answer<S, Question<S::Entity, SeekOp<Out>>>,
     {
-        self.delivery.answer(self.source.resolve(), self.plan.seek_after(cursor, limit))
+        self.delivery
+            .answer(self.source.resolve(), self.plan.seek_after(cursor, limit))
     }
 }
 
 impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>, D> Query<S, O, M, I, D> {
     /// Fetches a single entity by its primary key (`O::KEY_FIELDS`).
-    pub fn find<K: KeyArg<O::Key>>(self, key: K) -> AnswerOf<S, Question<S::Entity, FirstOp<O, M>>, D>
+    pub fn find<K: KeyArg<O::Key>>(self, key: K) -> QueryAnswer<S, FirstOp<O, M>, D>
     where
         O: HasKey,
         D: Answer<S, Question<S::Entity, FirstOp<O, M>>>,
     {
-        self.delivery.answer(self.source.resolve(), self.plan.find(key))
+        self.delivery
+            .answer(self.source.resolve(), self.plan.find(key))
     }
 
     /// Universal quantifier: `true` iff every surviving row satisfies `f`.
-    pub fn every<R, F>(self, f: F) -> AnswerOf<S, Question<S::Entity, NotExists>, D>
+    pub fn every<R, F>(self, f: F) -> QueryAnswer<S, NotExists, D>
     where
         R: IntoFilter<O>,
         F: Fn(&O::Proxy) -> R,
         D: Answer<S, Question<S::Entity, NotExists>>,
     {
-        self.delivery.answer(self.source.resolve(), self.plan.every(f))
+        self.delivery
+            .answer(self.source.resolve(), self.plan.every(f))
     }
 
     /// Negated existential quantifier: `true` iff zero surviving rows satisfy `f`.
-    pub fn none<R, F>(self, f: F) -> AnswerOf<S, Question<S::Entity, NotExists>, D>
+    pub fn none<R, F>(self, f: F) -> QueryAnswer<S, NotExists, D>
     where
         R: IntoFilter<O>,
         F: Fn(&O::Proxy) -> R,
         D: Answer<S, Question<S::Entity, NotExists>>,
     {
-        self.delivery.answer(self.source.resolve(), self.plan.none(f))
+        self.delivery
+            .answer(self.source.resolve(), self.plan.none(f))
     }
 
     /// Top-`n` rows ordered descending by `f`.
-    pub fn top<K, F>(self, n: usize, f: F) -> AnswerOf<S, Question<S::Entity, AllOp<O, M::Staged>>, D>
+    pub fn top<K, F>(self, n: usize, f: F) -> QueryAnswer<S, AllOp<O, M::Staged>, D>
     where
         M: StagedMode,
         K: IntoOrder<O>,
         F: Fn(&O::Proxy) -> K,
         D: Answer<S, Question<S::Entity, AllOp<O, M::Staged>>>,
     {
-        self.delivery.answer(self.source.resolve(), self.plan.top(n, f))
+        self.delivery
+            .answer(self.source.resolve(), self.plan.top(n, f))
     }
 
     /// Bottom-`n` rows ordered ascending by `f`.
-    pub fn bottom<K, F>(self, n: usize, f: F) -> AnswerOf<S, Question<S::Entity, AllOp<O, M::Staged>>, D>
+    pub fn bottom<K, F>(self, n: usize, f: F) -> QueryAnswer<S, AllOp<O, M::Staged>, D>
     where
         M: StagedMode,
         K: IntoOrder<O>,
         F: Fn(&O::Proxy) -> K,
         D: Answer<S, Question<S::Entity, AllOp<O, M::Staged>>>,
     {
-        self.delivery.answer(self.source.resolve(), self.plan.bottom(n, f))
+        self.delivery
+            .answer(self.source.resolve(), self.plan.bottom(n, f))
     }
 
     /// Sums `f` with checked associative accumulation.
-    pub fn sum<P, F>(
-        self,
-        f: F,
-    ) -> AnswerOf<S, Question<S::Entity, Measures<crate::group::TotalOf<P::Out>>>, D>
+    pub fn sum<P, F>(self, f: F) -> MeasureAnswer<S, crate::group::TotalOf<P::Out>, D>
     where
         P: IntoSelect<O>,
         P::Out: crate::group::Measure,
@@ -374,11 +413,12 @@ impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>, D> Query<S, 
         F: Fn(&O::Proxy) -> P,
         D: Answer<S, Question<S::Entity, Measures<crate::group::TotalOf<P::Out>>>>,
     {
-        self.delivery.answer(self.source.resolve(), self.plan.sum(f))
+        self.delivery
+            .answer(self.source.resolve(), self.plan.sum(f))
     }
 
     /// Computes the arithmetic mean of `f` (`None` on empty or all-null input).
-    pub fn avg<P, F>(self, f: F) -> AnswerOf<S, Question<S::Entity, Measures<Option<f64>>>, D>
+    pub fn avg<P, F>(self, f: F) -> MeasureAnswer<S, Option<f64>, D>
     where
         P: IntoSelect<O>,
         P::Out: crate::group::Measure,
@@ -386,46 +426,50 @@ impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>, D> Query<S, 
         F: Fn(&O::Proxy) -> P,
         D: Answer<S, Question<S::Entity, Measures<Option<f64>>>>,
     {
-        self.delivery.answer(self.source.resolve(), self.plan.avg(f))
+        self.delivery
+            .answer(self.source.resolve(), self.plan.avg(f))
     }
 
     /// Computes the minimum non-null value of `f`.
-    pub fn min<P, F>(
-        self,
-        f: F,
-    ) -> AnswerOf<S, Question<S::Entity, Measures<Option<<P::Out as crate::group::Measure>::Base>>>, D>
+    pub fn min<P, F>(self, f: F) -> ExtremaAnswer<S, O, P, D>
     where
         P: IntoSelect<O>,
         P::Out: crate::group::Measure,
         F: Fn(&O::Proxy) -> P,
-        D: Answer<S, Question<S::Entity, Measures<Option<<P::Out as crate::group::Measure>::Base>>>>,
+        D: Answer<
+                S,
+                Question<S::Entity, Measures<Option<<P::Out as crate::group::Measure>::Base>>>,
+            >,
     {
-        self.delivery.answer(self.source.resolve(), self.plan.min(f))
+        self.delivery
+            .answer(self.source.resolve(), self.plan.min(f))
     }
 
     /// Computes the maximum non-null value of `f`.
-    pub fn max<P, F>(
-        self,
-        f: F,
-    ) -> AnswerOf<S, Question<S::Entity, Measures<Option<<P::Out as crate::group::Measure>::Base>>>, D>
+    pub fn max<P, F>(self, f: F) -> ExtremaAnswer<S, O, P, D>
     where
         P: IntoSelect<O>,
         P::Out: crate::group::Measure,
         F: Fn(&O::Proxy) -> P,
-        D: Answer<S, Question<S::Entity, Measures<Option<<P::Out as crate::group::Measure>::Base>>>>,
+        D: Answer<
+                S,
+                Question<S::Entity, Measures<Option<<P::Out as crate::group::Measure>::Base>>>,
+            >,
     {
-        self.delivery.answer(self.source.resolve(), self.plan.max(f))
+        self.delivery
+            .answer(self.source.resolve(), self.plan.max(f))
     }
 
     /// Computes multiple aggregate measures in a single pass.
     pub fn aggregate<Sh: crate::group::PortableGroupShape>(
         self,
         build: impl Fn(Group<O>) -> Sh,
-    ) -> AnswerOf<S, Question<S::Entity, Measures<Sh::Out>>, D>
+    ) -> MeasureAnswer<S, Sh::Out, D>
     where
         D: Answer<S, Question<S::Entity, Measures<Sh::Out>>>,
     {
-        self.delivery.answer(self.source.resolve(), self.plan.reduce(build))
+        self.delivery
+            .answer(self.source.resolve(), self.plan.reduce(build))
     }
 
     /// Pushes a [`Policy`]'s negated rules (`Must` and `Warn`) down to
@@ -433,15 +477,13 @@ impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>, D> Query<S, 
     /// to every row with at least one violation. Narrow with
     /// [`Policy::only`] to audit a single severity.
     #[cfg(feature = "policy")]
-    pub fn audit(
-        self,
-        policy: &Policy<S::Entity>,
-    ) -> AnswerOf<S, Question<S::Entity, Policy<S::Entity>>, D>
+    pub fn audit(self, policy: &Policy<S::Entity>) -> QueryAnswer<S, Policy<S::Entity>, D>
     where
         M: WholeRowMode,
         D: Answer<S, Question<S::Entity, Policy<S::Entity>>>,
     {
-        self.delivery.answer(self.source.resolve(), self.plan.audit(policy))
+        self.delivery
+            .answer(self.source.resolve(), self.plan.audit(policy))
     }
 }
 

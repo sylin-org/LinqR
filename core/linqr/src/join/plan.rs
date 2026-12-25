@@ -2,8 +2,10 @@
 //! Only the latter needs storage for an input description. No database handles,
 //! collection borrows or execution state enter a saved plan.
 use super::*;
+
+type MultiMeasures<P, T, Out> = MultiPlan<P, Question<T, Measures<Out>>>;
 use crate::exec::{AllOp, FirstOp};
-use crate::group::{Measure, Group, PortableGroupShape, TotalOf};
+use crate::group::{Group, Measure, PortableGroupShape, TotalOf};
 use crate::query::{IntoFilter, IntoOrder, IntoSelect, StagedMode};
 use crate::question::{Exists, Measures, Question, RowCount};
 
@@ -91,7 +93,8 @@ pub struct MultiPlan<P, Q> {
 /// Ask a question that needs each of the named input roles.
 pub trait AskInputs: Sized {
     fn ask<'q, P, T: Queryable, K>(
-        self, question: &'q MultiPlan<P, Question<T, K>>,
+        self,
+        question: &'q MultiPlan<P, Question<T, K>>,
     ) -> AnswerOf<P::Source, &'q Question<T, K>>
     where
         P: BindInput<Self>,
@@ -104,27 +107,41 @@ pub trait AskInputs: Sized {
 
 impl<P: InputPlan, T: Queryable, O, M> MultiPlan<P, Plan<T, O, M>> {
     fn map<Q>(&self, f: impl FnOnce(&Plan<T, O, M>) -> Q) -> MultiPlan<P, Q> {
-        MultiPlan { inputs: self.inputs.clone(), tail: f(&self.tail) }
+        MultiPlan {
+            inputs: self.inputs.clone(),
+            tail: f(&self.tail),
+        }
     }
 
     pub fn query<R: IntoFilter<O>>(&self, f: impl Fn(&O::Proxy) -> R) -> Self
-    where O: Queryable {
+    where
+        O: Queryable,
+    {
         self.map(|p| p.query(f))
     }
 
-    pub fn order_by<K: IntoOrder<O>>(&self, f: impl Fn(&O::Proxy) -> K)
-        -> MultiPlan<P, Plan<T, O, M::Staged>>
-    where O: Queryable, M: StagedMode {
+    pub fn order_by<K: IntoOrder<O>>(
+        &self,
+        f: impl Fn(&O::Proxy) -> K,
+    ) -> MultiPlan<P, Plan<T, O, M::Staged>>
+    where
+        O: Queryable,
+        M: StagedMode,
+    {
         self.map(|p| p.order_by(f))
     }
 
     pub fn skip(&self, n: impl Into<Option<usize>>) -> MultiPlan<P, Plan<T, O, M::Staged>>
-    where M: StagedMode {
+    where
+        M: StagedMode,
+    {
         self.map(|p| p.skip(n))
     }
 
     pub fn take(&self, n: impl Into<Option<usize>>) -> MultiPlan<P, Plan<T, O, M::Staged>>
-    where M: StagedMode {
+    where
+        M: StagedMode,
+    {
         self.map(|p| p.take(n))
     }
 
@@ -132,21 +149,35 @@ impl<P: InputPlan, T: Queryable, O, M> MultiPlan<P, Plan<T, O, M>> {
         self.map(Plan::first)
     }
 
-    pub fn sum<V: IntoSelect<O>>(&self, f: impl Fn(&O::Proxy) -> V)
-        -> MultiPlan<P, Question<T, Measures<TotalOf<V::Out>>>>
-    where O: Queryable, V::Out: Measure, <V::Out as Measure>::Base: Summable {
+    pub fn sum<V: IntoSelect<O>>(
+        &self,
+        f: impl Fn(&O::Proxy) -> V,
+    ) -> MultiMeasures<P, T, TotalOf<V::Out>>
+    where
+        O: Queryable,
+        V::Out: Measure,
+        <V::Out as Measure>::Base: Summable,
+    {
         self.map(|p| p.sum(f))
     }
 
-    pub fn aggregate<Sh: PortableGroupShape>(&self, build: impl Fn(Group<O>) -> Sh)
-        -> MultiPlan<P, Question<T, Measures<Sh::Out>>>
-    where O: Queryable {
+    pub fn aggregate<Sh: PortableGroupShape>(
+        &self,
+        build: impl Fn(Group<O>) -> Sh,
+    ) -> MultiPlan<P, Question<T, Measures<Sh::Out>>>
+    where
+        O: Queryable,
+    {
         self.map(|p| p.aggregate(build))
     }
 
-    pub fn select<V: IntoSelect<O>>(&self, f: impl Fn(&O::Proxy) -> V)
-        -> MultiPlan<P, Plan<T, V::Out, Projected>>
-    where O: Queryable {
+    pub fn select<V: IntoSelect<O>>(
+        &self,
+        f: impl Fn(&O::Proxy) -> V,
+    ) -> MultiPlan<P, Plan<T, V::Out, Projected>>
+    where
+        O: Queryable,
+    {
         self.map(|p| p.select(f))
     }
 
@@ -270,9 +301,18 @@ impl<L: Queryable, R: Queryable, M: WholeRowMode> With<&Rel<L, R>> for &Plan<L, 
 
 impl<L: Queryable, R: Queryable> Rel<L, R> {
     fn select_parents(&self, left: &LogicalPlan<L>, presence: bool) -> ParentPlan<L, R> {
-        let left = Branch { input: (), plan: left.clone() };
+        let left = Branch {
+            input: (),
+            plan: left.clone(),
+        };
         MultiPlan {
-            inputs: RelatedPlan::new(left, Branch::empty(), self.on.clone(), qualify::Test::Exists, presence),
+            inputs: RelatedPlan::new(
+                left,
+                Branch::empty(),
+                self.on.clone(),
+                qualify::Test::Exists,
+                presence,
+            ),
             tail: L::plan(),
         }
     }

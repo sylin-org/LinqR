@@ -184,12 +184,16 @@ pub fn bind_relational_params_with<E: RelationalValueEncoder>(
         let val = match recipe {
             BindRecipe::Direct(pid) => {
                 let idx = pid.0 as usize;
-                let param = params.get(idx).ok_or_else(|| encoder.invalid_bind_slot(idx))?;
+                let param = params
+                    .get(idx)
+                    .ok_or_else(|| encoder.invalid_bind_slot(idx))?;
                 encoder.encode_scalar(param)?
             }
             BindRecipe::JsonArray(pid) => {
                 let idx = pid.0 as usize;
-                let param = params.get(idx).ok_or_else(|| encoder.invalid_bind_slot(idx))?;
+                let param = params
+                    .get(idx)
+                    .ok_or_else(|| encoder.invalid_bind_slot(idx))?;
                 let Scalar::List(items) = param else {
                     return Err(encoder.expected_list(idx));
                 };
@@ -197,7 +201,9 @@ pub fn bind_relational_params_with<E: RelationalValueEncoder>(
             }
             BindRecipe::Array(pid, ty) => {
                 let idx = pid.0 as usize;
-                let param = params.get(idx).ok_or_else(|| encoder.invalid_bind_slot(idx))?;
+                let param = params
+                    .get(idx)
+                    .ok_or_else(|| encoder.invalid_bind_slot(idx))?;
                 let Scalar::List(items) = param else {
                     return Err(encoder.expected_list(idx));
                 };
@@ -329,4 +335,3 @@ pub fn format_json_array(
     out.push(']');
     Ok(out)
 }
-

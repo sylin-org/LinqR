@@ -49,7 +49,9 @@ struct Summary {
 struct Orders(Vec<Order>);
 
 impl AsRef<[Order]> for Orders {
-    fn as_ref(&self) -> &[Order] { &self.0 }
+    fn as_ref(&self) -> &[Order] {
+        &self.0
+    }
 }
 
 #[relational(table = "shipments")]
@@ -61,7 +63,14 @@ struct Shipment {
 }
 
 fn order(id: u64, tenant_id: u64, stage: Stage, total: i64, note: Option<&str>) -> Order {
-    Order { id, tenant_id, stage, total, email: format!("o{id}@example.test"), note: note.map(Into::into) }
+    Order {
+        id,
+        tenant_id,
+        stage,
+        total,
+        email: format!("o{id}@example.test"),
+        note: note.map(Into::into),
+    }
 }
 
 fn orders() -> Vec<Order> {
@@ -76,12 +85,23 @@ fn orders() -> Vec<Order> {
 #[test]
 fn both_frontends_and_a_saved_filter_agree() {
     let rows = orders();
-    let by_closure = rows.query(|o| o.total >= 500 && o.tenant_id == 1).select(|o| o.id).all().unwrap();
-    let by_macro = rows.query(q!(|o| o.total >= 500 && o.tenant_id == 1)).select(q!(|o| o.id)).all().unwrap();
+    let by_closure = rows
+        .query(|o| o.total >= 500 && o.tenant_id == 1)
+        .select(|o| o.id)
+        .all()
+        .unwrap();
+    let by_macro = rows
+        .query(q!(|o| o.total >= 500 && o.tenant_id == 1))
+        .select(q!(|o| o.id))
+        .all()
+        .unwrap();
     let saved = Order::rule(q!(|o| o.total >= 500 && o.tenant_id == 1));
     assert_eq!(by_closure, [2]);
     assert_eq!(by_macro, by_closure);
-    assert_eq!(rows.matching(&saved).select(|o| o.id).all().unwrap(), by_closure);
+    assert_eq!(
+        rows.query(saved.test()).select(|o| o.id).all().unwrap(),
+        by_closure
+    );
 }
 
 #[test]
@@ -112,13 +132,37 @@ fn control_flow_and_rules_expand_inside_q() {
 fn rules_projections_and_batches_expand() {
     let policy = Order::policy();
     assert!(policy.validate_batch(Orders(orders())).is_ok());
-    assert!(policy.validate_batch(Orders(vec![order(9, 1, Stage::Draft, -5, None)])).is_err());
+    assert!(policy
+        .validate_batch(Orders(vec![order(9, 1, Stage::Draft, -5, None)]))
+        .is_err());
 
     let rows = orders();
-    let plain = rows.query(|o| o.id <= 2).select(|o| Summary(o.id, o.total * 2)).all().unwrap();
-    let explicit =
-        rows.query(|o| o.id <= 2).select(q!(|o| Summary { id: o.id, doubled: o.total * 2 })).all().unwrap();
-    assert_eq!(plain, [Summary { id: 1, doubled: 500 }, Summary { id: 2, doubled: 8_000 }]);
+    let plain = rows
+        .query(|o| o.id <= 2)
+        .select(|o| Summary(o.id, o.total * 2))
+        .all()
+        .unwrap();
+    let explicit = rows
+        .query(|o| o.id <= 2)
+        .select(q!(|o| Summary {
+            id: o.id,
+            doubled: o.total * 2
+        }))
+        .all()
+        .unwrap();
+    assert_eq!(
+        plain,
+        [
+            Summary {
+                id: 1,
+                doubled: 500
+            },
+            Summary {
+                id: 2,
+                doubled: 8_000
+            }
+        ]
+    );
     assert_eq!(explicit, plain);
 }
 
@@ -136,8 +180,19 @@ impl GuardContributor<()> for NoEmail {
 #[test]
 fn guard_notes_scope_rows_and_refuse_a_column() {
     let rows = orders();
-    let permit = Permit::new(Order::rule(q!(|o| o.tenant_id == 2)), Guard::allow_unclassified().with(NoEmail), ());
-    assert_eq!(rows.as_slice().under(&permit).select(|o| o.id).all().unwrap(), [3, 4]);
+    let permit = Permit::new(
+        Order::rule(q!(|o| o.tenant_id == 2)),
+        Guard::allow_unclassified().with(NoEmail),
+        (),
+    );
+    assert_eq!(
+        rows.as_slice()
+            .under(&permit)
+            .select(|o| o.id)
+            .all()
+            .unwrap(),
+        [3, 4]
+    );
     let refused = rows.as_slice().under(&permit).select(|o| o.email).all();
     assert!(matches!(refused, Err(GuardedError::Denied(ref denied)) if denied.field == "email"));
 }
@@ -177,14 +232,38 @@ struct Reading {
 #[test]
 fn a_name_reserved_in_2024_stays_usable() {
     let rows = vec![Turbine { id: 1, gen: 40 }, Turbine { id: 2, gen: -3 }];
-    assert_eq!(rows.query(|gen| gen.gen > 0).select(|gen| gen.id).all().unwrap(), [1]);
-    assert_eq!(rows.query(q!(|gen| gen.gen > 0 && gen.gen())).select(q!(|gen| gen.id)).all().unwrap(), [1]);
-    assert_eq!(rows.matching(Turbine::rule(q!(|gen| gen.gen > 0))).count().unwrap(), 1);
+    assert_eq!(
+        rows.query(|gen| gen.gen > 0)
+            .select(|gen| gen.id)
+            .all()
+            .unwrap(),
+        [1]
+    );
+    assert_eq!(
+        rows.query(q!(|gen| gen.gen > 0 && gen.gen()))
+            .select(q!(|gen| gen.id))
+            .all()
+            .unwrap(),
+        [1]
+    );
+    assert_eq!(
+        rows.query(Turbine::rule(q!(|gen| gen.gen > 0)).test())
+            .count()
+            .unwrap(),
+        1
+    );
     assert_eq!(
         rows.select(q!(|t| Reading { gen: t.gen })).all().unwrap(),
         [Reading { gen: 40 }, Reading { gen: -3 }]
     );
     assert_eq!(rows.select(|t| Reading(t.gen)).all().unwrap().len(), 2);
     assert!(Turbine::policy().validate(&rows[1]).is_err());
-    assert_eq!(Turbine::schema().columns.iter().map(column_name).collect::<Vec<_>>(), ["id", "generation"]);
+    assert_eq!(
+        Turbine::schema()
+            .columns
+            .iter()
+            .map(column_name)
+            .collect::<Vec<_>>(),
+        ["id", "generation"]
+    );
 }

@@ -104,7 +104,11 @@ Because queries are data structures, tools can inspect them before execution: co
 
 ## Prelude
 
-LinqR:Prelude covers every release before `1.0.0`, with each release serving as a baseline for the next change.
+LinqR:Prelude covers every release before `1.0.0`. The [public query API](docs/QUICKSHEET.md)
+is the working baseline. Keep everyday calls stable while we use them in
+applications. Revisit a name or signature when a real task exposes a
+problem with meaning, correctness or cost. [Pin the revision](docs/COMPATIBILITY.md#upgrading)
+when adopting a pre-1.0 build.
 
 We evaluate changes by running the same queries across versions: whether they are simpler to express, keep composing cleanly, return identical results and errors across sources, and stay fast to compile and run. Removing a duplicate implementation of a rule counts as progress even if the query syntax itself stays the same.
 

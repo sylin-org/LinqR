@@ -98,15 +98,18 @@ fn plan_reuse() {
             .unwrap()
     });
     measure("LinqR saved", 50, total, || {
-        open.on(black_box(&tickets))
-            .sum(|t| t.points)
-            .unwrap()
+        open.on(black_box(&tickets)).sum(|t| t.points).unwrap()
     });
 }
 
 fn hit_positions() {
     let n = 100_000;
-    let mut tickets: Vec<_> = (0..n).map(|_| Ticket { points: 1, open: false }).collect();
+    let mut tickets: Vec<_> = (0..n)
+        .map(|_| Ticket {
+            points: 1,
+            open: false,
+        })
+        .collect();
     let threshold = black_box(0i64);
     let filter = Ticket::plan().query(|t| t.points < threshold);
     for (name, hit) in [
@@ -145,7 +148,9 @@ fn hit_positions() {
         open: true,
         points: 0,
     };
-    let accepted = Ticket::plan().query(|t| t.open).query(|t| 10 / t.points > 0);
+    let accepted = Ticket::plan()
+        .query(|t| t.open)
+        .query(|t| 10 / t.points > 0);
     for size in [2, n] {
         let rows = &tickets[..size];
         assert_eq!(accepted.on(rows).count(), Err(EvalError::DivisionByZero));
@@ -277,27 +282,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .try_fold(0i64, |n, t| n.checked_add(t.points))
                 .unwrap()
         });
-        measure("LinqR compound filter and sum", reps, expected_total, || {
-            black_box(&tickets)
-                .query(|t| t.open && t.points >= threshold)
-                .sum(|t| t.points)
-                .unwrap()
-        });
-        measure("Rust compound filter and count", reps, expected_count, || {
-            black_box(&tickets)
-                .iter()
-                .filter(|t| t.open && t.points >= threshold)
-                .count() as i64
-        });
-        measure("LinqR compound filter and count", reps, expected_count, || {
-            black_box(&tickets)
-                .query(|t| t.open && t.points >= threshold)
-                .count()
-                .unwrap() as i64
-        });
+        measure(
+            "LinqR compound filter and sum",
+            reps,
+            expected_total,
+            || {
+                black_box(&tickets)
+                    .query(|t| t.open && t.points >= threshold)
+                    .sum(|t| t.points)
+                    .unwrap()
+            },
+        );
+        measure(
+            "Rust compound filter and count",
+            reps,
+            expected_count,
+            || {
+                black_box(&tickets)
+                    .iter()
+                    .filter(|t| t.open && t.points >= threshold)
+                    .count() as i64
+            },
+        );
+        measure(
+            "LinqR compound filter and count",
+            reps,
+            expected_count,
+            || {
+                black_box(&tickets)
+                    .query(|t| t.open && t.points >= threshold)
+                    .count()
+                    .unwrap() as i64
+            },
+        );
         let open_filter = Ticket::plan().query(|t| t.open);
         measure("LinqR saved filter and sum", reps, expected, || {
-            open_filter.on(black_box(&tickets))
+            open_filter
+                .on(black_box(&tickets))
                 .sum(|t| t.points)
                 .unwrap()
         });
@@ -317,9 +338,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap() as i64
         });
         let negative = Ticket::plan().query(|t| t.points < 0);
-        measure("LinqR saved filter exists, no negative points", reps, 0, || {
-            negative.on(black_box(&tickets)).exists().unwrap() as i64
-        });
+        measure(
+            "LinqR saved filter exists, no negative points",
+            reps,
+            0,
+            || negative.on(black_box(&tickets)).exists().unwrap() as i64,
+        );
         let [linqr::ir::LogicalStage::Filter(id)] = negative.stages() else {
             unreachable!()
         };
@@ -336,10 +360,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         );
         if n == 100_000 && std::env::args().any(|arg| arg == "--mongo") {
-            use linqr_live::mongo::{database, Scratch};
+            use linqr_live::mongo::{Scratch, database};
             use linqr_mongodb::MongoCompiler;
-            use linqr_store::{lower_to_physical, PlanCompiler, Fetch};
-            use mongodb::bson::{doc, Document};
+            use linqr_store::{Fetch, PlanCompiler, lower_to_physical};
+            use mongodb::bson::{Document, doc};
             let db = database().ok_or("MongoDB unavailable")?;
             let scratch = Scratch::seeded(db, &tickets)?;
             let c = &scratch.0;
@@ -350,47 +374,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let selected = Ticket::plan().query(|t| t.open).sum(|t| t.points);
             let (template, params) = lower_to_physical(None, selected.plan(), Fetch::All).unwrap();
             let pipeline = MongoCompiler::compile(&template)?.bind(&params)?;
-            measure("MongoDB same checked pipeline via driver", 3, expected, || {
-                raw_coll
-                    .aggregate(pipeline.clone())
-                    .run()
-                    .unwrap()
-                    .next()
-                    .unwrap()
-                    .unwrap()
-                    .get_i64("c0")
-                    .unwrap()
-            });
+            measure(
+                "MongoDB same checked pipeline via driver",
+                3,
+                expected,
+                || {
+                    raw_coll
+                        .aggregate(pipeline.clone())
+                        .run()
+                        .unwrap()
+                        .next()
+                        .unwrap()
+                        .unwrap()
+                        .get_i64("c0")
+                        .unwrap()
+                },
+            );
             let explain = db
                 .run_command(doc! {
                     "explain": { "aggregate": c.name(), "pipeline": pipeline, "cursor": {} },
                     "verbosity": "executionStats"
                 })
                 .run()?;
-            if let Ok(stages) = explain.get_array("stages") {
-                if let Some(stats) = stages
+            if let Ok(stages) = explain.get_array("stages")
+                && let Some(stats) = stages
                     .iter()
                     .filter_map(|s| s.as_document())
                     .find_map(|s| s.get_document("$cursor").ok())
                     .and_then(|c| c.get_document("executionStats").ok())
-                {
-                    println!(
-                        "checked sum cursor: {} documents and {} index keys examined",
-                        stats.get("totalDocsExamined").unwrap(),
-                        stats.get("totalKeysExamined").unwrap()
-                    );
-                }
+            {
+                println!(
+                    "checked sum cursor: {} documents and {} index keys examined",
+                    stats.get("totalDocsExamined").unwrap(),
+                    stats.get("totalKeysExamined").unwrap()
+                );
             }
-            measure("MongoDB native sum on these in-range values", 3, expected, || {
-                let mut rows = raw_coll
-                    .aggregate(vec![
-                        doc! { "$match": { "open": true } },
-                        doc! { "$group": { "_id": null, "n": { "$sum": "$points" } } },
-                    ])
-                    .run()
-                    .unwrap();
-                rows.next().unwrap().unwrap().get_i64("n").unwrap()
-            });
+            measure(
+                "MongoDB native sum on these in-range values",
+                3,
+                expected,
+                || {
+                    let mut rows = raw_coll
+                        .aggregate(vec![
+                            doc! { "$match": { "open": true } },
+                            doc! { "$group": { "_id": null, "n": { "$sum": "$points" } } },
+                        ])
+                        .run()
+                        .unwrap();
+                    rows.next().unwrap().unwrap().get_i64("n").unwrap()
+                },
+            );
         }
     }
     Ok(())
@@ -426,17 +459,24 @@ fn questions() {
         .map(|t| Work {
             points: t.points,
             limit: if t.open { 4 } else { 10 },
-            text: if t.open { "open".into() } else { "closed".into() },
+            text: if t.open {
+                "open".into()
+            } else {
+                "closed".into()
+            },
         })
         .collect();
     let pair = Work::rule(q!(|t| t.points >= t.limit));
     let text = Work::rule(q!(|t| t.text.starts_with("op")));
     let expected = data.iter().filter(|t| t.points >= t.limit).count() as i64;
     measure("Rust field pair", 50, expected, || {
-        black_box(&data).iter().filter(|t| t.points >= t.limit).count() as i64
+        black_box(&data)
+            .iter()
+            .filter(|t| t.points >= t.limit)
+            .count() as i64
     });
     measure("Saved field pair", 20, expected, || {
-        black_box(&data).matching(&pair).count().unwrap() as i64
+        black_box(&data).query(pair.test()).count().unwrap() as i64
     });
     let expected = data.iter().filter(|t| t.text.starts_with("op")).count() as i64;
     measure("Rust prefix", 50, expected, || {
@@ -446,13 +486,13 @@ fn questions() {
             .count() as i64
     });
     measure("Saved prefix", 20, expected, || {
-        black_box(&data).matching(&text).count().unwrap() as i64
+        black_box(&data).query(text.test()).count().unwrap() as i64
     });
 }
 
 // Run by itself so "cold" means the first artifact lookup in this process.
 fn local_pipeline() -> Result<(), Box<dyn std::error::Error>> {
-    use linqr_sqlite::{sqlite_cache_stats, Sqlite};
+    use linqr_sqlite::{Sqlite, sqlite_cache_stats};
     use std::future::Future;
     use std::task::{Context, Waker};
 
@@ -518,10 +558,11 @@ fn local_pipeline() -> Result<(), Box<dyn std::error::Error>> {
         let cancel_elapsed = db.with_connection(|_| {
             let mut waiter = async_table.rows();
             let mut pull = Box::pin(waiter.pull(1));
-            assert!(pull
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending());
+            assert!(
+                pull.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
             let start = Instant::now();
             drop(pull);
             drop(waiter);
@@ -565,7 +606,7 @@ fn local_pipeline() -> Result<(), Box<dyn std::error::Error>> {
 
 // Include dispatch, completion, and drop. Keep database setup and runtime creation out of timing.
 fn polling() -> Result<(), Box<dyn std::error::Error>> {
-    use futures_util::{stream, FutureExt};
+    use futures_util::{FutureExt, stream};
     use linqr_sqlite::Sqlite;
     use linqr_stream::Follow;
     use std::future::IntoFuture;
@@ -590,7 +631,9 @@ fn polling() -> Result<(), Box<dyn std::error::Error>> {
         black_box(&data).ask(&sum).unwrap()
     });
     measure("Watch initial + 32 signals", 2_000, 1, || {
-        let answers = black_box(&tiny).follow(stream::iter(0..32)).ask(&search)
+        let answers = black_box(&tiny)
+            .follow(stream::iter(0..32))
+            .ask(&search)
             .into_future()
             .now_or_never()
             .unwrap()

@@ -36,7 +36,7 @@
 //!     // Ask the pool through LinqR.
 //!     let db = Postgres::pool(pool);
 //!     let tickets = db.table_named::<Ticket>("tickets");
-//!     let count = tickets.matching(&unassigned).count().await?;
+//!     let count = tickets.query(unassigned.test()).count().await?;
 //!
 //!     // Or add the same rule to a statement of your own.
 //!     let mut query = QueryBuilder::<sqlx::Postgres>::new("SELECT id FROM tickets WHERE ");
@@ -54,34 +54,33 @@
 struct Readme;
 
 use linqr::{Plan, Queryable};
-use linqr_store::sql::{
-    compile_relational, compile_relational_where, SqlPart, BindRecipe,
-    ChunkList, CompiledRelational, PlaceholderStyle, RelationalDialect, RelationalShapeRefusal,
-    RelationalValue, RelationalValueIssue, SqlChunk,
-};
-use linqr_store::{
-    lower_to_physical, ArtifactCache, ArtifactCacheStats, EvalError, PlanCompiler,
-    Fetch, ValueType,
-};
 #[cfg(feature = "sqlite")]
 use linqr_store::sql::bind_relational_params;
-use sqlx::QueryBuilder;
+use linqr_store::sql::{
+    BindRecipe, ChunkList, CompiledRelational, PlaceholderStyle, RelationalDialect,
+    RelationalShapeRefusal, RelationalValue, RelationalValueIssue, SqlChunk, SqlPart,
+    compile_relational, compile_relational_where,
+};
+use linqr_store::{
+    ArtifactCache, ArtifactCacheStats, EvalError, Fetch, PlanCompiler, ValueType, lower_to_physical,
+};
 #[cfg(feature = "postgres")]
 use sqlx::Postgres as SqlxPostgres;
+use sqlx::QueryBuilder;
 #[cfg(feature = "sqlite")]
 use sqlx::Sqlite as SqlxSqliteBackend;
 
 mod cursor;
-mod shared;
 #[cfg(feature = "postgres")]
 mod pg;
 #[cfg(feature = "postgres")]
 mod pg_types;
+mod shared;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 
 #[cfg(feature = "postgres")]
-use pg_types::{bind_postgres_params, push_postgres_array, PgDate, PgTimestamp};
+use pg_types::{PgDate, PgTimestamp, bind_postgres_params, push_postgres_array};
 
 pub use cursor::SqlxCursor;
 pub use linqr_store::{
@@ -103,9 +102,13 @@ pub enum SqlxRefusal {
     FloatMembership,
     UnsupportedAggregateShape,
     UnsupportedOperator(&'static str),
-    EmbeddedNul { param_index: usize },
+    EmbeddedNul {
+        param_index: usize,
+    },
     NonFiniteFloat,
-    UnsignedOverflow { value: u64 },
+    UnsignedOverflow {
+        value: u64,
+    },
     PostgresDateRange,
     PostgresTimestampRange,
     /// Tables participating in one SQLx join or semi-join must belong to the same database or transaction.
@@ -188,9 +191,9 @@ pub(crate) fn map_value_issue(issue: RelationalValueIssue) -> StorageError {
         RelationalValueIssue::InvalidBindSlot { param_index } => {
             StorageError::value(format!("missing parameter at bind slot {param_index}"))
         }
-        RelationalValueIssue::ExpectedList { param_index } => {
-            StorageError::value(format!("expected list parameter at bind slot {param_index}"))
-        }
+        RelationalValueIssue::ExpectedList { param_index } => StorageError::value(format!(
+            "expected list parameter at bind slot {param_index}"
+        )),
     }
 }
 
@@ -355,8 +358,9 @@ pub fn compile_sqlite<T: Queryable, Out, Mode>(
     let (artifact, _) = SQLITE_CACHE
         .get_or_compile::<SqliteChunkCompiler>(&template)
         .map_err(StorageError::unsupported)?;
-    let values = bind_relational_params(&artifact.binds, &params, RelationalDialect::SqliteHeadless)
-        .map_err(map_value_issue)?;
+    let values =
+        bind_relational_params(&artifact.binds, &params, RelationalDialect::SqliteHeadless)
+            .map_err(map_value_issue)?;
     Ok(SqliteStatement::from_parts(
         artifact.chunks.clone(),
         artifact.binds.clone(),
@@ -368,15 +372,22 @@ pub fn compile_sqlite<T: Queryable, Out, Mode>(
 /// Append a bound predicate to a caller-owned SQLx statement. The builder selects
 /// the dialect. Compilation finishes before the statement is modified.
 pub trait PushFilter {
-    fn push_filter<T: Queryable>(&mut self, rule: &linqr::Rule<T>) -> Result<&mut Self, StorageError>;
+    fn push_filter<T: Queryable>(
+        &mut self,
+        rule: &linqr::Rule<T>,
+    ) -> Result<&mut Self, StorageError>;
 }
 
 #[cfg(feature = "sqlite")]
 impl PushFilter for QueryBuilder<SqlxSqliteBackend> {
-    fn push_filter<T: Queryable>(&mut self, rule: &linqr::Rule<T>) -> Result<&mut Self, StorageError> {
-        let (chunks, binds, params) = compile_relational_where(rule, RelationalDialect::SqliteHeadless, |e| {
-            StorageError::unsupported(map_shape_refusal(e))
-        })?;
+    fn push_filter<T: Queryable>(
+        &mut self,
+        rule: &linqr::Rule<T>,
+    ) -> Result<&mut Self, StorageError> {
+        let (chunks, binds, params) =
+            compile_relational_where(rule, RelationalDialect::SqliteHeadless, |e| {
+                StorageError::unsupported(map_shape_refusal(e))
+            })?;
         let values = bind_relational_params(&binds, &params, RelationalDialect::SqliteHeadless)
             .map_err(map_value_issue)?;
         push_sqlite_chunks(self, &chunks, &values, None)?;
@@ -386,10 +397,14 @@ impl PushFilter for QueryBuilder<SqlxSqliteBackend> {
 
 #[cfg(feature = "postgres")]
 impl PushFilter for QueryBuilder<SqlxPostgres> {
-    fn push_filter<T: Queryable>(&mut self, rule: &linqr::Rule<T>) -> Result<&mut Self, StorageError> {
-        let (chunks, binds, params) = compile_relational_where(rule, RelationalDialect::Postgres, |e| {
-            StorageError::unsupported(map_shape_refusal(e))
-        })?;
+    fn push_filter<T: Queryable>(
+        &mut self,
+        rule: &linqr::Rule<T>,
+    ) -> Result<&mut Self, StorageError> {
+        let (chunks, binds, params) =
+            compile_relational_where(rule, RelationalDialect::Postgres, |e| {
+                StorageError::unsupported(map_shape_refusal(e))
+            })?;
         let values = bind_postgres_params(&binds, &params, false)?;
         push_postgres_chunks(self, &chunks, &values, None)?;
         Ok(self)
@@ -417,11 +432,9 @@ pub fn compile_postgres<T: Queryable, Out, Mode>(
 /// Appends a compiled SQLite statement directly to a caller's [`QueryBuilder<Sqlite>`]
 /// by walking its structured [`SqlChunk`]s — with zero SQL text re-lexing.
 #[cfg(feature = "sqlite")]
-pub fn push_sqlite(
-    builder: &mut QueryBuilder<SqlxSqliteBackend>,
-    statement: &SqliteStatement,
-) {
-    push_sqlite_chunks(builder, &statement.chunks, &statement.values, None).expect("schema names need no slot mapping");
+pub fn push_sqlite(builder: &mut QueryBuilder<SqlxSqliteBackend>, statement: &SqliteStatement) {
+    push_sqlite_chunks(builder, &statement.chunks, &statement.values, None)
+        .expect("schema names need no slot mapping");
 }
 
 /// Appends a compiled SQLite statement to a caller's [`QueryBuilder<Sqlite>`], substituting
@@ -442,49 +455,45 @@ pub(crate) fn push_sqlite_chunks(
     values: &[RelationalValue],
     tables: Option<&[String]>,
 ) -> Result<(), StorageError> {
-    chunks.visit(tables, |part| {
-        match part {
-            SqlPart::Sql(raw) => {
-                builder.push(raw);
-            }
-            SqlPart::Bind(slot) => match &values[slot] {
-                RelationalValue::Null => {
-                    builder.push_bind(Option::<i64>::None);
-                }
-                RelationalValue::Bool(value) => {
-                    builder.push_bind(i64::from(*value));
-                }
-                RelationalValue::I64(value) => {
-                    builder.push_bind(*value);
-                }
-                RelationalValue::F64(value) => {
-                    builder.push_bind(*value);
-                }
-                RelationalValue::Text(value) => {
-                    builder.push_bind(value.as_str());
-                }
-                RelationalValue::Bytes(value) => {
-                    builder.push_bind(value.as_slice());
-                }
-                RelationalValue::Date(_)
-                | RelationalValue::Timestamp(_)
-                | RelationalValue::Uuid(_)
-                | RelationalValue::Array(..) => {
-                    unreachable!("SQLite uses integer, blob, and JSON bindings")
-                }
-            },
+    chunks.visit(tables, |part| match part {
+        SqlPart::Sql(raw) => {
+            builder.push(raw);
         }
+        SqlPart::Bind(slot) => match &values[slot] {
+            RelationalValue::Null => {
+                builder.push_bind(Option::<i64>::None);
+            }
+            RelationalValue::Bool(value) => {
+                builder.push_bind(i64::from(*value));
+            }
+            RelationalValue::I64(value) => {
+                builder.push_bind(*value);
+            }
+            RelationalValue::F64(value) => {
+                builder.push_bind(*value);
+            }
+            RelationalValue::Text(value) => {
+                builder.push_bind(value.as_str());
+            }
+            RelationalValue::Bytes(value) => {
+                builder.push_bind(value.as_slice());
+            }
+            RelationalValue::Date(_)
+            | RelationalValue::Timestamp(_)
+            | RelationalValue::Uuid(_)
+            | RelationalValue::Array(..) => {
+                unreachable!("SQLite uses integer, blob, and JSON bindings")
+            }
+        },
     })
 }
 
 /// Appends a compiled PostgreSQL statement directly to a caller's [`QueryBuilder<Postgres>`]
 /// by walking its structured [`SqlChunk`]s — renumbering `$n` slots automatically in text order.
 #[cfg(feature = "postgres")]
-pub fn push_postgres(
-    builder: &mut QueryBuilder<SqlxPostgres>,
-    statement: &PostgresStatement,
-) {
-    push_postgres_chunks(builder, &statement.chunks, &statement.values, None).expect("schema names need no slot mapping");
+pub fn push_postgres(builder: &mut QueryBuilder<SqlxPostgres>, statement: &PostgresStatement) {
+    push_postgres_chunks(builder, &statement.chunks, &statement.values, None)
+        .expect("schema names need no slot mapping");
 }
 
 /// Appends a compiled PostgreSQL statement to a caller's [`QueryBuilder<Postgres>`], substituting
@@ -505,43 +514,41 @@ pub(crate) fn push_postgres_chunks(
     values: &[RelationalValue],
     tables: Option<&[String]>,
 ) -> Result<(), StorageError> {
-    chunks.visit(tables, |part| {
-        match part {
-            SqlPart::Sql(raw) => {
-                builder.push(raw);
-            }
-            SqlPart::Bind(slot) => match &values[slot] {
-                RelationalValue::Null => {
-                    builder.push_bind(Option::<String>::None);
-                }
-                RelationalValue::Bool(value) => {
-                    builder.push_bind(*value);
-                }
-                RelationalValue::I64(value) => {
-                    builder.push_bind(*value);
-                }
-                RelationalValue::F64(value) => {
-                    builder.push_bind(*value);
-                }
-                RelationalValue::Text(value) => {
-                    builder.push_bind(value.as_str());
-                }
-                RelationalValue::Bytes(value) => {
-                    builder.push_bind(value.as_slice());
-                }
-                RelationalValue::Date(days) => {
-                    builder.push_bind(PgDate::from_unix(*days).expect("validated date"));
-                }
-                RelationalValue::Timestamp(micros) => {
-                    builder.push_bind(PgTimestamp::from_unix(*micros).expect("validated timestamp"));
-                }
-                RelationalValue::Uuid(value) => {
-                    builder.push_bind(sqlx::types::Uuid::from_u128(*value));
-                }
-                RelationalValue::Array(element, values) => {
-                    push_postgres_array(builder, *element, values);
-                }
-            },
+    chunks.visit(tables, |part| match part {
+        SqlPart::Sql(raw) => {
+            builder.push(raw);
         }
+        SqlPart::Bind(slot) => match &values[slot] {
+            RelationalValue::Null => {
+                builder.push_bind(Option::<String>::None);
+            }
+            RelationalValue::Bool(value) => {
+                builder.push_bind(*value);
+            }
+            RelationalValue::I64(value) => {
+                builder.push_bind(*value);
+            }
+            RelationalValue::F64(value) => {
+                builder.push_bind(*value);
+            }
+            RelationalValue::Text(value) => {
+                builder.push_bind(value.as_str());
+            }
+            RelationalValue::Bytes(value) => {
+                builder.push_bind(value.as_slice());
+            }
+            RelationalValue::Date(days) => {
+                builder.push_bind(PgDate::from_unix(*days).expect("validated date"));
+            }
+            RelationalValue::Timestamp(micros) => {
+                builder.push_bind(PgTimestamp::from_unix(*micros).expect("validated timestamp"));
+            }
+            RelationalValue::Uuid(value) => {
+                builder.push_bind(sqlx::types::Uuid::from_u128(*value));
+            }
+            RelationalValue::Array(element, values) => {
+                push_postgres_array(builder, *element, values);
+            }
+        },
     })
 }

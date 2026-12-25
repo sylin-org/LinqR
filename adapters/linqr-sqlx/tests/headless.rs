@@ -1,6 +1,6 @@
 //! SQLite through SQLx on a separate, unmodified reader connection.
 
-use linqr_conformance::{certify_async, AsyncStoreFixture, CapabilityTag, TckEntity};
+use linqr_conformance::{AsyncStoreFixture, CapabilityTag, TckEntity, certify_async};
 use linqr_sqlite::{Sqlite, SqliteDriver};
 use linqr_sqlx::{Db, SqlxSqlite, SqlxSqliteDriver, StorageError};
 use std::cell::RefCell;

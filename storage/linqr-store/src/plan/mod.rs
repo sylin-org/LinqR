@@ -16,8 +16,8 @@
 //! independently of a database. The logical plan types are re-exported here.
 
 pub use linqr::entity::{
-    decode_from_access, ColType, ColumnDef, DecodeError, EncodeError, FromRow, Queryable,
-    QueryableEnum, RowAccess, Schema, SymVal,
+    ColType, ColumnDef, DecodeError, EncodeError, FromRow, Queryable, QueryableEnum, RowAccess,
+    Schema, SymVal, decode_from_access,
 };
 pub use linqr::ir::*;
 
@@ -25,7 +25,9 @@ pub use linqr::ir::*;
 // would discard those rows. Nullable equality already treats null as a value.
 #[cfg(any(feature = "columnar", feature = "vector"))]
 pub(crate) fn filter_comparison(
-    node: &ExprNode, nodes: &[TypedNode], negated: bool,
+    node: &ExprNode,
+    nodes: &[TypedNode],
+    negated: bool,
 ) -> Option<FieldComparison> {
     let mut cmp = node.field_comparison(nodes)?;
     if negated {
@@ -115,8 +117,14 @@ impl PhysicalWindow {
     /// Resolve the current request's offset and limit.
     pub fn resolve(self, params: &[Scalar]) -> WindowBounds {
         match self {
-            Self::Unbounded => WindowBounds { skip: 0, take: None },
-            Self::Empty => WindowBounds { skip: 0, take: Some(0) },
+            Self::Unbounded => WindowBounds {
+                skip: 0,
+                take: None,
+            },
+            Self::Empty => WindowBounds {
+                skip: 0,
+                take: Some(0),
+            },
             Self::Take(take) => WindowBounds {
                 skip: 0,
                 take: Some(window_param(params, take)),
@@ -165,6 +173,17 @@ pub struct PhysicalSubquery {
     pub blocks: Vec<QueryBlock>,
 }
 
+/// Value-free correlated residual predicate over `(left, right)` semi-join columns.
+/// Field IDs `0..left_width` reference the enclosing relation; `left_width..` reference the right subquery.
+/// Parameter IDs point into the root [`PhysicalTemplate`]'s shared parameter list.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PhysicalResidual {
+    pub schema: &'static Schema,
+    pub left_width: u16,
+    pub nodes: Vec<TypedNode>,
+    pub root: ExprId,
+}
+
 /// Correlated `EXISTS` (`presence == true`, `.with(..)`) or `NOT EXISTS`
 /// (`presence == false`, `.without(..)`) semi-join predicate evaluated within a [`QueryBlock`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -173,6 +192,8 @@ pub struct PhysicalSemiJoin {
     pub presence: bool,
     /// Non-null equijoin key pairs `(left_key_in_enclosing_relation, right_key_in_right_schema)`.
     pub key_pairs: Vec<(FieldId, FieldId)>,
+    /// Optional correlated residual predicate evaluated alongside `key_pairs`.
+    pub residual: Option<PhysicalResidual>,
     pub right: PhysicalSubquery,
 }
 
@@ -180,9 +201,10 @@ impl PhysicalSemiJoin {
     /// A qualified branch projects the original keys in its leading group slots.
     pub fn key_slots(&self) -> impl Iterator<Item = (FieldId, usize)> + '_ {
         let grouped = !self.right.groups.is_empty();
-        self.key_pairs.iter().enumerate().map(move |(idx, &(lk, rk))| {
-            (lk, if grouped { idx } else { usize::from(rk.0) })
-        })
+        self.key_pairs
+            .iter()
+            .enumerate()
+            .map(move |(idx, &(lk, rk))| (lk, if grouped { idx } else { usize::from(rk.0) }))
     }
 }
 
@@ -230,6 +252,13 @@ impl PhysicalJoinSpec {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PhysicalGroupWindow {
+    pub keys: Vec<ExprId>,
+    pub order: Vec<SortSpec>,
+    pub window: PhysicalWindow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct QueryBlock {
     /// A preceding stage must finish even when this block produces no rows.
     pub requires_input: bool,
@@ -243,6 +272,8 @@ pub struct QueryBlock {
     pub local_order_len: usize,
     pub ordering: PhysicalOrdering,
     pub window: PhysicalWindow,
+    /// Optional per-group partition-order-slice window (`group_by(..).top(..)` / `.order_by(..).take(..)`).
+    pub group_window: Option<PhysicalGroupWindow>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -273,7 +304,20 @@ impl QueryBlock {
     fn can_error(&self, nodes: &[TypedNode]) -> bool {
         self.checked_filter(nodes)
             || self.checked_order()
-            || self.semi_joins.iter().any(|sj| subquery_can_error(&sj.right))
+            || self.semi_joins.iter().any(|sj| {
+                subquery_can_error(&sj.right)
+                    || sj
+                        .residual
+                        .as_ref()
+                        .is_some_and(|r| expression_is_fallible(&r.nodes, r.root))
+            })
+            || self.group_window.as_ref().is_some_and(|gw| {
+                gw.keys.iter().any(|&k| expression_is_fallible(nodes, k))
+                    || gw
+                        .order
+                        .iter()
+                        .any(|s| expression_is_fallible(nodes, s.expr))
+            })
     }
 }
 
@@ -469,10 +513,7 @@ pub struct StorageRelation<Meta> {
 
 impl<Meta> StorageRelation<Meta> {
     /// Starts a relation over `T` with sealed mandatory security scope predicates (if any).
-    pub fn from_table<T: Queryable>(
-        meta: Meta,
-        mandatory_scope: Option<&LogicalPlan<T>>,
-    ) -> Self {
+    pub fn from_table<T: Queryable>(meta: Meta, mandatory_scope: Option<&LogicalPlan<T>>) -> Self {
         let mut relation = Self {
             schema: T::schema(),
             meta,

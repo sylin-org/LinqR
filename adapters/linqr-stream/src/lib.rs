@@ -37,19 +37,18 @@ pub use changes::{Changes, Follow, Following};
 mod keyed;
 pub use keyed::{CompleteSnapshot, KeyedChange, KeyedEdit, KeyedError, KeyedView, Track};
 mod window;
-pub use window::{SlidingWindowCount, TimeWindowError, TimedInput, Window, WindowCount};
 use futures_core::Stream;
 use linqr::exec::AsyncAdapter;
-use linqr::ir::{Rule, LogicalPlan};
-use linqr::question::Measures;
+use linqr::ir::{LogicalPlan, Rule};
 use linqr::join::{
     JoinBackend, JoinExpression, JoinSource, JoinStart, JoinTree, JoinedTreeSource,
     RelationshipBackend,
 };
 use linqr::monitor::RunFacts;
 use linqr::query::{AsyncExecutor, Fetch};
+use linqr::question::Measures;
 use linqr::rows::{AsyncCursor, RowSource};
-use linqr::scoped::{prepend_scope_logical, prepend_scope_plan, NarrowScope, OneShotSource};
+use linqr::scoped::{NarrowScope, OneShotSource, prepend_scope_logical, prepend_scope_plan};
 use linqr::streaming::{StreamBarrier, StreamingSelection, StreamingStages};
 use linqr::{EvalError, FromRow, LinqSource, Plan, Queryable, Question, ScopeExt};
 use std::fmt;
@@ -57,6 +56,7 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+pub use window::{SlidingWindowCount, TimeWindowError, TimedInput, Window, WindowCount};
 
 // Keep a permanently ready upstream from monopolizing the runtime.
 const ROWS_PER_POLL: usize = 64;
@@ -266,10 +266,7 @@ where
     type Family = AsyncAdapter;
 }
 
-impl<S: RowStream> linqr::FirstRow for Feed<S>
-where
-    S::Item: Queryable,
-{}
+impl<S: RowStream> linqr::FirstRow for Feed<S> where S::Item: Queryable {}
 
 impl<S: RowStream> LinqSource for ScopedFeed<S>
 where
@@ -279,10 +276,7 @@ where
     type Family = AsyncAdapter;
 }
 
-impl<S: RowStream> linqr::FirstRow for ScopedFeed<S>
-where
-    S::Item: Queryable,
-{}
+impl<S: RowStream> linqr::FirstRow for ScopedFeed<S> where S::Item: Queryable {}
 
 /// A feed could not execute its plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -383,7 +377,9 @@ where
             let (_, cursor) = std::task::ready!(Pin::new(open).poll(cx))?;
             this.state = Read::Reading(cursor);
         }
-        let Read::Reading(cursor) = &mut this.state else { unreachable!() };
+        let Read::Reading(cursor) = &mut this.state else {
+            unreachable!()
+        };
         let mut budget = ROWS_PER_POLL;
         while let Some(row) = std::task::ready!(cursor.poll_item(cx, &mut budget))? {
             this.rows.push(row);
@@ -396,6 +392,9 @@ where
     }
 }
 
+type OpenSelection<S, Out, M> =
+    Option<Result<StreamingSelection<<S as RowStream>::Item, Out, M>, FeedError>>;
+
 /// Future returned by [`RowSource::open_rows`] on a [`Feed`] or [`ScopedFeed`].
 #[doc(hidden)]
 pub struct OpenFeedFuture<S: RowStream, Out, M>
@@ -403,7 +402,7 @@ where
     S::Item: Queryable,
 {
     stream: Option<Pin<Box<S>>>,
-    selection: Option<Result<StreamingSelection<S::Item, Out, M>, FeedError>>,
+    selection: OpenSelection<S, Out, M>,
 }
 
 // The stream is pinned independently. The selection moves into the cursor.
@@ -534,7 +533,9 @@ where
     }
 
     fn open_logical(stream: S, plan: LogicalPlan<S::Item>) -> OpenFeedFuture<S, Out, M> {
-        let selection = plan.validate().map_err(FeedError::from)
+        let selection = plan
+            .validate()
+            .map_err(FeedError::from)
             .and_then(|_| StreamingSelection::from_logical(plan).map_err(FeedError::from));
         let stream = selection.is_ok().then(|| Box::pin(stream));
         OpenFeedFuture {
@@ -555,7 +556,10 @@ where
         std::mem::take(&mut self.seen_delta)
     }
 
-    fn poll_next_item(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Self::Item>, Self::Error>> {
+    fn poll_next_item(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<Self::Item>, Self::Error>> {
         let mut budget = ROWS_PER_POLL;
         self.poll_item(cx, &mut budget)
     }
@@ -653,12 +657,10 @@ macro_rules! impl_feed_sources {
     };
 }
 
-impl_feed_sources!(
-    Feed,
-    |this, plan| plan,
-    plan,
-    |this: Self| -> (S, Option<Rule<S::Item>>) { (this.stream, None) }
-);
+impl_feed_sources!(Feed, |this, plan| plan, plan, |this: Self| -> (
+    S,
+    Option<Rule<S::Item>>
+) { (this.stream, None) });
 impl_feed_sources!(
     ScopedFeed,
     |this, plan| prepend_scope_logical(&this.mandatory_scope, &plan),
@@ -807,7 +809,10 @@ impl<Out> AsyncCursor for RefusedFeedCursor<Out> {
     type Item = Out;
     type Error = FeedError;
 
-    fn poll_next_item(&mut self, _: &mut Context<'_>) -> Poll<Result<Option<Self::Item>, Self::Error>> {
+    fn poll_next_item(
+        &mut self,
+        _: &mut Context<'_>,
+    ) -> Poll<Result<Option<Self::Item>, Self::Error>> {
         Poll::Ready(Err(FeedError::UnsupportedJoin))
     }
 }

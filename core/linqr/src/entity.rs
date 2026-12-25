@@ -52,7 +52,10 @@ pub struct Note {
 }
 
 fn find_note(notes: &[Note], owner: &str, key: &str) -> Option<&'static str> {
-    notes.iter().find(|n| n.owner == owner && n.key == key).map(|n| n.value)
+    notes
+        .iter()
+        .find(|n| n.owner == owner && n.key == key)
+        .map(|n| n.value)
 }
 
 /// Exact non-null value domain of a leaf column's Rust type.
@@ -60,16 +63,28 @@ fn find_note(notes: &[Note], owner: &str, key: &str) -> Option<&'static str> {
 #[non_exhaustive]
 pub enum ScalarDomain {
     Bool,
-    Signed { min: i64, max: i64 },
-    Unsigned { min: u64, max: u64 },
+    Signed {
+        min: i64,
+        max: i64,
+    },
+    Unsigned {
+        min: u64,
+        max: u64,
+    },
     F32,
     F64,
     Decimal,
     Char,
     Text,
     Bytes,
-    Date { min: i32, max: i32 },
-    Timestamp { min: i64, max: i64 },
+    Date {
+        min: i32,
+        max: i32,
+    },
+    Timestamp {
+        min: i64,
+        max: i64,
+    },
     Uuid,
     Enum(&'static [&'static str]),
     /// Fixed-dimension `f32` vector with finite coordinates (`1..=65535`).
@@ -85,7 +100,9 @@ impl ScalarDomain {
             (Self::Bool, Scalar::Bool(_)) => true,
             (Self::Signed { min, max }, Scalar::I64(v)) => *v >= min && *v <= max,
             (Self::Unsigned { min, max }, Scalar::U64(v)) => *v >= min && *v <= max,
-            (Self::F32, Scalar::F64(v)) => v.0.is_finite() && (v.0 as f32).is_finite() && f64::from(v.0 as f32) == v.0,
+            (Self::F32, Scalar::F64(v)) => {
+                v.0.is_finite() && (v.0 as f32).is_finite() && f64::from(v.0 as f32) == v.0
+            }
             (Self::F64, Scalar::F64(v)) => v.0.is_finite(),
             (Self::Decimal, Scalar::Decimal(_)) => true,
             (Self::Char, Scalar::Str(v)) => {
@@ -104,7 +121,9 @@ impl ScalarDomain {
             (Self::Vector(dim), Scalar::Vector(v)) => {
                 v.len() == usize::from(dim) && v.iter().all(|c| c.is_finite())
             }
-            (Self::Custom, other) => !matches!(other, Scalar::Null | Scalar::Invalid(_) | Scalar::List(_)),
+            (Self::Custom, other) => {
+                !matches!(other, Scalar::Null | Scalar::Invalid(_) | Scalar::List(_))
+            }
             _ => false,
         }
     }
@@ -158,7 +177,9 @@ impl ColType {
             ColType::I64 => ValueKind::I64,
             ColType::Bool => ValueKind::Bool,
             ColType::Text => ValueKind::Str,
-            ColType::Sym => ValueKind::Enum(EnumMeta { variants: variants.unwrap_or(&[]) }),
+            ColType::Sym => ValueKind::Enum(EnumMeta {
+                variants: variants.unwrap_or(&[]),
+            }),
             ColType::Bytes => ValueKind::Bytes,
             ColType::F64 => ValueKind::F64,
             ColType::Timestamp => ValueKind::Timestamp,
@@ -264,6 +285,10 @@ impl std::fmt::Display for DecodeError {
 impl std::error::Error for DecodeError {}
 
 /// A Rust type that can be a column.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a LinqR column type",
+    note = "use a supported primitive, `Option<T>`, `Decimal`, `Date`, `Timestamp`, `Uuid`, `Vector<N>`, `#[derive(Queryable)]` enum/struct, enable an external type feature (`uuid`, `chrono`, `time`, `jiff`, `rust_decimal`), or annotate non-column fields with `#[linqr(skip)]`"
+)]
 pub trait ColumnType: Sized + 'static {
     /// Optional direct reader with the same value and kind as `to_scalar`.
     #[doc(hidden)]
@@ -329,25 +354,38 @@ pub trait ColumnType: Sized + 'static {
 pub(crate) fn is_primitive_integer<C: ColumnType>() -> bool {
     use std::any::TypeId;
     let ty = TypeId::of::<C>();
-    ty == TypeId::of::<i64>() || ty == TypeId::of::<u64>() ||
-        ty == TypeId::of::<i32>() || ty == TypeId::of::<u32>() ||
-        ty == TypeId::of::<i16>() || ty == TypeId::of::<u16>() ||
-        ty == TypeId::of::<i8>() || ty == TypeId::of::<u8>()
+    ty == TypeId::of::<i64>()
+        || ty == TypeId::of::<u64>()
+        || ty == TypeId::of::<i32>()
+        || ty == TypeId::of::<u32>()
+        || ty == TypeId::of::<i16>()
+        || ty == TypeId::of::<u16>()
+        || ty == TypeId::of::<i8>()
+        || ty == TypeId::of::<u8>()
 }
 
 impl ColumnType for u64 {
-    const SCAN_READ: Option<NativeRead<Self>> =
-        Some(NativeRead::Unsigned(|v| *v));
+    const SCAN_READ: Option<NativeRead<Self>> = Some(NativeRead::Unsigned(|v| *v));
     const VALIDATES: bool = false;
     const COL: ColType = ColType::U64;
-    const DOMAIN: ScalarDomain = ScalarDomain::Unsigned { min: 0, max: u64::MAX };
+    const DOMAIN: ScalarDomain = ScalarDomain::Unsigned {
+        min: 0,
+        max: u64::MAX,
+    };
     #[inline]
-    fn to_scalar(&self) -> Scalar { Scalar::U64(*self) }
-    fn dup(&self) -> Self { *self }
+    fn to_scalar(&self) -> Scalar {
+        Scalar::U64(*self)
+    }
+    fn dup(&self) -> Self {
+        *self
+    }
     fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
         match s {
             Scalar::U64(v) => Ok(v),
-            other => Err(DecodeError(format!("expected u64 scalar, got {:?}", other.kind()))),
+            other => Err(DecodeError(format!(
+                "expected u64 scalar, got {:?}",
+                other.kind()
+            ))),
         }
     }
     #[inline]
@@ -378,9 +416,16 @@ impl ColumnType for usize {
     const SCAN_READ: Option<NativeRead<Self>> = Some(NativeRead::Unsigned(|v| *v as u64));
     const VALIDATES: bool = false;
     const COL: ColType = ColType::U64;
-    const DOMAIN: ScalarDomain = ScalarDomain::Unsigned { min: 0, max: usize::MAX as u64 };
-    fn to_scalar(&self) -> Scalar { Scalar::U64(*self as u64) }
-    fn dup(&self) -> Self { *self }
+    const DOMAIN: ScalarDomain = ScalarDomain::Unsigned {
+        min: 0,
+        max: usize::MAX as u64,
+    };
+    fn to_scalar(&self) -> Scalar {
+        Scalar::U64(*self as u64)
+    }
+    fn dup(&self) -> Self {
+        *self
+    }
     fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
         let wide = u64::try_from_scalar(s)?;
         Self::try_from(wide).map_err(|_| DecodeError(format!("{wide} is out of range for usize")))
@@ -400,18 +445,27 @@ impl ColumnType for usize {
     }
 }
 impl ColumnType for i64 {
-    const SCAN_READ: Option<NativeRead<Self>> =
-        Some(NativeRead::Signed(|v| *v));
+    const SCAN_READ: Option<NativeRead<Self>> = Some(NativeRead::Signed(|v| *v));
     const VALIDATES: bool = false;
     const COL: ColType = ColType::I64;
-    const DOMAIN: ScalarDomain = ScalarDomain::Signed { min: i64::MIN, max: i64::MAX };
+    const DOMAIN: ScalarDomain = ScalarDomain::Signed {
+        min: i64::MIN,
+        max: i64::MAX,
+    };
     #[inline]
-    fn to_scalar(&self) -> Scalar { Scalar::I64(*self) }
-    fn dup(&self) -> Self { *self }
+    fn to_scalar(&self) -> Scalar {
+        Scalar::I64(*self)
+    }
+    fn dup(&self) -> Self {
+        *self
+    }
     fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
         match s {
             Scalar::I64(v) => Ok(v),
-            other => Err(DecodeError(format!("expected i64 scalar, got {:?}", other.kind()))),
+            other => Err(DecodeError(format!(
+                "expected i64 scalar, got {:?}",
+                other.kind()
+            ))),
         }
     }
     #[inline]
@@ -493,13 +547,22 @@ impl ColumnType for f64 {
     const COL: ColType = ColType::F64;
     const DOMAIN: ScalarDomain = ScalarDomain::F64;
     #[inline]
-    fn to_scalar(&self) -> Scalar { Scalar::F64(crate::ir::Real(*self)) }
-    fn dup(&self) -> Self { *self }
+    fn to_scalar(&self) -> Scalar {
+        Scalar::F64(crate::ir::Real(*self))
+    }
+    fn dup(&self) -> Self {
+        *self
+    }
     fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
         match s {
             Scalar::F64(v) if v.0.is_finite() => Ok(v.0),
-            Scalar::F64(_) => Err(DecodeError("a float that is NaN or infinite is not a value".into())),
-            other => Err(DecodeError(format!("expected f64 scalar, got {:?}", other.kind()))),
+            Scalar::F64(_) => Err(DecodeError(
+                "a float that is NaN or infinite is not a value".into(),
+            )),
+            other => Err(DecodeError(format!(
+                "expected f64 scalar, got {:?}",
+                other.kind()
+            ))),
         }
     }
 }
@@ -508,11 +571,17 @@ impl ColumnType for f32 {
     const COL: ColType = ColType::F64;
     const DOMAIN: ScalarDomain = ScalarDomain::F32;
     #[inline]
-    fn to_scalar(&self) -> Scalar { Scalar::F64(crate::ir::Real(f64::from(*self))) }
-    fn dup(&self) -> Self { *self }
+    fn to_scalar(&self) -> Scalar {
+        Scalar::F64(crate::ir::Real(f64::from(*self)))
+    }
+    fn dup(&self) -> Self {
+        *self
+    }
     fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
         if !Self::DOMAIN.contains(&s) {
-            return Err(DecodeError(format!("{s:?} is not exactly representable as f32")));
+            return Err(DecodeError(format!(
+                "{s:?} is not exactly representable as f32"
+            )));
         }
         f64::try_from_scalar(s).map(|v| v as f32)
     }
@@ -524,18 +593,28 @@ impl ColumnType for char {
     const COL: ColType = ColType::Text;
     const DOMAIN: ScalarDomain = ScalarDomain::Char;
     #[inline]
-    fn to_scalar(&self) -> Scalar { Scalar::Str(self.to_string()) }
-    fn dup(&self) -> Self { *self }
+    fn to_scalar(&self) -> Scalar {
+        Scalar::Str(self.to_string())
+    }
+    fn dup(&self) -> Self {
+        *self
+    }
     fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
         match s {
             Scalar::Str(v) => {
                 let mut chars = v.chars();
                 match (chars.next(), chars.next()) {
                     (Some(c), None) => Ok(c),
-                    _ => Err(DecodeError(format!("expected one character, got a string of {} bytes", v.len()))),
+                    _ => Err(DecodeError(format!(
+                        "expected one character, got a string of {} bytes",
+                        v.len()
+                    ))),
                 }
             }
-            other => Err(DecodeError(format!("expected char scalar, got {:?}", other.kind()))),
+            other => Err(DecodeError(format!(
+                "expected char scalar, got {:?}",
+                other.kind()
+            ))),
         }
     }
 }
@@ -545,28 +624,41 @@ impl ColumnType for Vec<u8> {
     const COL: ColType = ColType::Bytes;
     const DOMAIN: ScalarDomain = ScalarDomain::Bytes;
     #[inline]
-    fn to_scalar(&self) -> Scalar { Scalar::Bytes(self.clone()) }
-    fn dup(&self) -> Self { self.clone() }
+    fn to_scalar(&self) -> Scalar {
+        Scalar::Bytes(self.clone())
+    }
+    fn dup(&self) -> Self {
+        self.clone()
+    }
     fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
         match s {
             Scalar::Bytes(v) => Ok(v),
-            other => Err(DecodeError(format!("expected bytes scalar, got {:?}", other.kind()))),
+            other => Err(DecodeError(format!(
+                "expected bytes scalar, got {:?}",
+                other.kind()
+            ))),
         }
     }
 }
 impl ColumnType for bool {
-    const SCAN_READ: Option<NativeRead<Self>> =
-        Some(NativeRead::Flag(|v| *v));
+    const SCAN_READ: Option<NativeRead<Self>> = Some(NativeRead::Flag(|v| *v));
     const VALIDATES: bool = false;
     const COL: ColType = ColType::Bool;
     const DOMAIN: ScalarDomain = ScalarDomain::Bool;
     #[inline]
-    fn to_scalar(&self) -> Scalar { Scalar::Bool(*self) }
-    fn dup(&self) -> Self { *self }
+    fn to_scalar(&self) -> Scalar {
+        Scalar::Bool(*self)
+    }
+    fn dup(&self) -> Self {
+        *self
+    }
     fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
         match s {
             Scalar::Bool(v) => Ok(v),
-            other => Err(DecodeError(format!("expected bool scalar, got {:?}", other.kind()))),
+            other => Err(DecodeError(format!(
+                "expected bool scalar, got {:?}",
+                other.kind()
+            ))),
         }
     }
     #[inline]
@@ -587,18 +679,27 @@ impl ColumnType for String {
     const COL: ColType = ColType::Text;
     const DOMAIN: ScalarDomain = ScalarDomain::Text;
     #[inline]
-    fn to_scalar(&self) -> Scalar { Scalar::Str(self.clone()) }
-    fn dup(&self) -> Self { self.clone() }
+    fn to_scalar(&self) -> Scalar {
+        Scalar::Str(self.clone())
+    }
+    fn dup(&self) -> Self {
+        self.clone()
+    }
     fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
         match s {
             Scalar::Str(v) => Ok(v),
-            other => Err(DecodeError(format!("expected String scalar, got {:?}", other.kind()))),
+            other => Err(DecodeError(format!(
+                "expected String scalar, got {:?}",
+                other.kind()
+            ))),
         }
     }
 }
 impl<T: ColumnType> ColumnType for Option<T> {
     const SCAN_READ: Option<NativeRead<Self>> = match T::SCAN_READ {
-        Some(_) => Some(NativeRead::Nullable(|v| v.as_ref().and_then(|v| T::SCAN_READ?.key(v)))),
+        Some(_) => Some(NativeRead::Nullable(|v| {
+            v.as_ref().and_then(|v| T::SCAN_READ?.key(v))
+        })),
         None => None,
     };
     const VALIDATES: bool = T::VALIDATES;
@@ -639,14 +740,19 @@ pub trait QueryableEnum: Sized + 'static {
         if i < Self::VARIANTS.len() {
             Ok(Self::from_index(i))
         } else {
-            Err(DecodeError(format!("enum variant index {i} is out of range")))
+            Err(DecodeError(format!(
+                "enum variant index {i} is out of range"
+            )))
         }
     }
     fn as_str(&self) -> &'static str {
         Self::VARIANTS[self.index()]
     }
     fn to_sym(&self) -> SymVal {
-        SymVal { ord: self.index() as u16, variants: Self::VARIANTS }
+        SymVal {
+            ord: self.index() as u16,
+            variants: Self::VARIANTS,
+        }
     }
     fn try_from_name(name: &str) -> Result<Self, DecodeError> {
         match Self::VARIANTS.iter().position(|v| *v == name) {
@@ -684,12 +790,15 @@ pub trait Field: Sized + 'static {
     type NullableLeaf;
     const LEAVES: usize;
     #[doc(hidden)]
-    fn direct_field(_path: &[&str]) -> Option<FieldId> { None }
+    fn direct_field(_path: &[&str]) -> Option<FieldId> {
+        None
+    }
     fn push_columns(prefix: &[&'static str], name: &'static str, out: &mut Vec<ColumnDef>);
     fn make_proxy_at(probe: crate::capture::Probe, field_base: u16) -> Self::Proxy;
     fn fields_at(base: u16) -> Self::Fields;
     fn leaf_at(arena: &mut PlanArena, base: u16) -> Self::Leaf;
-    fn make_nullable_proxy_at(probe: crate::capture::Probe, field_base: u16) -> Self::NullableProxy;
+    fn make_nullable_proxy_at(probe: crate::capture::Probe, field_base: u16)
+    -> Self::NullableProxy;
     fn nullable_fields_at(base: u16) -> Self::NullableFields;
     fn nullable_leaf_at(arena: &mut PlanArena, base: u16) -> Self::NullableLeaf;
     /// The value of this field's `i`-th leaf.
@@ -737,10 +846,7 @@ impl Field for bool {
     fn leaf_at(a: &mut PlanArena, base: u16) -> crate::explicit::Ex<bool> {
         crate::explicit::Ex::new(a.intern(ExprNode::Field(FieldId(base))))
     }
-    fn make_nullable_proxy_at(
-        _: crate::capture::Probe,
-        field_base: u16,
-    ) -> Self::NullableProxy {
+    fn make_nullable_proxy_at(_: crate::capture::Probe, field_base: u16) -> Self::NullableProxy {
         crate::capture::Val::field(FieldId(field_base))
     }
     fn nullable_fields_at(_: u16) -> Self::NullableFields {
@@ -852,7 +958,22 @@ macro_rules! val_column_field {
         }
     };
 }
-val_column_field!(u64, usize, i64, i8, i16, i32, u8, u16, u32, f64, f32, char, String, Vec<u8>);
+val_column_field!(
+    u64,
+    usize,
+    i64,
+    i8,
+    i16,
+    i32,
+    u8,
+    u16,
+    u32,
+    f64,
+    f32,
+    char,
+    String,
+    Vec<u8>
+);
 val_column_field!(@body [<E: QueryableEnum + ColumnType>] E);
 
 /// A field type that can be wrapped in `Option<Self>`: both leaf column types and
@@ -865,7 +986,9 @@ pub trait OptionalField: Sized + 'static {
     /// Guaranteed non-nullable leaf index inside `Self` distinguishing `Some(Self)` from `None`.
     #[doc(hidden)]
     const WITNESS_LEAF: Option<usize> = Some(0);
-    fn opt_direct_field(_path: &[&str]) -> Option<FieldId> { None }
+    fn opt_direct_field(_path: &[&str]) -> Option<FieldId> {
+        None
+    }
     fn push_opt_columns(prefix: &[&'static str], name: &'static str, out: &mut Vec<ColumnDef>);
     fn make_opt_proxy_at(probe: crate::capture::Probe, field_base: u16) -> Self::OptProxy;
     fn opt_fields_at(base: u16) -> Self::OptFields;
@@ -963,7 +1086,23 @@ macro_rules! leaf_optional_field {
 }
 pub(crate) use leaf_optional_field;
 
-leaf_optional_field!(bool, u64, usize, i64, i8, i16, i32, u8, u16, u32, f64, f32, char, String, Vec<u8>);
+leaf_optional_field!(
+    bool,
+    u64,
+    usize,
+    i64,
+    i8,
+    i16,
+    i32,
+    u8,
+    u16,
+    u32,
+    f64,
+    f32,
+    char,
+    String,
+    Vec<u8>
+);
 leaf_optional_field!(@body [<E: QueryableEnum + ColumnType>] E);
 
 #[doc(hidden)]
@@ -1005,10 +1144,7 @@ impl<T: OptionalField> Field for Option<T> {
         let _ = const { require_optional_witness::<T>() };
         T::push_opt_columns(prefix, name, out);
     }
-    fn make_proxy_at(
-        probe: crate::capture::Probe,
-        field_base: u16,
-    ) -> Self::Proxy {
+    fn make_proxy_at(probe: crate::capture::Probe, field_base: u16) -> Self::Proxy {
         let _ = const { require_optional_witness::<T>() };
         T::make_opt_proxy_at(probe, field_base)
     }
@@ -1133,7 +1269,9 @@ pub trait FromRow: Sized + 'static {
 impl<C: ColumnType> FromRow for C {
     const WIDTH: usize = 1;
     fn try_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Self, DecodeError> {
-        let s = it.next().ok_or_else(|| DecodeError("row is missing a value".into()))?;
+        let s = it
+            .next()
+            .ok_or_else(|| DecodeError("row is missing a value".into()))?;
         C::try_from_scalar(s)
     }
 }
@@ -1165,7 +1303,10 @@ pub struct ProxyCtx {
 
 impl ProxyCtx {
     pub fn with_field_base(field_base: u16) -> Self {
-        Self { owner: crate::capture::Owner::current(), field_base }
+        Self {
+            owner: crate::capture::Owner::current(),
+            field_base,
+        }
     }
     pub fn checked_base(&self) -> Result<u16, crate::ir::CaptureError> {
         self.owner.check()?;
@@ -1178,7 +1319,9 @@ impl ProxyCtx {
 pub trait QProxy {
     type Fields: Copy;
     #[doc(hidden)]
-    fn direct_field(_path: &[&str]) -> Option<FieldId> { None }
+    fn direct_field(_path: &[&str]) -> Option<FieldId> {
+        None
+    }
     fn fields_at(base: u16) -> Self::Fields;
     /// The first column of this input, checked against the active capture.
     #[doc(hidden)]
@@ -1209,9 +1352,14 @@ pub trait Queryable: FromRow + 'static {
     fn field_scalar(&self, f: FieldId) -> Scalar;
     /// Optional native selection primitive for this column.
     #[doc(hidden)]
-    fn scan_field(_: FieldId) -> Option<crate::collections::prepared::Field<Self>> { None }
+    fn scan_field(_: FieldId) -> Option<crate::collections::prepared::Field<Self>> {
+        None
+    }
     #[doc(hidden)]
-    fn visit_column<V: crate::collections::prepared::ColumnVisitor<Self>>(field: FieldId, visitor: V) -> V::Out {
+    fn visit_column<V: crate::collections::prepared::ColumnVisitor<Self>>(
+        field: FieldId,
+        visitor: V,
+    ) -> V::Out {
         visitor.indirect(field)
     }
     /// An equal row, built column by column. Entities are not required to be `Clone`.
@@ -1221,25 +1369,30 @@ pub trait Queryable: FromRow + 'static {
         crate::ir::Plan::new()
     }
     /// Capture a reusable condition over a single row.
-    fn rule<R: crate::query::IntoFilter<Self>>(f: impl Fn(&Self::Proxy) -> R) -> crate::ir::Rule<Self> {
-        crate::ir::Rule::empty().query(f)
+    fn rule<R: crate::query::IntoFilter<Self>>(
+        f: impl Fn(&Self::Proxy) -> R,
+    ) -> crate::ir::Rule<Self> {
+        R::start(f)
     }
 
     /// Check capture immediately, before sharing the rule.
     fn try_rule<R: crate::query::IntoFilter<Self>>(
         f: impl Fn(&Self::Proxy) -> R,
     ) -> Result<crate::ir::Rule<Self>, crate::ir::CaptureError> {
-        crate::ir::Rule::empty().try_query(f)
+        Self::rule(f).checked()
     }
 
-    /// Give a calculation its row type. The original closure remains reusable
-    /// wherever a projection or measure can be written inline.
+    /// Give a value calculation its row type so the closure can be reused
+    /// wherever a projection or measure is written inline. For a reusable
+    /// Boolean condition, prefer [`Self::rule`].
     fn value<P: crate::query::IntoSelect<Self>, F: Fn(&Self::Proxy) -> P>(f: F) -> F {
         f
     }
 
     fn leaf_scalars(&self) -> Vec<Scalar> {
-        (0..Self::LEAVES).map(|i| self.field_scalar(FieldId(i as u16))).collect()
+        (0..Self::LEAVES)
+            .map(|i| self.field_scalar(FieldId(i as u16)))
+            .collect()
     }
     fn try_field_scalar(&self, f: FieldId) -> Result<Scalar, EncodeError> {
         match self.field_scalar(f) {

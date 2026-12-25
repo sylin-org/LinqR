@@ -5,7 +5,7 @@ use linqr::prelude::*;
 use linqr::rows::{AsyncCursor, RowSource};
 use linqr_jsondoc::JsonDoc;
 use linqr_live::mongo as live;
-use linqr_mongodb::{Mongo};
+use linqr_mongodb::Mongo;
 use linqr_sqlite::Sqlite;
 use std::convert::Infallible;
 use std::future::Ready;
@@ -37,17 +37,18 @@ struct NewsArticle {
 }
 
 fn articles() -> Vec<NewsArticle> {
-    let mk = |id, title: &str, pinned, words, stage, author: &str, editor: Option<&str>| NewsArticle {
-        id,
-        title: title.into(),
-        pinned,
-        words,
-        stage,
-        byline: Byline {
-            author: author.into(),
-            editor: editor.map(str::to_owned),
-        },
-    };
+    let mk =
+        |id, title: &str, pinned, words, stage, author: &str, editor: Option<&str>| NewsArticle {
+            id,
+            title: title.into(),
+            pinned,
+            words,
+            stage,
+            byline: Byline {
+                author: author.into(),
+                editor: editor.map(str::to_owned),
+            },
+        };
     vec![
         mk(1, "Tides", false, 900, Stage::Published, "ana", Some("li")),
         mk(2, "Rust 2.0", true, 1500, Stage::Review, "bo", None),
@@ -65,7 +66,8 @@ async fn one_monitored_plan_runs_on_vec_live_channel_and_databases() -> anyhow::
     let plan = NewsArticle::plan().query(|a| a.pinned).select(|a| a.id);
     let data = articles();
     let local_ids = Mutex::new(Vec::new());
-    let (_, local_report) = plan.on(&data)
+    let (_, local_report) = plan
+        .on(&data)
         .observe(Monitor::new().on_item(|id: &u64, _| local_ids.lock().unwrap().push(*id)))
         .all()?;
     let local_ids = local_ids.into_inner().unwrap();
@@ -87,10 +89,7 @@ async fn one_monitored_plan_runs_on_vec_live_channel_and_databases() -> anyhow::
             sender.send(row).await.unwrap();
         }
     };
-    let (streamed, ()) = tokio::join!(
-        live_query.for_each(async |_| {}),
-        publish
-    );
+    let (streamed, ()) = tokio::join!(live_query.for_each(async |_| {}), publish);
     let streamed = streamed?;
     assert_eq!(live_ids.into_inner().unwrap(), local_ids);
     assert_eq!(
@@ -107,7 +106,8 @@ async fn one_monitored_plan_runs_on_vec_live_channel_and_databases() -> anyhow::
     sqlite_db.insert(&data)?;
     let cursor_ids = Mutex::new(Vec::new());
     let percent = Mutex::new(Vec::new());
-    let sqlite_report = plan.on(&sqlite_table)
+    let sqlite_report = plan
+        .on(&sqlite_table)
         .observe(
             Monitor::new()
                 .on_item(|id: &u64, _| cursor_ids.lock().unwrap().push(*id))
@@ -127,7 +127,8 @@ async fn one_monitored_plan_runs_on_vec_live_channel_and_databases() -> anyhow::
         let source = mongo_db.collection_named::<NewsArticle>(scratch.0.name());
         let cursor_ids = Mutex::new(Vec::new());
         let percent = Mutex::new(Vec::new());
-        let remote = plan.on(&source)
+        let remote = plan
+            .on(&source)
             .observe(
                 Monitor::new()
                     .on_item(|id: &u64, _| cursor_ids.lock().unwrap().push(*id))
@@ -208,7 +209,10 @@ async fn interrupted_pull_preserves_buffer_and_drop_releases_the_cursor() {
         type Item = u64;
         type Error = Infallible;
 
-        fn poll_next_item(&mut self, _: &mut Context<'_>) -> Poll<Result<Option<Self::Item>, Self::Error>> {
+        fn poll_next_item(
+            &mut self,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<Option<Self::Item>, Self::Error>> {
             match self.first.take() {
                 Some(v) => Poll::Ready(Ok(Some(v))),
                 None => Poll::Pending,
@@ -239,7 +243,11 @@ async fn interrupted_pull_preserves_buffer_and_drop_releases_the_cursor() {
             RunFacts::output(2)
         }
 
-        fn open_rows<'a>(self, _: Plan<NewsArticle, u64, Projected>, _: bool) -> Self::OpenFuture<'a> {
+        fn open_rows<'a>(
+            self,
+            _: Plan<NewsArticle, u64, Projected>,
+            _: bool,
+        ) -> Self::OpenFuture<'a> {
             std::future::ready(Ok((
                 RunFacts::output(2),
                 HangingCursor {

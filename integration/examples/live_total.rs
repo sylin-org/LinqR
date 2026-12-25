@@ -1,6 +1,6 @@
 //! Run with `cargo run -p linqr-integration --example live_total`.
 //! The application owns rendering and event framing. One subscription supplies both.
-use futures_util::{stream, TryStreamExt};
+use futures_util::{TryStreamExt, stream};
 use linqr::prelude::*;
 use linqr_sqlite::Sqlite;
 use linqr_stream::Follow;

@@ -1,11 +1,11 @@
 use crate::{
-    compile_relational_where, validate_and_bind_params, BindRecipe, PlaceholderStyle,
-    RelationalDialect, SqliteArtifact, SqliteCompiler, SqliteRefusal,
+    BindRecipe, PlaceholderStyle, RelationalDialect, SqliteArtifact, SqliteCompiler, SqliteRefusal,
+    compile_relational_where, validate_and_bind_params,
 };
 use linqr::{Plan, Queryable};
 use linqr_store::{
-    lower_to_physical, ArtifactCache, ArtifactCacheStats, PhysicalTemplate, PlanCompiler,
-    StorageError, Fetch, ValueType,
+    ArtifactCache, ArtifactCacheStats, Fetch, PhysicalTemplate, PlanCompiler, StorageError,
+    ValueType, lower_to_physical,
 };
 use rusqlite::types::Value;
 
@@ -93,9 +93,10 @@ impl SqliteStatement {
     /// linqr_sqlite::SqliteStatement::predicate(&first).unwrap();
     /// ```
     pub fn predicate<T: Queryable>(rule: &linqr::Rule<T>) -> Result<Self, StorageError> {
-        let (chunks, binds, params) = compile_relational_where(rule, RelationalDialect::SqliteHeadless, |e| {
-            StorageError::unsupported(SqliteRefusal::from(e))
-        })?;
+        let (chunks, binds, params) =
+            compile_relational_where(rule, RelationalDialect::SqliteHeadless, |e| {
+                StorageError::unsupported(SqliteRefusal::from(e))
+            })?;
         Ok(Self {
             sql: chunks.render(PlaceholderStyle::QuestionNumbered),
             values: validate_and_bind_params(&binds, &params)?,

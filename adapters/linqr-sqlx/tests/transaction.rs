@@ -2,9 +2,9 @@ use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Guarded
 use linqr::ir::ColumnDef;
 use linqr::prelude::*;
 use linqr_sqlx::{
-    compile_postgres, compile_sqlite,
+    Postgres, PushFilter, SqlxRefusal, SqlxSqlite, StorageError, compile_postgres, compile_sqlite,
     postgres_cache_stats, push_postgres, push_postgres_with_tables, push_sqlite,
-    sqlite_cache_stats, Postgres, PushFilter, SqlxRefusal, SqlxSqlite, StorageError,
+    sqlite_cache_stats,
 };
 use sqlx::{Connection, PgConnection, QueryBuilder, SqliteConnection};
 
@@ -58,9 +58,11 @@ async fn plans_and_policy_predicates_bind_inside_a_caller_transaction() -> anyho
     let statement = compile_sqlite(&plan)?;
     assert_eq!(statement.binds().len(), 4);
     assert_eq!(statement.outputs().len(), 2);
-    assert!(statement
-        .sql()
-        .starts_with("SELECT _q1.\"id\", CASE WHEN (_q1.\"id\" >= ?3)"));
+    assert!(
+        statement
+            .sql()
+            .starts_with("SELECT _q1.\"id\", CASE WHEN (_q1.\"id\" >= ?3)")
+    );
     assert!(statement.sql().contains("LIMIT ?2"));
     let mut builder = QueryBuilder::new("");
     push_sqlite(&mut builder, &statement);
@@ -84,10 +86,16 @@ async fn plans_and_policy_predicates_bind_inside_a_caller_transaction() -> anyho
         .await?;
     assert_eq!(rows, [1, 2]);
 
-    let policy = Policy::<Record>::new().must("approved-points", "A qualifying record has twenty points", |row| row.points == Some(20))?;
+    let policy = Policy::<Record>::new().must(
+        "approved-points",
+        "A qualifying record has twenty points",
+        |row| row.points == Some(20),
+    )?;
     let mut builder = QueryBuilder::new("SELECT id FROM records WHERE tenant = ");
     builder.push_bind(42).push(" AND (");
-    builder.push_filter(&policy.failing())?.push(") ORDER BY id");
+    builder
+        .push_filter(&policy.failing())?
+        .push(") ORDER BY id");
     let ids = builder
         .build_query_scalar::<i64>()
         .fetch_all(&mut *transaction)
@@ -141,8 +149,7 @@ async fn postgres_native_values_bind_inside_a_caller_transaction() -> anyhow::Re
     let id = Uuid::from_u128((1 << 127) | 1);
     let due = Date::from_ymd(2000, 1, 1).unwrap();
     let delivered = Timestamp::from_micros(due.start().micros() + 123_456);
-    let filter =
-        Delivery::rule(|row| row.id == id && row.due == due && row.delivered == delivered);
+    let filter = Delivery::rule(|row| row.id == id && row.due == due && row.delivered == delivered);
     let statement = compile_postgres(&filter.select(|row| row.id))?;
     let mut builder = QueryBuilder::<sqlx::Postgres>::new("SELECT id FROM (");
     push_postgres_with_tables(&mut builder, &statement, &["caller_deliveries".to_owned()]).unwrap();
@@ -193,7 +200,10 @@ fn postgres_refuses_out_of_range_temporal_binds_before_execution() {
             SqlxRefusal::PostgresDateRange,
         ),
         (
-            QueryBuilder::<sqlx::Postgres>::new("").push_filter(&timestamp).err().unwrap(),
+            QueryBuilder::<sqlx::Postgres>::new("")
+                .push_filter(&timestamp)
+                .err()
+                .unwrap(),
             SqlxRefusal::PostgresTimestampRange,
         ),
     ] {
@@ -208,7 +218,10 @@ fn headless_policy_predicates_refuse_unchecked_sqlite_arithmetic() {
     let mut builder = QueryBuilder::<sqlx::Sqlite>::new("WHERE owner = ");
     builder.push_bind(42).push(" AND ");
     let err = builder.push_filter(&plan).err().unwrap();
-    assert_eq!(err.reason::<SqlxRefusal>(), Some(&SqlxRefusal::UncheckedIntegerArithmetic));
+    assert_eq!(
+        err.reason::<SqlxRefusal>(),
+        Some(&SqlxRefusal::UncheckedIntegerArithmetic)
+    );
     assert_eq!(builder.sql().as_str(), "WHERE owner = ? AND ");
 }
 
@@ -228,14 +241,16 @@ fn headless_sql_refuses_arithmetic_it_cannot_evaluate_exactly() {
     }
     let integer = Record::plan().select(|r| r.id + 1);
     assert!(matches!(
-        compile_sqlite(&integer).unwrap_err().reason::<SqlxRefusal>(),
+        compile_sqlite(&integer)
+            .unwrap_err()
+            .reason::<SqlxRefusal>(),
         Some(SqlxRefusal::UncheckedIntegerArithmetic),
     ));
 }
 
 #[test]
-fn postgres_chunks_render_dollar_binds_and_renumber_inside_caller_query_builder() -> anyhow::Result<()>
-{
+fn postgres_chunks_render_dollar_binds_and_renumber_inside_caller_query_builder()
+-> anyhow::Result<()> {
     let prefix = "O'Reilly%_? $1 --";
     let offset = 500_i64;
     let plan = Record::plan()
@@ -385,7 +400,10 @@ fn headless_sqlite_requires_an_exact_float_set_decoder() {
     let plan = Sample::rule(|s| s.value.is_in([1e-250]));
     for error in [
         compile_sqlite(&plan).unwrap_err(),
-        QueryBuilder::<sqlx::Sqlite>::new("").push_filter(&plan).err().unwrap(),
+        QueryBuilder::<sqlx::Sqlite>::new("")
+            .push_filter(&plan)
+            .err()
+            .unwrap(),
     ] {
         assert_eq!(
             error.reason::<SqlxRefusal>(),
@@ -480,10 +498,7 @@ async fn sqlx_sqlite_pool_and_tx_participate_in_uncommitted_transactions() -> an
         .execute(&pool)
         .await?;
 
-    assert_eq!(
-        SqlxSqlite::pool(&pool).table::<TxOrder>().count().await?,
-        1
-    );
+    assert_eq!(SqlxSqlite::pool(&pool).table::<TxOrder>().count().await?, 1);
 
     let mut tx = pool.begin().await?;
     sqlx::query("INSERT INTO tx_orders VALUES (2, 10, 'Uncommitted A', 's2'), (3, 99, 'Other Tenant', 's3')")
@@ -503,7 +518,12 @@ async fn sqlx_sqlite_pool_and_tx_participate_in_uncommitted_transactions() -> an
         assert_eq!(ids, vec![1, 2]);
         assert!((&scoped).exists().await?);
         assert_eq!(
-            (&scoped).order_by(|o| o.id).select(|o| o.id).explain().await?.engine,
+            (&scoped)
+                .order_by(|o| o.id)
+                .select(|o| o.id)
+                .explain()
+                .await?
+                .engine,
             "SQLite (sqlx)"
         );
 
@@ -517,7 +537,9 @@ async fn sqlx_sqlite_pool_and_tx_participate_in_uncommitted_transactions() -> an
 
         let left_joined: Vec<(i64, Option<String>)> = (&scoped)
             .left_join(
-                (&lines).query(|l| l.sku == "GPU").on(|o, l| o.id == l.order_id),
+                (&lines)
+                    .query(|l| l.sku == "GPU")
+                    .on(|o, l| o.id == l.order_id),
             )
             .select(|o, l| (o.id, l.sku))
             .order_by(|r| r.0)
@@ -526,23 +548,35 @@ async fn sqlx_sqlite_pool_and_tx_participate_in_uncommitted_transactions() -> an
         assert_eq!(left_joined, vec![(1, Some("GPU".into())), (2, None)]);
 
         let has_gpu = (&scoped)
-            .with((&lines).query(|l| l.sku == "NIC").on(|o, l| o.id == l.order_id))
-            .select(|o| o.id).all().await?;
+            .with(
+                (&lines)
+                    .query(|l| l.sku == "NIC")
+                    .on(|o, l| o.id == l.order_id),
+            )
+            .select(|o| o.id)
+            .all()
+            .await?;
         assert_eq!(has_gpu, vec![2]);
 
         let guard = Guard::allow_unclassified().with(DenySecret);
         let permit = Permit::new(TxOrder::rule(|o| o.tenant == 10), guard, false);
-        assert!(matches!(orders.under(&permit).all().await, Err(GuardedError::Denied(_))));
+        assert!(matches!(
+            orders.under(&permit).all().await,
+            Err(GuardedError::Denied(_))
+        ));
         let permitted = orders
             .under(&permit)
             .order_by(|o| o.id)
-            .select(|o| o.customer).all().await?;
+            .select(|o| o.customer)
+            .all()
+            .await?;
         assert_eq!(permitted, vec!["Committed", "Uncommitted A"]);
 
         let mut pages = (&scoped)
             .order_by(|o| o.id)
             .select(|o| o.id)
-            .with_total().pages(1)?;
+            .with_total()
+            .pages(1)?;
         assert_eq!(pages.next().await?.unwrap(), vec![1]);
         assert_eq!(pages.total(), Some(2));
         assert_eq!(pages.next().await?.unwrap(), vec![2]);
@@ -572,10 +606,7 @@ async fn sqlx_sqlite_pool_and_tx_participate_in_uncommitted_transactions() -> an
     }
 
     tx.rollback().await?;
-    assert_eq!(
-        SqlxSqlite::pool(&pool).table::<TxOrder>().count().await?,
-        1
-    );
+    assert_eq!(SqlxSqlite::pool(&pool).table::<TxOrder>().count().await?, 1);
     Ok(())
 }
 
@@ -639,7 +670,12 @@ async fn postgres_tx_participates_in_uncommitted_transactions() -> anyhow::Resul
         assert_eq!(ids, vec![1, 2]);
         assert!((&scoped).exists().await?);
         assert_eq!(
-            (&scoped).order_by(|o| o.id).select(|o| o.id).explain().await?.engine,
+            (&scoped)
+                .order_by(|o| o.id)
+                .select(|o| o.id)
+                .explain()
+                .await?
+                .engine,
             "PostgreSQL"
         );
 
@@ -650,7 +686,11 @@ async fn postgres_tx_participates_in_uncommitted_transactions() -> anyhow::Resul
         assert_eq!(total_amount, 100);
 
         let left_rows: Vec<(i64, Option<i64>)> = (&scoped)
-            .left_join((&lines).query(|l| l.amount > 50).on(|o, l| o.id == l.order_id))
+            .left_join(
+                (&lines)
+                    .query(|l| l.amount > 50)
+                    .on(|o, l| o.id == l.order_id),
+            )
             .select(|o, l| (o.id, l.amount))
             .order_by(|r| r.0)
             .all()
@@ -660,16 +700,23 @@ async fn postgres_tx_participates_in_uncommitted_transactions() -> anyhow::Resul
         let with_lines = (&scoped)
             .with(lines.on(|o, l| o.id == l.order_id))
             .order_by(|o| o.id)
-            .select(|o| o.id).all().await?;
+            .select(|o| o.id)
+            .all()
+            .await?;
         assert_eq!(with_lines, vec![1, 2]);
 
         let guard = Guard::allow_unclassified().with(DenySecret);
         let permit = Permit::new(TxPgOrder::rule(|o| o.tenant == 10), guard, false);
-        assert!(matches!(orders.under(&permit).all().await, Err(GuardedError::Denied(_))));
+        assert!(matches!(
+            orders.under(&permit).all().await,
+            Err(GuardedError::Denied(_))
+        ));
         let permitted = orders
             .under(&permit)
             .order_by(|o| o.id)
-            .select(|o| o.customer).all().await?;
+            .select(|o| o.customer)
+            .all()
+            .await?;
         assert_eq!(permitted, vec!["Committed", "Draft"]);
 
         let seen = std::sync::Mutex::new(Vec::new());
@@ -681,7 +728,8 @@ async fn postgres_tx_participates_in_uncommitted_transactions() -> anyhow::Resul
             .order_by(|o| o.id)
             .select(|o| o.id)
             .observe(mon)
-            .with_total().pages(1)?;
+            .with_total()
+            .pages(1)?;
         assert_eq!(pages.next().await?.unwrap(), vec![1]);
         assert_eq!(*start_total.lock().unwrap(), Some(2));
         assert_eq!(pages.total(), Some(2));
@@ -706,10 +754,7 @@ async fn postgres_tx_participates_in_uncommitted_transactions() -> anyhow::Resul
     }
 
     tx.rollback().await?;
-    assert_eq!(
-        Postgres::pool(&pool).table::<TxPgOrder>().count().await?,
-        1
-    );
+    assert_eq!(Postgres::pool(&pool).table::<TxPgOrder>().count().await?, 1);
     Ok(())
 }
 
@@ -734,9 +779,25 @@ fn every_headless_entry_point_requires_checked_operators_and_unicode_case() {
         Stock::rule(|s| s.name.icontains("é")),
     ] {
         assert!(compile_sqlite(&plan).unwrap_err().is_refusal());
-        assert!(QueryBuilder::<sqlx::Sqlite>::new("").push_filter(&plan).err().unwrap().is_refusal());
-        assert!(linqr_sqlite::compile_sqlite(&plan).err().unwrap().is_refusal());
-        assert!(linqr_sqlite::SqliteStatement::predicate(&plan).err().unwrap().is_refusal());
+        assert!(
+            QueryBuilder::<sqlx::Sqlite>::new("")
+                .push_filter(&plan)
+                .err()
+                .unwrap()
+                .is_refusal()
+        );
+        assert!(
+            linqr_sqlite::compile_sqlite(&plan)
+                .err()
+                .unwrap()
+                .is_refusal()
+        );
+        assert!(
+            linqr_sqlite::SqliteStatement::predicate(&plan)
+                .err()
+                .unwrap()
+                .is_refusal()
+        );
     }
 }
 
@@ -745,13 +806,22 @@ async fn keyword_identifiers_and_complete_relation_bindings() -> anyhow::Result<
     let file = tempfile::NamedTempFile::new()?;
     let writer = linqr_sqlite::Sqlite::open(file.path())?;
     let table = writer.create_table_named::<Stock>("values")?;
-    writer.insert_named("values", &[Stock {
-        index: 7, name: "É".into(), stock: 1, reserved: 2, price: 1., quantity: 0.,
-    }])?;
+    writer.insert_named(
+        "values",
+        &[Stock {
+            index: 7,
+            name: "É".into(),
+            stock: 1,
+            reserved: 2,
+            price: 1.,
+            quantity: 0.,
+        }],
+    )?;
     let plan = Stock::rule(|s| s.index == 7).select(|s| s.index);
     assert_eq!(plan.on(&table).all().await?, [7]);
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(file.path())).await?;
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(file.path()))
+        .await?;
     let reader = SqlxSqlite::pool(&pool).table_named::<Stock>("values");
     assert_eq!(plan.on(&reader).all().await?, [7]);
     let mut builder = QueryBuilder::new("prefix");
@@ -767,8 +837,8 @@ async fn keyword_identifiers_and_complete_relation_bindings() -> anyhow::Result<
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_postgres_evaluation_error_ends_the_callers_transaction_unless_a_savepoint_holds_it(
-) -> anyhow::Result<()> {
+async fn a_postgres_evaluation_error_ends_the_callers_transaction_unless_a_savepoint_holds_it()
+-> anyhow::Result<()> {
     let Some(uri) = linqr_live::postgres::discover_uri() else {
         eprintln!("SKIPPED: no PostgreSQL server available for the evaluation error test");
         return Ok(());
@@ -800,7 +870,10 @@ async fn a_postgres_evaluation_error_ends_the_callers_transaction_unless_a_savep
     // The caller's savepoint takes the failure. The transaction and its insert continue.
     let mut savepoint = tx.begin().await?;
     assert!(matches!(
-        overflows.on(&Postgres::tx(&mut savepoint).table::<TxPgStep>()).all().await,
+        overflows
+            .on(&Postgres::tx(&mut savepoint).table::<TxPgStep>())
+            .all()
+            .await,
         Err(StorageError::Eval(EvalError::ArithmeticOverflow))
     ));
     savepoint.rollback().await?;
@@ -808,13 +881,25 @@ async fn a_postgres_evaluation_error_ends_the_callers_transaction_unless_a_savep
 
     // Without one, PostgreSQL refuses every later statement until the caller rolls back.
     assert!(matches!(
-        overflows.on(&Postgres::tx(&mut tx).table::<TxPgStep>()).all().await,
+        overflows
+            .on(&Postgres::tx(&mut tx).table::<TxPgStep>())
+            .all()
+            .await,
         Err(StorageError::Eval(EvalError::ArithmeticOverflow))
     ));
-    assert!(Postgres::tx(&mut tx).table::<TxPgStep>().count().await.is_err());
+    assert!(
+        Postgres::tx(&mut tx)
+            .table::<TxPgStep>()
+            .count()
+            .await
+            .is_err()
+    );
     let refused = sqlx::query("SELECT 1").execute(&mut *tx).await.unwrap_err();
     assert_eq!(
-        refused.as_database_error().and_then(|e| e.code()).as_deref(),
+        refused
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
         Some("25P02")
     );
     tx.rollback().await?;
@@ -823,7 +908,8 @@ async fn a_postgres_evaluation_error_ends_the_callers_transaction_unless_a_savep
 }
 
 #[tokio::test]
-async fn sqlx_sqlite_refuses_lossy_i64_in_f64_column_and_classifies_covering_index() -> anyhow::Result<()> {
+async fn sqlx_sqlite_refuses_lossy_i64_in_f64_column_and_classifies_covering_index()
+-> anyhow::Result<()> {
     #[derive(Queryable, Debug, PartialEq)]
     struct Metric {
         id: i64,
@@ -841,9 +927,11 @@ async fn sqlx_sqlite_refuses_lossy_i64_in_f64_column_and_classifies_covering_ind
         .execute(&pool)
         .await?;
     // 2^53 is exact in f64; 2^53 + 1 would silently round if coerced via sqlite3_column_double.
-    sqlx::query("INSERT INTO metrics (id, val) VALUES (1, 9007199254740992), (2, 9007199254740993)")
-        .execute(&pool)
-        .await?;
+    sqlx::query(
+        "INSERT INTO metrics (id, val) VALUES (1, 9007199254740992), (2, 9007199254740993)",
+    )
+    .execute(&pool)
+    .await?;
 
     let db = SqlxSqlite::pool(&pool);
     let metrics = db.table::<Metric>();
@@ -857,12 +945,17 @@ async fn sqlx_sqlite_refuses_lossy_i64_in_f64_column_and_classifies_covering_ind
         "expected refusal for 2^53 + 1 in f64 column, got {lossy:?}"
     );
 
-    let explained = metrics.order_by(|m| m.val).select(|m| m.val).explain().await?;
+    let explained = metrics
+        .order_by(|m| m.val)
+        .select(|m| m.val)
+        .explain()
+        .await?;
     assert!(
         explained
             .steps
             .iter()
-            .any(|step| step.operation.contains("INDEX") && step.kind == linqr_store::StepKind::Index),
+            .any(|step| step.operation.contains("INDEX")
+                && step.kind == linqr_store::StepKind::Index),
         "expected covering index scan to classify as StepKind::Index, got {:?}",
         explained.steps
     );
@@ -870,7 +963,8 @@ async fn sqlx_sqlite_refuses_lossy_i64_in_f64_column_and_classifies_covering_ind
 }
 
 #[tokio::test]
-async fn cloned_sqlx_pools_share_database_identity_and_distinct_pools_suggest_local_join() -> anyhow::Result<()> {
+async fn cloned_sqlx_pools_share_database_identity_and_distinct_pools_suggest_local_join()
+-> anyhow::Result<()> {
     #[derive(Queryable, Debug, PartialEq)]
     struct LeftRow {
         id: i64,
@@ -924,7 +1018,8 @@ async fn cloned_sqlx_pools_share_database_identity_and_distinct_pools_suggest_lo
         .await
         .unwrap_err();
     assert!(
-        err.to_string().contains("use locally((left, right), max_rows) to execute across database boundaries"),
+        err.to_string()
+            .contains("use locally((left, right), max_rows) to execute across database boundaries"),
         "expected locally hint in error, got: {err}"
     );
     Ok(())
@@ -936,10 +1031,14 @@ async fn explain_redacts_mandatory_scope_and_storage_names() -> anyhow::Result<(
         .max_connections(1)
         .connect("sqlite::memory:")
         .await?;
-    sqlx::query("CREATE TABLE private_records (id INTEGER, tenant INTEGER, name TEXT, points INTEGER)")
-        .execute(&pool).await?;
+    sqlx::query(
+        "CREATE TABLE private_records (id INTEGER, tenant INTEGER, name TEXT, points INTEGER)",
+    )
+    .execute(&pool)
+    .await?;
     sqlx::query("CREATE INDEX private_access ON private_records (tenant)")
-        .execute(&pool).await?;
+        .execute(&pool)
+        .await?;
     let db = SqlxSqlite::pool(&pool);
     let table = db.table_named::<Record>("private_records");
     let scoped = table.under(&Record::rule(|r| r.tenant == 741926));

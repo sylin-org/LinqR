@@ -1,5 +1,5 @@
-use super::*;
 use super::futures::*;
+use super::*;
 
 // Synchronous adapters
 
@@ -20,7 +20,11 @@ where
     where
         Mon: Observe<Out>,
     {
-        run_sync_rows(monitor, || source.exec_fetch(question.plan(), Fetch::All), Ok)
+        run_sync_rows(
+            monitor,
+            || source.exec_fetch(question.plan(), Fetch::All),
+            Ok,
+        )
     }
 }
 
@@ -139,7 +143,8 @@ where
         Mon: Observe<SeekPage<Out>>,
     {
         run_sync_scalar(monitor, || {
-            let layout = question.layout()
+            let layout = question
+                .layout()
                 .map_err(|e| e.map_source(S::Error::from))?;
             let rows: Vec<ScalarRow> = source
                 .exec_fetch(question.plan(), Fetch::All)
@@ -262,7 +267,9 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let Self { fut, policy } = self.get_mut();
-        Pin::new(fut).poll(cx).map(|result| policy.audit_rows(result?).map_err(Into::into))
+        Pin::new(fut)
+            .poll(cx)
+            .map(|result| policy.audit_rows(result?).map_err(Into::into))
     }
 }
 
@@ -430,7 +437,11 @@ where
 
     fn answer_async(binding: Q, source: S, monitor: Mon) -> Self::Fut {
         let start = Instant::now();
-        let layout = match binding.question().layout().map_err(|e| e.map_source(S::Error::from)) {
+        let layout = match binding
+            .question()
+            .layout()
+            .map_err(|e| e.map_source(S::Error::from))
+        {
             Ok(layout) => layout,
             Err(err) => {
                 if Mon::ACTIVE {
@@ -484,4 +495,3 @@ where
         ObserveRowsFuture::new(fut, monitor, start, RunFacts::unknown(), Ok)
     }
 }
-

@@ -168,11 +168,31 @@ impl<'g, S: ScopeExt> Under<&Permit<'g, S::Entity>> for S {
     }
 }
 
-impl<'a: 'g, 'g, S: OneShotSource> Under<&Permit<'g, <S as NarrowScope>::Entity>> for Restricted<'a, S> {
+impl<'g, S: ScopeExt> Under<Permit<'g, S::Entity>> for S {
+    type Output = Restricted<'g, S::Scoped>;
+
+    fn under(self, permit: Permit<'g, S::Entity>) -> Self::Output {
+        self.under(&permit)
+    }
+}
+
+impl<'a: 'g, 'g, S: OneShotSource> Under<&Permit<'g, <S as NarrowScope>::Entity>>
+    for Restricted<'a, S>
+{
     type Output = Restricted<'g, S>;
 
     fn under(self, permit: &Permit<'g, <S as NarrowScope>::Entity>) -> Self::Output {
         self.add_permit(permit)
+    }
+}
+
+impl<'a: 'g, 'g, S: OneShotSource> Under<Permit<'g, <S as NarrowScope>::Entity>>
+    for Restricted<'a, S>
+{
+    type Output = Restricted<'g, S>;
+
+    fn under(self, permit: Permit<'g, <S as NarrowScope>::Entity>) -> Self::Output {
+        self.add_permit(&permit)
     }
 }
 
@@ -184,11 +204,27 @@ impl<'a: 'g, 'g, S: ReusableScope> Under<&Permit<'g, S::Entity>> for &Restricted
     }
 }
 
+impl<'a: 'g, 'g, S: ReusableScope> Under<Permit<'g, S::Entity>> for &Restricted<'a, S> {
+    type Output = Restricted<'g, S>;
+
+    fn under(self, permit: Permit<'g, S::Entity>) -> Self::Output {
+        self.clone().add_permit(&permit)
+    }
+}
+
 impl<'g, S: OneShotSource> Under<&Rule<<S as NarrowScope>::Entity>> for Restricted<'g, S> {
     type Output = Self;
 
     fn under(self, rule: &Rule<<S as NarrowScope>::Entity>) -> Self {
         self.add_rule(rule)
+    }
+}
+
+impl<'g, S: OneShotSource> Under<Rule<<S as NarrowScope>::Entity>> for Restricted<'g, S> {
+    type Output = Self;
+
+    fn under(self, rule: Rule<<S as NarrowScope>::Entity>) -> Self {
+        self.add_rule(&rule)
     }
 }
 
@@ -200,6 +236,14 @@ impl<'g, S: ReusableScope> Under<&Rule<S::Entity>> for &Restricted<'g, S> {
     }
 }
 
+impl<'g, S: ReusableScope> Under<Rule<S::Entity>> for &Restricted<'g, S> {
+    type Output = Restricted<'g, S>;
+
+    fn under(self, rule: Rule<S::Entity>) -> Self::Output {
+        self.clone().add_rule(&rule)
+    }
+}
+
 /// A reviewed question retains its permit, including the private row scope.
 /// Execution checks the current grant together with any restrictions on the source.
 pub struct Checked<'q, T: Queryable, K> {
@@ -207,11 +251,21 @@ pub struct Checked<'q, T: Queryable, K> {
     permit: &'q Permit<'q, T>,
 }
 
+impl<T: Queryable, K> Copy for Checked<'_, T, K> {}
+impl<T: Queryable, K> Clone for Checked<'_, T, K> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
 impl<T: Queryable, K: Terminal> Question<T, K> {
     /// Check the complete question without opening a source or reporting a read.
     pub fn under<'q>(&'q self, permit: &'q Permit<'q, T>) -> Result<Checked<'q, T, K>, Denied> {
         permit.columns.check_question(self, false)?;
-        Ok(Checked { question: self, permit })
+        Ok(Checked {
+            question: self,
+            permit,
+        })
     }
 }
 
@@ -223,33 +277,56 @@ impl<T: Queryable, K: Terminal> Checked<'_, T, K> {
 
 // Bind the reviewed grant before the ordinary question reaches the executor.
 // Keep the checked handle opaque. A bare Binding would expose the unguarded question.
-impl<'a, T: Queryable, K, S, B, O, E: Display> ExecSync<S> for &'a Checked<'_, T, K>
+impl<'a, T: Queryable, K, S, B, Mon, O, E: Display> ExecSync<S, Mon> for &'a Checked<'_, T, K>
 where
     S: Under<&'a Permit<'a, T>, Output = Restricted<'a, B>> + 'a,
     B: NarrowScope<Entity = T> + 'a,
-    &'a Question<T, K>: ExecSync<OwnedRestricted<'a, B>, Output = O, Error = E>,
+    &'a Question<T, K>: ExecSync<OwnedRestricted<'a, B>, Mon, Output = O, Error = E>,
 {
-    type Item = ();
+    type Item = <&'a Question<T, K> as ExecSync<OwnedRestricted<'a, B>, Mon>>::Item;
     type Output = O;
     type Error = E;
 
-    fn exec_sync(self, source: S, _: ()) -> Result<(O, RunReport), E> {
-        self.question.exec_sync(source.under(self.permit).into_owned(), ())
+    fn exec_sync(self, source: S, monitor: Mon) -> Result<(O, RunReport), E>
+    where
+        Mon: Observe<Self::Item>,
+    {
+        self.question
+            .exec_sync(source.under(self.permit).into_owned(), monitor)
     }
 }
 
-impl<'a, T: Queryable, K, S, B, O, E: Display> ExecAsync<S> for &'a Checked<'_, T, K>
+impl<'a, T: Queryable, K, S, B, Mon, O, E: Display> ExecAsync<S, Mon> for &'a Checked<'_, T, K>
 where
     S: Under<&'a Permit<'a, T>, Output = Restricted<'a, B>> + 'a,
     B: NarrowScope<Entity = T> + 'a,
-    &'a Question<T, K>: ExecAsync<OwnedRestricted<'a, B>, Output = O, Error = E>,
+    &'a Question<T, K>: ExecAsync<OwnedRestricted<'a, B>, Mon, Output = O, Error = E>,
 {
-    type Item = ();
+    type Item = <&'a Question<T, K> as ExecAsync<OwnedRestricted<'a, B>, Mon>>::Item;
     type Output = O;
     type Error = E;
-    type Fut = <&'a Question<T, K> as ExecAsync<OwnedRestricted<'a, B>>>::Fut;
+    type Fut = <&'a Question<T, K> as ExecAsync<OwnedRestricted<'a, B>, Mon>>::Fut;
 
-    fn exec_async(self, source: S, _: ()) -> Self::Fut {
-        self.question.exec_async(source.under(self.permit).into_owned(), ())
+    fn exec_async(self, source: S, monitor: Mon) -> Self::Fut
+    where
+        Mon: Observe<Self::Item>,
+    {
+        self.question
+            .exec_async(source.under(self.permit).into_owned(), monitor)
+    }
+}
+
+impl<'q, S, B, M, D, T, K> crate::exec::AskTarget<S, T, M, D> for &Checked<'q, T, K>
+where
+    S: LinqSource<Entity = T> + Under<&'q Permit<'q, T>, Output = Restricted<'q, B>> + 'q,
+    B: NarrowScope<Entity = T> + 'q,
+    T: Queryable,
+    K: crate::exec::After<M>,
+    D: crate::exec::Answer<OwnedRestricted<'q, B>, Question<T, K::Decoder>>,
+{
+    type Output = crate::exec::AnswerOf<OwnedRestricted<'q, B>, Question<T, K::Decoder>, D>;
+    fn ask_on(self, source: S, plan: Plan<T, T, M>, delivery: D) -> Self::Output {
+        let restricted = source.under(self.permit).into_owned();
+        delivery.answer(restricted, self.question.prepend(plan))
     }
 }

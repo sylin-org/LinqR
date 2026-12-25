@@ -16,6 +16,8 @@
 //! * an unadorned closure returns `bool` (or sort keys / a projection made of proxy fields) and is
 //!   captured by concolic probing;
 //! * `q!(|p| ..)` expands to a closure returning `Q<..>` and is run exactly once.
+//! * `rule.test()` lends a captured predicate. It shares the original plan at the source
+//!   and imports the expression when it forms part of another condition.
 //!
 //! The argument has to be bounded by `Fn` directly. rustc only gives an untyped `|p|` its
 //! parameter type when the expected type carries an `Fn*` bound it can read the signature from;
@@ -26,8 +28,8 @@
 
 use crate::capture::*;
 use crate::entity::HasKey;
-use crate::exec::{AllOp, CollectOp, Answer, AnswerOf, KeyArg, FirstOp, SeekOp};
-use crate::explicit::{run_explicit, Ex, ExShape, ExSortKeys, Q};
+use crate::exec::{AllOp, Answer, AnswerOf, CollectOp, FirstOp, KeyArg, SeekOp};
+use crate::explicit::{Ex, ExShape, ExSortKeys, Q, run_explicit};
 use crate::ir::*;
 use crate::join::QueryInput;
 use crate::question::{Cardinality, Exists, Measures, NotExists, Question, RowCount};
@@ -39,8 +41,18 @@ use std::hash::{BuildHasher, Hash};
 use std::marker::PhantomData;
 
 impl<T: ColumnType> Val<T> {
-    pub fn asc(self) -> SortSpec { SortSpec { expr: self.id(), dir: SortDir::Asc } }
-    pub fn desc(self) -> SortSpec { SortSpec { expr: self.id(), dir: SortDir::Desc } }
+    pub fn asc(self) -> SortSpec {
+        SortSpec {
+            expr: self.id(),
+            dir: SortDir::Asc,
+        }
+    }
+    pub fn desc(self) -> SortSpec {
+        SortSpec {
+            expr: self.id(),
+            dir: SortDir::Desc,
+        }
+    }
 }
 
 // A slot can be a symbolic expression, a native flag, or a captured enum literal.
@@ -48,26 +60,38 @@ impl<T: ColumnType> Val<T> {
 
 /// Direction for a sort key, including fields of non-Copy enums.
 pub trait SortDirection: Leaf {
-    fn desc(&self) -> DirectedKey { DirectedKey(self.term(), SortDir::Desc) }
-    fn asc(&self) -> DirectedKey { DirectedKey(self.term(), SortDir::Asc) }
+    fn desc(&self) -> DirectedKey {
+        DirectedKey(self.term(), SortDir::Desc)
+    }
+    fn asc(&self) -> DirectedKey {
+        DirectedKey(self.term(), SortDir::Asc)
+    }
 }
 impl<T: Leaf> SortDirection for T {}
 pub struct DirectedKey(LeafTerm, SortDir);
 impl SingleSortKey for DirectedKey {
-    fn key(&self) -> (LeafTerm, SortDir) { (self.0.clone(), self.1) }
+    fn key(&self) -> (LeafTerm, SortDir) {
+        (self.0, self.1)
+    }
 }
 
 pub trait SingleSortKey {
     fn key(&self) -> (LeafTerm, SortDir);
 }
 impl<L: Leaf> SingleSortKey for L {
-    fn key(&self) -> (LeafTerm, SortDir) { (self.term(), SortDir::Asc) }
+    fn key(&self) -> (LeafTerm, SortDir) {
+        (self.term(), SortDir::Asc)
+    }
 }
 impl<L: Leaf> SingleSortKey for (L, SortDir) {
-    fn key(&self) -> (LeafTerm, SortDir) { (self.0.term(), self.1) }
+    fn key(&self) -> (LeafTerm, SortDir) {
+        (self.0.term(), self.1)
+    }
 }
 impl SingleSortKey for SortSpec {
-    fn key(&self) -> (LeafTerm, SortDir) { (LeafTerm::Expr(self.expr), self.dir) }
+    fn key(&self) -> (LeafTerm, SortDir) {
+        (LeafTerm::Expr(self.expr), self.dir)
+    }
 }
 
 pub trait IntoSortKeys {
@@ -82,7 +106,9 @@ pub trait IntoSortKeys {
 }
 impl<K: SingleSortKey> IntoSortKeys for K {
     const ARITY: usize = 1;
-    fn keys(&self) -> Vec<(LeafTerm, SortDir)> { vec![self.key()] }
+    fn keys(&self) -> Vec<(LeafTerm, SortDir)> {
+        vec![self.key()]
+    }
     fn visit(&self, sink: &mut dyn FnMut(LeafTerm, SortDir)) {
         let (term, dir) = self.key();
         sink(term, dir);
@@ -132,8 +158,12 @@ where
 {
     type Out = L::Out;
     const ARITY: usize = 1;
-    fn terms(&self) -> Vec<LeafTerm> { vec![self.term()] }
-    fn visit(&self, sink: &mut dyn FnMut(LeafTerm)) { sink(self.term()) }
+    fn terms(&self) -> Vec<LeafTerm> {
+        vec![self.term()]
+    }
+    fn visit(&self, sink: &mut dyn FnMut(LeafTerm)) {
+        sink(self.term())
+    }
 }
 macro_rules! tuple_select_shape {
     ($n:expr; $($t:ident . $i:tt),+) => {
@@ -165,6 +195,13 @@ tuple_select_shape!(8; A.0, B.1, C.2, D.3, E.4, F.5, G.6, H.7);
     message = "a filter closure must return `bool`, or be written with `q!(|p| ..)`; this one returns `{Self}`"
 )]
 pub trait IntoFilter<T: Queryable>: Sized {
+    /// True when `start` returns a pre-built `Rule<T>` directly without calling `filter_by`.
+    #[doc(hidden)]
+    const SHAREABLE: bool = false;
+    #[doc(hidden)]
+    fn start(f: impl Fn(&T::Proxy) -> Self) -> Rule<T> {
+        Rule::empty().filter_by(f)
+    }
     /// A direct field returning this type represents the boolean value of that field.
     #[doc(hidden)]
     const DIRECT_FLAG: bool = false;
@@ -182,7 +219,9 @@ pub enum Initial<F> {
 }
 impl<F> Initial<F> {
     fn explicit<V: ExShape>(out: V, ctx: &crate::explicit::Capture) -> Self {
-        if let Some(expr) = out.pending(ctx) { return Self::Known(expr); }
+        if let Some(expr) = out.pending(ctx) {
+            return Self::Known(expr);
+        }
         let mut arena = ctx.take_arena();
         let id = out.first(&mut arena);
         Self::Built(arena, id)
@@ -205,14 +244,18 @@ fn initial_scalar<T: Queryable, P: SelectShape, F: Fn(&T::Proxy) -> P>(f: F) -> 
 }
 impl<T: Queryable> IntoFilter<T> for bool {
     const DIRECT_FLAG: bool = true;
-    fn initial<F: Fn(&T::Proxy) -> Self>(f: F) -> Initial<F> { initial_scalar::<T, _, _>(f) }
+    fn initial<F: Fn(&T::Proxy) -> Self>(f: F) -> Initial<F> {
+        initial_scalar::<T, _, _>(f)
+    }
     fn lower<F: Fn(&T::Proxy) -> bool>(arena: &mut PlanArena, f: F) -> ExprId {
         capture_predicate::<T, F>(arena, f)
     }
 }
 impl<T: Queryable> IntoFilter<T> for Val<bool> {
     const DIRECT_FLAG: bool = true;
-    fn initial<F: Fn(&T::Proxy) -> Self>(f: F) -> Initial<F> { initial_scalar::<T, _, _>(f) }
+    fn initial<F: Fn(&T::Proxy) -> Self>(f: F) -> Initial<F> {
+        initial_scalar::<T, _, _>(f)
+    }
     fn lower<F: Fn(&T::Proxy) -> Self>(arena: &mut PlanArena, f: F) -> ExprId {
         <Self as IntoSelect<T>>::lower(arena, f)[0]
     }
@@ -250,9 +293,17 @@ impl<T: Queryable, K: IntoSortKeys> IntoOrder<T> for K {
                 i += 1;
                 sink(term);
             });
-            if inconsistent { Err(CaptureError::RowDependentDirection) } else { Ok(()) }
+            if inconsistent {
+                Err(CaptureError::RowDependentDirection)
+            } else {
+                Ok(())
+            }
         });
-        exprs.into_iter().zip(dirs).map(|(expr, dir)| SortSpec { expr, dir }).collect()
+        exprs
+            .into_iter()
+            .zip(dirs)
+            .map(|(expr, dir)| SortSpec { expr, dir })
+            .collect()
     }
 }
 impl<T: Queryable, K: ExSortKeys> IntoOrder<T> for Q<K> {
@@ -280,14 +331,19 @@ pub(crate) enum MeasureExpr {
 impl<T: Queryable, P: SelectShape> IntoSelect<T> for P {
     type Out = P::Out;
     fn capture_selector<F: Fn(&T::Proxy) -> Self>(f: F) -> Initial<F> {
-        if P::ARITY == 1 { initial_scalar::<T, _, _>(f) } else { Initial::Original(f) }
+        if P::ARITY == 1 {
+            initial_scalar::<T, _, _>(f)
+        } else {
+            Initial::Original(f)
+        }
     }
     fn lower<F: Fn(&T::Proxy) -> P>(arena: &mut PlanArena, f: F) -> Vec<ExprId> {
-        lower_selector::<T,P>(arena, f)
+        lower_selector::<T, P>(arena, f)
     }
 }
 pub(crate) fn lower_selector<T: Queryable, P: SelectShape>(
-    arena: &mut PlanArena, f: impl Fn(&T::Proxy) -> P,
+    arena: &mut PlanArena,
+    f: impl Fn(&T::Proxy) -> P,
 ) -> Vec<ExprId> {
     capture_values::<T, P, _, _>(arena, P::ARITY, f, |p, sink| {
         p.visit(sink);
@@ -370,7 +426,9 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
 
     // The arena retains the first refusal for the terminal. A later operation
     // cannot probe its closure or install a stage built from a refused value.
-    pub(crate) fn capture<V>(&mut self, build: impl FnOnce(&mut PlanArena) -> V,
+    pub(crate) fn capture<V>(
+        &mut self,
+        build: impl FnOnce(&mut PlanArena) -> V,
         map: impl FnOnce(V, &mut dyn FnMut(ExprId) -> ExprId) -> V,
     ) -> Result<V, CaptureError> {
         self.logical.prepare()?;
@@ -384,31 +442,52 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
                 plan.arena.refuse(error);
                 return Err(error);
             }
-            map(value, &mut |id| plan.arena.import_mapped(&output, id, FieldMap::Projection(&plan.projections)))
+            map(value, &mut |id| {
+                plan.arena
+                    .import_mapped(&output, id, FieldMap::Projection(&plan.projections))
+            })
         };
         self.logical.prepare()?;
         Ok(result)
     }
 
-    fn predicate<R: IntoFilter<Out>, F: Fn(&Out::Proxy) -> R>(&mut self, f: F) -> Result<ExprId, CaptureError> {
+    fn predicate<R: IntoFilter<Out>, F: Fn(&Out::Proxy) -> R>(
+        &mut self,
+        f: F,
+    ) -> Result<ExprId, CaptureError> {
         self.capture_expr(|a| R::lower(a, f))
     }
-    fn capture_expr(&mut self, build: impl FnOnce(&mut PlanArena) -> ExprId) -> Result<ExprId, CaptureError> {
+    fn capture_expr(
+        &mut self,
+        build: impl FnOnce(&mut PlanArena) -> ExprId,
+    ) -> Result<ExprId, CaptureError> {
         self.capture(build, |id, map| map(id))
     }
-    fn selection<P: IntoSelect<Out>, F: Fn(&Out::Proxy) -> P>(&mut self, f: F) -> Result<Vec<ExprId>, CaptureError> {
-        self.capture(|a| P::lower(a, f), |ids, map| ids.into_iter().map(map).collect())
+    fn selection<P: IntoSelect<Out>, F: Fn(&Out::Proxy) -> P>(
+        &mut self,
+        f: F,
+    ) -> Result<Vec<ExprId>, CaptureError> {
+        self.capture(
+            |a| P::lower(a, f),
+            |ids, map| ids.into_iter().map(map).collect(),
+        )
     }
 
     /// A saved filter often already names the measured column. Capture the selector separately
     /// so a read-only aggregate can keep sharing the filter's arena and bound operations.
-    pub(crate) fn measure<P: IntoSelect<Out>, F: Fn(&Out::Proxy) -> P>(&mut self, f: F) -> MeasureExpr {
+    pub(crate) fn measure<P: IntoSelect<Out>, F: Fn(&Out::Proxy) -> P>(
+        &mut self,
+        f: F,
+    ) -> MeasureExpr {
         if let Some(error) = self.capture_error() {
             return MeasureExpr::Expression(self.logical.data_mut().arena.refuse(error));
         }
         let map_field = |plan: &Self, field: FieldId| {
-            if plan.projections().is_empty() { MeasureExpr::SourceField(field) }
-            else { MeasureExpr::Expression(plan.projections()[field.0 as usize]) }
+            if plan.projections().is_empty() {
+                MeasureExpr::SourceField(field)
+            } else {
+                MeasureExpr::Expression(plan.projections()[field.0 as usize])
+            }
         };
         let (selector, id) = match P::capture_selector(f) {
             Initial::Known(KnownExpr::Field(field)) => return map_field(self, field),
@@ -417,7 +496,9 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
                 let id = expr.lower(&mut arena);
                 (arena, id)
             }
-            Initial::Original(f) if !self.logical.is_shared() && self.logical.known_filter().is_none() => {
+            Initial::Original(f)
+                if !self.logical.is_shared() && self.logical.known_filter().is_none() =>
+            {
                 return MeasureExpr::Expression(match self.selection(f) {
                     Ok(ids) => ids[0],
                     Err(error) => self.logical.data_mut().arena.refuse(error),
@@ -437,14 +518,26 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
             return map_field(self, *field);
         }
         let data = self.logical.data_mut();
-        MeasureExpr::Expression(data.arena.import_mapped(&selector, id, FieldMap::Projection(&data.projections)))
+        MeasureExpr::Expression(data.arena.import_mapped(
+            &selector,
+            id,
+            FieldMap::Projection(&data.projections),
+        ))
     }
-    pub fn select<P: IntoSelect<Out>>(&self, f: impl Fn(&Out::Proxy) -> P) -> Plan<T, P::Out, Projected> {
+    pub fn select<P: IntoSelect<Out>>(
+        &self,
+        f: impl Fn(&Out::Proxy) -> P,
+    ) -> Plan<T, P::Out, Projected> {
         self.clone().project(f)
     }
 
-    fn project<P: IntoSelect<Out>>(mut self, f: impl Fn(&Out::Proxy) -> P) -> Plan<T, P::Out, Projected> {
-        let Ok(projections) = self.selection(f) else { return Plan::from_logical(self.logical) };
+    fn project<P: IntoSelect<Out>>(
+        mut self,
+        f: impl Fn(&Out::Proxy) -> P,
+    ) -> Plan<T, P::Out, Projected> {
+        let Ok(projections) = self.selection(f) else {
+            return Plan::from_logical(self.logical);
+        };
         let plan = self.logical.data_mut();
         plan.projections = projections;
         Plan::from_logical(self.logical)
@@ -454,7 +547,18 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
     }
 
     fn filter_by<R: IntoFilter<Out>>(mut self, f: impl Fn(&Out::Proxy) -> R) -> Self {
-        let e = if self.logical.is_empty_plan() && std::any::TypeId::of::<T>() == std::any::TypeId::of::<Out>() {
+        let e = if self.logical.is_empty_plan()
+            && std::any::TypeId::of::<T>() == std::any::TypeId::of::<Out>()
+        {
+            if R::SHAREABLE {
+                let mut shared = Some(R::start(f));
+                if let Some(rule) =
+                    (&mut shared as &mut dyn std::any::Any).downcast_mut::<Option<Rule<T>>>()
+                {
+                    return Plan::from_logical(rule.take().unwrap().logical);
+                }
+                unreachable!("matching TypeId guarantees Rule<T>")
+            }
             match R::initial(f) {
                 Initial::Known(filter) => {
                     return Plan::from_logical(LogicalPlan::from_known_filter(filter));
@@ -476,14 +580,13 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
     where
         Out: HasKey,
     {
-        if self.logical.is_empty_plan() && Out::KEY_FIELDS.len() == 1 && values.len() == 1 {
-            if let Some(known) = crate::ir::KnownExpr::integer(
-                Out::KEY_FIELDS[0],
-                CmpOp::Eq,
-                &values[0],
-            ) {
-                return Plan::from_logical(LogicalPlan::from_known_filter(known));
-            }
+        if self.logical.is_empty_plan()
+            && Out::KEY_FIELDS.len() == 1
+            && values.len() == 1
+            && let Some(known) =
+                crate::ir::KnownExpr::integer(Out::KEY_FIELDS[0], CmpOp::Eq, &values[0])
+        {
+            return Plan::from_logical(LogicalPlan::from_known_filter(known));
         }
         let key = self.capture_expr(|arena| {
             let mut acc = None;
@@ -507,12 +610,18 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
         self
     }
     /// Adds a predicate, returning capture refusal before the plan can be bound.
-    pub fn try_query<R: IntoFilter<Out>>(&self, f: impl Fn(&Out::Proxy) -> R) -> Result<Self, CaptureError> {
+    pub fn try_query<R: IntoFilter<Out>>(
+        &self,
+        f: impl Fn(&Out::Proxy) -> R,
+    ) -> Result<Self, CaptureError> {
         self.query(f).checked()
     }
 
-    fn checked(self) -> Result<Self, CaptureError> {
-        match self.capture_error() { Some(error) => Err(error), None => Ok(self) }
+    pub(crate) fn checked(self) -> Result<Self, CaptureError> {
+        match self.capture_error() {
+            Some(error) => Err(error),
+            None => Ok(self),
+        }
     }
     /// Appends the two-valued negation of `f` as an ordered `Filter` stage.
     pub fn unless<R: IntoFilter<Out>>(&self, f: impl Fn(&Out::Proxy) -> R) -> Self {
@@ -520,50 +629,80 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
     }
 
     fn exclude<R: IntoFilter<Out>>(mut self, f: impl Fn(&Out::Proxy) -> R) -> Self {
-        let Ok(e) = self.predicate(f) else { return self };
+        let Ok(e) = self.predicate(f) else {
+            return self;
+        };
         let neg = self.logical.data_mut().arena.mk_negated(e);
         self.with_filter(Ok(neg))
     }
-    pub fn order_by<K: IntoOrder<Out>>(&self, f: impl Fn(&Out::Proxy) -> K) -> Plan<T, Out, M::Staged>
+    pub fn order_by<K: IntoOrder<Out>>(
+        &self,
+        f: impl Fn(&Out::Proxy) -> K,
+    ) -> Plan<T, Out, M::Staged>
     where
         M: StagedMode,
     {
         self.clone().sort(f)
     }
 
-    pub(crate) fn sort<K: IntoOrder<Out>>(mut self, f: impl Fn(&Out::Proxy) -> K) -> Plan<T, Out, M::Staged>
+    pub(crate) fn sort<K: IntoOrder<Out>>(
+        mut self,
+        f: impl Fn(&Out::Proxy) -> K,
+    ) -> Plan<T, Out, M::Staged>
     where
         M: StagedMode,
     {
-        let keys = self.capture(|a| K::lower(a, f), |mut keys, map| {
-            for key in &mut keys { key.expr = map(key.expr); }
-            keys
-        });
-        let Ok(keys) = keys else { return Plan::from_logical(self.logical) };
+        let keys = self.capture(
+            |a| K::lower(a, f),
+            |mut keys, map| {
+                for key in &mut keys {
+                    key.expr = map(key.expr);
+                }
+                keys
+            },
+        );
+        let Ok(keys) = keys else {
+            return Plan::from_logical(self.logical);
+        };
         let plan = self.logical.data_mut();
         plan.stages.push(LogicalStage::Sort(keys));
         Plan::from_logical(self.logical)
     }
 }
-impl<T: Queryable, O, M: StagedMode<Staged = M>> Plan<T, O, M> {
-    /// Bind a saved pipeline to a source. For a row rule use [`LinqSource::matching`].
-    pub fn on<S: LinqSource<Entity = T>>(&self, source: S) -> Query<S, O, M> {
-        Query::start(source, self.clone())
+impl<T: Queryable, O, M: StagedMode> Plan<T, O, M> {
+    /// Bind a saved rule or pipeline to a source.
+    pub fn on<S: LinqSource<Entity = T>>(&self, source: S) -> Query<S, O, M::Staged> {
+        Query::start(source, Plan::from_logical(self.logical.clone()))
     }
 }
 
 /// A filter-only suffix keeps the incoming row ownership. A new projection yields values.
 #[doc(hidden)]
-pub trait ComposeMode<Previous> { type Output; }
-impl<M> ComposeMode<M> for Predicate { type Output = M; }
-impl ComposeMode<Predicate> for WholeRow { type Output = WholeRow; }
-impl ComposeMode<WholeRow> for WholeRow { type Output = WholeRow; }
-impl ComposeMode<Projected> for WholeRow { type Output = Projected; }
-impl<M> ComposeMode<M> for Projected { type Output = Projected; }
+pub trait ComposeMode<Previous> {
+    type Output;
+}
+impl<M> ComposeMode<M> for Predicate {
+    type Output = M;
+}
+impl ComposeMode<Predicate> for WholeRow {
+    type Output = WholeRow;
+}
+impl ComposeMode<WholeRow> for WholeRow {
+    type Output = WholeRow;
+}
+impl ComposeMode<Projected> for WholeRow {
+    type Output = Projected;
+}
+impl<M> ComposeMode<M> for Projected {
+    type Output = Projected;
+}
 
 impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
     /// Appends a specification written against the current output type.
-    pub fn then<N, Next: ComposeMode<M>>(&self, other: &Plan<O, N, Next>) -> Plan<T, N, Next::Output> {
+    pub fn then<N, Next: ComposeMode<M>>(
+        &self,
+        other: &Plan<O, N, Next>,
+    ) -> Plan<T, N, Next::Output> {
         Plan::from_logical(self.clone().append_logical(other))
     }
 }
@@ -581,7 +720,9 @@ impl std::fmt::Display for PlanAlgebraError {
         match self {
             Self::Capture(error) => std::fmt::Display::fmt(error, f),
             Self::ExpectedFilterOnly => f.write_str("set composition requires a filter-only plan"),
-            Self::ExpectedBooleanExpression => f.write_str("a filter requires a Boolean expression in its own arena"),
+            Self::ExpectedBooleanExpression => {
+                f.write_str("a filter requires a Boolean expression in its own arena")
+            }
         }
     }
 }
@@ -657,7 +798,9 @@ impl<T: Queryable> Rule<T> {
 
     /// Accept either this entire rule or the alternative.
     pub fn or<R: IntoFilter<T>>(&self, f: impl Fn(&T::Proxy) -> R) -> Self {
-        if self.capture_error().is_some() { return self.clone(); }
+        if self.capture_error().is_some() {
+            return self.clone();
+        }
         self | T::rule(f)
     }
 
@@ -674,16 +817,10 @@ impl<T: Queryable> Rule<T> {
     }
 
     /// Lend this rule to a predicate position, e.g. `tickets.every(open.test())`.
-    /// The condition is already captured. Only the field references and bindings
-    /// are imported into the receiving expression.
-    pub fn test(&self) -> impl Fn(&T::Proxy) -> crate::explicit::Pred + '_ {
-        move |row| crate::explicit::with_input(row, |arena, base| {
-            let id = match self.prepare() {
-                Ok(rule) => rule.import_predicate(arena, base),
-                Err(error) => arena.refuse(error),
-            };
-            Q(Ex::new(id))
-        })
+    /// `tickets.query(open.test())` shares the captured rule. Inside another
+    /// expression its fields and bindings refer to the row at that point.
+    pub fn test<'a>(&'a self) -> impl Fn(&T::Proxy) -> crate::explicit::Test<'a, T> {
+        move |row| crate::explicit::Test::new(self, row)
     }
 
     /// Evaluates this rule against a single in-memory row.
@@ -706,10 +843,10 @@ impl<T: Queryable> Rule<T> {
         }
         let arena = self.arena();
         for stage in self.stages() {
-            if let LogicalStage::Filter(id) = stage {
-                if eval_expr(&arena.nodes, &arena.params, *id, row)? != Scalar::Bool(true) {
-                    return Ok(false);
-                }
+            if let LogicalStage::Filter(id) = stage
+                && eval_expr(&arena.nodes, &arena.params, *id, row)? != Scalar::Bool(true)
+            {
+                return Ok(false);
             }
         }
         Ok(true)
@@ -751,22 +888,30 @@ fn eval_known<T: Queryable>(known: KnownExpr, row: &T) -> Result<bool, EvalError
 
 impl<T: Queryable, R: std::borrow::Borrow<Rule<T>>> std::ops::BitAnd<R> for Rule<T> {
     type Output = Self;
-    fn bitand(self, rhs: R) -> Self { Self::from_logical(self.append_logical(rhs.borrow())) }
+    fn bitand(self, rhs: R) -> Self {
+        Self::from_logical(self.append_logical(rhs.borrow()))
+    }
 }
 
 impl<T: Queryable, R: std::borrow::Borrow<Rule<T>>> std::ops::BitAnd<R> for &Rule<T> {
     type Output = Rule<T>;
-    fn bitand(self, rhs: R) -> Rule<T> { self.then(rhs.borrow()) }
+    fn bitand(self, rhs: R) -> Rule<T> {
+        self.then(rhs.borrow())
+    }
 }
 
 impl<T: Queryable, R: std::borrow::Borrow<Rule<T>>> std::ops::BitOr<R> for Rule<T> {
     type Output = Self;
-    fn bitor(self, rhs: R) -> Self { &self | rhs }
+    fn bitor(self, rhs: R) -> Self {
+        &self | rhs
+    }
 }
 
 impl<T: Queryable, R: std::borrow::Borrow<Rule<T>>> std::ops::BitOr<R> for &Rule<T> {
     type Output = Rule<T>;
-    fn bitor(self, rhs: R) -> Rule<T> { self.combine_filters(Some(rhs.borrow())) }
+    fn bitor(self, rhs: R) -> Rule<T> {
+        self.combine_filters(Some(rhs.borrow()))
+    }
 }
 
 impl<T: Queryable> std::ops::Not for Rule<T> {
@@ -799,7 +944,9 @@ impl<T: Queryable> Rule<T> {
         };
         match build() {
             Ok(id) => data.stages.push(LogicalStage::Filter(id)),
-            Err(error) => { data.arena.refuse(error); }
+            Err(error) => {
+                data.arena.refuse(error);
+            }
         }
         Self::from_logical(result.logical)
     }
@@ -867,14 +1014,18 @@ impl<S: LinqSource, Out, M, I: QueryInput<S>> Query<S, Out, M, I> {
     }
 
     /// Observe execution and return the report alongside the answer.
-    pub fn observe<Mon>(self, observer: Mon) -> Query<S, Out, M, I, crate::monitor::Reporting<Mon>> {
+    pub fn observe<Mon>(
+        self,
+        observer: Mon,
+    ) -> Query<S, Out, M, I, crate::monitor::Reporting<Mon>> {
         self.map_delivery(|_| crate::monitor::Reporting(observer))
     }
 
     /// Observe progress without retaining rows.
-    pub fn on_progress<'p>(self, f: impl FnMut(crate::Progress) + Send + 'p)
-        -> Query<S, Out, M, I, crate::monitor::Reporting<crate::Monitor<'p>>>
-    {
+    pub fn on_progress<'p>(
+        self,
+        f: impl FnMut(crate::Progress) + Send + 'p,
+    ) -> Query<S, Out, M, I, crate::monitor::Reporting<crate::Monitor<'p>>> {
         self.observe(crate::Monitor::new().on_progress(f))
     }
 
@@ -897,29 +1048,21 @@ impl<S: LinqSource, Out, M, I: QueryInput<S>> Query<S, Out, M, I> {
     where
         M: StagedMode,
     {
-        Query::from_input(self.source, self.plan.window(n.into().map(LogicalStage::Skip)))
+        Query::from_input(
+            self.source,
+            self.plan.window(n.into().map(LogicalStage::Skip)),
+        )
     }
 
     pub fn take(self, n: impl Into<Option<usize>>) -> Query<S, Out, M::Staged, I>
     where
         M: StagedMode,
     {
-        Query::from_input(self.source, self.plan.window(n.into().map(LogicalStage::Take)))
+        Query::from_input(
+            self.source,
+            self.plan.window(n.into().map(LogicalStage::Take)),
+        )
     }
-}
-
-/// A condition that can select rows of `T`. Adapters can supply domain-specific
-/// inputs, such as a path pattern for a file entry.
-pub trait IntoRule<T: Queryable> {
-    fn into_rule(self) -> Rule<T>;
-}
-
-impl<T: Queryable> IntoRule<T> for &Rule<T> {
-    fn into_rule(self) -> Rule<T> { self.clone() }
-}
-
-impl<T: Queryable> IntoRule<T> for Rule<T> {
-    fn into_rule(self) -> Rule<T> { self }
 }
 
 pub trait LinqSource: Sized {
@@ -943,28 +1086,31 @@ pub trait LinqSource: Sized {
     }
 
     /// Observe this execution and return its report with the answer.
-    fn observe<Mon>(self, observer: Mon) -> Query<Self, Self::Entity, WholeRow, Self, crate::monitor::Reporting<Mon>> {
+    fn observe<Mon>(
+        self,
+        observer: Mon,
+    ) -> Query<Self, Self::Entity, WholeRow, Self, crate::monitor::Reporting<Mon>> {
         Query::start(self, Plan::new()).observe(observer)
     }
 
     /// Observe the progress of a single execution.
-    fn on_progress<'p>(self, f: impl FnMut(crate::Progress) + Send + 'p)
-        -> Query<Self, Self::Entity, WholeRow, Self, crate::monitor::Reporting<crate::Monitor<'p>>>
+    fn on_progress<'p>(
+        self,
+        f: impl FnMut(crate::Progress) + Send + 'p,
+    ) -> Query<Self, Self::Entity, WholeRow, Self, crate::monitor::Reporting<crate::Monitor<'p>>>
     {
         Query::start(self, Plan::new()).on_progress(f)
     }
 
-    /// Select rows that meet a saved condition, e.g. `invoices.matching(&overdue).count()?`.
-    fn matching(self, condition: impl IntoRule<Self::Entity>) -> Query<Self, Self::Entity> {
-        Query::start(self, condition.into_rule().into())
-    }
-
+    /// Select rows using an inline condition or a named calculation.
+    /// For a saved rule, bind it with `rule.on(source)` or lend it with
+    /// `source.query(rule.test())` after another stage.
     fn query<R, F>(self, f: F) -> Query<Self, Self::Entity>
     where
         R: IntoFilter<Self::Entity>,
         F: Fn(&<Self::Entity as Queryable>::Proxy) -> R,
     {
-        Query::start(self, Plan::new().query(f))
+        Query::start(self, Self::Entity::rule(f).into())
     }
 
     /// Starts a query, returning capture refusal before any terminal runs.
@@ -973,7 +1119,7 @@ pub trait LinqSource: Sized {
         R: IntoFilter<Self::Entity>,
         F: Fn(&<Self::Entity as Queryable>::Proxy) -> R,
     {
-        Ok(Query::start(self, Plan::new().try_query(f)?))
+        Ok(Query::start(self, Self::Entity::try_rule(f)?.into()))
     }
 
     fn unless<R, F>(self, f: F) -> Query<Self, Self::Entity>
@@ -1033,44 +1179,42 @@ pub trait LinqSource: Sized {
 
     // --- Direct terminals on `LinqSource` (delegating to canonical `Query` terminals) ---
 
-    fn all(self) -> AnswerOf<Self, Question<Self::Entity, AllOp<Self::Entity, WholeRow>>>
+    fn all(self) -> SourceAnswer<Self, AllOp<Self::Entity, WholeRow>>
     where
         (): Answer<Self, Question<Self::Entity, AllOp<Self::Entity, WholeRow>>>,
     {
         Query::start(self, Plan::new()).all()
     }
 
-    fn collect<Dest>(
-        self,
-    ) -> AnswerOf<Self, Question<Self::Entity, CollectOp<Self::Entity, Dest, WholeRow>>>
+    fn collect<Dest>(self) -> SourceAnswer<Self, CollectOp<Self::Entity, Dest, WholeRow>>
     where
         (): Answer<Self, Question<Self::Entity, CollectOp<Self::Entity, Dest, WholeRow>>>,
     {
         Query::start(self, Plan::new()).collect()
     }
 
-    fn count(self) -> AnswerOf<Self, Question<Self::Entity, RowCount>>
+    fn count(self) -> SourceAnswer<Self, RowCount>
     where
         (): Answer<Self, Question<Self::Entity, RowCount>>,
     {
         Query::start(self, Plan::new()).count()
     }
 
-    fn exists(self) -> AnswerOf<Self, Question<Self::Entity, Exists>>
+    fn exists(self) -> SourceAnswer<Self, Exists>
     where
         (): Answer<Self, Question<Self::Entity, Exists>>,
     {
         Query::start(self, Plan::new()).exists()
     }
 
-    fn at_least(self, n: usize) -> AnswerOf<Self, Question<Self::Entity, Cardinality>>
+    fn at_least(self, n: usize) -> SourceAnswer<Self, Cardinality>
     where
         (): Answer<Self, Question<Self::Entity, Cardinality>>,
     {
         Query::start(self, Plan::new()).at_least(n)
     }
 
-    fn exactly(self, n: usize) -> AnswerOf<Self, Question<Self::Entity, Cardinality>>
+    fn exactly(self, n: usize) -> SourceAnswer<Self, Cardinality>
     where
         (): Answer<Self, Question<Self::Entity, Cardinality>>,
     {
@@ -1080,7 +1224,7 @@ pub trait LinqSource: Sized {
     fn find<K: KeyArg<<Self::Entity as HasKey>::Key>>(
         self,
         key: K,
-    ) -> AnswerOf<Self, Question<Self::Entity, FirstOp<Self::Entity, WholeRow>>>
+    ) -> SourceAnswer<Self, FirstOp<Self::Entity, WholeRow>>
     where
         Self::Entity: HasKey,
         (): Answer<Self, Question<Self::Entity, FirstOp<Self::Entity, WholeRow>>>,
@@ -1088,7 +1232,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).find(key)
     }
 
-    fn every<R, F>(self, f: F) -> AnswerOf<Self, Question<Self::Entity, NotExists>>
+    fn every<R, F>(self, f: F) -> SourceAnswer<Self, NotExists>
     where
         R: IntoFilter<Self::Entity>,
         F: Fn(&<Self::Entity as Queryable>::Proxy) -> R,
@@ -1097,7 +1241,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).every(f)
     }
 
-    fn none<R, F>(self, f: F) -> AnswerOf<Self, Question<Self::Entity, NotExists>>
+    fn none<R, F>(self, f: F) -> SourceAnswer<Self, NotExists>
     where
         R: IntoFilter<Self::Entity>,
         F: Fn(&<Self::Entity as Queryable>::Proxy) -> R,
@@ -1106,11 +1250,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).none(f)
     }
 
-    fn top<K, F>(
-        self,
-        n: usize,
-        f: F,
-    ) -> AnswerOf<Self, Question<Self::Entity, AllOp<Self::Entity, WholeRow>>>
+    fn top<K, F>(self, n: usize, f: F) -> SourceAnswer<Self, AllOp<Self::Entity, WholeRow>>
     where
         K: IntoOrder<Self::Entity>,
         F: Fn(&<Self::Entity as Queryable>::Proxy) -> K,
@@ -1119,11 +1259,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).top(n, f)
     }
 
-    fn bottom<K, F>(
-        self,
-        n: usize,
-        f: F,
-    ) -> AnswerOf<Self, Question<Self::Entity, AllOp<Self::Entity, WholeRow>>>
+    fn bottom<K, F>(self, n: usize, f: F) -> SourceAnswer<Self, AllOp<Self::Entity, WholeRow>>
     where
         K: IntoOrder<Self::Entity>,
         F: Fn(&<Self::Entity as Queryable>::Proxy) -> K,
@@ -1132,10 +1268,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).bottom(n, f)
     }
 
-    fn sum<P, F>(
-        self,
-        f: F,
-    ) -> AnswerOf<Self, Question<Self::Entity, Measures<crate::group::TotalOf<P::Out>>>>
+    fn sum<P, F>(self, f: F) -> SourceMeasure<Self, crate::group::TotalOf<P::Out>>
     where
         P: IntoSelect<Self::Entity>,
         P::Out: crate::group::Measure,
@@ -1146,7 +1279,7 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).sum(f)
     }
 
-    fn avg<P, F>(self, f: F) -> AnswerOf<Self, Question<Self::Entity, Measures<Option<f64>>>>
+    fn avg<P, F>(self, f: F) -> SourceMeasure<Self, Option<f64>>
     where
         P: IntoSelect<Self::Entity>,
         P::Out: crate::group::Measure,
@@ -1157,28 +1290,28 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).avg(f)
     }
 
-    fn min<P, F>(
-        self,
-        f: F,
-    ) -> AnswerOf<Self, Question<Self::Entity, Measures<Option<<P::Out as crate::group::Measure>::Base>>>>
+    fn min<P, F>(self, f: F) -> SourceExtrema<Self, P>
     where
         P: IntoSelect<Self::Entity>,
         P::Out: crate::group::Measure,
         F: Fn(&<Self::Entity as Queryable>::Proxy) -> P,
-        (): Answer<Self, Question<Self::Entity, Measures<Option<<P::Out as crate::group::Measure>::Base>>>>,
+        (): Answer<
+                Self,
+                Question<Self::Entity, Measures<Option<<P::Out as crate::group::Measure>::Base>>>,
+            >,
     {
         Query::start(self, Plan::new()).min(f)
     }
 
-    fn max<P, F>(
-        self,
-        f: F,
-    ) -> AnswerOf<Self, Question<Self::Entity, Measures<Option<<P::Out as crate::group::Measure>::Base>>>>
+    fn max<P, F>(self, f: F) -> SourceExtrema<Self, P>
     where
         P: IntoSelect<Self::Entity>,
         P::Out: crate::group::Measure,
         F: Fn(&<Self::Entity as Queryable>::Proxy) -> P,
-        (): Answer<Self, Question<Self::Entity, Measures<Option<<P::Out as crate::group::Measure>::Base>>>>,
+        (): Answer<
+                Self,
+                Question<Self::Entity, Measures<Option<<P::Out as crate::group::Measure>::Base>>>,
+            >,
     {
         Query::start(self, Plan::new()).max(f)
     }
@@ -1186,7 +1319,7 @@ pub trait LinqSource: Sized {
     fn aggregate<Sh: crate::group::PortableGroupShape>(
         self,
         build: impl Fn(crate::group::Group<Self::Entity>) -> Sh,
-    ) -> AnswerOf<Self, Question<Self::Entity, Measures<Sh::Out>>>
+    ) -> SourceMeasure<Self, Sh::Out>
     where
         (): Answer<Self, Question<Self::Entity, Measures<Sh::Out>>>,
     {
@@ -1197,7 +1330,7 @@ pub trait LinqSource: Sized {
         self,
         cursor: Option<&Cursor>,
         limit: usize,
-    ) -> AnswerOf<Self, Question<Self::Entity, SeekOp<Self::Entity>>>
+    ) -> SourceAnswer<Self, SeekOp<Self::Entity>>
     where
         Self::Entity: FromRow,
         (): Answer<Self, Question<Self::Entity, SeekOp<Self::Entity>>>,
@@ -1209,7 +1342,7 @@ pub trait LinqSource: Sized {
     fn audit(
         self,
         policy: &crate::policy::Policy<Self::Entity>,
-    ) -> AnswerOf<Self, Question<Self::Entity, crate::policy::Policy<Self::Entity>>>
+    ) -> SourceAnswer<Self, crate::policy::Policy<Self::Entity>>
     where
         (): Answer<Self, Question<Self::Entity, crate::policy::Policy<Self::Entity>>>,
     {
@@ -1217,15 +1350,26 @@ pub trait LinqSource: Sized {
     }
 }
 
+type SourceAnswer<S, Op> = AnswerOf<S, Question<<S as LinqSource>::Entity, Op>>;
+type SourceMeasure<S, Out> = SourceAnswer<S, Measures<Out>>;
+type SourceExtrema<S, P> = SourceMeasure<
+    S,
+    Option<<<P as IntoSelect<<S as LinqSource>::Entity>>::Out as crate::group::Measure>::Base>,
+>;
+
 /// Source handles that can answer `.first()` directly.
 ///
 /// Borrowed standard collections keep their own methods. For a vector,
 /// `tickets.first()` gives an `Option<&Ticket>`. To ask for the first match,
-/// use `tickets.query(|t| t.open).first()?` or `tickets.matching(&open).first()?`.
+/// use `tickets.query(|t| t.open).first()?` or `tickets.query(open.test()).first()?`.
 /// Generic sources can use `source.ask(&T::plan().first())`.
+#[diagnostic::on_unimplemented(
+    message = "`.first()` on `{Self}` is reserved for the standard collection method or requires a query pipeline",
+    note = "call `.query(...)` or `.plan().on(source)` first, or use `LinqSource::ask(&source, &Entity::plan().first())`"
+)]
 pub trait FirstRow: LinqSource {
     /// Return the first matching row, or `None` if there is no match.
-    fn first(self) -> AnswerOf<Self, Question<Self::Entity, FirstOp<Self::Entity, WholeRow>>>
+    fn first(self) -> SourceAnswer<Self, FirstOp<Self::Entity, WholeRow>>
     where
         (): Answer<Self, Question<Self::Entity, FirstOp<Self::Entity, WholeRow>>>,
     {
@@ -1234,11 +1378,6 @@ pub trait FirstRow: LinqSource {
 }
 
 impl<S: LinqSource, O: Queryable, M, I: QueryInput<S>> Query<S, O, M, I> {
-    /// Match the rows at this point, after any earlier window or projection.
-    pub fn matching(self, condition: impl IntoRule<O>) -> Self {
-        self.then(&condition.into_rule())
-    }
-
     /// Appends an ordered `Filter` stage. Takes an unadorned closure or `q!(|p| ..)`.
     pub fn query<R, F>(mut self, f: F) -> Self
     where
@@ -1273,11 +1412,7 @@ impl<S: LinqSource, O: Queryable, M, I: QueryInput<S>> Query<S, O, M, I> {
         R: IntoFilter<O>,
         F: Fn(&O::Proxy) -> R,
     {
-        if cond {
-            self.query(f)
-        } else {
-            self
-        }
+        if cond { self.query(f) } else { self }
     }
 
     pub fn when_some<V, R, F>(self, opt: Option<V>, f: F) -> Self
@@ -1318,7 +1453,10 @@ impl<S: LinqSource, O: Queryable, M, I: QueryInput<S>> Query<S, O, M, I> {
         self,
         spec: &Plan<O, N, Next>,
     ) -> Query<S, N, Next::Output, I> {
-        Query::from_input(self.source, Plan::from_logical(self.plan.append_logical(spec)))
+        Query::from_input(
+            self.source,
+            Plan::from_logical(self.plan.append_logical(spec)),
+        )
     }
 }
 

@@ -101,16 +101,16 @@ var queue = waiting.ToList();
 // result: tickets 41 and 43
 ```
 
-In LinqR, `Ticket::rule` names a condition independently of the collection.
+Use `Ticket::rule` to name the condition. Bind it with `on` for either answer.
 
 <!-- example: net_waiting -->
 ```rust
 let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
 
-let badge = tickets.matching(&waiting).count()?;
+let badge = waiting.on(&tickets).count()?;
 // result: 2
 
-let queue = tickets.matching(&waiting).all()?;
+let queue = waiting.on(&tickets).all()?;
 // result: tickets 41 and 43
 ```
 
@@ -126,6 +126,7 @@ In LinqR, you can call `count()` on a rule to build a reusable question, then pa
 
 <!-- example: net_ask -->
 ```rust
+let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
 let reviews = waiting.count();
 
 let local = tickets.ask(&reviews)?;
@@ -135,7 +136,7 @@ let stored = table.ask(&reviews).await?;
 // result: 2
 ```
 
-`waiting.count()` borrows the rule. `tickets.matching(&waiting).all()?` still returns the matching rows.
+`Ticket::rule` freezes the current inputs. `waiting.count()` borrows the rule, so you can still use `waiting.matches(&ticket)?` to test a single ticket.
 
 ## Refreshing a saved query on change signals
 
@@ -188,10 +189,10 @@ Applying those derived rules to the backlog shows which tickets move:
 
 <!-- example: net_moves -->
 ```rust
-let added = tickets.matching(&joining).select(|t| t.id).all()?;
+let added = tickets.query(joining.test()).select(|t| t.id).all()?;
 // result: [42]
 
-let removed = tickets.matching(&leaving).select(|t| t.id).all()?;
+let removed = tickets.query(leaving.test()).select(|t| t.id).all()?;
 // result: [41]
 ```
 
@@ -243,7 +244,7 @@ Evaluated against the four tickets, this returns `Count(2)`.
 | Sort, windows & keyset seek | `OrderBy`, `ThenBy`, `Skip`, `Take` | Basic paging | `order_by(\|t\| (t.a, t.b.desc()))` (see multi-sort warning below), `skip`, `take`, `top(n, ..)`, `bottom(n, ..)`, and stateless keyset `.seek_after(cursor, limit)`. |
 | Distinct | `Distinct`, `DistinctBy` | SQL/MongoDB distinct | `.distinct()` across collections, SQLite, PostgreSQL, JsonDoc, MongoDB, Parquet, Redb, and Qdrant (`Feed` refuses upfront). |
 | Materialize into maps & sets | `ToList`, `ToDictionary`, `ToHashSet` | `ToListAsync`, `ToDictionaryAsync` | `all` and `.collect::<Dest>()` into `Vec`, `VecDeque`, `HashSet`, `BTreeSet`, `HashMap`, `BTreeMap`, or `Groups`. |
-| Quantifiers & key lookup | `Any`, `All`, `Count`, `FirstOrDefault`, `Find` | Translate subject to provider | `exists`, `every(pred)`, `none`, `at_least(n)`, `exactly(n)`, `count`, `first`, and `HasKey` `.find(key)`. (Unlike C#, `exists`/`none`/`count` take no predicate; chain `.query(pred)` first.) |
+| Quantifiers & key lookup | `Any`, `All`, `Count`, `FirstOrDefault`, `Find` | Translate subject to provider | `query(&ready).exists()`, `every(&ready)`, `none(&ready)`, `query(&ready).count()`, `at_least(n)`, `exactly(n)`, `first()` and `find(key)` for rows with `HasKey`. |
 | Numeric and multi-measure reduction | `Sum`, `Average`, `Min`, `Max` | Fixed aggregates | `sum` (associative `i128`/`u128` for ints; checked `Decimal` & `f64`), `avg`, `min`, `max`, and single-pass `aggregate` across collections, `Feed`, and all database providers. |
 | Group | `GroupBy`, `ToLookup` | Grouped scalar aggregates | Portable `group_by(..).select(..)` pushes down server-side across SQLite, PostgreSQL, JsonDoc, and MongoDB; member-retaining `Groups` / `g.rows()` run in memory. |
 | Inner, left & semi-joins | `Join`, `LeftJoin`, `Any` subqueries | Equijoins and `LEFT JOIN` | Composite-key `join`, `left_join` (`NullableRow<R>`), `.with` / `.without` and per-parent `at_least`, `every` and `sum(value).above(n)` on a named `Rel<A, B>`. No `SelectMany` or EF `Include` graph loading; use explicit joins or separate queries. |

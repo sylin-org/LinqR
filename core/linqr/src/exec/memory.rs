@@ -1,5 +1,5 @@
-use super::*;
 use super::futures::*;
+use super::*;
 
 // ============================================================================
 // 1. `InMemory` implementations (`MemSource`)
@@ -149,7 +149,9 @@ where
     where
         Mon: Observe<Out>,
     {
-        run_sync_scalar(monitor, || crate::group::eval_mem_aggregate(source, question))
+        run_sync_scalar(monitor, || {
+            crate::group::eval_mem_aggregate(source, question)
+        })
     }
 }
 
@@ -172,9 +174,12 @@ where
     {
         run_sync_scalar(monitor, || {
             let layout = question.layout()?;
-            let (rows, _) =
-                collections::exec_mem_projected_all::<S, ScalarRow, ()>(source, question.plan(), ())
-                    .map_err(SeekError::Source)?;
+            let (rows, _) = collections::exec_mem_projected_all::<S, ScalarRow, ()>(
+                source,
+                question.plan(),
+                (),
+            )
+            .map_err(SeekError::Source)?;
             layout
                 .finish(rows.into_iter().map(ScalarRow::into_vec))
                 .map_err(|e| SeekError::Source(EvalError::Decode(e)))
@@ -204,12 +209,14 @@ where
         run_sync_rows(
             monitor,
             || {
-                let (rows, _) =
-                    collections::exec_mem_projected_all::<S, S::Entity, ()>(source, question.plan(), ())?;
+                let (rows, _) = collections::exec_mem_projected_all::<S, S::Entity, ()>(
+                    source,
+                    question.plan(),
+                    (),
+                )?;
                 policy.audit_rows(rows)
             },
             Ok,
         )
     }
 }
-

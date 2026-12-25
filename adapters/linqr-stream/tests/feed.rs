@@ -1,5 +1,5 @@
 use futures_channel::mpsc;
-use futures_util::{stream, task::noop_waker_ref, FutureExt, StreamExt, TryStreamExt};
+use futures_util::{FutureExt, StreamExt, TryStreamExt, stream, task::noop_waker_ref};
 use linqr::prelude::*;
 use linqr_stream::{Feed, FeedError, Follow};
 use std::future::{Future, IntoFuture};
@@ -15,20 +15,45 @@ struct Event {
 
 #[tokio::test]
 async fn first_on_a_feed_stops_at_the_first_permitted_arrival() {
-    let feed = || Feed::new(stream::iter([
-        Event { id: 1, visible: false },
-        Event { id: 2, visible: true },
-    ]).chain(stream::poll_fn(|_| panic!("read past the first match"))));
+    let feed = || {
+        Feed::new(
+            stream::iter([
+                Event {
+                    id: 1,
+                    visible: false,
+                },
+                Event {
+                    id: 2,
+                    visible: true,
+                },
+            ])
+            .chain(stream::poll_fn(|_| panic!("read past the first match"))),
+        )
+    };
     assert_eq!(feed().first().await.unwrap().unwrap().id, 1);
-    assert_eq!(feed().scoped(|e| e.visible).first().await.unwrap().unwrap().id, 2);
+    assert_eq!(
+        feed()
+            .scoped(|e| e.visible)
+            .first()
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        2
+    );
 }
 
 #[test]
 fn callback_failure_stops_at_the_delivered_row_and_cancels_once() {
     #[derive(Debug)]
-    enum SaveError { Read, Write }
+    enum SaveError {
+        Read,
+        Write,
+    }
     impl From<FeedError> for SaveError {
-        fn from(_: FeedError) -> Self { Self::Read }
+        fn from(_: FeedError) -> Self {
+            Self::Read
+        }
     }
 
     let reads = AtomicUsize::new(0);
@@ -37,18 +62,27 @@ fn callback_failure_stops_at_the_delivered_row_and_cancels_once() {
     let incoming = stream::poll_fn(|_| {
         let index = reads.fetch_add(1, Ordering::Relaxed);
         assert!(index < 3, "polled past the failed write");
-        Poll::Ready(Some(Event { id: 7, visible: index != 1 }))
+        Poll::Ready(Some(Event {
+            id: 7,
+            visible: index != 1,
+        }))
     });
-    let query = Feed::new(incoming).matching(Event::rule(|e| e.visible)).select(|e| e.id);
-    let handler = query.with_total().observe(Monitor::new()
-        .on_progress(|p| assert_eq!(p.output_percent(), None))
-        .on_finish(|_| panic!("a failed write is not exhaustion"))
-        .on_error(|_, _| panic!("the source did not fail"))
-        .on_cancel(|p| cancelled.lock().unwrap().push(p.yielded)));
+    let query = Feed::new(incoming)
+        .query(Event::rule(|e| e.visible).test())
+        .select(|e| e.id);
+    let handler = query.with_total().observe(
+        Monitor::new()
+            .on_progress(|p| assert_eq!(p.output_percent(), None))
+            .on_finish(|_| panic!("a failed write is not exhaustion"))
+            .on_error(|_, _| panic!("the source did not fail"))
+            .on_cancel(|p| cancelled.lock().unwrap().push(p.yielded)),
+    );
     let run = handler.try_for_each(async |id| {
         let mut ids = delivered.lock().unwrap();
         ids.push(id);
-        if ids.len() == 2 { return Err(SaveError::Write); }
+        if ids.len() == 2 {
+            return Err(SaveError::Write);
+        }
         Ok(())
     });
     assert_eq!(reads.load(Ordering::Relaxed), 0);
@@ -71,14 +105,24 @@ fn a_page_does_not_prefetch_and_an_unopened_consumer_does_not_poll() {
     };
     let ids = Event::plan().select(|e| e.id);
     let observed = AtomicUsize::new(0);
-    assert_send(ids.on(arrivals()).on_progress(|_| {
-        observed.fetch_add(1, Ordering::Relaxed);
-    }).for_each(async |_| {}));
+    assert_send(
+        ids.on(arrivals())
+            .on_progress(|_| {
+                observed.fetch_add(1, Ordering::Relaxed);
+            })
+            .for_each(async |_| {}),
+    );
     assert_eq!(observed.load(Ordering::Relaxed), 0);
-    assert!(matches!(ids.on(arrivals()).pages(0), Err(PageError::ZeroSize)));
+    assert!(matches!(
+        ids.on(arrivals()).pages(0),
+        Err(PageError::ZeroSize)
+    ));
     let mut pages = ids.on(arrivals()).pages(2).unwrap();
     assert_eq!(reads.load(Ordering::Relaxed), 0);
-    assert_eq!(pages.next().now_or_never().unwrap().unwrap(), Some(vec![0, 1]));
+    assert_eq!(
+        pages.next().now_or_never().unwrap().unwrap(),
+        Some(vec![0, 1])
+    );
     drop(pages);
     assert_eq!(reads.load(Ordering::Relaxed), 2);
 }
@@ -97,17 +141,39 @@ fn capture_refusal_never_opens_or_polls_a_feed() {
     // A failed capture can have no stages. Applying it to an existing scope
     // must refuse the run before asking the stream for even its first row.
     let permit = Permit::from(plan.clone());
-    let scoped = || Feed::new(never_poll()).scoped(|event| event.visible).under(&permit);
-    let layered = Feed::new(never_poll()).under(&Permit::unrestricted()).under(&permit);
+    let scoped = || {
+        Feed::new(never_poll())
+            .scoped(|event| event.visible)
+            .under(&permit)
+    };
+    let layered = Feed::new(never_poll())
+        .under(&Permit::unrestricted())
+        .under(&permit);
     for result in [
-        layered.count().into_future().now_or_never().unwrap().map(|_| ()),
-        scoped().count().into_future().now_or_never().unwrap().map(|_| ()),
-        scoped().all().into_future().now_or_never().unwrap().map(|_| ()),
+        layered
+            .count()
+            .into_future()
+            .now_or_never()
+            .unwrap()
+            .map(|_| ()),
+        scoped()
+            .count()
+            .into_future()
+            .now_or_never()
+            .unwrap()
+            .map(|_| ()),
+        scoped()
+            .all()
+            .into_future()
+            .now_or_never()
+            .unwrap()
+            .map(|_| ()),
     ] {
         assert!(matches!(result, Err(linqr::guard::GuardedError::Source(e)) if e == refused));
     }
     assert_eq!(
-        Feed::new(never_poll()).matching(&plan)
+        Feed::new(never_poll())
+            .query(plan.test())
             .take(0)
             .count()
             .into_future()
@@ -116,7 +182,8 @@ fn capture_refusal_never_opens_or_polls_a_feed() {
         Err(refused.clone())
     );
     assert_eq!(
-        Feed::new(never_poll()).matching(&plan)
+        Feed::new(never_poll())
+            .query(plan.test())
             .at_least(0)
             .into_future()
             .now_or_never()
@@ -133,7 +200,8 @@ fn capture_refusal_never_opens_or_polls_a_feed() {
         Err(refused.clone())
     );
     assert_eq!(
-        Feed::new(stream::empty()).matching(&plan)
+        Feed::new(stream::empty())
+            .query(plan.test())
             .exists()
             .into_future()
             .now_or_never()
@@ -141,7 +209,8 @@ fn capture_refusal_never_opens_or_polls_a_feed() {
         Err(refused.clone())
     );
     assert_eq!(
-        Feed::new(never_poll()).matching(&plan)
+        Feed::new(never_poll())
+            .query(plan.test())
             .sum(|event| event.id)
             .into_future()
             .now_or_never()
@@ -154,16 +223,21 @@ fn capture_refusal_never_opens_or_polls_a_feed() {
         .on_item(|_: &Event, _| panic!("a refused query never yields items"))
         .on_finish(|_| panic!("a refused query never finishes"))
         .on_error(|_, _| errored.store(true, std::sync::atomic::Ordering::Relaxed));
-    let mut rows = Feed::new(never_poll()).matching(&plan).observe(mon).rows();
+    let mut rows = Feed::new(never_poll())
+        .query(plan.test())
+        .observe(mon)
+        .rows();
     assert_eq!(
         rows.next().now_or_never().unwrap(),
         Err(linqr::PageError::Source(refused.clone()))
     );
     assert!(errored.load(std::sync::atomic::Ordering::Relaxed));
 
-    let mut pages = Feed::new(never_poll()).matching(&plan)
+    let mut pages = Feed::new(never_poll())
+        .query(plan.test())
         .select(|event| event.id)
-        .pages(1).unwrap();
+        .pages(1)
+        .unwrap();
     assert!(matches!(
         pages.next().now_or_never().unwrap(),
         Err(PageError::Source(error)) if error == refused
@@ -269,7 +343,10 @@ fn moving_a_pending_handle_preserves_a_non_unpin_observer_and_its_lifecycle() {
     let mut moved = run;
     assert!(Pin::new(&mut moved).poll(&mut cx).is_pending());
     drop(tx);
-    assert!(matches!(Pin::new(&mut moved).poll(&mut cx), Poll::Ready(Ok((0, _)))));
+    assert!(matches!(
+        Pin::new(&mut moved).poll(&mut cx),
+        Poll::Ready(Ok((0, _)))
+    ));
     drop(moved);
     assert_eq!(*events.borrow(), ["start", "finish"]);
 
@@ -290,10 +367,11 @@ fn dropping_a_pending_cursor_disconnects_a_live_sender_and_cancels_monitor() {
             .observe(Monitor::new().on_cancel(|_| canceled = true))
             .rows();
         let mut run = Box::pin(rows.next());
-        assert!(run
-            .as_mut()
-            .poll(&mut Context::from_waker(noop_waker_ref()))
-            .is_pending());
+        assert!(
+            run.as_mut()
+                .poll(&mut Context::from_waker(noop_waker_ref()))
+                .is_pending()
+        );
         assert!(!tx.is_closed());
     }
     assert!(canceled);
@@ -408,7 +486,10 @@ fn named_plan_matches_the_collection_oracle_through_both_frontends() {
     assert_eq!(inline.on(&rows).count().unwrap(), 2);
 
     for plan in [inline, explicit] {
-        let results = plan.on(Feed::new(stream::iter(rows.iter().map(|row| row.duplicate()))))
+        let results = plan
+            .on(Feed::new(stream::iter(
+                rows.iter().map(|row| row.duplicate()),
+            )))
             .all()
             .into_future()
             .now_or_never()
@@ -432,19 +513,29 @@ fn collection_decodes_each_arrival_before_asking_for_more() {
         }
     }
     for fetch in [Fetch::All, Fetch::First] {
-        let first = stream::iter([Event { id: 7, visible: true }]);
+        let first = stream::iter([Event {
+            id: 7,
+            visible: true,
+        }]);
         let feed = Feed::new(first.chain(stream::pending()));
         let plan = Event::plan().select(|e| e.id);
-        let result = feed.fetch_async::<Reject>(plan.into(), fetch).now_or_never();
-        assert!(matches!(result, Some(Err(FeedError::Evaluation(EvalError::Decode(e))))
-            if e == DecodeError::new("rejected first row")));
+        let result = feed
+            .fetch_async::<Reject>(plan.into(), fetch)
+            .now_or_never();
+        assert!(
+            matches!(result, Some(Err(FeedError::Evaluation(EvalError::Decode(e))))
+            if e == DecodeError::new("rejected first row"))
+        );
     }
 }
 
 #[test]
 fn collecting_selected_rows_yields_and_keeps_the_partial_result() {
     let input = (0..257).map(|id| Event { id, visible: true });
-    let fetch = Feed::new(stream::iter(input)).select(|e| e.id).all().into_future();
+    let fetch = Feed::new(stream::iter(input))
+        .select(|e| e.id)
+        .all()
+        .into_future();
     fn assert_send(_: &impl Send) {}
     assert_send(&fetch);
     let mut pending = std::pin::pin!(fetch);
@@ -490,10 +581,11 @@ fn continuously_ready_local_stream_yields_and_wakes_the_runner() {
     );
     let wake = Arc::new(WakeCount::default());
     let waker = Waker::from(wake.clone());
-    assert!(run
-        .as_mut()
-        .poll(&mut Context::from_waker(&waker))
-        .is_pending());
+    assert!(
+        run.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
     assert!(seen.get() > 0);
     assert_eq!(wake.0.load(Ordering::Relaxed), 1);
 }
@@ -507,7 +599,7 @@ fn feed_supports_scoped_async_terminals_sums_and_micro_batch_paging() {
         amount: i64,
     }
 
-    let events = vec![
+    let events = [
         OrderEvent {
             id: 1,
             tenant: 99,
@@ -630,7 +722,8 @@ fn feed_supports_scoped_async_terminals_sums_and_micro_batch_paging() {
     let mut pages = Feed::new(make_stream())
         .scoped(|e| e.tenant == 42)
         .select(|e| (e.id, e.amount))
-        .pages(2).unwrap();
+        .pages(2)
+        .unwrap();
     assert_eq!(
         pages.next().now_or_never().unwrap().unwrap(),
         Some(vec![(2, 10), (3, 25)])
@@ -771,14 +864,17 @@ fn distinct_and_joins_refuse_without_polling_upstream() {
     let mut distinct_pages = Feed::new(counted_left())
         .select(|r| r.id)
         .distinct()
-        .pages(4).unwrap();
+        .pages(4)
+        .unwrap();
     assert_eq!(
         distinct_pages.next().now_or_never().unwrap(),
         Err(PageError::Source(FeedError::UnsupportedDistinct))
     );
-    assert!(FeedError::UnsupportedDistinct
-        .to_string()
-        .contains("distinct"));
+    assert!(
+        FeedError::UnsupportedDistinct
+            .to_string()
+            .contains("distinct")
+    );
 
     // Terminal dispatch drops both inputs and returns an immediate refusal.
     let (tx_l, rx_l) = mpsc::channel::<LeftRow>(1);
@@ -787,20 +883,24 @@ fn distinct_and_joins_refuse_without_polling_upstream() {
     assert!(!tx_l.is_closed());
     assert!(!tx_r.is_closed());
     let sum = joined.sum(|l, _| l.amount);
-    assert!(tx_l.is_closed(), "sum must release the left stream at dispatch");
-    assert!(tx_r.is_closed(), "sum must release the right stream at dispatch");
+    assert!(
+        tx_l.is_closed(),
+        "sum must release the left stream at dispatch"
+    );
+    assert!(
+        tx_r.is_closed(),
+        "sum must release the right stream at dispatch"
+    );
     assert_eq!(
         sum.into_future().now_or_never(),
         Some(Err(FeedError::UnsupportedJoin))
     );
 
     let refused = async {
-        Ok::<_, FeedError>(
-            Feed::new(counted_left())
-                .join(Feed::new(counted_right()).on(|l, r| l.id == r.left_id))
-                .sum(|l, _| l.amount)
-                .await?,
-        )
+        Feed::new(counted_left())
+            .join(Feed::new(counted_right()).on(|l, r| l.id == r.left_id))
+            .sum(|l, _| l.amount)
+            .await
     };
     assert_eq!(
         refused.now_or_never(),
@@ -845,11 +945,7 @@ fn distinct_and_joins_refuse_without_polling_upstream() {
         Err(FeedError::UnsupportedJoin)
     );
     assert_eq!(
-        make_joined()
-            .exists()
-            .into_future()
-            .now_or_never()
-            .unwrap(),
+        make_joined().exists().into_future().now_or_never().unwrap(),
         Err(FeedError::UnsupportedJoin)
     );
     assert_eq!(
@@ -919,13 +1015,11 @@ fn distinct_and_joins_refuse_without_polling_upstream() {
     );
 
     let make_without = || {
-        Feed::new(counted_left())
-            .scoped(|l| l.id > 0)
-            .without(
-                Feed::new(counted_right())
-                    .scoped(|r| r.qty > 0)
-                    .on(|l, r| l.id == r.left_id),
-            )
+        Feed::new(counted_left()).scoped(|l| l.id > 0).without(
+            Feed::new(counted_right())
+                .scoped(|r| r.qty > 0)
+                .on(|l, r| l.id == r.left_id),
+        )
     };
     assert_eq!(
         make_without().count().into_future().now_or_never().unwrap(),
@@ -1152,10 +1246,7 @@ fn signed_and_unsigned_associative_sum_finalization_checks_range() {
         .unwrap()
         .unwrap();
     assert_eq!(signed_total, i64::MAX);
-    assert_eq!(
-        canceling.sum(|b| b.signed).unwrap(),
-        signed_total
-    );
+    assert_eq!(canceling.sum(|b| b.signed).unwrap(), signed_total);
 
     let signed_overflow = vec![
         Balance {
@@ -1244,17 +1335,34 @@ async fn rolling_changes_and_signal_driven_follow_deliver_distinct_answers() {
 
     // 1. Rolling answers from a single pass through a Feed:
     let rolling: Vec<usize> = Feed::new(stream::iter(items.clone()))
-        .running().ask(&count_q)
+        .running()
+        .ask(&count_q)
         .try_collect()
         .await
         .unwrap();
     assert_eq!(rolling, vec![1, 2]);
 
     // Awaiting the changes of a replayed feed collects the same answers, with no stream import.
-    assert_eq!(Feed::replay(items.clone()).running().ask(&count_q).await, Ok(rolling.clone()));
-    assert_eq!(Feed::replay(items.clone()).running().ask(&count_q).take(1).await, Ok(vec![1]));
+    assert_eq!(
+        Feed::replay(items.clone()).running().ask(&count_q).await,
+        Ok(rolling.clone())
+    );
+    assert_eq!(
+        Feed::replay(items.clone())
+            .running()
+            .ask(&count_q)
+            .take(1)
+            .await,
+        Ok(vec![1])
+    );
     let failing = Event::plan().sum(|e| e.id - 2);
-    assert!(Feed::replay(items.clone()).running().ask(&failing).await.is_err());
+    assert!(
+        Feed::replay(items.clone())
+            .running()
+            .ask(&failing)
+            .await
+            .is_err()
+    );
 
     // 2. Signal-driven `follow` only re-evaluates on initial subscription + explicit signal:
     let (mut sig_tx, sig_rx) = mpsc::channel::<()>(4);
@@ -1271,7 +1379,8 @@ async fn rolling_changes_and_signal_driven_follow_deliver_distinct_answers() {
     // 3. `Follow::follow` on a cloneable sync source with pre-queued signals:
     let all_q = Event::plan().query(|e| e.visible).all();
     let answers: Vec<Vec<&Event>> = (&items)
-        .follow(stream::iter([(), ()])).ask(&all_q)
+        .follow(stream::iter([(), ()]))
+        .ask(&all_q)
         .try_collect()
         .await
         .unwrap();

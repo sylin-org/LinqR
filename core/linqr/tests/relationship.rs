@@ -55,12 +55,14 @@ fn both_input_windows_precede_the_relationship_and_later_stages_follow_it() {
         .all()
         .unwrap();
     assert_eq!(selected, [1]);
-    assert!(orders
-        .take(1)
-        .with(invoices.take(1).on(|o, i| o.id == i.order_id))
-        .all()
-        .unwrap()
-        .is_empty());
+    assert!(
+        orders
+            .take(1)
+            .with(invoices.take(1).on(|o, i| o.id == i.order_id))
+            .all()
+            .unwrap()
+            .is_empty()
+    );
 
     let selected = orders
         .without(orders.skip(1).take(1).on(|o, other| o.id == other.id))
@@ -113,23 +115,54 @@ fn indexed_input_reuses_each_key_and_keeps_windows_separate() {
     let index = Counted(&rows, &scans).indexed();
     let mut orders = vec![Order { id: 1 }, Order { id: 2 }, Order { id: 3 }];
     assert_eq!(scans.get(), 0);
-    assert_eq!(orders.with(index.on(|o, k| o.id == k.active)).count().unwrap(), 2);
+    assert_eq!(
+        orders
+            .with(index.on(|o, k| o.id == k.active))
+            .count()
+            .unwrap(),
+        2
+    );
     assert_eq!(scans.get(), 1);
-    assert_eq!(orders.without(index.on(|o, k| o.id == k.active)).count().unwrap(), 1);
+    assert_eq!(
+        orders
+            .without(index.on(|o, k| o.id == k.active))
+            .count()
+            .unwrap(),
+        1
+    );
     assert_eq!(scans.get(), 1);
 
     orders.push(Order { id: 1 });
-    assert_eq!(orders.with(index.on(|o, k| o.id == k.active)).count().unwrap(), 3);
-    assert_eq!(orders.with(index.on(|o, k| o.id == k.archived)).count().unwrap(), 1);
+    assert_eq!(
+        orders
+            .with(index.on(|o, k| o.id == k.active))
+            .count()
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        orders
+            .with(index.on(|o, k| o.id == k.archived))
+            .count()
+            .unwrap(),
+        1
+    );
     assert_eq!(scans.get(), 2);
     assert_eq!(
         orders
             .with(index.take(1).on(|o, k| o.id == k.active))
-            .count().unwrap(),
+            .count()
+            .unwrap(),
         2
     );
     assert_eq!(scans.get(), 3);
-    assert_eq!(orders.with(index.on(|o, k| o.id == k.active)).count().unwrap(), 3);
+    assert_eq!(
+        orders
+            .with(index.on(|o, k| o.id == k.active))
+            .count()
+            .unwrap(),
+        3
+    );
     assert_eq!(scans.get(), 3);
 }
 

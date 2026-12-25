@@ -5,14 +5,14 @@
 //! server, normal `cargo test` prints `SKIPPED` and passes; `cargo test -p linqr-sqlx --test live_pg -- --include-ignored`
 //! enforces that a live server is reachable and certifies the supported capabilities.
 
+use linqr::Decimal;
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError, Permit};
 use linqr::ir::ColumnDef;
 use linqr::prelude::*;
-use linqr::Decimal;
 use linqr_conformance::fixture::*;
 use linqr_conformance::*;
-use linqr_live::postgres::{discover_uri, Fixture, URI_ENV};
-use linqr_sqlx::{ Postgres, SqlxRefusal, StorageError};
+use linqr_live::postgres::{Fixture, URI_ENV, discover_uri};
+use linqr_sqlx::{Postgres, SqlxRefusal, StorageError};
 use std::future::IntoFuture;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -29,8 +29,7 @@ fn next_table_name(tag: &str) -> String {
 #[test]
 #[ignore = "fails when no PostgreSQL server is reachable; run with --include-ignored to enforce the live suite"]
 fn a_postgresql_server_is_reachable() {
-    let uri = discover_uri()
-        .unwrap_or_else(|| panic!("{URI_ENV} is required"));
+    let uri = discover_uri().unwrap_or_else(|| panic!("{URI_ENV} is required"));
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -54,7 +53,9 @@ impl AsyncStoreFixture for Target<'_> {
     }
 
     fn seed<T: TckEntity>(
-        &self, slot: usize, rows: &[T],
+        &self,
+        slot: usize,
+        rows: &[T],
     ) -> Result<linqr_store::Dataset<'static, Self::Driver, T>, StorageError> {
         self.fixture.load(slot, rows)
     }
@@ -115,8 +116,8 @@ impl GuardContributor<bool> for DenySecret {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn live_pg_database_supports_row_scopes_joins_semi_joins_grouping_rows_and_seek(
-) -> anyhow::Result<()> {
+async fn live_pg_database_supports_row_scopes_joins_semi_joins_grouping_rows_and_seek()
+-> anyhow::Result<()> {
     let Some(uri) = discover_uri() else {
         return Ok(());
     };
@@ -191,13 +192,19 @@ async fn live_pg_database_supports_row_scopes_joins_semi_joins_grouping_rows_and
     // Sealed tenant scope + `Monitor` / `Explain`:
     let tenant_orders = orders.scoped(|o| o.tenant_id == 10);
     let ranked = (&tenant_orders)
-        .query(|o| o.customer.contains_at_least(["APPROVED", ": ", "unlisted"], 2))
+        .query(|o| {
+            o.customer
+                .contains_at_least(["APPROVED", ": ", "unlisted"], 2)
+        })
         .order_by(|o| o.id)
         .take(2)
         .select(|o| o.id);
     let evidence = ranked.explain().await?;
     assert_eq!(evidence.engine, "PostgreSQL");
-    assert!(evidence.scans_table() || evidence.uses_index(), "{evidence:?}");
+    assert!(
+        evidence.scans_table() || evidence.uses_index(),
+        "{evidence:?}"
+    );
     assert!(!format!("{evidence:?}").contains("APPROVED"));
     assert!(ranked.explain().await?.cache_hit);
 
@@ -219,12 +226,12 @@ async fn live_pg_database_supports_row_scopes_joins_semi_joins_grouping_rows_and
         .observe(Monitor::new().on_item(|v, _| observed = Some(*v)))
         .ask(&saved)
         .await?;
-    assert_eq!((val, observed, report.progress.yielded), (expected, Some(expected), 1));
+    assert_eq!(
+        (val, observed, report.progress.yielded),
+        (expected, Some(expected), 1)
+    );
 
-    let (ids, report) = ranked
-        .measure()
-        .all()
-        .await?;
+    let (ids, report) = ranked.measure().all().await?;
     assert_eq!(ids, [1]);
     assert_eq!(report.progress.yielded, 1);
     assert!(report.opened_after <= report.first_row_after.unwrap());
@@ -261,9 +268,11 @@ async fn live_pg_database_supports_row_scopes_joins_semi_joins_grouping_rows_and
 
     // Projected `.join(..)` -> `.group_by(..)` -> `.select(..)` with Decimal sum:
     let joined_by_region: Vec<(String, u64, Decimal)> = (&tenant_orders)
-        .join((&lines).query(|l| l.sku.contains("PRO")).on(|o, l| {
-            o.id == l.order_id
-        }))
+        .join(
+            (&lines)
+                .query(|l| l.sku.contains("PRO"))
+                .on(|o, l| o.id == l.order_id),
+        )
         .select(|o, l| (o.region, l.qty * l.unit_price))
         .group_by(|r| r.0)
         .select(|g| (g.key(), g.count(), g.1.sum()))
@@ -311,10 +320,13 @@ async fn live_pg_database_supports_row_scopes_joins_semi_joins_grouping_rows_and
     let mut pages = (&tenant_orders)
         .order_by(|o| o.id)
         .select(|o| o.id)
-        .observe(Monitor::new()
-            .on_start(|_| events.lock().unwrap().push(("start", 0)))
-            .on_cancel(|p| events.lock().unwrap().push(("cancel", p.yielded))))
-        .with_total().pages(1)?;
+        .observe(
+            Monitor::new()
+                .on_start(|_| events.lock().unwrap().push(("start", 0)))
+                .on_cancel(|p| events.lock().unwrap().push(("cancel", p.yielded))),
+        )
+        .with_total()
+        .pages(1)?;
     let p1 = pages.next().await?.unwrap();
     assert_eq!(p1, vec![1]);
     assert_eq!(pages.total(), Some(2));
@@ -372,13 +384,18 @@ async fn live_pg_database_supports_row_scopes_joins_semi_joins_grouping_rows_and
     let permitted_ids = protected
         .under(&permit)
         .order_by(|o| o.id)
-        .select(|o| o.id).all().await?;
+        .select(|o| o.id)
+        .all()
+        .await?;
     assert_eq!(permitted_ids, vec![1]);
 
     // Layered boundary permits deduplicate repeated grants; a separate rule restricts
     // the mandatory row scope into same-entity relationship queries.
     let layered = protected.under(&permit).under(&permit);
-    assert!(matches!((&layered).all().await, Err(GuardedError::Denied(_))));
+    assert!(matches!(
+        (&layered).all().await,
+        Err(GuardedError::Denied(_))
+    ));
     assert_eq!((&layered).select(|o| o.id).all().await?, vec![1]);
     let eligible = protected.under(&ProtectedOrder::rule(|o| o.tenant_id == 10));
     let visible = (&protected)
@@ -433,11 +450,23 @@ fn fixtures_keep_table_identity_and_reset_each_input_independently() {
     let first = oid();
     fixture.load::<Item>(0, &[]).unwrap();
     assert_eq!(oid(), first);
-    assert_eq!(rt.block_on((&left).query(|i| i.id > 0).count().into_future()).unwrap(), 0);
+    assert_eq!(
+        rt.block_on((&left).query(|i| i.id > 0).count().into_future())
+            .unwrap(),
+        0
+    );
     fixture.load(0, &[Item { id: 3 }]).unwrap();
     assert_eq!(oid(), first);
-    assert_eq!(rt.block_on((&left).query(|i| i.id == 3).count().into_future()).unwrap(), 1);
-    assert_eq!(rt.block_on((&right).query(|i| i.id == 2).count().into_future()).unwrap(), 1);
+    assert_eq!(
+        rt.block_on((&left).query(|i| i.id == 3).count().into_future())
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        rt.block_on((&right).query(|i| i.id == 2).count().into_future())
+            .unwrap(),
+        1
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -580,8 +609,9 @@ async fn existing_postgres_types_support_native_rows_and_predicates() -> anyhow:
     let sql = format!(
         "SELECT pg_typeof(id)::text, pg_typeof(due)::text, pg_typeof(created)::text FROM {name} LIMIT 1"
     );
-    let types: (String, String, String) =
-        sqlx::query_as(sqlx::AssertSqlSafe(sql)).fetch_one(pool_ref).await?;
+    let types: (String, String, String) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .fetch_one(pool_ref)
+        .await?;
     assert_eq!(
         types,
         (
@@ -626,9 +656,11 @@ async fn existing_postgres_types_support_native_rows_and_predicates() -> anyhow:
 
 #[tokio::test(flavor = "current_thread")]
 async fn cancelling_before_startup_releases_the_pool_waiter() -> anyhow::Result<()> {
-    use tokio::time::{timeout, Duration};
+    use tokio::time::{Duration, timeout};
 
-    let Some(uri) = discover_uri() else { return Ok(()); };
+    let Some(uri) = discover_uri() else {
+        return Ok(());
+    };
     let db = Postgres::from_pool(
         sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
@@ -642,7 +674,9 @@ async fn cancelling_before_startup_releases_the_pool_waiter() -> anyhow::Result<
     }
 
     // A sequence records evaluation even when the client no longer reads rows.
-    sqlx::query("CREATE TEMP SEQUENCE started").execute(pool).await?;
+    sqlx::query("CREATE TEMP SEQUENCE started")
+        .execute(pool)
+        .await?;
     sqlx::query("CREATE TEMP VIEW jobs AS SELECT nextval('pg_temp.started') AS id")
         .execute(pool)
         .await?;
@@ -651,19 +685,22 @@ async fn cancelling_before_startup_releases_the_pool_waiter() -> anyhow::Result<
     let held = pool.acquire().await?;
     let deadline = Duration::from_millis(20);
     let events = std::sync::Mutex::new(Vec::new());
-    let mut blocked = jobs.query(|_| true).observe(Monitor::new()
-        .on_start(|_| events.lock().unwrap().push(("start", 0)))
-        .on_cancel(|p| events.lock().unwrap().push(("cancel", p.yielded)))).rows();
+    let mut blocked = jobs
+        .query(|_| true)
+        .observe(
+            Monitor::new()
+                .on_start(|_| events.lock().unwrap().push(("start", 0)))
+                .on_cancel(|p| events.lock().unwrap().push(("cancel", p.yielded))),
+        )
+        .rows();
     assert!(timeout(deadline, blocked.pull(1)).await.is_err());
     drop(blocked);
     assert_eq!(events.into_inner().unwrap(), [("start", 0), ("cancel", 0)]);
-    assert!(timeout(
-        deadline,
-        jobs.query(|_| true)
-            .for_each(async |_| {}),
-    )
-    .await
-    .is_err());
+    assert!(
+        timeout(deadline, jobs.query(|_| true).for_each(async |_| {}),)
+            .await
+            .is_err()
+    );
     tokio::task::yield_now().await;
     drop(held);
     // The pool serves existing waiters first. The first successful read must be #1.
@@ -675,7 +712,9 @@ async fn cancelling_before_startup_releases_the_pool_waiter() -> anyhow::Result<
 
 #[tokio::test(flavor = "current_thread")]
 async fn integer_arithmetic_and_checked_projection_use_the_logical_input() -> anyhow::Result<()> {
-    let Some(uri) = discover_uri() else { return Ok(()); };
+    let Some(uri) = discover_uri() else {
+        return Ok(());
+    };
     let db = Postgres::from_pool(
         sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
@@ -749,8 +788,11 @@ fn postgres_checked_children_appear_once_per_operation() -> anyhow::Result<()> {
         compile_postgres(&Amount::plan().select(|r| r.unit * r.quantity))?,
         compile_postgres(&Amount::plan().select(|r| r.unit * r.quantity + r.unit))?,
         compile_postgres(&Amount::plan().select(|r| r.unit * r.quantity + r.unit + r.unit))?,
-        compile_postgres(&Amount::plan().select(|r| r.unit * r.quantity + r.unit + r.unit + r.unit))?,
-    ].map(|stmt| {
+        compile_postgres(
+            &Amount::plan().select(|r| r.unit * r.quantity + r.unit + r.unit + r.unit),
+        )?,
+    ]
+    .map(|stmt| {
         assert_eq!(stmt.sql().matches("\"quantity\"").count(), 1);
         stmt.sql().len()
     });
@@ -761,21 +803,40 @@ fn postgres_checked_children_appear_once_per_operation() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn checked_values_round_trip_without_replacing_a_table() -> anyhow::Result<()> {
-    let Some(uri) = discover_uri() else { return Ok(()); };
+    let Some(uri) = discover_uri() else {
+        return Ok(());
+    };
     let db = Postgres::connect(&uri).await?;
     let name = next_table_name("amount");
     let rows = [1, 2].map(|index| Amount {
-        index, stock: 6_000_000_000_000_000_000, unit: Decimal::new(125, 2),
-        quantity: Decimal::new(2, 0), rate: 4.0,
+        index,
+        stock: 6_000_000_000_000_000_000,
+        unit: Decimal::new(125, 2),
+        quantity: Decimal::new(2, 0),
+        rate: 4.0,
     });
     let table = db.create_table_named(&name, &rows).await?;
     assert!(db.create_table_named::<Amount>(&name, &[]).await.is_err());
-    assert_eq!((&table).sum(|r| r.stock).await?, 12_000_000_000_000_000_000_u64);
-    let plan = Amount::plan().order_by(|r| r.index).select(|r| (
-        r.unit * r.quantity + r.unit + r.unit + r.unit, r.stock + r.stock, r.stock / 7, r.rate / 2.0,
-    ));
+    assert_eq!(
+        (&table).sum(|r| r.stock).await?,
+        12_000_000_000_000_000_000_u64
+    );
+    let plan = Amount::plan().order_by(|r| r.index).select(|r| {
+        (
+            r.unit * r.quantity + r.unit + r.unit + r.unit,
+            r.stock + r.stock,
+            r.stock / 7,
+            r.rate / 2.0,
+        )
+    });
     assert_eq!(plan.on(&table).all().await?, plan.on(&rows).all()?);
-    assert_eq!((&table).order_by(|r| r.index).sum(|r| r.unit * r.quantity).await?, Decimal::new(5, 0));
+    assert_eq!(
+        (&table)
+            .order_by(|r| r.index)
+            .sum(|r| r.unit * r.quantity)
+            .await?,
+        Decimal::new(5, 0)
+    );
     assert!((&table).select(|r| r.stock * 4).all().await.is_err());
     db.drop_table(&name).await?;
     Ok(())

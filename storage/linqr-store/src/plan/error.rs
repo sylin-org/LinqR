@@ -2,7 +2,6 @@ use linqr::entity::{FromRow, SymVal};
 use linqr::ir::{EnumMeta, EvalError, Real, Scalar};
 use std::fmt;
 
-
 /// Structured diagnostic describing how a live database table diverges from a LinqR entity schema.
 ///
 /// Returned inside [`StorageError::Engine`] by `table.verify()`
@@ -236,10 +235,12 @@ pub fn exact_int_to_f64(
     }
 }
 
-
 #[test]
 fn nul_checks_reach_nested_enum_names() {
-    let sym = SymVal { ord: 0, variants: &["bad\0name"] };
+    let sym = SymVal {
+        ord: 0,
+        variants: &["bad\0name"],
+    };
     assert!(contains_nul(&Scalar::List(vec![Scalar::Sym(sym)])));
     assert!(!contains_nul(&Scalar::Bytes(vec![0])));
 }

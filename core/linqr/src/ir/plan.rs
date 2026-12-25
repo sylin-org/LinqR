@@ -28,6 +28,7 @@ pub enum LogicalStage {
     Skip(usize),
     Take(usize),
     Group(GroupSpec),
+    GroupWindow(GroupWindowSpec),
 }
 
 impl LogicalStage {
@@ -39,12 +40,18 @@ impl LogicalStage {
     fn remap(&self, offset: u16, map: &mut impl FnMut(ExprId) -> ExprId) -> Self {
         match self {
             Self::Filter(expr) => Self::Filter(map(*expr)),
-            Self::Sort(keys) => Self::Sort(keys.iter().map(|key| SortSpec {
-                expr: map(key.expr), dir: key.dir,
-            }).collect()),
+            Self::Sort(keys) => Self::Sort(
+                keys.iter()
+                    .map(|key| SortSpec {
+                        expr: map(key.expr),
+                        dir: key.dir,
+                    })
+                    .collect(),
+            ),
             Self::Skip(n) => Self::Skip(*n),
             Self::Take(n) => Self::Take(*n),
             Self::Group(spec) => Self::Group(spec.remap(offset, map)),
+            Self::GroupWindow(spec) => Self::GroupWindow(spec.remap(map)),
         }
     }
 
@@ -54,6 +61,7 @@ impl LogicalStage {
             Self::Filter(id) => arena.can_error(*id),
             Self::Sort(keys) => keys.iter().any(|k| arena.can_error(k.expr)),
             Self::Group(group) => group.can_error(arena),
+            Self::GroupWindow(window) => window.can_error(arena),
             Self::Skip(_) | Self::Take(_) => false,
         }
     }
@@ -69,13 +77,18 @@ impl LogicalStage {
         for (i, stage) in stages {
             // A sort after a checked filter is a real materialization boundary,
             // even when the terminal does not otherwise observe its order.
-            if stage.checked(arena) || matches!(stage, Self::Skip(1..) | Self::Take(_))
-                || (pending_check && matches!(stage, Self::Sort(_))) {
+            if stage.checked(arena)
+                || matches!(
+                    stage,
+                    Self::Skip(1..) | Self::Take(_) | Self::GroupWindow(_)
+                )
+                || (pending_check && matches!(stage, Self::Sort(_)))
+            {
                 through = i + 1;
             }
             match stage {
                 Self::Filter(_) => pending_check |= stage.checked(arena),
-                Self::Sort(_) | Self::Group(_) => pending_check = false,
+                Self::Sort(_) | Self::Group(_) | Self::GroupWindow(_) => pending_check = false,
                 _ => {}
             }
         }
@@ -127,8 +140,10 @@ impl<R> Delta<R> {
     where
         R: PartialEq,
     {
-        Self::try_between(before, after, |a, b| Ok::<_, std::convert::Infallible>(a == b))
-            .unwrap_or_else(|never| match never {})
+        Self::try_between(before, after, |a, b| {
+            Ok::<_, std::convert::Infallible>(a == b)
+        })
+        .unwrap_or_else(|never| match never {})
     }
 
     /// Compare whole rows that match `rule`, including every queryable field.
@@ -144,7 +159,17 @@ impl<R> Delta<R> {
     {
         let (before, after) = rule.members(before, after)?;
         Self::try_between(before, after, |a, b| {
-            Ok(a.borrow().try_leaf_scalars()? == b.borrow().try_leaf_scalars()?)
+            let (a, b) = (a.borrow(), b.borrow());
+            let mut equal = true;
+            for i in 0..T::LEAVES {
+                let fid = FieldId(i as u16);
+                let lhs = a.field_scalar(fid).checked()?;
+                let rhs = b.field_scalar(fid).checked()?;
+                if lhs != rhs {
+                    equal = false;
+                }
+            }
+            Ok(equal)
         })
     }
 
@@ -168,7 +193,10 @@ impl<R> Delta<R> {
         match self {
             Self::Entered(row) => Delta::Entered(f(row)),
             Self::Exited(row) => Delta::Exited(f(row)),
-            Self::Modified { before, after } => Delta::Modified { before: f(before), after: f(after) },
+            Self::Modified { before, after } => Delta::Modified {
+                before: f(before),
+                after: f(after),
+            },
         }
     }
 }
@@ -238,27 +266,42 @@ pub struct Plan<T: Queryable, Out = T, Mode = WholeRow> {
 }
 
 impl<T: Queryable, O, M> Clone for Plan<T, O, M> {
-    fn clone(&self) -> Self { Self::from_logical(self.logical.clone()) }
+    fn clone(&self) -> Self {
+        Self::from_logical(self.logical.clone())
+    }
 }
 impl<T: Queryable, O, M> From<Plan<T, O, M>> for LogicalPlan<T> {
-    fn from(plan: Plan<T, O, M>) -> Self { plan.logical }
+    fn from(plan: Plan<T, O, M>) -> Self {
+        plan.logical
+    }
 }
 impl<T: Queryable> AsRef<LogicalPlan<T>> for LogicalPlan<T> {
-    fn as_ref(&self) -> &Self { self }
+    fn as_ref(&self) -> &Self {
+        self
+    }
 }
 impl<T: Queryable, O, M> AsRef<LogicalPlan<T>> for Plan<T, O, M> {
-    fn as_ref(&self) -> &LogicalPlan<T> { &self.logical }
+    fn as_ref(&self) -> &LogicalPlan<T> {
+        &self.logical
+    }
 }
 impl<T: Queryable, O, M> std::ops::Deref for Plan<T, O, M> {
     type Target = LogicalPlan<T>;
-    fn deref(&self) -> &Self::Target { &self.logical }
+    fn deref(&self) -> &Self::Target {
+        &self.logical
+    }
 }
 impl<T: Queryable, O, M> fmt::Debug for Plan<T, O, M> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.logical.fmt(f) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.logical.fmt(f)
+    }
 }
 impl<T: Queryable, O, M> Plan<T, O, M> {
     pub(crate) fn from_logical(logical: LogicalPlan<T>) -> Self {
-        Self { logical, output: PhantomData }
+        Self {
+            logical,
+            output: PhantomData,
+        }
     }
 }
 impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
@@ -280,16 +323,23 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
                 })
                 .max()
                 .unwrap_or(0);
-            let mut import =
-                |id| plan.arena.import_mapped_shifted(
-                    other.arena(), id, FieldMap::Projection(&plan.projections), gen_offset,
-                );
+            let mut import = |id| {
+                plan.arena.import_mapped_shifted(
+                    other.arena(),
+                    id,
+                    FieldMap::Projection(&plan.projections),
+                    gen_offset,
+                )
+            };
             for stage in other.stages() {
                 plan.stages.push(stage.remap(gen_offset, &mut import));
             }
-            plan.cursor_keys.extend(other.cursor_keys().iter().copied().map(&mut import));
+            plan.cursor_keys
+                .extend(other.cursor_keys().iter().copied().map(&mut import));
             if let Snapshot::Built(data) = &other.snapshot {
-                plan.cursor_stage = plan.cursor_stage.or(data.cursor_stage.map(|index| start + index));
+                plan.cursor_stage = plan
+                    .cursor_stage
+                    .or(data.cursor_stage.map(|index| start + index));
             }
             if let crate::question::Reduction::Measures(ops) = &mut reduction {
                 ops.remap(&mut import);
@@ -383,7 +433,9 @@ impl<T: Queryable, M: WholeRowMode> Plan<T, T, M> {
         fields: &[FieldId],
     ) -> Result<Plan<T, ScalarRow, Projected>, DecodeError> {
         if fields.is_empty() {
-            return Err(DecodeError::new("select_fields requires at least one column"));
+            return Err(DecodeError::new(
+                "select_fields requires at least one column",
+            ));
         }
         for &fid in fields {
             if usize::from(fid.0) >= T::LEAVES {
@@ -496,15 +548,25 @@ impl<T: Queryable, M: WholeRowMode> Plan<T, T, M> {
     }
 }
 impl<T: Queryable> Default for Plan<T> {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 impl<T: Queryable> Plan<T> {
     pub fn new() -> Self {
-        Self::from_logical(LogicalPlan { reduction: crate::question::Reduction::Rows, snapshot: Snapshot::Inline { filter: None, tree: OnceLock::new() } })
+        Self::from_logical(LogicalPlan {
+            reduction: crate::question::Reduction::Rows,
+            snapshot: Snapshot::Inline {
+                filter: None,
+                tree: OnceLock::new(),
+            },
+        })
     }
 }
 impl<T: Queryable> Default for Rule<T> {
-    fn default() -> Self { Self::empty() }
+    fn default() -> Self {
+        Self::empty()
+    }
 }
 impl<T: Queryable> Rule<T> {
     pub fn empty() -> Self {
@@ -566,7 +628,10 @@ impl<T: Queryable> Clone for LogicalPlan<T> {
                 }
             }
         };
-        Self { snapshot, reduction: self.reduction.clone() }
+        Self {
+            snapshot,
+            reduction: self.reduction.clone(),
+        }
     }
 }
 
@@ -588,7 +653,10 @@ impl<T: Queryable> fmt::Debug for LogicalPlan<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Plan")
             .field("stages", &self.data().stages.len())
-            .field("params", &format!("[REDACTED; {} bound]", self.data().arena.params.len()))
+            .field(
+                "params",
+                &format!("[REDACTED; {} bound]", self.data().arena.params.len()),
+            )
             .finish()
     }
 }
@@ -597,7 +665,9 @@ impl<T: Queryable> fmt::Debug for LogicalPlan<T> {
 pub struct PreparedPlan<'a, T: Queryable>(&'a LogicalPlan<T>);
 
 impl<'a, T: Queryable> PreparedPlan<'a, T> {
-    pub fn plan(&self) -> &'a LogicalPlan<T> { self.0 }
+    pub fn plan(&self) -> &'a LogicalPlan<T> {
+        self.0
+    }
 
     /// A fresh destination for the fully composed expressions of this snapshot.
     /// Normalization happens during import, without copying an intermediate plan.
@@ -611,12 +681,17 @@ impl<'a, T: Queryable> PreparedPlan<'a, T> {
     }
 
     pub(crate) fn recipe(&self) -> &'a crate::collections::prepared::Recipe<T> {
-        self.0.data().local.get_or_init(|| Box::new(crate::collections::prepared::Recipe::bind(self)))
+        self.0
+            .data()
+            .local
+            .get_or_init(|| Box::new(crate::collections::prepared::Recipe::bind(self)))
     }
 }
 
 impl From<CaptureError> for EvalError {
-    fn from(error: CaptureError) -> Self { Self::Capture(error) }
+    fn from(error: CaptureError) -> Self {
+        Self::Capture(error)
+    }
 }
 
 impl<T: Queryable> LogicalPlan<T> {
@@ -652,7 +727,10 @@ impl<T: Queryable> LogicalPlan<T> {
 
     /// Projected expressions; empty for a query that yields its entity.
     pub fn projections(&self) -> &[ExprId] {
-        match &self.snapshot { Snapshot::Inline { .. } => &[], Snapshot::Built(data) => &data.projections }
+        match &self.snapshot {
+            Snapshot::Inline { .. } => &[],
+            Snapshot::Built(data) => &data.projections,
+        }
     }
 
     /// Keys read by a cursor window even after its output has been reprojected.
@@ -663,7 +741,9 @@ impl<T: Queryable> LogicalPlan<T> {
         }
     }
 
-    pub fn reduction(&self) -> &crate::question::Reduction { &self.reduction }
+    pub fn reduction(&self) -> &crate::question::Reduction {
+        &self.reduction
+    }
 
     pub fn measures(&self) -> &[AggregateOp] {
         match &self.reduction {
@@ -698,7 +778,10 @@ impl<T: Queryable> LogicalPlan<T> {
     /// Output expressions a reduction must still evaluate, in output order.
     /// The projection of an unconsumed row is never required.
     pub fn projection_checks(&self) -> impl Iterator<Item = ExprId> + '_ {
-        self.projections().iter().copied().filter(|&id| self.checks_output(id))
+        self.projections()
+            .iter()
+            .copied()
+            .filter(|&id| self.checks_output(id))
     }
 
     fn checks_output(&self, id: ExprId) -> bool {
@@ -709,10 +792,14 @@ impl<T: Queryable> LogicalPlan<T> {
     /// terminal consumes the whole projection.
     pub fn output_expressions(&self) -> impl Iterator<Item = ExprId> + '_ {
         use crate::question::Reduction;
-        self.projections().iter().copied().filter(|&id| match self.reduction {
-            Reduction::Rows => true,
-            Reduction::Measures(_) | Reduction::Count(_) => self.checks_output(id),
-        }).chain(self.measures().iter().filter_map(|op| op.expr()))
+        self.projections()
+            .iter()
+            .copied()
+            .filter(|&id| match self.reduction {
+                Reduction::Rows => true,
+                Reduction::Measures(_) | Reduction::Count(_) => self.checks_output(id),
+            })
+            .chain(self.measures().iter().filter_map(|op| op.expr()))
     }
 
     pub fn stages(&self) -> &[LogicalStage] {
@@ -734,15 +821,29 @@ impl<T: Queryable> LogicalPlan<T> {
         };
         for (index, stage) in self.stages().iter().enumerate() {
             match stage {
-                LogicalStage::Filter(expr) if cursor_stage == Some(index) => read(*expr, ColumnUsage::Cursor),
+                LogicalStage::Filter(expr) if cursor_stage == Some(index) => {
+                    read(*expr, ColumnUsage::Cursor)
+                }
                 LogicalStage::Filter(expr) => read(*expr, ColumnUsage::Filter),
                 LogicalStage::Sort(keys) => {
-                    for key in keys { read(key.expr, ColumnUsage::Sort); }
+                    for key in keys {
+                        read(key.expr, ColumnUsage::Sort);
+                    }
                 }
                 LogicalStage::Group(spec) => {
-                    for &key in &spec.keys { read(key, ColumnUsage::Sort); }
+                    for &key in &spec.keys {
+                        read(key, ColumnUsage::Sort);
+                    }
                     for expr in spec.aggregates().filter_map(AggregateOp::expr) {
                         read(expr, ColumnUsage::Project);
+                    }
+                }
+                LogicalStage::GroupWindow(spec) => {
+                    for &key in &spec.keys {
+                        read(key, ColumnUsage::Sort);
+                    }
+                    for key in &spec.order {
+                        read(key.expr, ColumnUsage::Sort);
                     }
                 }
                 LogicalStage::Skip(_) | LogicalStage::Take(_) => {}
@@ -751,13 +852,22 @@ impl<T: Queryable> LogicalPlan<T> {
         for &expr in self.cursor_keys() {
             read(expr, ColumnUsage::Cursor);
         }
-        for expr in self.cursor_keys().iter().copied().chain(self.output_expressions()) {
+        for expr in self
+            .cursor_keys()
+            .iter()
+            .copied()
+            .chain(self.output_expressions())
+        {
             read(expr, ColumnUsage::Project);
         }
-        if whole_row && matches!(self.reduction, crate::question::Reduction::Rows)
-            && self.projections().is_empty() && !self.has_group()
+        if whole_row
+            && matches!(self.reduction, crate::question::Reduction::Rows)
+            && self.projections().is_empty()
+            && !self.has_group()
         {
-            for index in 0..T::LEAVES { visit(FieldId(index as u16), ColumnUsage::Project); }
+            for index in 0..T::LEAVES {
+                visit(FieldId(index as u16), ColumnUsage::Project);
+            }
         }
     }
 
@@ -769,17 +879,23 @@ impl<T: Queryable> LogicalPlan<T> {
     ) {
         match self.arena().node(expr) {
             ExprNode::Field(fid) => visit(*fid, usage),
-            ExprNode::GroupSlot { generation, slot, .. } => {
+            ExprNode::GroupSlot {
+                generation, slot, ..
+            } => {
                 let Some(group) = self.stages().iter().rev().find_map(|stage| match stage {
                     LogicalStage::Group(g) if g.generation == *generation => Some(g),
                     _ => None,
-                }) else { return };
+                }) else {
+                    return;
+                };
                 let operand = match group.slots.get(usize::from(*slot)) {
                     Some(GroupSlot::Key(k)) => group.keys.get(*k).copied(),
                     Some(GroupSlot::Aggregate(op)) => op.expr(),
                     None => None,
                 };
-                if let Some(id) = operand { self.visit_column_expr(id, usage, visit); }
+                if let Some(id) = operand {
+                    self.visit_column_expr(id, usage, visit);
+                }
             }
             node => node.visit_children(|id| self.visit_column_expr(id, usage, visit)),
         }
@@ -793,7 +909,9 @@ impl<T: Queryable> LogicalPlan<T> {
 
     /// Whether this plan can be composed as a single whole-row predicate.
     pub fn is_filter_only(&self) -> bool {
-        if !matches!(self.reduction, crate::question::Reduction::Rows) { return false; }
+        if !matches!(self.reduction, crate::question::Reduction::Rows) {
+            return false;
+        }
         match &self.snapshot {
             Snapshot::Inline { .. } => true,
             Snapshot::Built(data) => {
@@ -807,7 +925,9 @@ impl<T: Queryable> LogicalPlan<T> {
     }
 
     pub(crate) fn has_window(&self) -> bool {
-        self.stages().iter().any(|s| matches!(s, LogicalStage::Skip(_) | LogicalStage::Take(_)))
+        self.stages()
+            .iter()
+            .any(|s| matches!(s, LogicalStage::Skip(_) | LogicalStage::Take(_)))
     }
 
     /// True if any stage in this plan performs a `group_by` fold.
@@ -833,11 +953,20 @@ impl<T: Queryable> LogicalPlan<T> {
     }
 
     pub(crate) fn from_known_filter(filter: KnownExpr) -> Self {
-        Self { reduction: crate::question::Reduction::Rows, snapshot: Snapshot::Inline { filter: Some(filter), tree: OnceLock::new() } }
+        Self {
+            reduction: crate::question::Reduction::Rows,
+            snapshot: Snapshot::Inline {
+                filter: Some(filter),
+                tree: OnceLock::new(),
+            },
+        }
     }
 
     pub(crate) fn known_filter(&self) -> Option<KnownExpr> {
-        match &self.snapshot { Snapshot::Inline { filter, .. } => *filter, Snapshot::Built(_) => None }
+        match &self.snapshot {
+            Snapshot::Inline { filter, .. } => *filter,
+            Snapshot::Built(_) => None,
+        }
     }
 
     pub(crate) fn is_empty_plan(&self) -> bool {
@@ -847,34 +976,42 @@ impl<T: Queryable> LogicalPlan<T> {
     pub(crate) fn is_shared(&self) -> bool {
         match &self.snapshot {
             Snapshot::Built(data) => Arc::strong_count(data) > 1,
-            Snapshot::Inline { tree, .. } => tree.get().is_some_and(|data| Arc::strong_count(data) > 1),
+            Snapshot::Inline { tree, .. } => {
+                tree.get().is_some_and(|data| Arc::strong_count(data) > 1)
+            }
         }
     }
 
     fn data(&self) -> &PlanData<T> {
         match &self.snapshot {
             Snapshot::Built(data) => data,
-            Snapshot::Inline { filter, tree } => tree.get_or_init(|| Arc::new(PlanData::from_filter(*filter))),
+            Snapshot::Inline { filter, tree } => {
+                tree.get_or_init(|| Arc::new(PlanData::from_filter(*filter)))
+            }
         }
     }
 
     pub(crate) fn data_mut(&mut self) -> &mut PlanData<T> {
         if let Snapshot::Inline { filter, tree } = &mut self.snapshot {
-            let data = tree.take().unwrap_or_else(|| Arc::new(PlanData::from_filter(*filter)));
+            let data = tree
+                .take()
+                .unwrap_or_else(|| Arc::new(PlanData::from_filter(*filter)));
             self.snapshot = Snapshot::Built(data);
         }
-        let Snapshot::Built(data) = &mut self.snapshot else { unreachable!() };
+        let Snapshot::Built(data) = &mut self.snapshot else {
+            unreachable!()
+        };
         let data = Arc::make_mut(data);
         data.local.take();
         data
     }
 
     pub(crate) fn field_expr(&mut self, field: FieldId) -> ExprId {
-        if let Some(id) = self.arena().existing_field(field) { return id; }
+        if let Some(id) = self.arena().existing_field(field) {
+            return id;
+        }
         self.data_mut().arena.intern(ExprNode::Field(field))
     }
-
-
 }
 
 /// Uniqueness domain governing when a composite sort key establishes a [`OrderState::TotalOrder`].
@@ -905,12 +1042,12 @@ pub fn normalize_sort_keys_with_uniqueness(
         }
         match domain {
             UniqueDomain::Entity(key_fields) if !key_fields.is_empty() => {
-                if let ExprNode::Field(f) = arena.node(k.expr) {
-                    if let Some(pos) = key_fields.iter().position(|kf| kf == f) {
-                        covered_keys[pos] = true;
-                        if covered_keys.iter().all(|&c| c) {
-                            total = true;
-                        }
+                if let ExprNode::Field(f) = arena.node(k.expr)
+                    && let Some(pos) = key_fields.iter().position(|kf| kf == f)
+                {
+                    covered_keys[pos] = true;
+                    if covered_keys.iter().all(|&c| c) {
+                        total = true;
                     }
                 }
             }
@@ -919,14 +1056,12 @@ pub fn normalize_sort_keys_with_uniqueness(
                 if let ExprNode::GroupSlot {
                     generation, slot, ..
                 } = arena.node(k.expr)
+                    && *generation == spec.generation
+                    && let Some(GroupSlot::Key(idx)) = spec.slots.get(*slot as usize)
                 {
-                    if *generation == spec.generation {
-                        if let Some(GroupSlot::Key(idx)) = spec.slots.get(*slot as usize) {
-                            covered_keys[*idx] = true;
-                            if covered_keys.iter().all(|&c| c) {
-                                total = true;
-                            }
-                        }
+                    covered_keys[*idx] = true;
+                    if covered_keys.iter().all(|&c| c) {
+                        total = true;
                     }
                 }
             }
@@ -973,6 +1108,24 @@ impl<T: Queryable> LogicalPlan<T> {
                         OrderState::UnorderedBag
                     };
                 }
+                LogicalStage::GroupWindow(spec) => {
+                    let (_, order_unique) =
+                        normalize_sort_keys_with_uniqueness(arena, spec.order.clone(), &domain);
+                    if (spec.skip > 0 || spec.take.is_some())
+                        && !order_unique
+                        && state != OrderState::TotalOrder
+                    {
+                        has_nondeterministic_window = true;
+                    }
+                    keys.clear();
+                    keys_unique = false;
+                    state = if initial == OrderState::TotalOrder && state == OrderState::TotalOrder
+                    {
+                        OrderState::TotalOrder
+                    } else {
+                        OrderState::UnorderedBag
+                    };
+                }
                 LogicalStage::Sort(new_keys) if !new_keys.is_empty() => {
                     let mut merged = new_keys.clone();
                     merged.extend(keys);
@@ -986,10 +1139,10 @@ impl<T: Queryable> LogicalPlan<T> {
                         OrderState::PartialOrder
                     };
                 }
-                LogicalStage::Skip(n) | LogicalStage::Take(n) => {
-                    if *n > 0 && state != OrderState::TotalOrder {
-                        has_nondeterministic_window = true;
-                    }
+                LogicalStage::Skip(n) | LogicalStage::Take(n)
+                    if *n > 0 && state != OrderState::TotalOrder =>
+                {
+                    has_nondeterministic_window = true;
                 }
                 _ => {}
             }
@@ -1016,8 +1169,14 @@ impl<T: Queryable> LogicalPlan<T> {
 
 impl<T: Queryable> PlanData<T> {
     fn new() -> Self {
-        Self { arena: PlanArena::for_schema(T::schema()), stages: Vec::new(), projections: Vec::new(),
-            cursor_keys: Vec::new(), cursor_stage: None, local: OnceLock::new() }
+        Self {
+            arena: PlanArena::for_schema(T::schema()),
+            stages: Vec::new(),
+            projections: Vec::new(),
+            cursor_keys: Vec::new(),
+            cursor_stage: None,
+            local: OnceLock::new(),
+        }
     }
 
     fn from_filter(filter: Option<KnownExpr>) -> Self {
@@ -1029,4 +1188,3 @@ impl<T: Queryable> PlanData<T> {
         data
     }
 }
-

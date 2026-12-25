@@ -64,7 +64,15 @@ fn incidents() -> Vec<Incident> {
         mk(2, "cert expiry", true, 90, 100, Severity::Critical, None),
         mk(3, "typo", false, 5, 200, Severity::Low, Some("bo")),
         mk(4, "slow query", true, 60, 150, Severity::High, None),
-        mk(5, "data loss", false, 95, 250, Severity::Critical, Some("ana")),
+        mk(
+            5,
+            "data loss",
+            false,
+            95,
+            250,
+            Severity::Critical,
+            Some("ana"),
+        ),
         mk(6, "flaky test", true, 10, 50, Severity::Low, None),
         mk(7, "login loop", false, 70, 400, Severity::High, Some("cy")),
     ]
@@ -84,26 +92,31 @@ fn reused_filter_snapshots_its_binding_and_observes_each_source() {
     let saved = scored_below(40);
     for limit in [i64::MIN, 6, 95, i64::MAX, 40] {
         let plan = scored_below(limit);
-        let expected: Vec<_> = data.iter().filter(|i| i.score < limit).map(|i| i.id).collect();
-        assert_eq!(ids(&four_engines(&data, &plan.order_by(|i| i.id))), expected);
-        assert_eq!(data.matching(&saved).count().unwrap(), 2);
+        let expected: Vec<_> = data
+            .iter()
+            .filter(|i| i.score < limit)
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(
+            ids(&four_engines(&data, &plan.order_by(|i| i.id))),
+            expected
+        );
+        assert_eq!(data.query(saved.test()).count().unwrap(), 2);
     }
     let changed = vec![Incident {
         score: 0,
         ..data[0].clone()
     }];
-    assert!(changed.matching(&saved).exists().unwrap());
-    assert_eq!(changed.matching(&saved).sum(|i| i.score).unwrap(), 0);
-    assert_eq!(data.matching(&saved).sum(|i| i.score).unwrap(), 15);
+    assert!(changed.query(saved.test()).exists().unwrap());
+    assert_eq!(changed.query(saved.test()).sum(|i| i.score).unwrap(), 0);
+    assert_eq!(data.query(saved.test()).sum(|i| i.score).unwrap(), 15);
 }
 
 /// Runs one plan on the four engines and requires the same sequence from each:
 /// unfused reference, fused template, live SQLite (flat columns), document tree (nested JSON).
 fn four_engines<T: TckEntity + PartialEq>(data: &[T], plan: &Plan<T>) -> Vec<T> {
     let unfused = eval_unfused_rows(None, plan, data).unwrap();
-    let (tpl, params) =
-        lower_to_physical(None, plan, Fetch::All)
-            .unwrap();
+    let (tpl, params) = lower_to_physical(None, plan, Fetch::All).unwrap();
     let fused = eval_fused_rows(&tpl, &params, data).unwrap();
     let sql = SqliteCompiler::compile(&tpl).unwrap();
     let sqlite_db = Sqlite::in_memory().unwrap().blocking();
@@ -119,14 +132,17 @@ fn four_engines<T: TckEntity + PartialEq>(data: &[T], plan: &Plan<T>) -> Vec<T> 
 
     assert_eq!(unfused, fused, "unfused vs fused");
     assert_eq!(unfused, sqlite, "unfused vs SQLite: {}", sql.sql);
-    assert_eq!(unfused, docs, "unfused vs documents: {}", pipeline.to_json());
+    assert_eq!(
+        unfused,
+        docs,
+        "unfused vs documents: {}",
+        pipeline.to_json()
+    );
     unfused
 }
 
 fn sql_of<T: Queryable>(plan: &Plan<T>) -> String {
-    let (tpl, _) =
-        lower_to_physical(None, plan, Fetch::All)
-            .unwrap();
+    let (tpl, _) = lower_to_physical(None, plan, Fetch::All).unwrap();
     SqliteCompiler::compile(&tpl).unwrap().sql
 }
 
@@ -235,7 +251,13 @@ async fn closures_sort_and_project_flags_and_enum_columns() -> anyhow::Result<()
     );
 
     let mut want = data.clone();
-    want.sort_by_key(|i| (std::cmp::Reverse(i.meta.severity), std::cmp::Reverse(i.open), i.id));
+    want.sort_by_key(|i| {
+        (
+            std::cmp::Reverse(i.meta.severity),
+            std::cmp::Reverse(i.open),
+            i.id,
+        )
+    });
     let plan = Incident::plan().order_by(|i| {
         (
             (i.meta.severity, SortDir::Desc),
@@ -260,19 +282,13 @@ async fn closures_sort_and_project_flags_and_enum_columns() -> anyhow::Result<()
     assert_eq!(ids(&four_engines(&data, &q)), ids(&want));
 
     let want: Vec<(u64, bool)> = data.iter().map(|i| (i.id, i.open)).collect();
-    let mem: Vec<(u64, bool)> = data
-        .order_by(|i| i.id)
-        .select(|i| (i.id, i.open))
-        .all()?;
+    let mem: Vec<(u64, bool)> = data.order_by(|i| i.id).select(|i| (i.id, i.open)).all()?;
     let sql: Vec<(u64, bool)> = db
         .order_by(|i| i.id)
         .select(|i| (i.id, i.open))
         .all()
         .await?;
-    let doc: Vec<(u64, bool)> = docs
-        .order_by(|i| i.id)
-        .select(|i| (i.id, i.open))
-        .all()?;
+    let doc: Vec<(u64, bool)> = docs.order_by(|i| i.id).select(|i| (i.id, i.open)).all()?;
     let via_q: Vec<(u64, bool)> = db
         .order_by(q!(|i| i.id))
         .select(q!(|i| (i.id, i.open)))
@@ -587,23 +603,15 @@ async fn entity_qualified_q_hides_proxy_types() -> anyhow::Result<()> {
         .filter(|i| i.open && i.score >= floor)
         .map(|i| i.id)
         .collect();
-    let mem: Vec<Incident> = data
-        .query(&hot)
-        .order_by(|i| i.id)
-        .collect::<Vec<_>>()?;
-    let sql: Vec<Incident> = db.query(&hot).order_by(|i| i.id).all().await?;
-    let doc: Vec<Incident> = docs.query(&hot).order_by(|i| i.id).all()?;
+    let mem: Vec<Incident> = data.query(hot).order_by(|i| i.id).collect::<Vec<_>>()?;
+    let sql: Vec<Incident> = db.query(hot).order_by(|i| i.id).all().await?;
+    let doc: Vec<Incident> = docs.query(hot).order_by(|i| i.id).all()?;
     assert_eq!(
         (ids(&mem), ids(&sql), ids(&doc)),
         (want.clone(), want.clone(), want)
     );
 
-    let recent: Vec<(u64, Severity)> = db
-        .order_by(&by_recent)
-        .select(&brief)
-        .take(2)
-        .all()
-        .await?;
+    let recent: Vec<(u64, Severity)> = db.order_by(by_recent).select(brief).take(2).all().await?;
     assert_eq!(recent, vec![(7, Severity::High), (1, Severity::Medium)]);
 
     let want = data
@@ -621,9 +629,10 @@ async fn entity_qualified_q_hides_proxy_types() -> anyhow::Result<()> {
             .count()?,
         want
     );
-    assert!(docs
-        .query(q!(|i| at_least(i, Severity::Critical)))
-        .exists()?);
+    assert!(
+        docs.query(q!(|i| at_least(i, Severity::Critical)))
+            .exists()?
+    );
     Ok(())
 }
 
@@ -674,9 +683,7 @@ fn nested_struct_is_flat_in_sqlite_and_nested_in_documents() {
     assert_eq!(ids(&four_engines(&data, &plan)), vec![4]);
     assert_eq!(ids(&four_engines(&data, &plan_q)), vec![4]);
 
-    let (tpl, params) =
-        lower_to_physical(None, &plan, Fetch::All)
-            .unwrap();
+    let (tpl, params) = lower_to_physical(None, &plan, Fetch::All).unwrap();
     let sql = SqliteCompiler::compile(&tpl).unwrap().sql;
     assert!(
         sql.contains("_q0.\"meta_updated_at\" >= ?") && sql.contains("_q0.\"meta_owner\" IS NULL"),
@@ -708,12 +715,7 @@ fn document_artifacts_are_value_free_and_cached_by_template() {
             .query(q!(|i| i.score >= min && i.meta.severity == sev))
             .order_by(|i| i.id)
             .skip(offset);
-        lower_to_physical(
-            None,
-            &plan,
-            Fetch::All,
-        )
-        .unwrap()
+        lower_to_physical(None, &plan, Fetch::All).unwrap()
     };
     let (t1, p1) = template(5, Severity::Low, 1);
     let (t2, p2) = template(77, Severity::Critical, 2);
@@ -781,7 +783,8 @@ fn document_artifacts_are_value_free_and_cached_by_template() {
     sql_db.insert(&data).unwrap();
     let sql_rels = [sql_table.name().to_owned()];
     let r1 = decode_rows::<Incident>(
-        sql_db.blocking()
+        sql_db
+            .blocking()
             .driver()
             .query_rows_sync(PhysicalRequest {
                 template: t1.clone(),
@@ -794,7 +797,8 @@ fn document_artifacts_are_value_free_and_cached_by_template() {
     .unwrap();
     assert_eq!(ids(&r1), vec![6]);
     let r2 = decode_rows::<Incident>(
-        sql_db.blocking()
+        sql_db
+            .blocking()
             .driver()
             .query_rows_sync(PhysicalRequest {
                 template: t1,
@@ -819,20 +823,47 @@ fn composite_keys_work_across_vec_sqlite_and_jsondoc() {
         points: i64,
     }
 
-    assert_eq!(TenantTicket::KEY, &[TenantTicket::F_TENANT_ID, TenantTicket::F_ID]);
+    assert_eq!(
+        TenantTicket::KEY,
+        &[TenantTicket::F_TENANT_ID, TenantTicket::F_ID]
+    );
 
     let seed = vec![
-        TenantTicket { tenant_id: 2, id: 10, points: 5 },
-        TenantTicket { tenant_id: 1, id: 10, points: 20 },
-        TenantTicket { tenant_id: 1, id: 20, points: 5 },
-        TenantTicket { tenant_id: 2, id: 20, points: 5 },
+        TenantTicket {
+            tenant_id: 2,
+            id: 10,
+            points: 5,
+        },
+        TenantTicket {
+            tenant_id: 1,
+            id: 10,
+            points: 20,
+        },
+        TenantTicket {
+            tenant_id: 1,
+            id: 20,
+            points: 5,
+        },
+        TenantTicket {
+            tenant_id: 2,
+            id: 20,
+            points: 5,
+        },
     ];
 
     let sql_db = Sqlite::in_memory().unwrap().blocking();
     let sql_table = sql_db.create_table::<TenantTicket>().unwrap();
     sql_db.insert(&seed).unwrap();
     // Duplicate composite primary key is rejected by SQLite's composite PRIMARY KEY constraint.
-    assert!(sql_db.insert(&[TenantTicket { tenant_id: 1, id: 10, points: 99 }]).is_err());
+    assert!(
+        sql_db
+            .insert(&[TenantTicket {
+                tenant_id: 1,
+                id: 10,
+                points: 99
+            }])
+            .is_err()
+    );
 
     let doc_db = JsonDoc::new();
     doc_db.replace(&seed).unwrap();
@@ -845,15 +876,23 @@ fn composite_keys_work_across_vec_sqlite_and_jsondoc() {
     assert_eq!(seed.find((99, 10)).unwrap(), None);
 
     // 2. Sorting by partial key (`id`) does NOT discard earlier `points` tie-breaker
-    let by_points_then_id = TenantTicket::plan().order_by(|t| t.points).order_by(|t| t.id);
-    let vec_order: Vec<(u64, u64, i64)> = by_points_then_id.on(&seed)
-        .select(|t| (t.tenant_id, t.id, t.points)).all()
+    let by_points_then_id = TenantTicket::plan()
+        .order_by(|t| t.points)
+        .order_by(|t| t.id);
+    let vec_order: Vec<(u64, u64, i64)> = by_points_then_id
+        .on(&seed)
+        .select(|t| (t.tenant_id, t.id, t.points))
+        .all()
         .unwrap();
-    let sql_order: Vec<(u64, u64, i64)> = by_points_then_id.on(&sql_table)
-        .select(|t| (t.tenant_id, t.id, t.points)).all()
+    let sql_order: Vec<(u64, u64, i64)> = by_points_then_id
+        .on(&sql_table)
+        .select(|t| (t.tenant_id, t.id, t.points))
+        .all()
         .unwrap();
-    let doc_order: Vec<(u64, u64, i64)> = by_points_then_id.on(&doc_coll)
-        .select(|t| (t.tenant_id, t.id, t.points)).all()
+    let doc_order: Vec<(u64, u64, i64)> = by_points_then_id
+        .on(&doc_coll)
+        .select(|t| (t.tenant_id, t.id, t.points))
+        .all()
         .unwrap();
     // For id=10: tenant 2 (points=5) MUST come before tenant 1 (points=20)!
     assert_eq!(vec_order[0], (2, 10, 5));
@@ -878,7 +917,10 @@ fn composite_keys_work_across_vec_sqlite_and_jsondoc() {
     let mut sql_paged = Vec::new();
     let mut cursor = None;
     loop {
-        let page = seek_plan.on(&sql_table).seek_after(cursor.as_ref(), 2).unwrap();
+        let page = seek_plan
+            .on(&sql_table)
+            .seek_after(cursor.as_ref(), 2)
+            .unwrap();
         sql_paged.extend(page.items);
         if page.next_cursor.is_none() {
             break;
@@ -888,7 +930,10 @@ fn composite_keys_work_across_vec_sqlite_and_jsondoc() {
     let mut doc_paged = Vec::new();
     let mut cursor = None;
     loop {
-        let page = seek_plan.on(&doc_coll).seek_after(cursor.as_ref(), 2).unwrap();
+        let page = seek_plan
+            .on(&doc_coll)
+            .seek_after(cursor.as_ref(), 2)
+            .unwrap();
         doc_paged.extend(page.items);
         if page.next_cursor.is_none() {
             break;
@@ -911,9 +956,24 @@ fn synthetic_column_names_do_not_collide_with_user_fields() {
     }
 
     let seed = vec![
-        Tricky { id: 1, __gk0: 10, __checked: 2, __g0_0: 100 },
-        Tricky { id: 2, __gk0: 10, __checked: 3, __g0_0: 200 },
-        Tricky { id: 3, __gk0: 20, __checked: 4, __g0_0: 300 },
+        Tricky {
+            id: 1,
+            __gk0: 10,
+            __checked: 2,
+            __g0_0: 100,
+        },
+        Tricky {
+            id: 2,
+            __gk0: 10,
+            __checked: 3,
+            __g0_0: 200,
+        },
+        Tricky {
+            id: 3,
+            __gk0: 20,
+            __checked: 4,
+            __g0_0: 300,
+        },
     ];
 
     let sql_db = Sqlite::in_memory().unwrap().blocking();

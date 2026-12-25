@@ -1,7 +1,7 @@
 //! Requests: a typed model with a reference answer, its JSON spelling, one-step mutations of
 //! that spelling, and JSON that only resembles a request.
 
-use super::json::{arb_scalar, arb_string, J, BROKEN, NUMBERS, STRINGS};
+use super::json::{BROKEN, J, NUMBERS, STRINGS, arb_scalar, arb_string};
 use super::model::*;
 use linqr::guard::ColumnUsage;
 use proptest::prelude::*;
@@ -27,8 +27,20 @@ pub enum Op {
 }
 
 pub const OPS: [Op; 14] = [
-    Op::Eq, Op::Ne, Op::Lt, Op::Le, Op::Gt, Op::Ge, Op::In, Op::Contains, Op::StartsWith, Op::EndsWith, Op::Icontains,
-    Op::Ieq, Op::IsNull, Op::IsNotNull,
+    Op::Eq,
+    Op::Ne,
+    Op::Lt,
+    Op::Le,
+    Op::Gt,
+    Op::Ge,
+    Op::In,
+    Op::Contains,
+    Op::StartsWith,
+    Op::EndsWith,
+    Op::Icontains,
+    Op::Ieq,
+    Op::IsNull,
+    Op::IsNotNull,
 ];
 
 impl Op {
@@ -55,7 +67,9 @@ impl Op {
     pub fn fits(self, kind: Kind) -> bool {
         match self {
             Op::Lt | Op::Le | Op::Gt | Op::Ge => kind != Kind::Bool,
-            Op::Contains | Op::StartsWith | Op::EndsWith | Op::Icontains | Op::Ieq => kind == Kind::Text,
+            Op::Contains | Op::StartsWith | Op::EndsWith | Op::Icontains | Op::Ieq => {
+                kind == Kind::Text
+            }
             _ => true,
         }
     }
@@ -140,7 +154,9 @@ impl MFilter {
                     Op::Contains => text(&|have, want| have.contains(want)),
                     Op::StartsWith => text(&|have, want| have.starts_with(want)),
                     Op::EndsWith => text(&|have, want| have.ends_with(want)),
-                    Op::Icontains => text(&|have, want| have.to_lowercase().contains(&want.to_lowercase())),
+                    Op::Icontains => {
+                        text(&|have, want| have.to_lowercase().contains(&want.to_lowercase()))
+                    }
                     Op::Ieq => text(&|have, want| have.to_lowercase() == want.to_lowercase()),
                 }
             }
@@ -154,7 +170,6 @@ impl MFilter {
             MFilter::Leaf { col, .. } => out.push(*col),
         }
     }
-
 }
 
 /// The keys a keyset page orders by: the request's keys up to and including the row key, or
@@ -190,7 +205,9 @@ impl MRequest {
     pub fn columns(&self, policy: &Policy) -> Vec<usize> {
         match &self.select {
             Some(columns) => columns.clone(),
-            None => (0..COLS.len()).filter(|&c| policy.allows(c, ColumnUsage::Project)).collect(),
+            None => (0..COLS.len())
+                .filter(|&c| policy.allows(c, ColumnUsage::Project))
+                .collect(),
         }
     }
 
@@ -245,10 +262,18 @@ impl MRequest {
     /// The answer to a request without a cursor: scope and filter, a stable sort by the keys
     /// in the order written, then the window.
     pub fn window(&self, policy: &Policy, limit: usize, rows: &[Parcel]) -> Vec<Value> {
-        let keys: Vec<(usize, bool)> = self.order.iter().map(|&(col, desc, _)| (col, desc)).collect();
+        let keys: Vec<(usize, bool)> = self
+            .order
+            .iter()
+            .map(|&(col, desc, _)| (col, desc))
+            .collect();
         let mut kept = self.kept(policy, rows);
         kept.sort_by(|a, b| cmp_keys(&keys, &key_cells(&keys, a), &key_cells(&keys, b)));
-        kept.into_iter().skip(self.skip.unwrap_or(0)).take(limit).map(|row| self.object(policy, row)).collect()
+        kept.into_iter()
+            .skip(self.skip.unwrap_or(0))
+            .take(limit)
+            .map(|row| self.object(policy, row))
+            .collect()
     }
 
     /// Every row a keyset page can hold, in page order, with its key values.
@@ -256,7 +281,9 @@ impl MRequest {
         let keys = page_keys(&self.order);
         let mut kept = self.kept(policy, rows);
         kept.sort_by(|a, b| cmp_keys(&keys, &key_cells(&keys, a), &key_cells(&keys, b)));
-        kept.into_iter().map(|row| (key_cells(&keys, row), self.object(policy, row))).collect()
+        kept.into_iter()
+            .map(|row| (key_cells(&keys, row), self.object(policy, row)))
+            .collect()
     }
 }
 
@@ -279,14 +306,21 @@ pub fn base64(bytes: &[u8], alphabet: &[u8; 64], pad: bool) -> String {
     out
 }
 
-pub const BASE64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-pub const BASE64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+pub const BASE64_STD: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+pub const BASE64_URL: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 const DAY_MICROS: i64 = 86_400_000_000;
 
 /// An instant at an offset from UTC, with `digits` fractional digits (trailing zeros past six).
 /// `None` when the digits would drop part of the value.
-pub fn instant_text(micros: i64, offset_minutes: i32, digits: usize, lower: bool) -> Option<String> {
+pub fn instant_text(
+    micros: i64,
+    offset_minutes: i32,
+    digits: usize,
+    lower: bool,
+) -> Option<String> {
     let local = micros.checked_add(i64::from(offset_minutes) * 60_000_000)?;
     let (day, rest) = (local.div_euclid(DAY_MICROS), local.rem_euclid(DAY_MICROS));
     let (year, month, date) = civil(day);
@@ -296,8 +330,19 @@ pub fn instant_text(micros: i64, offset_minutes: i32, digits: usize, lower: bool
         return None;
     }
     let zone = match offset_minutes {
-        0 => if lower { "z".to_owned() } else { "Z".to_owned() },
-        m => format!("{}{:02}:{:02}", if m < 0 { '-' } else { '+' }, m.abs() / 60, m.abs() % 60),
+        0 => {
+            if lower {
+                "z".to_owned()
+            } else {
+                "Z".to_owned()
+            }
+        }
+        m => format!(
+            "{}{:02}:{:02}",
+            if m < 0 { '-' } else { '+' },
+            m.abs() / 60,
+            m.abs() % 60
+        ),
     };
     let dot = if digits == 0 { "" } else { "." };
     Some(format!(
@@ -363,9 +408,20 @@ pub fn literal(kind: Kind, lit: &Lit) -> J {
         Cell::Dec(d) => match style % 5 {
             0 => J::Str(dec_text(*d)),
             1 => J::Num(dec_text(*d)),
-            2 => J::Str(format!("{}00", if dec_text(*d).contains('.') { dec_text(*d) } else { format!("{}.", dec_text(*d)) })),
+            2 => J::Str(format!(
+                "{}00",
+                if dec_text(*d).contains('.') {
+                    dec_text(*d)
+                } else {
+                    format!("{}.", dec_text(*d))
+                }
+            )),
             3 => J::Str(format!("{d}e-{DEC_SCALE}")),
-            _ => J::Str(format!(" {}{} ", if *d < 0 { "" } else { "+" }, dec_text(*d))),
+            _ => J::Str(format!(
+                " {}{} ",
+                if *d < 0 { "" } else { "+" },
+                dec_text(*d)
+            )),
         },
     }
 }
@@ -377,12 +433,18 @@ pub fn filter_json(filter: &MFilter) -> J {
         MFilter::Not(inner) => J::obj([("not", filter_json(inner))]),
         MFilter::Leaf { col, op, arg } => {
             let kind = COLS[*col].kind;
-            let mut entries = vec![("field".to_owned(), J::str(COLS[*col].name)), ("op".to_owned(), J::str(op.name()))];
+            let mut entries = vec![
+                ("field".to_owned(), J::str(COLS[*col].name)),
+                ("op".to_owned(), J::str(op.name())),
+            ];
             match arg {
                 Arg::Absent => {}
                 Arg::Null => entries.push(("value".into(), J::Null)),
                 Arg::One(lit) => entries.push(("value".into(), literal(kind, lit))),
-                Arg::Many(list) => entries.push(("value".into(), J::Arr(list.iter().map(|l| literal(kind, l)).collect()))),
+                Arg::Many(list) => entries.push((
+                    "value".into(),
+                    J::Arr(list.iter().map(|l| literal(kind, l)).collect()),
+                )),
                 Arg::Text(text) => entries.push(("value".into(), J::str(text))),
             }
             J::Obj(entries)
@@ -409,7 +471,10 @@ impl MRequest {
             entries.push(("order_by".into(), J::Arr(keys.collect())));
         }
         if let Some(columns) = &self.select {
-            entries.push(("select".into(), J::Arr(columns.iter().map(|&c| J::str(COLS[c].name)).collect())));
+            entries.push((
+                "select".into(),
+                J::Arr(columns.iter().map(|&c| J::str(COLS[c].name)).collect()),
+            ));
         }
         if let Some(skip) = self.skip {
             entries.push(("skip".into(), J::num(skip)));
@@ -429,8 +494,9 @@ impl MRequest {
 // ----------------------------------------------------------------------------
 
 fn arb_lit(kind: Kind) -> BoxedStrategy<Lit> {
-    (arb_cell(kind), any::<u8>()).prop_map(|(cell, style)| Lit { cell, style })
-    .boxed()
+    (arb_cell(kind), any::<u8>())
+        .prop_map(|(cell, style)| Lit { cell, style })
+        .boxed()
 }
 
 /// A well-formed comparison on one column, with an operator and an operand of its kind.
@@ -440,10 +506,18 @@ pub fn arb_leaf_on(col: usize) -> BoxedStrategy<MFilter> {
     prop::sample::select(ops)
         .prop_flat_map(move |op| {
             let arg = match op {
-                Op::IsNull | Op::IsNotNull => prop_oneof![Just(Arg::Absent), Just(Arg::Null)].boxed(),
-                Op::Eq | Op::Ne if nullable => prop_oneof![3 => arb_lit(kind).prop_map(Arg::One), 1 => Just(Arg::Null)].boxed(),
-                Op::In => prop::collection::vec(arb_lit(kind), 0..=4).prop_map(Arg::Many).boxed(),
-                Op::Contains | Op::StartsWith | Op::EndsWith | Op::Icontains | Op::Ieq => arb_text().prop_map(Arg::Text).boxed(),
+                Op::IsNull | Op::IsNotNull => {
+                    prop_oneof![Just(Arg::Absent), Just(Arg::Null)].boxed()
+                }
+                Op::Eq | Op::Ne if nullable => {
+                    prop_oneof![3 => arb_lit(kind).prop_map(Arg::One), 1 => Just(Arg::Null)].boxed()
+                }
+                Op::In => prop::collection::vec(arb_lit(kind), 0..=4)
+                    .prop_map(Arg::Many)
+                    .boxed(),
+                Op::Contains | Op::StartsWith | Op::EndsWith | Op::Icontains | Op::Ieq => {
+                    arb_text().prop_map(Arg::Text).boxed()
+                }
                 _ => arb_lit(kind).prop_map(Arg::One).boxed(),
             };
             arg.prop_map(move |arg| MFilter::Leaf { col, op, arg })
@@ -467,19 +541,33 @@ fn all_columns() -> Vec<usize> {
     (0..COLS.len()).collect()
 }
 
-pub fn arb_order(len: impl Into<prop::collection::SizeRange>) -> BoxedStrategy<Vec<(usize, bool, u8)>> {
+pub fn arb_order(
+    len: impl Into<prop::collection::SizeRange>,
+) -> BoxedStrategy<Vec<(usize, bool, u8)>> {
     prop::sample::subsequence(all_columns(), len)
         .prop_shuffle()
         .prop_flat_map(|columns| {
             let len = columns.len();
-            (Just(columns), prop::collection::vec((any::<bool>(), any::<u8>()), len))
+            (
+                Just(columns),
+                prop::collection::vec((any::<bool>(), any::<u8>()), len),
+            )
         })
-        .prop_map(|(columns, spelled)| columns.into_iter().zip(spelled).map(|(c, (desc, style))| (c, desc, style)).collect())
-    .boxed()
+        .prop_map(|(columns, spelled)| {
+            columns
+                .into_iter()
+                .zip(spelled)
+                .map(|(c, (desc, style))| (c, desc, style))
+                .collect()
+        })
+        .boxed()
 }
 
 pub fn arb_select() -> BoxedStrategy<Option<Vec<usize>>> {
-    prop::option::weighted(0.6, prop::sample::subsequence(all_columns(), 1..=6).prop_shuffle())
+    prop::option::weighted(
+        0.6,
+        prop::sample::subsequence(all_columns(), 1..=6).prop_shuffle(),
+    )
     .boxed()
 }
 
@@ -491,17 +579,40 @@ pub fn arb_request(max_take: usize) -> BoxedStrategy<MRequest> {
         6 => (0..=max_take).prop_map(Some),
         1 => (max_take.saturating_add(1)..=max_take.saturating_add(3)).prop_map(Some),
     ];
-    (prop::option::weighted(0.8, arb_filter()), arb_order(0..=3), arb_select(), skip, take)
-        .prop_map(|(filter, order, select, skip, take)| MRequest { filter, order, select, skip, take })
-    .boxed()
+    (
+        prop::option::weighted(0.8, arb_filter()),
+        arb_order(0..=3),
+        arb_select(),
+        skip,
+        take,
+    )
+        .prop_map(|(filter, order, select, skip, take)| MRequest {
+            filter,
+            order,
+            select,
+            skip,
+            take,
+        })
+        .boxed()
 }
 
 /// A request a keyset page can answer: ordered, without `skip`.
 pub fn arb_page_request(max_take: usize) -> BoxedStrategy<MRequest> {
     let take = prop_oneof![1 => Just(None), 5 => (1..=max_take.max(1)).prop_map(Some)];
-    (prop::option::weighted(0.6, arb_filter()), arb_order(1..=3), arb_select(), take)
-        .prop_map(|(filter, order, select, take)| MRequest { filter, order, select, skip: None, take })
-    .boxed()
+    (
+        prop::option::weighted(0.6, arb_filter()),
+        arb_order(1..=3),
+        arb_select(),
+        take,
+    )
+        .prop_map(|(filter, order, select, take)| MRequest {
+            filter,
+            order,
+            select,
+            skip: None,
+            take,
+        })
+        .boxed()
 }
 
 // ----------------------------------------------------------------------------
@@ -509,12 +620,52 @@ pub fn arb_page_request(max_take: usize) -> BoxedStrategy<MRequest> {
 // ----------------------------------------------------------------------------
 
 const KEYS: [&str; 24] = [
-    "filter", "order_by", "select", "skip", "take", "cursor", "and", "or", "not", "field", "op", "value", "dir", "",
-    "Filter", "filters", "limit", "offset", "where", "__proto__", "field ", "\0", "\u{1f600}", "nested",
+    "filter",
+    "order_by",
+    "select",
+    "skip",
+    "take",
+    "cursor",
+    "and",
+    "or",
+    "not",
+    "field",
+    "op",
+    "value",
+    "dir",
+    "",
+    "Filter",
+    "filters",
+    "limit",
+    "offset",
+    "where",
+    "__proto__",
+    "field ",
+    "\0",
+    "\u{1f600}",
+    "nested",
 ];
 const OP_NAMES: [&str; 20] = [
-    "eq", "ne", "lt", "le", "gt", "ge", "in", "contains", "starts_with", "ends_with", "icontains", "ieq", "is_null",
-    "is_not_null", "EQ", "like", "", "=", "is_null ", "between",
+    "eq",
+    "ne",
+    "lt",
+    "le",
+    "gt",
+    "ge",
+    "in",
+    "contains",
+    "starts_with",
+    "ends_with",
+    "icontains",
+    "ieq",
+    "is_null",
+    "is_not_null",
+    "EQ",
+    "like",
+    "",
+    "=",
+    "is_null ",
+    "between",
 ];
 
 fn arb_key() -> BoxedStrategy<String> {
@@ -545,34 +696,49 @@ fn arb_operand() -> BoxedStrategy<J> {
 
 fn arb_leaf_shape() -> BoxedStrategy<J> {
     let op = prop_oneof![9 => prop::sample::select(OP_NAMES.to_vec()).prop_map(J::str), 1 => arb_scalar()];
-    (arb_field_name(), op, prop::option::weighted(0.8, arb_operand()), any::<u8>()).prop_map(|(field, op, value, drop)| {
-        let mut entries = vec![("field".to_owned(), field), ("op".to_owned(), op)];
-        entries.extend(value.map(|v| ("value".to_owned(), v)));
-        if drop < 12 {
-            entries.remove(usize::from(drop) % entries.len());
-        }
-        J::Obj(entries)
-    })
-    .boxed()
+    (
+        arb_field_name(),
+        op,
+        prop::option::weighted(0.8, arb_operand()),
+        any::<u8>(),
+    )
+        .prop_map(|(field, op, value, drop)| {
+            let mut entries = vec![("field".to_owned(), field), ("op".to_owned(), op)];
+            entries.extend(value.map(|v| ("value".to_owned(), v)));
+            if drop < 12 {
+                entries.remove(usize::from(drop) % entries.len());
+            }
+            J::Obj(entries)
+        })
+        .boxed()
 }
 
 /// JSON with the keys of a filter and anything as their values.
 pub fn arb_filter_shape() -> BoxedStrategy<J> {
-    arb_leaf_shape().prop_recursive(5, 24, 4, |inner| {
-        prop_oneof![
-            prop::collection::vec(inner.clone(), 0..4).prop_map(|items| J::obj([("and", J::Arr(items))])),
-            prop::collection::vec(inner.clone(), 0..4).prop_map(|items| J::obj([("or", J::Arr(items))])),
-            inner.clone().prop_map(|f| J::obj([("not", f)])),
-            (inner.clone(), inner).prop_map(|(a, b)| J::obj([("not", a), ("and", J::Arr(vec![b]))])),
-        ]
-    })
-    .boxed()
+    arb_leaf_shape()
+        .prop_recursive(5, 24, 4, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..4)
+                    .prop_map(|items| J::obj([("and", J::Arr(items))])),
+                prop::collection::vec(inner.clone(), 0..4)
+                    .prop_map(|items| J::obj([("or", J::Arr(items))])),
+                inner.clone().prop_map(|f| J::obj([("not", f)])),
+                (inner.clone(), inner)
+                    .prop_map(|(a, b)| J::obj([("not", a), ("and", J::Arr(vec![b]))])),
+            ]
+        })
+        .boxed()
 }
 
 /// JSON with the keys of a request, in any number and with values of any kind.
 pub fn arb_request_shape() -> BoxedStrategy<J> {
     let count = || prop_oneof![5 => (0usize..40).prop_map(J::num), 2 => arb_scalar()];
-    let sort = (arb_field_name(), prop::option::of(prop_oneof![4 => Just(J::str("asc")), 4 => Just(J::str("desc")), 1 => arb_scalar()]))
+    let sort = (
+        arb_field_name(),
+        prop::option::of(
+            prop_oneof![4 => Just(J::str("asc")), 4 => Just(J::str("desc")), 1 => arb_scalar()],
+        ),
+    )
         .prop_map(|(field, dir)| {
             let mut key = vec![("field".to_owned(), field)];
             key.extend(dir.map(|d| ("dir".to_owned(), d)));
@@ -581,19 +747,33 @@ pub fn arb_request_shape() -> BoxedStrategy<J> {
     let parts = (
         prop::option::weighted(0.7, arb_filter_shape()),
         prop::option::weighted(0.5, prop::collection::vec(sort, 0..4).prop_map(J::Arr)),
-        prop::option::weighted(0.5, prop::collection::vec(arb_field_name(), 0..5).prop_map(J::Arr)),
+        prop::option::weighted(
+            0.5,
+            prop::collection::vec(arb_field_name(), 0..5).prop_map(J::Arr),
+        ),
         prop::option::weighted(0.3, count()),
         prop::option::weighted(0.5, count()),
         prop::option::weighted(0.2, arb_string()),
         prop::option::weighted(0.05, (arb_key(), arb_scalar())),
     );
-    parts.prop_map(|(filter, order, select, skip, take, cursor, extra)| {
-        let named = [("filter", filter), ("order_by", order), ("select", select), ("skip", skip), ("take", take), ("cursor", cursor)];
-        let mut entries: Vec<(String, J)> = named.into_iter().filter_map(|(k, v)| Some((k.to_owned(), v?))).collect();
-        entries.extend(extra);
-        J::Obj(entries)
-    })
-    .boxed()
+    parts
+        .prop_map(|(filter, order, select, skip, take, cursor, extra)| {
+            let named = [
+                ("filter", filter),
+                ("order_by", order),
+                ("select", select),
+                ("skip", skip),
+                ("take", take),
+                ("cursor", cursor),
+            ];
+            let mut entries: Vec<(String, J)> = named
+                .into_iter()
+                .filter_map(|(k, v)| Some((k.to_owned(), v?)))
+                .collect();
+            entries.extend(extra);
+            J::Obj(entries)
+        })
+        .boxed()
 }
 
 /// JSON of any shape, with the vocabulary of a request among its keys and strings.
@@ -650,7 +830,13 @@ pub fn arb_mutation() -> BoxedStrategy<Mutation> {
         2 => 123usize..131,
         1 => Just(400usize),
     ];
-    let len = prop_oneof![Just(1_023usize), Just(1_024), Just(1_025), Just(2_049), 2usize..20];
+    let len = prop_oneof![
+        Just(1_023usize),
+        Just(1_024),
+        Just(1_025),
+        Just(2_049),
+        2usize..20
+    ];
     prop_oneof![
         6 => (index(), value()).prop_map(|(at, v)| Mutation::Replace(at, v)),
         2 => (index(), prop::option::of(arb_key())).prop_map(|(at, key)| Mutation::Nest(at, key)),
@@ -673,7 +859,9 @@ impl Mutation {
         };
         let any = |_: &J| true;
         let object = |node: &J| matches!(node, J::Obj(entries) if !entries.is_empty());
-        let container = |node: &J| matches!(node, J::Obj(e) if !e.is_empty()) || matches!(node, J::Arr(a) if !a.is_empty());
+        let container = |node: &J| {
+            matches!(node, J::Obj(e) if !e.is_empty()) || matches!(node, J::Arr(a) if !a.is_empty())
+        };
         match self {
             Mutation::Replace(at, value) => {
                 let path = pick(at, &any).expect("a document has a root");
@@ -689,7 +877,9 @@ impl Mutation {
                 };
             }
             Mutation::Remove(at, child) => {
-                let Some(path) = pick(at, &container) else { return };
+                let Some(path) = pick(at, &container) else {
+                    return;
+                };
                 match doc.at_mut(&path) {
                     J::Obj(entries) => drop(entries.remove(child.index(entries.len()))),
                     J::Arr(items) => drop(items.remove(child.index(items.len()))),
@@ -697,19 +887,31 @@ impl Mutation {
                 }
             }
             Mutation::Repeat(at, child, value) => {
-                let Some(path) = pick(at, &object) else { return };
-                let J::Obj(entries) = doc.at_mut(&path) else { unreachable!() };
+                let Some(path) = pick(at, &object) else {
+                    return;
+                };
+                let J::Obj(entries) = doc.at_mut(&path) else {
+                    unreachable!()
+                };
                 let (key, old) = entries[child.index(entries.len())].clone();
                 entries.push((key, value.clone().unwrap_or(old)));
             }
             Mutation::Insert(at, key, value) => {
-                let Some(path) = pick(at, &|node| matches!(node, J::Obj(_))) else { return };
-                let J::Obj(entries) = doc.at_mut(&path) else { unreachable!() };
+                let Some(path) = pick(at, &|node| matches!(node, J::Obj(_))) else {
+                    return;
+                };
+                let J::Obj(entries) = doc.at_mut(&path) else {
+                    unreachable!()
+                };
                 entries.push((key.clone(), value.clone()));
             }
             Mutation::Rename(at, child, key) => {
-                let Some(path) = pick(at, &object) else { return };
-                let J::Obj(entries) = doc.at_mut(&path) else { unreachable!() };
+                let Some(path) = pick(at, &object) else {
+                    return;
+                };
+                let J::Obj(entries) = doc.at_mut(&path) else {
+                    unreachable!()
+                };
                 let slot = child.index(entries.len());
                 entries[slot].0 = key.clone();
             }
@@ -731,8 +933,13 @@ impl Mutation {
                 *node = inner;
             }
             Mutation::Lengthen(at, len) => {
-                let Some(path) = pick(at, &|node| matches!(node, J::Arr(a) if !a.is_empty())) else { return };
-                let J::Arr(items) = doc.at_mut(&path) else { unreachable!() };
+                let Some(path) = pick(at, &|node| matches!(node, J::Arr(a) if !a.is_empty()))
+                else {
+                    return;
+                };
+                let J::Arr(items) = doc.at_mut(&path) else {
+                    unreachable!()
+                };
                 let pattern = items.clone();
                 while items.len() < *len {
                     items.push(pattern[items.len() % pattern.len()].clone());

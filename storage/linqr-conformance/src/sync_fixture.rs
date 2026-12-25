@@ -11,10 +11,17 @@ pub trait StoreFixture {
         &self,
         slot: usize,
         rows: &[T],
-    ) -> Result<Dataset<'_, impl SyncDriver<Explanation = Result<ExecutionPlan, StorageError>>, T>, StorageError>;
+    ) -> Result<
+        Dataset<'_, impl SyncDriver<Explanation = Result<ExecutionPlan, StorageError>>, T>,
+        StorageError,
+    >;
 }
 
-fn request<'a>(tpl: &PhysicalTemplate, params: &[Scalar], relations: &'a [String]) -> PhysicalRequest<'a> {
+fn request<'a>(
+    tpl: &PhysicalTemplate,
+    params: &[Scalar],
+    relations: &'a [String],
+) -> PhysicalRequest<'a> {
     PhysicalRequest {
         template: tpl.clone(),
         params: params.to_vec(),
@@ -32,22 +39,45 @@ impl<F: StoreFixture> ConformanceTarget for F {
         store_contract!(self.seed(0, &rows)?)
     }
 
-    fn execute_rows<T: TckEntity>(&self, seed: &[T], plan: &Plan<T>) -> Result<Vec<T>, StorageError> {
+    fn execute_rows<T: TckEntity>(
+        &self,
+        seed: &[T],
+        plan: &Plan<T>,
+    ) -> Result<Vec<T>, StorageError> {
         let source = self.seed(0, seed)?;
         plan.on(&source).all()
     }
 
-    fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError> {
+    fn execute_count<T: TckEntity>(
+        &self,
+        seed: &[T],
+        tpl: &PhysicalTemplate,
+        params: &[Scalar],
+    ) -> Result<usize, StorageError> {
         let source = self.seed(0, seed)?;
-        source.driver().query_count_sync(request(tpl, params, &[source.name().to_owned()]))
+        source
+            .driver()
+            .query_count_sync(request(tpl, params, &[source.name().to_owned()]))
     }
 
-    fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, StorageError> {
+    fn execute_exists<T: TckEntity>(
+        &self,
+        seed: &[T],
+        tpl: &PhysicalTemplate,
+        params: &[Scalar],
+    ) -> Result<bool, StorageError> {
         let source = self.seed(0, seed)?;
-        source.driver().query_exists_sync(request(tpl, params, &[source.name().to_owned()]))
+        source
+            .driver()
+            .query_exists_sync(request(tpl, params, &[source.name().to_owned()]))
     }
 
-    fn execute_aggregate<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Scalar>, StorageError> {
+    fn execute_aggregate<T: TckEntity>(
+        &self,
+        seed: &[T],
+        tpl: &PhysicalTemplate,
+        params: &[Scalar],
+    ) -> Result<Vec<Scalar>, StorageError> {
         let mut rows = self.execute_projected(seed, tpl, params)?;
         if rows.len() != 1 {
             return Err(StorageError::engine("expected one aggregate row"));
@@ -55,13 +85,24 @@ impl<F: StoreFixture> ConformanceTarget for F {
         Ok(rows.pop().unwrap())
     }
 
-    fn execute_projected<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Vec<Scalar>>, StorageError> {
+    fn execute_projected<T: TckEntity>(
+        &self,
+        seed: &[T],
+        tpl: &PhysicalTemplate,
+        params: &[Scalar],
+    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
         let source = self.seed(0, seed)?;
-        source.driver().query_rows_sync(request(tpl, params, &[source.name().to_owned()]))
+        source
+            .driver()
+            .query_rows_sync(request(tpl, params, &[source.name().to_owned()]))
     }
 
     fn execute_multi_projected<L: TckEntity, R: TckEntity>(
-        &self, left_seed: &[L], right_seed: &[R], tpl: &PhysicalTemplate, params: &[Scalar],
+        &self,
+        left_seed: &[L],
+        right_seed: &[R],
+        tpl: &PhysicalTemplate,
+        params: &[Scalar],
     ) -> Result<Vec<Vec<Scalar>>, StorageError> {
         let left = self.seed(0, left_seed)?;
         let mut names = vec![left.name().to_owned()];

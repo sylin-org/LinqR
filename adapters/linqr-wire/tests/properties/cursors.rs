@@ -2,8 +2,8 @@
 //! text at all, so the tokens here are written in the layout `linqr::seek` gives them and then
 //! bent: other values, other types, other lengths, other bytes.
 
-use super::model::{arb_cell, Cell, Kind, COLS, DEC_SCALE, GEMS};
-use super::requests::{base64, BASE64_URL};
+use super::model::{COLS, Cell, DEC_SCALE, GEMS, Kind, arb_cell};
+use super::requests::{BASE64_URL, base64};
 use linqr::Decimal;
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -120,7 +120,11 @@ pub fn tok(kind: Kind, cell: &Cell) -> Tok {
         (_, Cell::Date(d)) => Tok::Date(*d),
         (_, Cell::Time(t)) => Tok::Time(*t),
         (_, Cell::Uuid(u)) => Tok::Uuid(*u),
-        (_, Cell::Dec(d)) => Tok::Dec(Decimal::try_new(*d, DEC_SCALE).expect("a model decimal").to_ordered_bytes()),
+        (_, Cell::Dec(d)) => Tok::Dec(
+            Decimal::try_new(*d, DEC_SCALE)
+                .expect("a model decimal")
+                .to_ordered_bytes(),
+        ),
     }
 }
 
@@ -135,7 +139,10 @@ pub fn arb_key_cell(col: usize) -> BoxedStrategy<Cell> {
 
 /// Key values of the right types that no row need hold.
 pub fn arb_position(keys: &[(usize, bool)]) -> BoxedStrategy<Vec<Cell>> {
-    keys.iter().map(|&(col, _)| arb_key_cell(col)).collect::<Vec<_>>().boxed()
+    keys.iter()
+        .map(|&(col, _)| arb_key_cell(col))
+        .collect::<Vec<_>>()
+        .boxed()
 }
 
 fn arb_any_tok() -> BoxedStrategy<Tok> {
@@ -149,8 +156,13 @@ fn arb_any_tok() -> BoxedStrategy<Tok> {
         (any::<u16>(), bytes()).prop_map(|(ord, name)| Tok::Sym(ord, name)),
         (0u16..4, 0usize..4).prop_map(|(ord, name)| Tok::Sym(ord, GEMS[name].as_bytes().to_vec())),
         bytes().prop_map(Tok::Bytes),
-        prop_oneof![any::<u64>(), Just(f64::NAN.to_bits()), Just(f64::INFINITY.to_bits()), Just((-0.0f64).to_bits())]
-            .prop_map(Tok::F64),
+        prop_oneof![
+            any::<u64>(),
+            Just(f64::NAN.to_bits()),
+            Just(f64::INFINITY.to_bits()),
+            Just((-0.0f64).to_bits())
+        ]
+        .prop_map(Tok::F64),
         any::<i64>().prop_map(Tok::Time),
         any::<i32>().prop_map(Tok::Date),
         any::<u128>().prop_map(Tok::Uuid),
@@ -220,17 +232,26 @@ impl Bend {
                 let text = || String::from_utf8_lossy(bytes).into_owned().into_bytes();
                 keys[slot] = match &keys[slot] {
                     Tok::Bool(_) => Tok::Bool((*number % 2) as u8),
-                    Tok::I64(_) => Tok::I64(if bytes.len() % 2 == 0 { *number as i64 } else { (*number as i64).wrapping_neg() }),
+                    Tok::I64(_) => Tok::I64(if bytes.len() % 2 == 0 {
+                        *number as i64
+                    } else {
+                        (*number as i64).wrapping_neg()
+                    }),
                     Tok::U64(_) => Tok::U64(*number),
                     Tok::Str(_) => Tok::Str(text()),
-                    Tok::Sym(..) if bytes.len() % 2 == 0 => Tok::Sym((*number % 6) as u16, GEMS[bytes.len() % 4].as_bytes().to_vec()),
+                    Tok::Sym(..) if bytes.len() % 2 == 0 => Tok::Sym(
+                        (*number % 6) as u16,
+                        GEMS[bytes.len() % 4].as_bytes().to_vec(),
+                    ),
                     Tok::Sym(ordinal, _) => Tok::Sym(*ordinal, text()),
                     Tok::Bytes(_) => Tok::Bytes(bytes.clone()),
                     Tok::F64(_) => Tok::F64(*number),
                     Tok::Time(_) => Tok::Time(*number as i64),
                     Tok::Date(_) => Tok::Date(*number as i32),
                     Tok::Uuid(_) => Tok::Uuid(u128::from(*number) << (bytes.len() * 8)),
-                    Tok::Dec(_) => Tok::Dec(Decimal::new(*number as i64, (bytes.len() % 7) as u8).to_ordered_bytes()),
+                    Tok::Dec(_) => Tok::Dec(
+                        Decimal::new(*number as i64, (bytes.len() % 7) as u8).to_ordered_bytes(),
+                    ),
                     other => other.clone(),
                 };
             }
@@ -241,7 +262,12 @@ impl Bend {
             Bend::DropKey(at) if !keys.is_empty() => drop(keys.remove(at.index(keys.len()))),
             Bend::DropKey(_) | Bend::Cut(_) | Bend::Smudge(..) | Bend::Append(_) => {}
         }
-        let text = token_text(&token_bytes(header, count.unwrap_or(keys.len() as u8), &keys, &tail));
+        let text = token_text(&token_bytes(
+            header,
+            count.unwrap_or(keys.len() as u8),
+            &keys,
+            &tail,
+        ));
         match self {
             Bend::Cut(at) => text[..at.index(text.len().max(1)).min(text.len())].to_owned(),
             Bend::Smudge(at, c) if !text.is_empty() => {

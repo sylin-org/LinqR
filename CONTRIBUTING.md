@@ -46,8 +46,9 @@ cargo audit --file examples/tickets/Cargo.lock
 cargo audit --file examples/eligibility/Cargo.lock
 cargo audit --file examples/review_queue/Cargo.lock
 cargo audit --file examples/artifact_watch/Cargo.lock
+cargo audit --file examples/disk_monitor/Cargo.lock
 
-for example in tickets eligibility review_queue artifact_watch; do
+for example in tickets eligibility review_queue artifact_watch disk_monitor; do
     manifest="examples/$example/Cargo.toml"
     RUSTFLAGS=-Dwarnings cargo check --locked --manifest-path "$manifest" --all-targets
     cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D clippy::suspicious
@@ -60,6 +61,7 @@ cargo run --locked --manifest-path examples/tickets/Cargo.toml --example rule_ch
 cargo run --locked --manifest-path examples/review_queue/Cargo.toml
 cargo run --locked --manifest-path examples/review_queue/Cargo.toml --example follow
 cargo test --locked --manifest-path examples/artifact_watch/Cargo.toml
+cargo run --locked --manifest-path examples/disk_monitor/Cargo.toml
 cargo run --locked -p linqr-integration --example live_total
 cargo bench --locked -p linqr-integration --bench keyed_subscriptions -- --validate
 
@@ -77,6 +79,7 @@ See [Verification and performance](docs/VERIFICATION.md) for what each test suit
 
 - Rustdoc and doctests: `RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace --no-deps` builds the API docs, and `cargo test --locked --doc --workspace` runs crate README and module doctests.
 - Guide examples: `cargo test --locked -p linqr-doc-tests` runs every `<!-- example: name -->` Rust block in `README.md`, `docs/*.md`, and `docs/wiki/*.md` via `docs/tests/cases.rs`, checks printed figures and tables, and verifies quoted diagnostics in [Read a compiler error](docs/DIAGNOSTICS.md).
+- For a tour drawn from one runnable program, add `<!-- source: relative/path/to/main.rs -->` once, relative to the page. The guide tests check every Rust block against the program, ignoring indentation. CI runs the [disk monitor](examples/disk_monitor/README.md) on Windows and Linux.
 - Agent skill playbooks: edit playbooks in [`skills/linqr/`](skills/linqr/SKILL.md) and copy `SKILL.md` and `references/` verbatim into `core/linqr/` so the packaged crate stays identical. Register new playbooks in [`docs/tests/src/lib.rs`](docs/tests/src/lib.rs) and run `cargo test --locked -p linqr-doc-tests --doc`.
 - GitHub wiki: edit tour pages in `docs/wiki/` and run `cargo test --locked -p linqr-doc-tests --test guides wiki::`. Render wiki pages with `python -B .github/render_wiki.py target/wiki` (or `--check <wiki checkout>` to diff against a wiki clone), then copy the rendered pages and `_Sidebar.md` into the wiki checkout.
 

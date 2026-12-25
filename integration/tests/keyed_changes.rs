@@ -1,7 +1,7 @@
 use futures_util::{Stream, StreamExt, stream};
 use linqr::entity::ColumnDef;
-use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Permit};
 use linqr::exec::AsyncAdapter;
+use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Permit};
 use linqr::ir::{Delta, LogicalPlan, Scalar};
 use linqr::prelude::*;
 use linqr::query::{AsyncExecutor, Executor, Fetch, LinqSource};
@@ -9,12 +9,9 @@ use linqr::question::{Measures, Question};
 use linqr::router::Router;
 use linqr_codec::{Clause, Codec, CodecError, Console};
 use linqr_sqlite::Sqlite;
-use linqr_stream::{
-    CompleteSnapshot, Follow, KeyedChange, KeyedError, KeyedView,
-};
+use linqr_stream::{CompleteSnapshot, Follow, KeyedChange, KeyedError, KeyedView};
 use linqr_wire::{
-    AllOrError, WireDelivery, WireError, WireExecError, WireLimits, WireQuery,
-    Questions,
+    AllOrError, Questions, WireDelivery, WireError, WireExecError, WireLimits, WireQuery,
 };
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -80,15 +77,24 @@ fn one_grant_describes_and_checks_each_delivery_without_exposing_other_uses() {
                 ["id"] | ["assignee"] => usage == ColumnUsage::Project,
                 _ => false,
             };
-            if available { AccessDecision::Abstain } else { AccessDecision::Deny("private".into()) }
+            if available {
+                AccessDecision::Abstain
+            } else {
+                AccessDecision::Deny("private".into())
+            }
         }
     }
     let permit = Permit::new(
         Ticket::rule(|t| t.tenant_id == 1),
-        Guard::allow_unclassified().with(Roles).with(DenySecretVeilAssignee),
+        Guard::allow_unclassified()
+            .with(Roles)
+            .with(DenySecretVeilAssignee),
         (),
     );
-    let answers = permit.answers(WireLimits { default_take: 1, max_take: 2 });
+    let answers = permit.answers(WireLimits {
+        default_take: 1,
+        max_take: 2,
+    });
     let watch = permit.answers(AllOrError { max_rows: 1 });
     fn check<Q: Questions>(q: &Q, names: &[&str]) {
         let tool = q.describe_tool("tickets");
@@ -96,14 +102,21 @@ fn one_grant_describes_and_checks_each_delivery_without_exposing_other_uses() {
         let console = Console::new("tickets", q).unwrap();
         let description = console.describe();
         let fields = &description.entities[0].columns;
-        assert_eq!(fields.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), names);
+        assert_eq!(
+            fields.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            names
+        );
         assert_eq!(fields.len(), entity.as_object().unwrap().len());
         for col in fields {
             assert_eq!(entity[&col.name]["x-linqr-usages"], json!(col.usages));
         }
         for hidden in ["secret_note", "tenant_id"] {
             assert!(!tool.to_string().contains(hidden));
-            assert!(!serde_json::to_string(&description).unwrap().contains(hidden));
+            assert!(
+                !serde_json::to_string(&description)
+                    .unwrap()
+                    .contains(hidden)
+            );
         }
         assert!(console.parse("other where open=true").is_err());
         assert!(console.parse("tickets where open=true watch").is_err());
@@ -114,58 +127,122 @@ fn one_grant_describes_and_checks_each_delivery_without_exposing_other_uses() {
     let rules = Console::new("tickets", &permit).unwrap();
     let search = Console::new("tickets", &answers).unwrap();
     let queue = Console::new("tickets", &watch).unwrap();
-    assert!(!queue.describe().relational_keywords.iter().any(|kw| kw == "sortby" || kw == "take"));
-    assert!(!rules.describe().relational_keywords.iter().any(|kw| kw == "fields"));
+    assert!(
+        !queue
+            .describe()
+            .relational_keywords
+            .iter()
+            .any(|kw| kw == "sortby" || kw == "take")
+    );
+    assert!(
+        !rules
+            .describe()
+            .relational_keywords
+            .iter()
+            .any(|kw| kw == "fields")
+    );
     let row = |tenant_id| Ticket {
-        id: tenant_id, tenant_id, open: true, points: 9,
-        assignee: "Ada".into(), secret_note: "hidden".into(),
+        id: tenant_id,
+        tenant_id,
+        open: true,
+        points: 9,
+        assignee: "Ada".into(),
+        secret_note: "hidden".into(),
     };
     let rows = vec![row(2), row(1)];
     let rule = rules.parse("tickets where open=true").unwrap();
-    let filter = permit.json(json!({"filter":{"field":"open","op":"eq","value":true}})).unwrap();
+    let filter = permit
+        .json(json!({"filter":{"field":"open","op":"eq","value":true}}))
+        .unwrap();
     for ticket in &rows {
         assert_eq!(rule.matches(ticket).unwrap(), ticket.tenant_id == 1);
         assert_eq!(filter.matches(ticket).unwrap(), ticket.tenant_id == 1);
     }
-    let select = queue.parse("tickets where open=true select id,assignee").unwrap();
-    let json = watch.json(json!({"filter":{"field":"open","op":"eq","value":true},
-        "select":["id","assignee"]})).unwrap();
+    let select = queue
+        .parse("tickets where open=true select id,assignee")
+        .unwrap();
+    let json = watch
+        .json(json!({"filter":{"field":"open","op":"eq","value":true},
+        "select":["id","assignee"]}))
+        .unwrap();
     let result = rows.ask(&select).unwrap();
     assert_eq!(result, rows.ask(&json).unwrap());
-    let raw = watch.json(r#"{"filter":{"field":"open","op":"eq","value":true},"select":["id","assignee"]}"#).unwrap();
+    let raw = watch
+        .json(r#"{"filter":{"field":"open","op":"eq","value":true},"select":["id","assignee"]}"#)
+        .unwrap();
     assert_eq!(result, rows.ask(&raw).unwrap());
     for malformed in ["{", r#"{"take":1,"take":2}"#] {
         assert!(matches!(answers.json(malformed), Err(WireError::Json(_))));
     }
     assert_eq!(result[0].1, json!({"id":1,"assignee":"redacted"}));
-    assert_eq!(select.change(None, Some(&rows[1])).unwrap(), Some(Delta::Entered(result[0].clone())));
+    assert_eq!(
+        select.change(None, Some(&rows[1])).unwrap(),
+        Some(Delta::Entered(result[0].clone()))
+    );
     let narrow = Permit::from_guard(Guard::allow_unclassified().with(DenyColumn("id")), ());
     let denied = permit.and(&narrow).answers(AllOrError { max_rows: 1 });
     check(&denied, &[]);
-    assert!(!denied.describe_tool("watch").to_string().contains(r#""id""#));
-    let refusal = Console::new("tickets", &denied).unwrap().parse("tickets").err().unwrap();
+    assert!(
+        !denied
+            .describe_tool("watch")
+            .to_string()
+            .contains(r#""id""#)
+    );
+    let refusal = Console::new("tickets", &denied)
+        .unwrap()
+        .parse("tickets")
+        .err()
+        .unwrap();
     assert!(!refusal.to_string().contains("`id`"));
     assert!(denied.json(json!({})).is_err());
     for (text, value) in [
         ("tickets take 3", json!({"take":3})),
         ("tickets count take 1", json!({"terminal":"count","take":1})),
-        ("tickets select open", json!({"select":["open"]})),
     ] {
         let raw = value.to_string();
         let failure = answers.json(value).err().unwrap();
         assert_eq!(answers.json(raw.as_str()).err().as_ref(), Some(&failure));
         assert_eq!(search.parse(text).err(), Some(CodecError::Refused(failure)));
     }
+    let denied_select = json!({"select":["open"]});
+    let raw_denied_select = denied_select.to_string();
+    let failure = answers.json(denied_select).err().unwrap();
+    assert_eq!(
+        answers.json(raw_denied_select.as_str()).err().as_ref(),
+        Some(&failure)
+    );
+    assert!(
+        matches!(failure, WireError::AccessDenied(ref d) if d.field == "open" && d.usage == ColumnUsage::Project)
+    );
+    assert!(matches!(
+        search.parse("tickets select open").err(),
+        Some(CodecError::DisallowedField { ref field, clause: "select", .. }) if field == "open"
+    ));
     let err = queue.parse("tickets select point").err().unwrap();
-    let CodecError::UnknownField { valid_fields, suggestion, .. } = err else { panic!("{err}") };
+    let CodecError::UnknownField {
+        valid_fields,
+        suggestion,
+        ..
+    } = err
+    else {
+        panic!("{err}")
+    };
     assert_eq!(valid_fields, ["id", "assignee"]);
     assert_ne!(suggestion.as_deref(), Some("points"));
-    assert!(matches!(queue.parse("tickets take 1"), Err(CodecError::Refused(
-        WireError::UnsupportedOperation { delivery: WireDelivery::KeyedSnapshot, .. }
-    ))));
-    assert!(matches!(rules.parse("tickets take 1"), Err(CodecError::Refused(
-        WireError::UnsupportedOperation { delivery: WireDelivery::Rule, .. }
-    ))));
+    assert!(matches!(
+        queue.parse("tickets take 1"),
+        Err(CodecError::Refused(WireError::UnsupportedOperation {
+            delivery: WireDelivery::KeyedSnapshot,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        rules.parse("tickets take 1"),
+        Err(CodecError::Refused(WireError::UnsupportedOperation {
+            delivery: WireDelivery::Rule,
+            ..
+        }))
+    ));
 }
 
 #[tokio::test]
@@ -191,16 +268,30 @@ async fn a_catalog_and_a_prepared_answer_cannot_extend_a_revoked_grant() {
 
     let refusal = console.parse(text).err().unwrap();
     assert!(!refusal.to_string().contains("internal policy detail"));
-    let wire = answers.json(json!({"select":["id", "points"]})).err().unwrap();
+    let wire = answers
+        .json(json!({"select":["id", "points"]}))
+        .err()
+        .unwrap();
     assert_eq!(refusal, CodecError::Refused(wire));
     let reads = Arc::new(AtomicUsize::new(0));
     let source = BarrierAsyncProvider::counted(Vec::new(), reads.clone());
-    assert!(matches!(source.ask(&question).await, Err(WireExecError::Wire(WireError::AccessDenied(_)))));
+    assert!(matches!(
+        source.ask(&question).await,
+        Err(WireExecError::Wire(WireError::AccessDenied(_)))
+    ));
     assert_eq!(reads.load(Ordering::SeqCst), 0);
 
-    assert!(!answers.describe_tool("search").to_string().contains("points"));
+    assert!(
+        !answers
+            .describe_tool("search")
+            .to_string()
+            .contains("points")
+    );
     let rebuilt = Console::new("tickets", &answers).unwrap();
-    assert!(matches!(rebuilt.parse(text), Err(CodecError::UnknownField { .. })));
+    assert!(matches!(
+        rebuilt.parse(text),
+        Err(CodecError::UnknownField { .. })
+    ));
 }
 
 #[tokio::test]
@@ -247,11 +338,15 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
     use linqr_codec::WireFormat;
     use linqr_stream::Feed;
     use linqr_wire::{SelectFields, WireResponse};
-    let answers = tenant1_permit.answers(WireLimits { default_take: 1, max_take: 4 });
+    let answers = tenant1_permit.answers(WireLimits {
+        default_take: 1,
+        max_take: 4,
+    });
     let codec = Codec::builder()
         .questions("tickets", &["t"], &answers)
         .clause(Clause::flag("watch").doc("Enable live keyed watch"))
-        .build().unwrap();
+        .build()
+        .unwrap();
     let tool = answers.describe_tool("tickets");
     assert_eq!(tool["inputSchema"]["properties"]["take"]["maximum"], 4);
     assert!(!tool.to_string().contains("secret_note"));
@@ -265,11 +360,18 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
     let page = console.parse(text).unwrap();
     let answer = tickets.ask(&page).unwrap();
     assert_eq!(tickets.ask(&answers.json(json).unwrap()).unwrap(), answer);
-    let args = ["t", "orderby", "id", "asc", "select", "id,", "assignee", "take", "1", "page"];
+    let args = [
+        "t", "orderby", "id", "asc", "select", "id,", "assignee", "take", "1", "page",
+    ];
     let cli = console.parse_tokens(&args.map(String::from)).unwrap();
     assert_eq!(tickets.ask(&cli).unwrap(), answer);
     let replay = || Feed::replay(tickets.clone());
-    assert!(matches!(replay().ask(&page).await, Err(WireExecError::Source(linqr_stream::FeedError::UnsupportedSort))));
+    assert!(matches!(
+        replay().ask(&page).await,
+        Err(WireExecError::Source(
+            linqr_stream::FeedError::UnsupportedSort
+        ))
+    ));
     let entries = Arc::new(AtomicUsize::new(0));
     let provider = || BarrierAsyncProvider::counted(tickets.clone(), entries.clone());
     drop(provider().ask(&page));
@@ -278,19 +380,34 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
     assert_eq!(entries.load(Ordering::SeqCst), 1);
     let refresh = provider().follow(stream::iter([()])).ask(&page);
     assert_eq!(entries.load(Ordering::SeqCst), 1);
-    assert_eq!(refresh.await.unwrap(), [answer.clone()]);
+    assert_eq!(
+        refresh.await.unwrap().as_slice(),
+        std::slice::from_ref(&answer)
+    );
     assert_eq!(entries.load(Ordering::SeqCst), 3);
-    let WireResponse::Page(first) = &answer else { panic!("page") };
+    let WireResponse::Page(first) = &answer else {
+        panic!("page")
+    };
     assert_eq!(first.items, [json!({"id":41, "assignee":"redacted"})]);
     let token = first.next_cursor.as_ref().unwrap();
-    let next = codec.parse(&format!("t orderby id select id, assignee take 1 cursor \"{token}\"")).unwrap();
+    let next = codec
+        .parse(&format!(
+            "t orderby id select id, assignee take 1 cursor \"{token}\""
+        ))
+        .unwrap();
     assert_eq!(codec.parse(&codec.encode(&next)).unwrap(), next);
-    let WireResponse::Page(second) = tickets.ask(&answers.compile(&next.query).unwrap()).unwrap() else { panic!("page") };
+    let WireResponse::Page(second) = tickets.ask(&answers.compile(&next.query).unwrap()).unwrap()
+    else {
+        panic!("page")
+    };
     assert_eq!(second.items, [json!({"id":42, "assignee":"redacted"})]);
     for format in [WireFormat::Json, WireFormat::Ndjson] {
         let mut bytes = Vec::new();
         format.write(&answer, &mut bytes).unwrap();
-        assert_eq!(serde_json::from_slice::<WireResponse>(&bytes).unwrap(), answer);
+        assert_eq!(
+            serde_json::from_slice::<WireResponse>(&bytes).unwrap(),
+            answer
+        );
     }
     assert_eq!(entries.load(Ordering::SeqCst), 3);
     for request in [
@@ -301,10 +418,19 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
         json!({ "select": ["assignee"] }),
     ] {
         let question = answers.json(request).unwrap();
-        assert_eq!(provider().ask(&question).await.unwrap(), tickets.ask(&question).unwrap());
+        assert_eq!(
+            provider().ask(&question).await.unwrap(),
+            tickets.ask(&question).unwrap()
+        );
     }
     let names = ["assignee".to_string()];
-    let masked = replay().under(&tenant1_permit).select_fields(&names).unwrap().all().await.unwrap();
+    let masked = replay()
+        .under(&tenant1_permit)
+        .select_fields(&names)
+        .unwrap()
+        .all()
+        .await
+        .unwrap();
     assert_eq!(masked, vec![json!({"assignee":"redacted"}); 3]);
     assert!(codec.parse("tickets watch").is_err());
     assert!(codec.parse("tickets page page").is_err());
@@ -345,17 +471,16 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
     let expected = vec![(42u64, 8i64), (43u64, 13i64)];
 
     let mem_closure = canonical_sorted_pairs(
-        plan_closure.on(&(&tickets).under(&tenant1_permit))
+        plan_closure
+            .on(&(&tickets).under(&tenant1_permit))
             .all()
             .unwrap(),
     );
-    let mem_q = canonical_sorted_pairs(
-        plan_q.on(&(&tickets).under(&tenant1_permit))
-            .all()
-            .unwrap(),
-    );
+    let mem_q =
+        canonical_sorted_pairs(plan_q.on(&(&tickets).under(&tenant1_permit)).all().unwrap());
     let sql_closure = canonical_sorted_pairs(
-        plan_closure.on(&(&sql_table).under(&tenant1_permit))
+        plan_closure
+            .on(&(&sql_table).under(&tenant1_permit))
             .all()
             .unwrap(),
     );
@@ -369,11 +494,20 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
     // Even with a valid routing hit, swapping in another row grants nothing.
     assert_eq!(keyed_json.present(&tickets[2]).unwrap(), None);
     assert_eq!(keyed_json.present(&tickets[3]).unwrap(), None);
-    assert_eq!(keyed_json.present(&tickets[0]).unwrap().unwrap().1, json!({"id":42,"points":8}));
-    let small = tenant1_permit.answers(AllOrError { max_rows: 1 }).compile(&json_query).unwrap();
-    assert!(matches!(replay().ask(&small).await,
-        Err(WireExecError::Wire(WireError::SnapshotCapacityExceeded { max_rows: 1 }))));
-
+    assert_eq!(
+        keyed_json.present(&tickets[0]).unwrap().unwrap().1,
+        json!({"id":42,"points":8})
+    );
+    let small = tenant1_permit
+        .answers(AllOrError { max_rows: 1 })
+        .compile(&json_query)
+        .unwrap();
+    assert!(matches!(
+        replay().ask(&small).await,
+        Err(WireExecError::Wire(WireError::SnapshotCapacityExceeded {
+            max_rows: 1
+        }))
+    ));
 
     let to_pairs = |rows: Vec<linqr_wire::KeyedRow>| {
         canonical_sorted_pairs(
@@ -403,7 +537,10 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
     // - Protected field `secret_note` is denied in Rust plan, codec text, and JSON wire, and
     //   omitted from keyed discovery.
     let desc = watch.describe_tool("watch_tickets");
-    assert_eq!(desc["inputSchema"]["x-linqr-max-rows"], keyed_json.max_rows());
+    assert_eq!(
+        desc["inputSchema"]["x-linqr-max-rows"],
+        keyed_json.max_rows()
+    );
     let advertised_select = desc["inputSchema"]["properties"]["select"]["items"]["enum"]
         .as_array()
         .unwrap();
@@ -431,7 +568,9 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
         .parse("tickets where open = true order_by points desc select id, points")
         .unwrap();
     assert!(matches!(
-        tenant1_permit.answers(AllOrError { max_rows: 16 }).compile(&sorted_decoded.query),
+        tenant1_permit
+            .answers(AllOrError { max_rows: 16 })
+            .compile(&sorted_decoded.query),
         Err(WireError::UnsupportedOperation {
             operation: "order_by",
             delivery: WireDelivery::KeyedSnapshot,
@@ -510,7 +649,12 @@ async fn revocation_mid_subscription_and_zero_reads_on_refused_queries() {
         "select": ["id", "points"]
     }))
     .unwrap();
-    let prepared = Arc::new(Permit::<Ticket>::unrestricted().answers(AllOrError { max_rows: 16 }).compile(&wire_q).unwrap());
+    let prepared = Arc::new(
+        Permit::<Ticket>::unrestricted()
+            .answers(AllOrError { max_rows: 16 })
+            .compile(&wire_q)
+            .unwrap(),
+    );
 
     let (sig_tx, sig_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let sig_stream = stream::unfold(sig_rx, |mut rx| async move {
@@ -539,13 +683,14 @@ async fn revocation_mid_subscription_and_zero_reads_on_refused_queries() {
             let scoped = BarrierAsyncProvider::counted(rows_owned, reads).under(&tenant);
             let keyed_rows = if rev.load(Ordering::SeqCst) {
                 let deny_points = Guard::allow_unclassified().with(DenyColumn("points"));
-                scoped.under(&deny_points.on(&())).ask(prep.as_ref()).await?
+                scoped
+                    .under(&deny_points.on(&()))
+                    .ask(prep.as_ref())
+                    .await?
             } else {
                 scoped.ask(prep.as_ref()).await?
             };
-            Ok::<_, WireExecError<linqr::EvalError>>(
-                CompleteSnapshot::new(keyed_rows),
-            )
+            Ok::<_, WireExecError<linqr::EvalError>>(CompleteSnapshot::new(keyed_rows))
         }
     });
 
@@ -631,7 +776,9 @@ fn mutation_checks_catch_dropped_operator_false_exit_and_hidden_leak() {
     }))
     .unwrap();
     assert!(matches!(
-        Permit::<Ticket>::unrestricted().answers(WireLimits::default()).compile(&bad_count),
+        Permit::<Ticket>::unrestricted()
+            .answers(WireLimits::default())
+            .compile(&bad_count),
         Err(WireError::UnsupportedOperation {
             operation: "take",
             delivery: WireDelivery::Answer,
@@ -642,8 +789,9 @@ fn mutation_checks_catch_dropped_operator_false_exit_and_hidden_leak() {
     // 2. False-deletion after cap overflow check: `KeyedSelection` with `max_rows = 2` on 3 rows
     //    MUST fail with `SnapshotCapacityExceeded` rather than truncating to 2 rows (which would
     //    have caused `Changes` to emit a false `Delta::Exited` for ticket 3!).
-    let keyed = Permit::<Ticket>::unrestricted().answers(AllOrError { max_rows: 2 }).compile(&WireQuery::try_from(json!({ "select": ["id", "points"] }))
-        .unwrap())
+    let keyed = Permit::<Ticket>::unrestricted()
+        .answers(AllOrError { max_rows: 2 })
+        .compile(&WireQuery::try_from(json!({ "select": ["id", "points"] })).unwrap())
         .unwrap();
     assert!(matches!(
         (&rows).ask(&keyed),
@@ -655,13 +803,12 @@ fn mutation_checks_catch_dropped_operator_false_exit_and_hidden_leak() {
     // 3. Hidden-field change check: mutating `assignee` (not in `select`) produces zero deltas.
     let mut rows_hidden_change = rows.clone();
     rows_hidden_change[0].assignee = "changed-hidden-owner".into();
-    let keyed_big = Permit::<Ticket>::unrestricted().answers(AllOrError { max_rows: 8 }).compile(&WireQuery::try_from(json!({ "select": ["id", "points"] }))
-        .unwrap())
+    let keyed_big = Permit::<Ticket>::unrestricted()
+        .answers(AllOrError { max_rows: 8 })
+        .compile(&WireQuery::try_from(json!({ "select": ["id", "points"] })).unwrap())
         .unwrap();
-    let snap1: Vec<(Vec<Scalar>, Value)> = (&rows).ask(&keyed_big)
-        .unwrap();
-    let snap2: Vec<(Vec<Scalar>, Value)> = (&rows_hidden_change).ask(&keyed_big)
-        .unwrap();
+    let snap1: Vec<(Vec<Scalar>, Value)> = (&rows).ask(&keyed_big).unwrap();
+    let snap2: Vec<(Vec<Scalar>, Value)> = (&rows_hidden_change).ask(&keyed_big).unwrap();
     let mut view = KeyedView::new(8);
     view.reset(snap1.into()).unwrap();
     assert!(
@@ -921,7 +1068,12 @@ async fn deterministic_revocation_races_mid_pending_read_and_in_hand_delivery() 
         "select": ["id", "points"]
     }))
     .unwrap();
-    let prepared = Arc::new(Permit::<Ticket>::unrestricted().answers(AllOrError { max_rows: 16 }).compile(&wire_q).unwrap());
+    let prepared = Arc::new(
+        Permit::<Ticket>::unrestricted()
+            .answers(AllOrError { max_rows: 16 })
+            .compile(&wire_q)
+            .unwrap(),
+    );
     let snap0 = vec![Ticket {
         id: 42,
         tenant_id: 1,
@@ -1329,11 +1481,21 @@ async fn m4_shared_sample_hub_reduces_reads_isolates_grants_and_tears_down_on_la
 
     // Subscriber A: tenant 1, assignee unveiled.
     let permit_a = Permit::from(Ticket::rule(|t| t.tenant_id == 1));
-    let sel_a = Arc::new(permit_a.answers(AllOrError { max_rows: 16 }).compile(&wq).unwrap());
+    let sel_a = Arc::new(
+        permit_a
+            .answers(AllOrError { max_rows: 16 })
+            .compile(&wq)
+            .unwrap(),
+    );
     // Subscriber B: tenant 2, assignee veiled (`redacted`).
     let guard_b = Guard::allow_unclassified().with(DenySecretVeilAssignee);
     let permit_b = Permit::new(Ticket::rule(|t| t.tenant_id == 2), guard_b, ());
-    let sel_b = Arc::new(permit_b.answers(AllOrError { max_rows: 16 }).compile(&wq).unwrap());
+    let sel_b = Arc::new(
+        permit_b
+            .answers(AllOrError { max_rows: 16 })
+            .compile(&wq)
+            .unwrap(),
+    );
 
     let sig_a = Arc::new(Mutex::new(std::collections::VecDeque::<()>::new()));
     let sig_b = Arc::new(Mutex::new(std::collections::VecDeque::<()>::new()));
@@ -1375,9 +1537,7 @@ async fn m4_shared_sample_hub_reduces_reads_isolates_grants_and_tears_down_on_la
                     }
                 };
                 let rows = sample.as_slice().ask(sel.as_ref())?;
-                Ok::<_, WireExecError<EvalError>>(
-                    CompleteSnapshot::with_revision(rows, rev),
-                )
+                Ok::<_, WireExecError<EvalError>>(CompleteSnapshot::with_revision(rows, rev))
             }
         })
     };
@@ -1438,15 +1598,24 @@ fn an_edit_is_relative_to_the_selected_fields_and_grant_even_after_a_refused_sna
     let eligible = Ticket::rule(|t| t.points >= 30);
     let permit = Permit::from(Ticket::rule(|t| t.tenant_id == 1));
     let questions = permit.answers(AllOrError { max_rows: 1 });
-    let selection = Console::new("tickets", &questions).unwrap()
-        .parse("tickets where points >= 30 select id").unwrap();
+    let selection = Console::new("tickets", &questions)
+        .unwrap()
+        .parse("tickets where points >= 30 select id")
+        .unwrap();
     let ticket = |id, tenant_id, points| Ticket {
-        id, tenant_id, points, open: true, assignee: "Jo".into(), secret_note: "private".into(),
+        id,
+        tenant_id,
+        points,
+        open: true,
+        assignee: "Jo".into(),
+        secret_note: "private".into(),
     };
     let rows = vec![ticket(7, 1, 30), ticket(3, 1, 30)];
     assert!(matches!(
         rows.ask(&selection),
-        Err(WireExecError::Wire(WireError::SnapshotCapacityExceeded { max_rows: 1 }))
+        Err(WireExecError::Wire(WireError::SnapshotCapacityExceeded {
+            max_rows: 1
+        }))
     ));
 
     let before = &rows[0];
@@ -1463,14 +1632,23 @@ fn an_edit_is_relative_to_the_selected_fields_and_grant_even_after_a_refused_sna
         selection.change(Some(before), Some(&lower)).unwrap(),
         Some(Delta::Exited(visible[0].clone()))
     );
-    assert_eq!(selection.change(Some(&ticket(7, 2, 30)), Some(&ticket(7, 2, 29))).unwrap(), None);
+    assert_eq!(
+        selection
+            .change(Some(&ticket(7, 2, 30)), Some(&ticket(7, 2, 29)))
+            .unwrap(),
+        None
+    );
 }
 
 #[test]
 fn the_same_routed_edit_can_be_visible_to_only_one_listener() {
     let scope = Ticket::rule(|t| t.tenant_id == 1);
     let clear: Permit<Ticket> = scope.clone().into();
-    let masked = Permit::new(scope, Guard::allow_unclassified().with(DenySecretVeilAssignee), ());
+    let masked = Permit::new(
+        scope,
+        Guard::allow_unclassified().with(DenySecretVeilAssignee),
+        (),
+    );
     let query = WireQuery::try_from(json!({"select":["id", "assignee"]})).unwrap();
     let before = Ticket {
         id: 41,
@@ -1480,15 +1658,22 @@ fn the_same_routed_edit_can_be_visible_to_only_one_listener() {
         assignee: "Ada".into(),
         secret_note: "private".into(),
     };
-    let after = Ticket { assignee: "Jo".into(), ..before.clone() };
+    let after = Ticket {
+        assignee: "Jo".into(),
+        ..before.clone()
+    };
     let mut router = Router::new();
     let mut listeners = BTreeMap::new();
     for (permit, sees_edit) in [(&clear, true), (&masked, false)] {
-        let selection = permit.answers(AllOrError { max_rows: 1 }).compile(&query).unwrap();
+        let selection = permit
+            .answers(AllOrError { max_rows: 1 })
+            .compile(&query)
+            .unwrap();
         let id = selection.subscribe(&mut router).unwrap();
         let mut view = KeyedView::new(1);
         let rows = std::slice::from_ref(&before).ask(&selection).unwrap();
-        view.reset(CompleteSnapshot::with_revision(rows, 1)).unwrap();
+        view.reset(CompleteSnapshot::with_revision(rows, 1))
+            .unwrap();
         listeners.insert(id, (selection, view, sees_edit));
     }
     let hits = router.route_pair(Some(&before), Some(&after)).unwrap();
@@ -1500,7 +1685,12 @@ fn the_same_routed_edit_can_be_visible_to_only_one_listener() {
         let mut fresh = view.clone();
         let batch = view.advance(2, change).unwrap();
         let rows = std::slice::from_ref(&after).ask(&selection).unwrap();
-        assert_eq!(batch, fresh.refresh(CompleteSnapshot::with_revision(rows, 2)).unwrap());
+        assert_eq!(
+            batch,
+            fresh
+                .refresh(CompleteSnapshot::with_revision(rows, 2))
+                .unwrap()
+        );
         assert_eq!(batch.is_some(), sees_edit);
         assert_eq!(view.last_revision(), Some(2));
     }
@@ -1520,14 +1710,21 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
     .unwrap();
     let guard = Guard::allow_unclassified().with(DenySecretVeilAssignee);
     let permit = Permit::new(Ticket::rule(|t| t.tenant_id == 1), guard, ());
-    let sel = permit.answers(AllOrError { max_rows: 64 }).compile(&wq).unwrap();
+    let sel = permit
+        .answers(AllOrError { max_rows: 64 })
+        .compile(&wq)
+        .unwrap();
 
     // Narrower extra permit denying `points` is refused before touching the router.
     let deny_points =
         Permit::from_guard(Guard::allow_unclassified().with(DenyColumn("points")), ());
     let mut router = Router::<Ticket>::new();
     assert!(matches!(
-        permit.answers(AllOrError { max_rows: 64 }).compile(&wq).unwrap().under(&deny_points),
+        permit
+            .answers(AllOrError { max_rows: 64 })
+            .compile(&wq)
+            .unwrap()
+            .under(&deny_points),
         Err(WireError::AccessDenied(_))
     ));
     assert!(router.is_empty());
@@ -1604,7 +1801,10 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
                     let recovered_rows = snap.ask(&sel).unwrap();
                     let snapshot = CompleteSnapshot::with_revision(recovered_rows, gap_rev);
                     let replacement = mixed.refresh(snapshot.clone()).unwrap().unwrap();
-                    prop_assert_eq!(cdc.refresh(snapshot.clone()).unwrap(), Some(replacement.clone()));
+                    prop_assert_eq!(
+                        cdc.refresh(snapshot.clone()).unwrap(),
+                        Some(replacement.clone())
+                    );
                     prop_assert_eq!(refreshed.reset(snapshot).unwrap(), replacement.clone());
                     replacement.apply(&mut cdc_map);
                     prop_assert!(replacement.is_baseline());
@@ -1620,7 +1820,8 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
                         let after = next_by_id.get(id).copied();
                         let hits = router.route_pair(before, after).unwrap();
                         let qualifies = |t: &Ticket| t.tenant_id == 1 && t.open && t.points >= 8;
-                        let expected = (before.is_some_and(qualifies), after.is_some_and(qualifies));
+                        let expected =
+                            (before.is_some_and(qualifies), after.is_some_and(qualifies));
                         prop_assert_eq!(hits.len(), usize::from(expected.0 || expected.1));
                         let mut routed = None;
                         for (id, was, now) in hits {
@@ -1652,10 +1853,8 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
                 }
 
                 // Compare CDC-reconstructed state against fresh KeyedSelection query!
-                let expected: BTreeMap<Vec<Scalar>, Value> = snap.ask(&sel)
-                    .unwrap()
-                    .into_iter()
-                    .collect();
+                let expected: BTreeMap<Vec<Scalar>, Value> =
+                    snap.ask(&sel).unwrap().into_iter().collect();
                 prop_assert_eq!(&cdc_map, &expected);
                 prop_assert_eq!(&mixed_map, &expected);
                 prop_assert_eq!(mixed.last_revision(), Some(rev));

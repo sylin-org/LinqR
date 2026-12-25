@@ -13,6 +13,8 @@ cargo add linqr
 
 ## Querying the four tickets
 
+If you are using this checkout, [point Cargo at the local crates](../COMPATIBILITY.md#using-this-checkout).
+
 Replace `src/main.rs` with this program. `Queryable` makes the fields
 available to LinqR. An unassigned ticket has `assignee: None`.
 
@@ -41,8 +43,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tickets = backlog();
     let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
 
-    println!("Waiting: {}", tickets.matching(&waiting).count()?);
-    println!("Queue: {:?}", tickets.matching(&waiting).select(|t| t.id).all()?);
+    println!("Waiting: {}", waiting.on(&tickets).count()?);
+    println!("Queue: {:?}", waiting.on(&tickets).select(|t| t.id).all()?);
     Ok(())
 }
 ```
@@ -54,9 +56,13 @@ Waiting: 2
 Queue: [41, 43]
 ```
 
+`waiting` is a named rule. Use `waiting.matches(&tickets[0])?`
+to check ticket 41 alone, or `tickets.every(waiting.test())?` to ask about all four.
+The first returns `true` and the second returns `false`.
+
 ## Reusing the rule for a count and a list
 
-What changes when Jo takes ticket 41? Save both questions and ask them
+What changes when Jo takes ticket 41? Ask both questions
 before and after the handoff. Insert these lines before `Ok(())`.
 
 <!-- example: wiki_reuse -->
@@ -76,8 +82,8 @@ Only ticket 43 still needs an owner. The original `tickets` vector hasn't change
 
 ## Is the queue ready for handoff?
 
-At shift change, every open ticket needs an owner. Add an audit of the
-original tickets before `Ok(())`.
+At shift change, every open ticket needs an owner. Use the `waiting` rule
+from the previous block to audit the original tickets before `Ok(())`.
 
 <!-- example: wiki_handoff -->
 ```rust
@@ -102,8 +108,8 @@ Ticket 44 also has no owner. It passes because it's closed.
 ## When a query executes
 
 For a one-off answer, `tickets.query(|t| t.open).count()?` counts all
-three open tickets immediately. To reuse just the rule, start with
-`tickets.matching(&waiting)` and add `.all()?` to collect the matching tickets.
+three open tickets immediately. To reuse a rule, start with
+`waiting.on(&tickets)` and add `.all()?` to collect the matching tickets.
 
 Keep query closures pure. LinqR can replay them while recording branches.
 Log results in the code that reads them.

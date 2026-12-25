@@ -15,15 +15,15 @@ mod fold;
 pub use crate::cache::{ArtifactCache, ArtifactCacheStats, PlanCompiler};
 pub use crate::plan::{PhysicalTemplate, RelationSlot};
 pub use fold::{
-    lower_decimal128_product, COUNTED_ROW_FIELD, COUNTED_TOTAL_FIELD, INVALID_COLUMN_TAG,
-    NON_FINITE_TAG, OVERFLOW_TAG, ZERO_DIVISOR_TAG,
+    COUNTED_ROW_FIELD, COUNTED_TOTAL_FIELD, INVALID_COLUMN_TAG, NON_FINITE_TAG, OVERFLOW_TAG,
+    ZERO_DIVISOR_TAG, lower_decimal128_product,
 };
 
 use crate::plan::{
-    expression_is_fallible, ArithOp, CmpOp, ColType, ExprId, ExprNode, FieldId, GroupSegment,
-    ParamId, PhysicalJoinKind, PhysicalOrdering, PhysicalSemiJoin, PhysicalSubquery,
-    PhysicalWindow, ProjectionShape, QueryBlock, Scalar, Schema, SortDir, SortSpec,
-    TerminalDemand, TypedNode, ValueKind, ValueType, TRIM_WHITESPACE,
+    ArithOp, CmpOp, ColType, ExprId, ExprNode, FieldId, GroupSegment, ParamId, PhysicalJoinKind,
+    PhysicalOrdering, PhysicalSemiJoin, PhysicalSubquery, PhysicalWindow, ProjectionShape,
+    QueryBlock, Scalar, Schema, SortDir, SortSpec, TRIM_WHITESPACE, TerminalDemand, TypedNode,
+    ValueKind, ValueType, expression_is_fallible,
 };
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -115,7 +115,12 @@ pub enum DocVal {
 }
 
 pub(crate) fn d<const N: usize>(pairs: [(&'static str, DocVal); N]) -> DocVal {
-    DocVal::Doc(pairs.into_iter().map(|(k, v)| (Cow::Borrowed(k), v)).collect())
+    DocVal::Doc(
+        pairs
+            .into_iter()
+            .map(|(k, v)| (Cow::Borrowed(k), v))
+            .collect(),
+    )
 }
 pub(crate) fn arr<const N: usize>(items: [DocVal; N]) -> DocVal {
     DocVal::Arr(items.into())
@@ -204,13 +209,19 @@ impl DocPipeline {
             DocumentResult::Exists => Ok(vec![vec![Scalar::Bool(!docs.is_empty())]]),
             DocumentResult::Documents => docs.into_iter().map(document).collect(),
             DocumentResult::Aggregate(defaults) if docs.is_empty() => Ok(vec![defaults.clone()]),
-            DocumentResult::Aggregate(_) if docs.len() != 1 =>
-                Err(crate::StorageError::engine("expected one aggregate document")),
+            DocumentResult::Aggregate(_) if docs.len() != 1 => Err(crate::StorageError::engine(
+                "expected one aggregate document",
+            )),
             DocumentResult::Projected | DocumentResult::Aggregate(_) => {
                 let columns: Vec<_> = self.columns().collect();
-                docs.into_iter().map(|mut doc| {
-                    columns.iter().map(|(key, ty)| field(&mut doc, key, *ty)).collect()
-                }).collect()
+                docs.into_iter()
+                    .map(|mut doc| {
+                        columns
+                            .iter()
+                            .map(|(key, ty)| field(&mut doc, key, *ty))
+                            .collect()
+                    })
+                    .collect()
             }
         }
     }
@@ -228,7 +239,22 @@ fn push_escaped_pcre(out: &mut String, raw: &str) {
     for ch in raw.chars() {
         if matches!(
             ch,
-            '\\' | '^' | '$' | '.' | '|' | '?' | '*' | '+' | '(' | ')' | '[' | ']' | '{' | '}' | '-' | '#' | '/'
+            '\\' | '^'
+                | '$'
+                | '.'
+                | '|'
+                | '?'
+                | '*'
+                | '+'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '-'
+                | '#'
+                | '/'
         ) {
             out.push('\\');
         }
@@ -258,11 +284,21 @@ pub(crate) struct FoldCaptures {
     pub(crate) group_slots: BTreeSet<(u16, u16)>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SemiJoinLeft<'a> {
+    pub(crate) left_width: u16,
+    pub(crate) right_schema: &'static Schema,
+    pub(crate) captures: &'a RefCell<BTreeSet<FieldId>>,
+}
+
+pub(crate) type DocFields = Vec<(Cow<'static, str>, DocVal)>;
+
 pub(crate) struct Cx<'a> {
     pub(crate) schema: &'static Schema,
     pub(crate) nodes: &'a [TypedNode],
     pub(crate) strip_left_prefix: usize,
     pub(crate) fold: Option<&'a RefCell<FoldCaptures>>,
+    pub(crate) semi_join_left: Option<SemiJoinLeft<'a>>,
     pub(crate) bytes_order_op: &'a Cell<Option<&'static str>>,
     pub(crate) syn: &'a str,
     pub(crate) dialect: DocDialect,
@@ -287,7 +323,11 @@ impl Cx<'_> {
         let full = &self.schema.col(f).path;
         let slice = if self.strip_left_prefix > 0 {
             debug_assert!(full.len() > self.strip_left_prefix);
-            debug_assert!(full[..self.strip_left_prefix].iter().all(|&seg| seg == "left"));
+            debug_assert!(
+                full[..self.strip_left_prefix]
+                    .iter()
+                    .all(|&seg| seg == "left")
+            );
             &full[self.strip_left_prefix..]
         } else {
             full.as_slice()
@@ -296,6 +336,18 @@ impl Cx<'_> {
     }
 
     pub(crate) fn field(&self, f: FieldId) -> DocVal {
+        if let Some(sj) = &self.semi_join_left {
+            if f.0 < sj.left_width {
+                sj.captures.borrow_mut().insert(f);
+                return lit_str(format!("$$l{}", f.0));
+            }
+            let right_path = sj
+                .right_schema
+                .col(FieldId(f.0 - sj.left_width))
+                .path
+                .join(".");
+            return lit_str(format!("${right_path}"));
+        }
         if let Some(cap) = self.fold {
             cap.borrow_mut().fields.insert(f);
             lit_str(format!("$$this.f{}", f.0))
@@ -362,7 +414,9 @@ impl Cx<'_> {
         match self.node(id) {
             ExprNode::ConstBool(b) => d([("$literal", lit_bool(*b))]),
             ExprNode::Field(f) => self.field(*f),
-            ExprNode::GroupSlot { generation, slot, .. } => self.group_slot(*generation, *slot),
+            ExprNode::GroupSlot {
+                generation, slot, ..
+            } => self.group_slot(*generation, *slot),
             ExprNode::Param(p) => d([("$literal", DocVal::Param(*p))]),
             ExprNode::Not(x) => d([("$not", arr([self.test(*x)]))]),
             ExprNode::And(v) | ExprNode::Or(v) if expression_is_fallible(self.nodes, id) => {
@@ -383,7 +437,8 @@ impl Cx<'_> {
                 let name = comparison_name(*op);
                 let ordered = op.is_ordered();
                 if ordered
-                    && (self.ty(*l).kind == ValueKind::Bytes || self.ty(*r).kind == ValueKind::Bytes)
+                    && (self.ty(*l).kind == ValueKind::Bytes
+                        || self.ty(*r).kind == ValueKind::Bytes)
                 {
                     self.record_bytes_order("byte-string ordering");
                 }
@@ -398,7 +453,10 @@ impl Cx<'_> {
                     parts.extend(
                         [*l, *r]
                             .into_iter()
-                            .filter(|x| self.ty(*x).is_enum() && !matches!(self.node(*x), ExprNode::Param(_)))
+                            .filter(|x| {
+                                self.ty(*x).is_enum()
+                                    && !matches!(self.node(*x), ExprNode::Param(_))
+                            })
                             .map(|x| d([("$gte", arr([self.ranked(x), lit_i32(0)]))])),
                     );
                 }
@@ -433,7 +491,10 @@ impl Cx<'_> {
             ExprNode::EqNullable(l, r) => d([("$eq", arr([self.null_or(*l), self.null_or(*r)]))]),
             ExprNode::NeNullable(l, r) => d([("$ne", arr([self.null_or(*l), self.null_or(*r)]))]),
             ExprNode::Coalesce(l, r) => d([("$ifNull", arr([self.agg(*l), self.agg(*r)]))]),
-            ExprNode::Trim(x) => d([("$trim", d([("input", self.agg(*x)), ("chars", lit_str(TRIM_WHITESPACE))]))]),
+            ExprNode::Trim(x) => d([(
+                "$trim",
+                d([("input", self.agg(*x)), ("chars", lit_str(TRIM_WHITESPACE))]),
+            )]),
             ExprNode::Lower(x) => self.unless_null(*x, "$toLower"),
             ExprNode::Upper(x) => self.unless_null(*x, "$toUpper"),
             ExprNode::ByteLen(x) => self.unless_null(*x, "$strLenBytes"),
@@ -461,7 +522,10 @@ impl Cx<'_> {
                 let found = d([(
                     "$gte",
                     arr([
-                        d([("$indexOfBytes", arr([input.clone(), d([("$literal", DocVal::Param(*p))])]))]),
+                        d([(
+                            "$indexOfBytes",
+                            arr([input.clone(), d([("$literal", DocVal::Param(*p))])]),
+                        )]),
                         lit_i32(0),
                     ]),
                 )]);
@@ -487,7 +551,10 @@ impl Cx<'_> {
                     .collect();
                 d([(
                     "$switch",
-                    d([("branches", DocVal::Arr(branches)), ("default", self.agg(*else_expr))]),
+                    d([
+                        ("branches", DocVal::Arr(branches)),
+                        ("default", self.agg(*else_expr)),
+                    ]),
                 )])
             }
             _ => unreachable!("unsupported expression node rejected by validate_nodes"),
@@ -531,7 +598,9 @@ impl Cx<'_> {
     pub(crate) fn matcher(&self, id: ExprId) -> DocVal {
         let field = |x: ExprId| match self.node(x) {
             ExprNode::Field(f) => Some(self.path(*f)),
-            ExprNode::GroupSlot { generation, slot, .. } => Some(format!("{}g{generation}_{slot}", self.syn)),
+            ExprNode::GroupSlot {
+                generation, slot, ..
+            } => Some(format!("{}g{generation}_{slot}", self.syn)),
             _ => None,
         };
         let param = |x: ExprId| match self.node(x) {
@@ -542,14 +611,15 @@ impl Cx<'_> {
             DocVal::Doc(vec![(Cow::Owned(path), d([(op, value)]))])
         };
         let many = |op: &'static str, v: &[ExprId]| {
-            d([(op, DocVal::Arr(v.iter().map(|x| self.matcher(*x)).collect()))])
+            d([(
+                op,
+                DocVal::Arr(v.iter().map(|x| self.matcher(*x)).collect()),
+            )])
         };
 
         match self.node(id) {
             ExprNode::ConstBool(true) => DocVal::Doc(Vec::new()),
-            ExprNode::And(_) | ExprNode::Or(_)
-                if expression_is_fallible(self.nodes, id) =>
-            {
+            ExprNode::And(_) | ExprNode::Or(_) if expression_is_fallible(self.nodes, id) => {
                 // The expression keeps every conjunct in order. The safe prefix also runs as
                 // an ordinary match, so both forms must accept a row.
                 let checked = d([("$expr", self.agg(id))]);
@@ -562,13 +632,17 @@ impl Cx<'_> {
             ExprNode::Or(v) => many("$or", v),
             ExprNode::Not(x) => d([("$nor", arr([self.matcher(*x)]))]),
             ExprNode::Field(f) => DocVal::Doc(vec![(Cow::Owned(self.path(*f)), lit_bool(true))]),
-            ExprNode::GroupSlot { generation, slot, .. } => {
-                DocVal::Doc(vec![(Cow::Owned(format!("{}g{generation}_{slot}", self.syn)), lit_bool(true))])
-            }
+            ExprNode::GroupSlot {
+                generation, slot, ..
+            } => DocVal::Doc(vec![(
+                Cow::Owned(format!("{}g{generation}_{slot}", self.syn)),
+                lit_bool(true),
+            )]),
             ExprNode::Cmp(op, l, r) => {
                 let ordered = op.is_ordered();
                 if ordered
-                    && (self.ty(*l).kind == ValueKind::Bytes || self.ty(*r).kind == ValueKind::Bytes)
+                    && (self.ty(*l).kind == ValueKind::Bytes
+                        || self.ty(*r).kind == ValueKind::Bytes)
                 {
                     self.record_bytes_order("byte-string ordering");
                 }
@@ -630,12 +704,14 @@ impl Cx<'_> {
         &self,
         keys: &[SortSpec],
         materialize: bool,
-    ) -> (Vec<(Cow<'static, str>, DocVal)>, Vec<(Cow<'static, str>, DocVal)>) {
+    ) -> (DocFields, DocFields) {
         let (mut computed, mut spec, mut seen) = (Vec::new(), Vec::new(), Vec::<String>::new());
         for (i, k) in keys.iter().enumerate() {
             let direct = match self.node(k.expr) {
                 ExprNode::Field(f) if !self.ty(k.expr).is_enum() => Some(self.path(*f)),
-                ExprNode::GroupSlot { generation, slot, .. } if !self.ty(k.expr).is_enum() => {
+                ExprNode::GroupSlot {
+                    generation, slot, ..
+                } if !self.ty(k.expr).is_enum() => {
                     Some(format!("{}g{generation}_{slot}", self.syn))
                 }
                 _ => None,
@@ -662,7 +738,10 @@ impl Cx<'_> {
 
     fn sort(&self, keys: &[SortSpec], out: &mut Vec<DocVal>) {
         let (computed, spec) = self.sort_fields(keys, false);
-        let temporaries: Vec<DocVal> = computed.iter().map(|(name, _)| lit_str(name.as_ref())).collect();
+        let temporaries: Vec<DocVal> = computed
+            .iter()
+            .map(|(name, _)| lit_str(name.as_ref()))
+            .collect();
         if !computed.is_empty() {
             out.push(d([("$addFields", DocVal::Doc(computed))]));
         }
@@ -700,7 +779,9 @@ impl Cx<'_> {
 
             let left_path = self.path(left_key);
             let right_path = match sj.right.groups.last() {
-                Some(segment) => format!("{}g{}_{}", self.syn, segment.group.generation, right_slot),
+                Some(segment) => {
+                    format!("{}g{}_{}", self.syn, segment.group.generation, right_slot)
+                }
                 None => right_col.path.join("."),
             };
 
@@ -721,10 +802,39 @@ impl Cx<'_> {
                 d([("$expr", d([("$and", DocVal::Arr(match_preds))]))]),
             )]));
         }
+        if let Some(res) = &sj.residual {
+            validate_nodes(&res.nodes, self.dialect)?;
+            let left_captures = RefCell::new(BTreeSet::new());
+            let res_cx = Cx {
+                schema: res.schema,
+                nodes: &res.nodes,
+                strip_left_prefix: 0,
+                fold: None,
+                semi_join_left: Some(SemiJoinLeft {
+                    left_width: res.left_width,
+                    right_schema: sj.right.schema,
+                    captures: &left_captures,
+                }),
+                bytes_order_op: self.bytes_order_op,
+                syn: self.syn,
+                dialect: self.dialect,
+            };
+            let res_expr = res_cx.test(res.root);
+            for lf in left_captures.into_inner() {
+                let_vars.push((
+                    Cow::Owned(format!("l{}", lf.0)),
+                    lit_str(format!("$left.{}", self.path(lf))),
+                ));
+            }
+            foreign.push(d([("$match", d([("$expr", res_expr)]))]));
+        }
         foreign.push(d([("$limit", lit_i64(1))]));
         foreign.push(d([(
             "$project",
-            d([("_id", lit_i32(0)), ("matched", d([("$literal", lit_bool(true))]))]),
+            d([
+                ("_id", lit_i32(0)),
+                ("matched", d([("$literal", lit_bool(true))])),
+            ]),
         )]));
 
         out.push(d([("$replaceWith", d([("left", lit_str("$$ROOT"))]))]));
@@ -745,7 +855,11 @@ impl Cx<'_> {
         Ok(())
     }
 
-    fn compile_groups(&self, groups: &[GroupSegment], out: &mut Vec<DocVal>) -> Result<(), DocShapeRefusal> {
+    fn compile_groups(
+        &self,
+        groups: &[GroupSegment],
+        out: &mut Vec<DocVal>,
+    ) -> Result<(), DocShapeRefusal> {
         for seg in groups {
             let order = self.compile_block_slice(&seg.blocks, out)?;
             self.compile_group_stage(&seg.group, &order, out)?;
@@ -761,8 +875,14 @@ impl Cx<'_> {
     fn consume_stage(&self, order: &[SortSpec], empty: bool, out: &mut Vec<DocVal>) {
         self.counted_rows(lit_str("$$ROOT"), order, out);
         let comparison = if empty { "$eq" } else { "$gt" };
-        out.push(d([("$match", d([(COUNTED_TOTAL_FIELD, d([(comparison, lit_i64(0))]))]))]));
-        out.push(d([("$replaceWith", lit_str(format!("${COUNTED_ROW_FIELD}")))]));
+        out.push(d([(
+            "$match",
+            d([(COUNTED_TOTAL_FIELD, d([(comparison, lit_i64(0))]))]),
+        )]));
+        out.push(d([(
+            "$replaceWith",
+            lit_str(format!("${COUNTED_ROW_FIELD}")),
+        )]));
     }
 
     fn compile_block_slice(
@@ -774,14 +894,94 @@ impl Cx<'_> {
         let mut in_id_order = false;
 
         for (index, block) in blocks.iter().enumerate() {
+            if let Some(gw) = &block.group_window {
+                if gw
+                    .order
+                    .iter()
+                    .any(|k| self.ty(k.expr).kind == ValueKind::Bytes)
+                {
+                    self.record_bytes_order("order by a byte string");
+                }
+                if !gw.order.is_empty() {
+                    self.sort(&gw.order, out);
+                } else if !in_id_order {
+                    out.push(d([("$sort", d([("_id", lit_i32(1))]))]));
+                }
+                let group_id = if gw.keys.is_empty() {
+                    null()
+                } else {
+                    DocVal::Doc(
+                        gw.keys
+                            .iter()
+                            .enumerate()
+                            .map(|(ki, &ke)| {
+                                (Cow::Owned(format!("k{ki}")), self.group_key_expr(ke))
+                            })
+                            .collect(),
+                    )
+                };
+                let rows_field = format!("{}gw_rows", self.syn);
+                let rows_ref = lit_str(format!("${rows_field}"));
+                out.push(d([(
+                    "$group",
+                    DocVal::Doc(vec![
+                        (Cow::Borrowed("_id"), group_id),
+                        (
+                            Cow::Owned(rows_field.clone()),
+                            d([("$push", lit_str("$$ROOT"))]),
+                        ),
+                    ]),
+                )]));
+                let sliced = match gw.window {
+                    PhysicalWindow::Empty => DocVal::Arr(Vec::new()),
+                    PhysicalWindow::Unbounded => rows_ref.clone(),
+                    PhysicalWindow::Take(take) => {
+                        d([("$slice", arr([rows_ref.clone(), DocVal::Param(take)]))])
+                    }
+                    PhysicalWindow::Offset {
+                        skip,
+                        take: Some(take),
+                    } => d([(
+                        "$slice",
+                        arr([rows_ref.clone(), DocVal::Param(skip), DocVal::Param(take)]),
+                    )]),
+                    PhysicalWindow::Offset { skip, take: None } => d([(
+                        "$slice",
+                        arr([
+                            rows_ref.clone(),
+                            DocVal::Param(skip),
+                            d([("$max", arr([lit_i32(1), d([("$size", rows_ref.clone())])]))]),
+                        ]),
+                    )]),
+                };
+                out.push(d([(
+                    "$project",
+                    DocVal::Doc(vec![
+                        (Cow::Borrowed("_id"), lit_i32(0)),
+                        (Cow::Owned(rows_field.clone()), sliced),
+                    ]),
+                )]));
+                out.push(d([("$unwind", rows_ref.clone())]));
+                out.push(d([("$replaceWith", rows_ref)]));
+                established.clear();
+                in_id_order = false;
+                continue;
+            }
             // Establish the input order before a fallible predicate. Sorting its
             // output to implement a limit would force all later predicates.
             let checked = block.checked_filter(self.nodes);
-            if checked && block.window != PhysicalWindow::Unbounded && established.is_empty() && !in_id_order {
+            if checked
+                && block.window != PhysicalWindow::Unbounded
+                && established.is_empty()
+                && !in_id_order
+            {
                 out.push(d([("$sort", d([("_id", lit_i32(1))]))]));
                 in_id_order = true;
             }
-            if let Some(f) = block.filter.filter(|_| !checked || block.window != PhysicalWindow::Empty) {
+            if let Some(f) = block
+                .filter
+                .filter(|_| !checked || block.window != PhysicalWindow::Empty)
+            {
                 if checked && block.window != PhysicalWindow::Unbounded {
                     // A match can migrate into the source cursor and evaluate
                     // the rest of its batch. Keep this decision on the current
@@ -789,7 +989,10 @@ impl Cx<'_> {
                     if let Some(prefix) = self.safe_prefix(f) {
                         out.push(d([("$match", prefix)]));
                     }
-                    let keep = d([("$cond", arr([self.test(f), lit_str("$$KEEP"), lit_str("$$PRUNE")]))]);
+                    let keep = d([(
+                        "$cond",
+                        arr([self.test(f), lit_str("$$KEEP"), lit_str("$$PRUNE")]),
+                    )]);
                     out.push(d([("$redact", keep)]));
                 } else {
                     out.push(d([("$match", self.matcher(f))]));
@@ -799,7 +1002,10 @@ impl Cx<'_> {
                 self.compile_semi_join(sj, out)?;
             }
             if let PhysicalOrdering::By(keys) = &block.ordering {
-                if keys.iter().any(|k| self.ty(k.expr).kind == ValueKind::Bytes) {
+                if keys
+                    .iter()
+                    .any(|k| self.ty(k.expr).kind == ValueKind::Bytes)
+                {
                     self.record_bytes_order("order by a byte string");
                 }
                 // The block already includes the effective stable tie breakers.
@@ -810,10 +1016,11 @@ impl Cx<'_> {
             let later_stage = index + 1 < blocks.len();
             let windowed = block.window != PhysicalWindow::Unbounded;
             let drain_filter = checked && later_stage && !windowed;
-            let next_checks_input = blocks.get(index + 1)
+            let next_checks_input = blocks
+                .get(index + 1)
                 .is_some_and(|next| next.checked_filter(self.nodes) || next.checked_order());
-            let protect_sort = (block.checked_order() && (block.window == PhysicalWindow::Empty
-                || (later_stage && !windowed)))
+            let protect_sort = (block.checked_order()
+                && (block.window == PhysicalWindow::Empty || (later_stage && !windowed)))
                 || (next_checks_input && !established.is_empty() && !windowed);
             if drain_filter || protect_sort {
                 let empty = block.window == PhysicalWindow::Empty;
@@ -832,7 +1039,10 @@ impl Cx<'_> {
             match block.window {
                 PhysicalWindow::Unbounded => {}
                 PhysicalWindow::Empty => {
-                    out.push(d([("$match", d([("_id", d([("$exists", lit_bool(false))]))]))]));
+                    out.push(d([(
+                        "$match",
+                        d([("_id", d([("$exists", lit_bool(false))]))]),
+                    )]));
                 }
                 PhysicalWindow::Take(take) => out.push(d([("$limit", DocVal::Param(take))])),
                 PhysicalWindow::Offset { skip, take } => {
@@ -906,6 +1116,7 @@ fn compile_subquery(
         nodes: &sub.nodes,
         strip_left_prefix: 0,
         fold: None,
+        semi_join_left: None,
         bytes_order_op,
         syn: &syn_prefix,
         dialect,
@@ -1034,7 +1245,10 @@ impl DocumentCompiler {
                     "$set",
                     d([(
                         "_id",
-                        d([("left", lit_str("$left._id")), ("right", lit_str("$right._id"))]),
+                        d([
+                            ("left", lit_str("$left._id")),
+                            ("right", lit_str("$right._id")),
+                        ]),
                     )]),
                 )]));
 
@@ -1045,6 +1259,7 @@ impl DocumentCompiler {
                         nodes: &tpl.nodes,
                         strip_left_prefix: strip_left,
                         fold: None,
+                        semi_join_left: None,
                         bytes_order_op: &bytes_order_op,
                         syn: &syn_prefix,
                         dialect,
@@ -1063,6 +1278,7 @@ impl DocumentCompiler {
             nodes: &tpl.nodes,
             strip_left_prefix: 0,
             fold: None,
+            semi_join_left: None,
             bytes_order_op: &bytes_order_op,
             syn: &syn_prefix,
             dialect,
@@ -1124,7 +1340,9 @@ impl DocumentCompiler {
             }
             TerminalDemand::Aggregate(ops) => {
                 cx.compile_aggregate_demand(ops, &tpl.projection_checks, &tpl.blocks, &mut out)?;
-                let defaults = ops.iter().map(|op| op.empty_scalar())
+                let defaults = ops
+                    .iter()
+                    .map(|op| op.empty_scalar())
                     .collect::<Result<_, _>>()
                     .map_err(|_| DocShapeRefusal::Operator("non-numeric sum total"))?;
                 DocumentResult::Aggregate(defaults)
@@ -1139,8 +1357,10 @@ impl DocumentCompiler {
                         (Cow::Borrowed("_id"), null()),
                         (Cow::Borrowed("n"), d([("$sum", lit_i32(1))])),
                     ];
-                    fields.extend(cx.projected_fields(&tpl.projection_checks)
-                        .map(|(name, value)| (name, d([("$min", present(value))]))));
+                    fields.extend(
+                        cx.projected_fields(&tpl.projection_checks)
+                            .map(|(name, value)| (name, d([("$min", present(value))]))),
+                    );
                     out.push(d([("$group", DocVal::Doc(fields))]));
                 }
                 DocumentResult::Count
@@ -1148,18 +1368,20 @@ impl DocumentCompiler {
             TerminalDemand::Exists => {
                 out.push(d([("$limit", lit_i64(1))]));
                 let mut fields = vec![(Cow::Borrowed("_id"), lit_i32(1))];
-                fields.extend(cx.projected_fields(&tpl.projection_checks)
-                    .map(|(name, value)| (name, present(value))));
+                fields.extend(
+                    cx.projected_fields(&tpl.projection_checks)
+                        .map(|(name, value)| (name, present(value))),
+                );
                 out.push(d([("$project", DocVal::Doc(fields))]));
                 DocumentResult::Exists
             }
         };
 
         let bytes_order_op = bytes_order_op.get();
-        if !dialect.bytes_order {
-            if let Some(op) = bytes_order_op {
-                return Err(DocShapeRefusal::Operator(op));
-            }
+        if !dialect.bytes_order
+            && let Some(op) = bytes_order_op
+        {
+            return Err(DocShapeRefusal::Operator(op));
         }
 
         Ok(DocPipeline {
@@ -1195,16 +1417,17 @@ pub fn compile_filter_matcher_with_dialect(
         nodes: &tpl.nodes,
         strip_left_prefix: 0,
         fold: None,
+        semi_join_left: None,
         bytes_order_op: &bytes_order_op,
         syn: &syn_prefix,
         dialect,
     };
     let doc = cx.matcher(filter);
     let bytes_op = bytes_order_op.get();
-    if !dialect.bytes_order {
-        if let Some(op) = bytes_op {
-            return Err(DocShapeRefusal::Operator(op));
-        }
+    if !dialect.bytes_order
+        && let Some(op) = bytes_op
+    {
+        return Err(DocShapeRefusal::Operator(op));
     }
     Ok((doc, bytes_op))
 }
@@ -1275,6 +1498,7 @@ mod tests {
             local_order_len: 0,
             ordering: PhysicalOrdering::Unordered,
             window: PhysicalWindow::Unbounded,
+            group_window: None,
         }
     }
 
@@ -1330,7 +1554,10 @@ mod tests {
         assert!(dbg.contains("$toLower"), "{dbg}");
         assert!(dbg.contains("SuffixRegex(ParamId(0))"), "{dbg}");
         assert!(dbg.contains("$trunc"), "{dbg}");
-        assert!(dbg.contains(OVERFLOW_TAG) && dbg.contains(ZERO_DIVISOR_TAG), "{dbg}");
+        assert!(
+            dbg.contains(OVERFLOW_TAG) && dbg.contains(ZERO_DIVISOR_TAG),
+            "{dbg}"
+        );
     }
 
     #[test]
@@ -1382,10 +1609,7 @@ mod tests {
             kind: PhysicalJoinKind::Left,
             relation_slot: RelationSlot(1),
             right: right.clone(),
-            key_pairs: vec![
-                (FieldId(1), FieldId(0)),
-                (FieldId(2), FieldId(1)),
-            ],
+            key_pairs: vec![(FieldId(1), FieldId(0)), (FieldId(2), FieldId(1))],
             left_width: Line::LEAVES as u16,
             filters: vec![is_not_null],
         };
@@ -1414,6 +1638,7 @@ mod tests {
             relation_slot: RelationSlot(1),
             presence: true,
             key_pairs: vec![(FieldId(1), FieldId(0)), (FieldId(2), FieldId(1))],
+            residual: None,
             right,
         });
         let stpl = PhysicalTemplate {

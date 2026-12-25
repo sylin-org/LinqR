@@ -1,7 +1,7 @@
 use linqr::prelude::*;
 use linqr_store::{
-    eval_fused_count, eval_fused_multi_exists, lower_to_physical,
-    relation_rows, PhysicalOrdering, Fetch,
+    Fetch, PhysicalOrdering, eval_fused_count, eval_fused_multi_exists, lower_to_physical,
+    relation_rows,
 };
 
 #[test]
@@ -58,7 +58,8 @@ fn checked_work_belongs_to_its_producing_stage() {
     let plain = i64::plan().distinct().take(0);
     for limit in [None, Some(1)] {
         for (plan, checked) in [(&*fold, true), (&*key, true), (&*plain, false)] {
-            let (tpl, _) = lower_to_physical(None, &plan.clone().counting(limit), Fetch::All).unwrap();
+            let (tpl, _) =
+                lower_to_physical(None, &plan.clone().counting(limit), Fetch::All).unwrap();
             assert_eq!(tpl.groups[0].must_evaluate, checked);
             assert!(tpl.projection_checks.is_empty());
         }

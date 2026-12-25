@@ -1,7 +1,7 @@
 //! `#[rules]` domain vocabulary (including declarative `#[must]` / `#[should]` invariants).
 
 use proc_macro2::{Group, Ident, TokenStream as Tokens, TokenTree};
-use quote::{format_ident, quote, ToTokens};
+use quote::{ToTokens, format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::visit_mut::{self, VisitMut};
 use syn::{
@@ -75,15 +75,14 @@ fn harvest_doc(attrs: &[Attribute]) -> Option<String> {
         if !attr.path().is_ident("doc") {
             continue;
         }
-        if let Meta::NameValue(nv) = &attr.meta {
-            if let Expr::Lit(ExprLit {
+        if let Meta::NameValue(nv) = &attr.meta
+            && let Expr::Lit(ExprLit {
                 lit: Lit::Str(s), ..
             }) = &nv.value
-            {
-                let trimmed = s.value().trim().to_owned();
-                if !trimmed.is_empty() {
-                    lines.push(trimmed);
-                }
+        {
+            let trimmed = s.value().trim().to_owned();
+            if !trimmed.is_empty() {
+                lines.push(trimmed);
             }
         }
     }
@@ -174,7 +173,10 @@ fn expand_impl(mut item: ItemImpl) -> syn::Result<Tokens> {
                 let spec: RuleSpec = attr.parse_args()?;
                 let code = spec.code;
                 if !codes.insert(code.value()) {
-                    return Err(Error::new(code.span(), format!("duplicate rule code `{}`", code.value())));
+                    return Err(Error::new(
+                        code.span(),
+                        format!("duplicate rule code `{}`", code.value()),
+                    ));
                 }
                 let desc = spec
                     .description
@@ -256,21 +258,22 @@ fn expand_impl(mut item: ItemImpl) -> syn::Result<Tokens> {
 }
 
 fn rule_column_type(ty: &Type) -> Tokens {
-    if let Type::Reference(r) = ty {
-        if r.mutability.is_none() {
-            match r.elem.as_ref() {
-                Type::Path(p) if p.qself.is_none() && p.path.is_ident("str") => {
-                    return quote!(::std::string::String);
-                }
-                Type::Slice(s) => {
-                    if let Type::Path(p) = s.elem.as_ref() {
-                        if p.qself.is_none() && p.path.is_ident("u8") {
-                            return quote!(::std::vec::Vec<u8>);
-                        }
-                    }
-                }
-                _ => {}
+    if let Type::Reference(r) = ty
+        && r.mutability.is_none()
+    {
+        match r.elem.as_ref() {
+            Type::Path(p) if p.qself.is_none() && p.path.is_ident("str") => {
+                return quote!(::std::string::String);
             }
+            Type::Slice(s) => {
+                if let Type::Path(p) = s.elem.as_ref()
+                    && p.qself.is_none()
+                    && p.path.is_ident("u8")
+                {
+                    return quote!(::std::vec::Vec<u8>);
+                }
+            }
+            _ => {}
         }
     }
     ty.to_token_stream()

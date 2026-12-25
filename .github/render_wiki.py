@@ -2,7 +2,7 @@
 """Render docs/wiki as the pages the GitHub wiki serves, or compare them with a wiki checkout.
 
 A lesson link becomes a wiki URL. A link into the repository becomes a link to that file on the
-main branch. The `<!-- example: name -->` markers stay in the repository.
+main branch. The example and source markers stay in the repository.
 
 Missing or out-of-tree repository links fail the check before any pages are written.
 """
@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "docs" / "wiki"
 REPOSITORY = "https://github.com/sylin-org/LinqR"
 LINK = re.compile(r"\]\(([^)\s]+)\)")
-MARKER = re.compile(r"<!-- example: [a-z0-9_]+ -->")
+MARKER = re.compile(r"<!-- (?:example: [a-z0-9_]+|source: [\w./-]+) -->")
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("out", nargs="?", type=Path, help="write the rendered pages into this directory")

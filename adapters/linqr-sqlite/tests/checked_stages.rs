@@ -1,6 +1,6 @@
 use linqr::prelude::*;
-use linqr_sqlite::{compile_relational, RelationalDialect, Sqlite};
-use linqr_store::{lower_to_physical, StorageError, Fetch};
+use linqr_sqlite::{RelationalDialect, Sqlite, compile_relational};
+use linqr_store::{Fetch, StorageError, lower_to_physical};
 
 #[derive(Queryable)]
 struct Reading {
@@ -29,7 +29,9 @@ fn infallible_count_and_exists_keep_direct_indexable_predicates() {
         for (limit, expected) in [
             (
                 None,
-                format!("SELECT COUNT(*) FROM \"readings\" AS _q0 WHERE (_q0.\"id\" = {placeholder})"),
+                format!(
+                    "SELECT COUNT(*) FROM \"readings\" AS _q0 WHERE (_q0.\"id\" = {placeholder})"
+                ),
             ),
             (
                 Some(1),
@@ -38,7 +40,8 @@ fn infallible_count_and_exists_keep_direct_indexable_predicates() {
                 ),
             ),
         ] {
-            let (template, _) = lower_to_physical(None, &(*filter).clone().counting(limit), Fetch::All).unwrap();
+            let (template, _) =
+                lower_to_physical(None, &(*filter).clone().counting(limit), Fetch::All).unwrap();
             let compiled = compile_relational(&template, dialect, false).unwrap();
             assert_eq!(compiled.render_sql(dialect.placeholder_style()), expected);
         }
@@ -47,14 +50,20 @@ fn infallible_count_and_exists_keep_direct_indexable_predicates() {
 
 #[test]
 fn summary_checks_the_selected_rows_after_one_window() {
-    let summary = Reading::plan().order_by(|r| r.id).take(2)
+    let summary = Reading::plan()
+        .order_by(|r| r.id)
+        .take(2)
         .select(|r| r.numerator / r.denominator)
         .aggregate(|g| g.count());
     let (template, _) = lower_to_physical(None, summary.plan(), Fetch::All).unwrap();
     assert_eq!(template.projection_checks.len(), 1);
-    for dialect in [RelationalDialect::SqliteChecked, RelationalDialect::Postgres] {
+    for dialect in [
+        RelationalDialect::SqliteChecked,
+        RelationalDialect::Postgres,
+    ] {
         let sql = compile_relational(&template, dialect, false)
-            .unwrap().render_sql(dialect.placeholder_style());
+            .unwrap()
+            .render_sql(dialect.placeholder_style());
         assert_eq!(sql.matches(" LIMIT ").count(), 1, "{sql}");
         let (_, check) = sql.split_once(" LIMIT ").unwrap();
         assert!(check.contains("denominator"), "{sql}");
@@ -64,8 +73,16 @@ fn summary_checks_the_selected_rows_after_one_window() {
 #[tokio::test]
 async fn checked_work_survives_indexed_filters_windows_and_terminals() -> Result<(), StorageError> {
     let rows = [
-        Reading { id: 1, numerator: 10, denominator: 2 },
-        Reading { id: 2, numerator: i64::MAX, denominator: 0 },
+        Reading {
+            id: 1,
+            numerator: 10,
+            denominator: 2,
+        },
+        Reading {
+            id: 2,
+            numerator: i64::MAX,
+            denominator: 0,
+        },
     ];
     let db = Sqlite::in_memory()?;
     let table_owned = db.create_table_named::<Reading>("checked_readings")?;
@@ -79,7 +96,8 @@ async fn checked_work_survives_indexed_filters_windows_and_terminals() -> Result
         table
             .query(|r| r.numerator + 1 > 0)
             .query(|r| r.id == 1)
-            .count().await,
+            .count()
+            .await,
         Err(StorageError::Eval(linqr::EvalError::ArithmeticOverflow))
     ));
     assert_eq!(
@@ -93,7 +111,8 @@ async fn checked_work_survives_indexed_filters_windows_and_terminals() -> Result
     assert_eq!(
         table
             .query(q!(|r| r.id == 2 || r.numerator / r.denominator > 0))
-            .count().await?,
+            .count()
+            .await?,
         2
     );
     assert!(matches!(
@@ -109,7 +128,8 @@ async fn checked_work_survives_indexed_filters_windows_and_terminals() -> Result
         table
             .with(selected.on(|r, s| r.id == s.id))
             .query(|r| r.numerator + 1 > 0)
-            .count().await?,
+            .count()
+            .await?,
         1
     );
     assert!(checked_filter.on(table).exists().await?);
@@ -137,9 +157,21 @@ async fn projection_only_observes_visible_rows_in_rows_and_monitors() -> anyhow:
     let db = Sqlite::in_memory()?;
     let table_owned = db.create_table::<Reading>()?;
     db.insert(&[
-        Reading { id: 1, numerator: i64::MAX, denominator: 0 },
-        Reading { id: 2, numerator: -1, denominator: 1 },
-        Reading { id: 3, numerator: -2, denominator: 1 },
+        Reading {
+            id: 1,
+            numerator: i64::MAX,
+            denominator: 0,
+        },
+        Reading {
+            id: 2,
+            numerator: -1,
+            denominator: 1,
+        },
+        Reading {
+            id: 3,
+            numerator: -2,
+            denominator: 1,
+        },
     ])?;
     let table = &table_owned;
     let selected = Reading::plan()
@@ -156,9 +188,11 @@ async fn projection_only_observes_visible_rows_in_rows_and_monitors() -> anyhow:
     drop(cursor);
 
     let watched = std::sync::Mutex::new(Vec::new());
-    let (_, report) = selected.on(table)
+    let (_, report) = selected
+        .on(table)
         .observe(Monitor::new().on_item(|n: &i64, _| watched.lock().unwrap().push(*n)))
-        .all().await?;
+        .all()
+        .await?;
     assert_eq!(*watched.lock().unwrap(), [0]);
     assert_eq!(report.progress.yielded, 1);
     Ok(())
@@ -189,12 +223,12 @@ async fn wide_grouped_sums_keep_numeric_order() -> anyhow::Result<()> {
         .group_by(|r| r.id < 2)
         .select(|g| (g.key(), g.units.sum()))
         .order_by(|r| r.1);
-    assert_eq!(p.on(table).all().await?, [(true, max + 1), (false, max * 2)]);
-    assert_eq!(p.on(table).take(1).sum(|r| r.1).await?, max + 1);
     assert_eq!(
-        p.on(table).avg(|r| r.1).await?,
-        p.on(&rows).avg(|r| r.1)?
+        p.on(table).all().await?,
+        [(true, max + 1), (false, max * 2)]
     );
+    assert_eq!(p.on(table).take(1).sum(|r| r.1).await?, max + 1);
+    assert_eq!(p.on(table).avg(|r| r.1).await?, p.on(&rows).avg(|r| r.1)?);
     assert!(matches!(
         p.on(table).sum(|r| r.1).await,
         Err(StorageError::Eval(linqr::EvalError::ArithmeticOverflow))
@@ -203,7 +237,8 @@ async fn wide_grouped_sums_keep_numeric_order() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn streaming_sqlite_cursor_evaluates_lazily_counts_on_request_and_aborts_on_drop() -> anyhow::Result<()> {
+async fn streaming_sqlite_cursor_evaluates_lazily_counts_on_request_and_aborts_on_drop()
+-> anyhow::Result<()> {
     let db = Sqlite::in_memory()?;
     let table_owned = db.create_table_named::<Reading>("streaming_readings")?;
     let mut seed: Vec<Reading> = (1..=80)
@@ -328,16 +363,23 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
     let db = Sqlite::in_memory()?;
     let table = db.create_table::<Entry>()?;
     db.insert(&rows)?;
-    let visible = Permit::new(
+    let visible = Permit::new(Entry::rule(|r| r.active), Guard::allow_unclassified(), ());
+    let denied = Permit::new(
         Entry::rule(|r| r.active),
-        Guard::allow_unclassified(),
+        Guard::allow_unclassified().with(HideId),
         (),
     );
-    let denied = Permit::new(Entry::rule(|r| r.active), Guard::allow_unclassified().with(HideId), ());
     // Both capabilities restrict rows, including a field denied to caller filters.
     let restrict_ids = Permit::from(Entry::rule(|r| r.id < 4));
     let layered = || table.under(&denied).under(&restrict_ids);
-    assert_eq!(db.blocking().table::<Entry>().under(&denied).under(&restrict_ids).sum(|r| r.score)?, 6);
+    assert_eq!(
+        db.blocking()
+            .table::<Entry>()
+            .under(&denied)
+            .under(&restrict_ids)
+            .sum(|r| r.score)?,
+        6
+    );
     assert_eq!(layered().sum(|r| r.score).await?, 6);
     assert_eq!(
         layered().select(|r| r.score).rows().pull(3).await?.unwrap(),
@@ -356,11 +398,22 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
             }
         }
     }
-    let deny = |name| Permit::from_guard(Guard::allow_unclassified().with(HideProjection(name)), ());
-    let window = Entry::plan().order_by(|e| e.score)
-        .prepare_seek(None, 2)?.into_windowed_plan();
-    let refused = window
-        .order_by(|e| (e.id, if e.id > 0 { SortDir::Asc } else { SortDir::Desc }));
+    let deny =
+        |name| Permit::from_guard(Guard::allow_unclassified().with(HideProjection(name)), ());
+    let window = Entry::plan()
+        .order_by(|e| e.score)
+        .prepare_seek(None, 2)?
+        .into_windowed_plan();
+    let refused = window.order_by(|e| {
+        (
+            e.id,
+            if e.id > 0 {
+                SortDir::Asc
+            } else {
+                SortDir::Desc
+            },
+        )
+    });
     let prefixed = Entry::plan().query(|e| e.active).then(&refused);
     for plan in [&refused, &prefixed] {
         let rule = deny("id");
@@ -385,16 +438,20 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
         assert_eq!(rows.under(&unrelated).ask(&count)?, 2);
     }
 
-    let ordered = Entry::plan()
-        .order_by(|r| r.score)
-        .select(|r| r.label.clone());
+    let ordered = Entry::plan().order_by(|r| r.score).select(|r| r.label);
     let first = ordered.seek_after(None, 2);
     assert_eq!(first.plan().projections().len(), 3);
     let local = (&rows).under(&visible).ask(&first)?;
     assert_eq!(local.items, ["r2", "r3"]);
     assert_eq!(table.under(&visible).ask(&first).await?, local);
     let unscoped = (&table).ask(&first);
-    assert!(table.explain(&first).await?.logical.contains("seek_after(limit=2)"));
+    assert!(
+        table
+            .explain(&first)
+            .await?
+            .logical
+            .contains("seek_after(limit=2)")
+    );
     assert_eq!(unscoped.await?.items, ["r1", "r2"]);
 
     let next = ordered.seek_after(local.next_cursor.as_ref(), 2);
@@ -412,7 +469,7 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
     let forbidden = Entry::plan()
         .query(|r| r.id > 0)
         .order_by(|r| r.score)
-        .select(|r| r.label.clone())
+        .select(|r| r.label)
         .seek_after(None, 0);
     assert!(matches!(table.under(&denied).ask(&forbidden).await,
         Err(GuardedError::Denied(d)) if d.field == "id"));
@@ -425,10 +482,14 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
         assert!(matches!(table.under(&denied).ask(page).await,
             Err(GuardedError::Denied(d)) if d.field == "id"));
     }
-    assert!(matches!((&rows).under(&visible).ask(&zero),
-        Err(GuardedError::Source(SeekError::ZeroLimit))));
-    assert!(matches!(table.under(&visible).ask(&zero).await,
-        Err(GuardedError::Source(SeekError::ZeroLimit))));
+    assert!(matches!(
+        (&rows).under(&visible).ask(&zero),
+        Err(GuardedError::Source(SeekError::ZeroLimit))
+    ));
+    assert!(matches!(
+        table.under(&visible).ask(&zero).await,
+        Err(GuardedError::Source(SeekError::ZeroLimit))
+    ));
     Ok(())
 }
 
@@ -445,10 +506,13 @@ async fn inspection_uses_the_prepared_question_or_its_refusal() -> anyhow::Resul
     let policy = Policy::<Issue>::new().must("valid", "id != 2", |r| r.id != 2)?;
     let saved = Issue::plan().audit(&policy);
     let direct = db.blocking().table::<Issue>();
-    let expected = table.matching(policy.failing()).explain().await?;
+    let expected = table.query(policy.failing().test()).explain().await?;
     let actual = table.explain(&saved).await?;
     assert_eq!(actual.steps, expected.steps);
-    assert_ne!(actual.steps, table.explain(&Issue::plan().all()).await?.steps);
+    assert_ne!(
+        actual.steps,
+        table.explain(&Issue::plan().all()).await?.steps
+    );
     assert_eq!(saved.plan().stages().len(), 1);
     assert_eq!(direct.ask(&saved)?[0].0.id, 2);
     assert_eq!((&table).audit(&policy).await?[0].0.id, 2);
@@ -462,10 +526,7 @@ async fn inspection_uses_the_prepared_question_or_its_refusal() -> anyhow::Resul
     ] {
         let inspection = table.explain(&question).await.unwrap_err();
         let refusal = inspection.reason::<SeekError>().unwrap().to_string();
-        assert_eq!(
-            refusal,
-            direct.ask(&question).err().unwrap().to_string()
-        );
+        assert_eq!(refusal, direct.ask(&question).err().unwrap().to_string());
         assert_eq!(
             refusal,
             (&table).ask(&question).await.err().unwrap().to_string()
@@ -520,9 +581,12 @@ async fn refill_errors_are_delivered_once_in_both_modes() -> anyhow::Result<()> 
                 }
             }};
         }
-        check!((&table).open_rows(plan.clone(), false).await, |cursor| cursor.next_item().await);
-        check!((&direct).open_rows_sync(plan.clone(), false), |cursor|
-            <&Direct as SyncRowSource<i64, Projected>>::next_row_sync(&mut cursor));
+        check!((&table).open_rows(plan.clone(), false).await, |cursor| {
+            cursor.next_item().await
+        });
+        check!((&direct).open_rows_sync(plan.clone(), false), |cursor| {
+            <&Direct as SyncRowSource<i64, Projected>>::next_row_sync(&mut cursor)
+        });
     }
     Ok(())
 }
@@ -534,7 +598,11 @@ fn row_scopes_compose_across_same_schema_joins_and_boundary_permits_notify_atomi
     use std::sync::{Arc, Mutex};
 
     #[derive(Queryable)]
-    struct Task { id: i64, parent: i64, points: i64 }
+    struct Task {
+        id: i64,
+        parent: i64,
+        points: i64,
+    }
     #[derive(Default)]
     struct Log(Mutex<Vec<(String, ColumnUsage)>>);
     impl Log {
@@ -556,8 +624,16 @@ fn row_scopes_compose_across_same_schema_joins_and_boundary_permits_notify_atomi
         }
     }
     let tasks = vec![
-        Task { id: 1, parent: 2, points: 8 },
-        Task { id: 2, parent: 0, points: 9 },
+        Task {
+            id: 1,
+            parent: 2,
+            points: 8,
+        },
+        Task {
+            id: 2,
+            parent: 0,
+            points: 9,
+        },
     ];
     let db = Sqlite::in_memory().unwrap().blocking();
     let table = db.create_table::<Task>().unwrap();
@@ -567,8 +643,16 @@ fn row_scopes_compose_across_same_schema_joins_and_boundary_permits_notify_atomi
     let permit = Permit::new(Task::rule(|t| t.id == 2), rule(true), log.clone());
     let allow = Permit::from_guard(rule(false), log.clone());
     let one_id_project = vec![("id".to_owned(), ColumnUsage::Project)];
-    let refused = Task::plan().query(|t| t.points > 0)
-        .order_by(|t| (t.id, if t.id > 0 { SortDir::Asc } else { SortDir::Desc }));
+    let refused = Task::plan().query(|t| t.points > 0).order_by(|t| {
+        (
+            t.id,
+            if t.id > 0 {
+                SortDir::Asc
+            } else {
+                SortDir::Desc
+            },
+        )
+    });
     let composed = Task::plan().then(&refused);
     assert!(refused.capture_error().is_some());
     assert_eq!(composed.capture_error(), refused.capture_error());
@@ -684,16 +768,35 @@ fn a_fence_guards_join_inputs_only_from_a_filter_that_can_fail() -> Result<(), S
     let db = Sqlite::in_memory()?.blocking();
     let table = db.create_table::<Reading>()?;
     db.insert(&[
-        Reading { id: 1, numerator: 8, denominator: 2 },
-        Reading { id: 2, numerator: 8, denominator: 0 },
+        Reading {
+            id: 1,
+            numerator: 8,
+            denominator: 2,
+        },
+        Reading {
+            id: 2,
+            numerator: 8,
+            denominator: 0,
+        },
     ])?;
     let visible = table.scoped(|r| r.denominator == 2 || r.denominator == 4);
     let closed = |plan: linqr_store::ExecutionPlan| {
-        plan.steps.iter().any(|step| step.operation.contains("CO-ROUTINE") || step.operation.contains("MATERIALIZE"))
+        plan.steps.iter().any(|step| {
+            step.operation.contains("CO-ROUTINE") || step.operation.contains("MATERIALIZE")
+        })
     };
     let joined = || (&visible).join(visible.on(|a, b| a.id == b.id));
-    assert!(!closed(joined().query(|_, b| b.numerator > 0).select(|a, _| a.id).explain()?));
-    let checked = || joined().query(|_, b| b.numerator / b.denominator > 0).select(|a, _| a.id);
+    assert!(!closed(
+        joined()
+            .query(|_, b| b.numerator > 0)
+            .select(|a, _| a.id)
+            .explain()?
+    ));
+    let checked = || {
+        joined()
+            .query(|_, b| b.numerator / b.denominator > 0)
+            .select(|a, _| a.id)
+    };
     assert!(closed(checked().explain()?));
     assert_eq!(checked().all()?, [1]);
     Ok(())

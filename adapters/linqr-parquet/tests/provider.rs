@@ -32,9 +32,14 @@ impl StoreFixture for ParquetTarget {
         &self,
         slot: usize,
         seed: &[T],
-    ) -> Result<linqr_store::Dataset<'_, impl SyncDriver<
-        Explanation = Result<linqr_store::ExecutionPlan, StorageError>,
-    >, T>, StorageError> {
+    ) -> Result<
+        linqr_store::Dataset<
+            '_,
+            impl SyncDriver<Explanation = Result<linqr_store::ExecutionPlan, StorageError>>,
+            T,
+        >,
+        StorageError,
+    > {
         let name = format!("tck_{}_{slot}", dataset_name(T::schema()));
         self.db.replace_named(&name, seed)?;
         self.created.lock().unwrap().insert(name.clone());
@@ -98,7 +103,8 @@ fn column_projection_and_row_group_pruning_skip_unused_columns_and_row_groups() 
     store.reset_scan_stats();
     let hits: Vec<i64> = ds
         .query(|m| m.latency_ms == 800)
-        .select(|m| m.id).all()
+        .select(|m| m.id)
+        .all()
         .unwrap();
     assert_eq!(hits, vec![8]);
     let st = store.scan_stats();
@@ -113,7 +119,8 @@ fn column_projection_and_row_group_pruning_skip_unused_columns_and_row_groups() 
     let noted: Vec<i64> = ds
         .query(|m| m.note.is_some())
         .order_by(|m| m.id)
-        .select(|m| m.id).all()
+        .select(|m| m.id)
+        .all()
         .unwrap();
     assert_eq!(noted, vec![8, 9]);
     let st = store.scan_stats();
@@ -160,15 +167,26 @@ fn row_group_pruning_never_suppresses_fallible_arithmetic_errors() {
     let store = Parquet::with_row_group_size(1);
     store
         .insert(&[
-            DivRow { id: 1, num: 10, den: 0 },
-            DivRow { id: 2, num: 20, den: 2 },
+            DivRow {
+                id: 1,
+                num: 10,
+                den: 0,
+            },
+            DivRow {
+                id: 2,
+                num: 20,
+                den: 2,
+            },
         ])
         .unwrap();
     let ds = store.dataset::<DivRow>();
 
     // Count must check a fallible projection, but only for rows inside its window.
     store.reset_scan_stats();
-    assert_eq!(ds.take(1).select(|r| r.num / (r.id - 2)).count().unwrap(), 1);
+    assert_eq!(
+        ds.take(1).select(|r| r.num / (r.id - 2)).count().unwrap(),
+        1
+    );
     assert_eq!(store.scan_stats().row_groups_read, 1);
     assert!(matches!(
         ds.select(|r| r.num / (r.id - 2)).count(),
@@ -180,13 +198,17 @@ fn row_group_pruning_never_suppresses_fallible_arithmetic_errors() {
         .query(|r| (r.num / r.den) > 5 && r.id == 2)
         .all()
         .unwrap_err();
-    assert!(matches!(err, StorageError::Eval(linqr::ir::EvalError::DivisionByZero)));
+    assert!(matches!(
+        err,
+        StorageError::Eval(linqr::ir::EvalError::DivisionByZero)
+    ));
 
     // Guard first -> row 1 is safely skipped by row-group pruning and short-circuiting!
     store.reset_scan_stats();
     let ok: Vec<i64> = ds
         .query(|r| r.id == 2 && (r.num / r.den) > 5)
-        .select(|r| r.id).all()
+        .select(|r| r.id)
+        .all()
         .unwrap();
     assert_eq!(ok, vec![2]);
     assert_eq!(store.scan_stats().row_groups_skipped, 1);
@@ -206,9 +228,18 @@ fn directory_persistence_external_parquet_files_and_record_batches_work() {
         let writer = Parquet::open_dir_with_row_group_size(tmp.path(), 2).unwrap();
         writer
             .insert(&[
-                Item { id: 1, label: "alpha".into() },
-                Item { id: 2, label: "beta".into() },
-                Item { id: 3, label: "gamma".into() },
+                Item {
+                    id: 1,
+                    label: "alpha".into(),
+                },
+                Item {
+                    id: 2,
+                    label: "beta".into(),
+                },
+                Item {
+                    id: 3,
+                    label: "gamma".into(),
+                },
             ])
             .unwrap();
     }
@@ -217,7 +248,8 @@ fn directory_persistence_external_parquet_files_and_record_batches_work() {
         .dataset::<Item>()
         .query(|i| i.id >= 2)
         .order_by(|i| i.id)
-        .select(|i| i.label).all()
+        .select(|i| i.label)
+        .all()
         .unwrap();
     assert_eq!(labels, vec!["beta", "gamma"]);
 
@@ -258,7 +290,8 @@ fn directory_persistence_external_parquet_files_and_record_batches_work() {
         .dataset_named::<Item>("live_batch")
         .query(|i| i.id >= 20)
         .order_by(|i| i.id)
-        .select(|i| (i.id, i.label)).all()
+        .select(|i| (i.id, i.label))
+        .all()
         .unwrap();
     assert_eq!(batch_hits, vec![(20, "y".into()), (30, "z".into())]);
 }
@@ -278,7 +311,8 @@ fn pruning_and_limits_stop_before_unreached_decode_errors() {
     assert!(
         partial
             .query(|i| i.id == 100)
-            .select(|i| i.label).all()
+            .select(|i| i.label)
+            .all()
             .unwrap()
             .is_empty()
     );
@@ -287,7 +321,8 @@ fn pruning_and_limits_stop_before_unreached_decode_errors() {
     assert!(
         partial
             .query(|i| i.id == 7)
-            .select(|i| i.label).all()
+            .select(|i| i.label)
+            .all()
             .is_err()
     );
 
@@ -317,7 +352,8 @@ fn rejected_skipped_and_unselected_cells_in_one_batch_are_not_converted() {
     assert_eq!(
         items
             .query(|i| i.id == 1)
-            .select(|i| i.label).all()
+            .select(|i| i.label)
+            .all()
             .unwrap(),
         ["ok"]
     );
@@ -326,7 +362,8 @@ fn rejected_skipped_and_unselected_cells_in_one_batch_are_not_converted() {
         items
             .order_by(|i| i.id)
             .take(1)
-            .select(|i| i.label).all()
+            .select(|i| i.label)
+            .all()
             .unwrap(),
         ["ok"]
     );
@@ -369,21 +406,24 @@ fn rejected_skipped_and_unselected_cells_in_one_batch_are_not_converted() {
     assert_eq!(
         wanted
             .left_join(items.on(|a, b| a.id == b.id))
-            .select(|a, b| (a.id, b.label)).all()
+            .select(|a, b| (a.id, b.label))
+            .all()
             .unwrap(),
         [(1, Some("ok".into())), (3, None)]
     );
     assert_eq!(
         items
             .with(wanted.on(|a, b| a.id == b.id))
-            .select(|i| i.label).all()
+            .select(|i| i.label)
+            .all()
             .unwrap(),
         ["ok"]
     );
     assert!(matches!(
         items
             .join(items.on(|a, b| a.id == b.id))
-            .select(|_, b| b.label).all(),
+            .select(|_, b| b.label)
+            .all(),
         Err(StorageError::Engine(_))
     ));
     // First error follows expression order even within the same row.
@@ -419,18 +459,45 @@ fn parquet_joins_across_engines_with_sqlite_via_seam_and_enforces_scopes() {
     let customers = sqlite.blocking().create_table::<Customer>().unwrap();
     sqlite
         .insert(&[
-            Customer { id: 1, tenant: 7, name: "Ada".into() },
-            Customer { id: 2, tenant: 7, name: "Grace".into() },
-            Customer { id: 3, tenant: 9, name: "OtherTenant".into() },
+            Customer {
+                id: 1,
+                tenant: 7,
+                name: "Ada".into(),
+            },
+            Customer {
+                id: 2,
+                tenant: 7,
+                name: "Grace".into(),
+            },
+            Customer {
+                id: 3,
+                tenant: 9,
+                name: "OtherTenant".into(),
+            },
         ])
         .unwrap();
 
     // Analytical click events in Parquet.
     let pq = Parquet::with_row_group_size(2);
     pq.insert(&[
-        ClickEvent { id: 100, tenant: 7, customer_id: 1, ms: 15 },
-        ClickEvent { id: 101, tenant: 7, customer_id: 1, ms: 40 },
-        ClickEvent { id: 102, tenant: 9, customer_id: 3, ms: 5 },
+        ClickEvent {
+            id: 100,
+            tenant: 7,
+            customer_id: 1,
+            ms: 15,
+        },
+        ClickEvent {
+            id: 101,
+            tenant: 7,
+            customer_id: 1,
+            ms: 40,
+        },
+        ClickEvent {
+            id: 102,
+            tenant: 9,
+            customer_id: 3,
+            ms: 5,
+        },
     ])
     .unwrap();
 
@@ -444,10 +511,7 @@ fn parquet_joins_across_engines_with_sqlite_via_seam_and_enforces_scopes() {
         .order_by(|row| row.1)
         .all()
         .unwrap();
-    assert_eq!(
-        joined,
-        vec![("Ada".into(), 15), ("Ada".into(), 40)]
-    );
+    assert_eq!(joined, vec![("Ada".into(), 15), ("Ada".into(), 40)]);
 }
 
 #[test]
@@ -456,10 +520,26 @@ fn directory_replacement_preserves_the_previous_file_for_readers() {
     let writer = Parquet::open_dir(tmp.path()).unwrap();
     let current = tmp.path().join("items.parquet");
     let old = tmp.path().join("before.parquet");
-    writer.replace_named("items", &[Item { id: 1, label: "one".into() }]).unwrap();
+    writer
+        .replace_named(
+            "items",
+            &[Item {
+                id: 1,
+                label: "one".into(),
+            }],
+        )
+        .unwrap();
     std::fs::hard_link(&current, &old).unwrap();
     let bytes = std::fs::read(&current).unwrap();
-    writer.replace_named("items", &[Item { id: 2, label: "two".into() }]).unwrap();
+    writer
+        .replace_named(
+            "items",
+            &[Item {
+                id: 2,
+                label: "two".into(),
+            }],
+        )
+        .unwrap();
     assert_ne!(std::fs::read(current).unwrap(), bytes);
     assert!(std::fs::read(old).unwrap() == bytes);
 }

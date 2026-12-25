@@ -26,7 +26,9 @@ impl<S, K: ExecAsync<S, Mon>, Mon> Dispatch<S, K, Mon> {
 // observers and completed values are ordinary data, never pinned fields.
 impl<S, K, Mon, Fut: Unpin> Unpin for Dispatch<S, K, Mon, Fut> {}
 
-impl<S, K: ExecAsync<S, Mon>, Mon: Delivery + Observe<K::Item>> Future for Dispatch<S, K, Mon, K::Fut> {
+impl<S, K: ExecAsync<S, Mon>, Mon: Delivery + Observe<K::Item>> Future
+    for Dispatch<S, K, Mon, K::Fut>
+{
     type Output = Result<Mon::Value<K::Output>, K::Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {

@@ -48,7 +48,8 @@ fn whole_row_callbacks_keep_borrowed_and_owned_sources() {
         .take(1)
         .observe(Monitor::new().on_item(|r: &Ticket, _| seen_ptr = Some(r.title.as_ptr() as usize)))
         .all()
-        .unwrap().0;
+        .unwrap()
+        .0;
     assert_eq!(owned.len(), 1);
     assert_eq!(owned[0].title.as_ptr() as usize, title);
     assert_eq!(seen_ptr, Some(title));
@@ -61,12 +62,15 @@ fn detached_matches_validates_capture_but_skips_excluded_row_arithmetic() {
     let rows = tickets(1);
     let excluded = Permit::from(Ticket::rule(|t| t.id > 0));
     let refused = Ticket::rule(|t| {
-        (0..=linqr::ir::MAX_DECISIONS_PER_PROBE).filter(|_| t.id >= 0).count() > 2
+        (0..=linqr::ir::MAX_DECISIONS_PER_PROBE)
+            .filter(|_| t.id >= 0)
+            .count()
+            > 2
     });
     let expected = refused.validate().unwrap_err();
     for result in [
         excluded.matches(&refused, &rows[0]),
-        rows.under(&excluded).matching(&refused).exists(),
+        rows.under(&excluded).query(refused.test()).exists(),
     ] {
         assert!(matches!(result, Err(GuardedError::Source(e)) if e == expected));
     }
@@ -81,7 +85,11 @@ fn a_column_guard_preserves_known_collection_totals_without_skipping_row_scopes(
     let mut facts = None;
     let guard = Guard::allow_unclassified();
     let checked = rows.under(&guard.on(&()));
-    let selected = (&checked).observe(Monitor::new().on_start(|f| facts = Some(f))).all().unwrap().0;
+    let selected = (&checked)
+        .observe(Monitor::new().on_start(|f| facts = Some(f)))
+        .all()
+        .unwrap()
+        .0;
     assert_eq!(selected.len(), 6);
     assert_eq!(facts, Some(RunFacts::collection(6, Some(6))));
     let visible = Permit::from(Ticket::rule(|t| t.id < 2));
@@ -126,13 +134,19 @@ fn a_scoped_cursor_keeps_the_size_of_its_collection_to_itself() {
     // before, during or after the run, in source order or after a sort.
     for plan in [Ticket::plan(), Ticket::plan().order_by(|t| t.id.desc())] {
         let mut cursor = plan.on(&scoped).rows();
-        assert_eq!((cursor.progress().seen, cursor.progress().facts.input_total), (None, None));
+        assert_eq!(
+            (cursor.progress().seen, cursor.progress().facts.input_total),
+            (None, None)
+        );
         assert_eq!(cursor.pull(1).unwrap().unwrap().len(), 1);
         assert_eq!(cursor.progress().seen, None);
         assert_eq!(cursor.pull(6).unwrap().unwrap().len(), 1);
         assert!(cursor.pull(6).unwrap().is_none());
         let finished = cursor.report().unwrap().progress;
-        assert_eq!((finished.seen, finished.yielded, finished.facts.input_total), (None, 2, None));
+        assert_eq!(
+            (finished.seen, finished.yielded, finished.facts.input_total),
+            (None, 2, None)
+        );
     }
 }
 
@@ -268,18 +282,15 @@ fn a_watched_window_stops_before_a_later_filter_error() {
     rows[130].divisor = 0;
     let plan = Row::plan().query(q!(|r| 1 / r.divisor > 0));
     let mut yielded = Vec::new();
-    let result = plan.on(&rows)
+    let result = plan
+        .on(&rows)
         .take(1)
         .select(q!(|r| r.increment + 1))
         .observe(Monitor::new().on_item(|n: &i64, _| yielded.push(*n)))
         .all();
     assert!(matches!(result, Err(EvalError::ArithmeticOverflow)));
     assert!(yielded.is_empty());
-    assert!(plan.on(&rows)
-        .take(0)
-        .observe(Monitor::new())
-        .all()
-        .is_ok());
+    assert!(plan.on(&rows).take(0).observe(Monitor::new()).all().is_ok());
 }
 
 #[test]
@@ -389,7 +400,7 @@ fn scoped_collections_defeat_or_broadening_and_window_slot_leakage() {
         .all()
         .unwrap();
     assert_eq!(widener, vec![3, 4]);
-    assert_eq!(tenant_42.matching(Rule::empty()).count().unwrap(), 3);
+    assert_eq!(tenant_42.query(Rule::empty().test()).count().unwrap(), 3);
     assert_eq!((&tenant_42).sum(|i| i.price).unwrap(), 120);
 
     // Chained `.scoped(..)` narrows monotonically and never exposes unscoped input total:
@@ -403,7 +414,8 @@ fn scoped_collections_defeat_or_broadening_and_window_slot_leakage() {
                 .on_item(|row: &&Item, _| tapped.push(row.id)),
         )
         .all()
-        .unwrap().0;
+        .unwrap()
+        .0;
     assert_eq!(start_facts.unwrap().input_total, None);
     assert_eq!(tapped, vec![4, 5]);
     assert_eq!(collected.len(), 2);
@@ -426,7 +438,8 @@ fn composable_tap_observers_chain_and_materialize_to_vec() {
                 .on_item(|v: &i64, _| tapped.push(*v)),
         )
         .all()
-        .unwrap().0;
+        .unwrap()
+        .0;
 
     assert_eq!(out, vec![20, 40]);
     assert_eq!(tapped, vec![20, 40]);
@@ -461,18 +474,10 @@ fn finish_reports_one_run_including_empty_and_failed_delivery() {
     let rows = tickets(8);
     let mut reports = Vec::new();
     let mut mon = Monitor::new().on_finish(|r| reports.push(r));
-    let filtered = rows
-        .query(|r| r.open)
-        .observe(&mut mon)
-        .all()
-        .unwrap().0;
+    let filtered = rows.query(|r| r.open).observe(&mut mon).all().unwrap().0;
     assert_eq!(filtered.len(), 4);
 
-    let (empty_rows, empty_report) = rows
-        .query(|r| r.id < 0)
-        .observe(&mut mon)
-        .all()
-        .unwrap();
+    let (empty_rows, empty_report) = rows.query(|r| r.id < 0).observe(&mut mon).all().unwrap();
     assert!(empty_rows.is_empty());
     drop(mon);
 

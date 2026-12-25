@@ -53,8 +53,20 @@ pub fn align_enum_params<'a>(
             }
         }
     };
-    template.visit_subqueries(|_, sub| align(&sub.nodes));
+    template.visit_subqueries(|_, sub| {
+        align(&sub.nodes);
+        for sj in blocks(&sub.groups, &sub.blocks).flat_map(|b| &b.semi_joins) {
+            if let Some(res) = &sj.residual {
+                align(&res.nodes);
+            }
+        }
+    });
     align(&template.nodes);
+    for sj in blocks(&template.groups, &template.blocks).flat_map(|b| &b.semi_joins) {
+        if let Some(res) = &sj.residual {
+            align(&res.nodes);
+        }
+    }
     let changed = matches!(aligned, Cow::Owned(_));
     (aligned, changed)
 }
@@ -125,7 +137,7 @@ fn local_keys(block: &QueryBlock) -> &[SortSpec] {
 }
 
 fn barrier(block: &QueryBlock) -> bool {
-    !block.semi_joins.is_empty() || !local_keys(block).is_empty()
+    !block.semi_joins.is_empty() || !local_keys(block).is_empty() || block.group_window.is_some()
 }
 
 fn window_index(count: u64) -> usize {
@@ -158,6 +170,11 @@ fn bind_selection<E>(
 
 type KeySet = HashSet<Vec<Scalar>>;
 
+pub(super) enum SemiJoinMembers {
+    Keys(KeySet),
+    Rows(Vec<Vec<Scalar>>),
+}
+
 struct Scan<'a, E> {
     nodes: &'a [TypedNode],
     params: &'a [Scalar],
@@ -165,7 +182,7 @@ struct Scan<'a, E> {
     blocks: &'a [QueryBlock],
     // Leading blocks already consumed by the input.
     start: usize,
-    members: &'a dyn Fn(&PhysicalSemiJoin) -> Result<KeySet, E>,
+    members: &'a dyn Fn(&PhysicalSemiJoin) -> Result<SemiJoinMembers, E>,
 }
 
 impl<'a, E: From<EvalError>> Scan<'a, E> {
@@ -180,7 +197,7 @@ impl<'a, E: From<EvalError>> Scan<'a, E> {
     fn new(
         tpl: &'a PhysicalTemplate,
         params: &'a [Scalar],
-        members: &'a dyn Fn(&PhysicalSemiJoin) -> Result<KeySet, E>,
+        members: &'a dyn Fn(&PhysicalSemiJoin) -> Result<SemiJoinMembers, E>,
     ) -> Self {
         Self {
             nodes: &tpl.nodes,
@@ -210,15 +227,61 @@ impl<'a, E: From<EvalError>> Scan<'a, E> {
         sj: &PhysicalSemiJoin,
         rows: &mut Vec<Row<T>>,
     ) -> Result<(), E> {
-        let keys = (self.members)(sj)?;
-        let mut key = Vec::with_capacity(sj.key_pairs.len());
-        try_retain(rows, |row| {
-            key.clear();
-            for &(left, _) in &sj.key_pairs {
-                key.push(row.read(left)?.checked()?.into_owned());
+        match (self.members)(sj)? {
+            SemiJoinMembers::Keys(keys) => {
+                let mut key = Vec::with_capacity(sj.key_pairs.len());
+                try_retain(rows, |row| {
+                    key.clear();
+                    for &(left, _) in &sj.key_pairs {
+                        key.push(row.read(left)?.checked()?.into_owned());
+                    }
+                    Ok(keys.contains(&key) == sj.presence)
+                })
             }
-            Ok(keys.contains(&key) == sj.presence)
-        })
+            SemiJoinMembers::Rows(right_rows) => {
+                let res = sj.residual.as_ref().expect("rows index requires residual");
+                let left_width = res.left_width;
+                try_retain(rows, |left_row| {
+                    let mut left_key = Vec::with_capacity(sj.key_pairs.len());
+                    let mut left_has_null = false;
+                    for &(lk, _) in &sj.key_pairs {
+                        let s = left_row.read(lk)?.checked()?.into_owned();
+                        left_has_null |= s == Scalar::Null;
+                        left_key.push(s);
+                    }
+                    let mut matched = false;
+                    if !left_has_null {
+                        for right_row in &right_rows {
+                            let mut keys_match = true;
+                            for (idx, (_, right_slot)) in sj.key_slots().enumerate() {
+                                let rk = &right_row[right_slot];
+                                if *rk == Scalar::Null || *rk != left_key[idx] {
+                                    keys_match = false;
+                                    break;
+                                }
+                            }
+                            if !keys_match {
+                                continue;
+                            }
+                            let ok = try_eval_fields(&res.nodes, self.params, res.root, &|f| {
+                                if f.0 < left_width {
+                                    left_row.read(f)
+                                } else {
+                                    Ok(FieldValue::borrowed(
+                                        &right_row[usize::from(f.0 - left_width)],
+                                    ))
+                                }
+                            })? == Scalar::Bool(true);
+                            if ok {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                    Ok(matched == sj.presence)
+                })
+            }
+        }
     }
 
     // Ungrouped rows can stream. A completed fold already owns the whole result.
@@ -246,7 +309,21 @@ impl<'a, E: From<EvalError>> Scan<'a, E> {
                 for sj in &block.semi_joins {
                     self.membership(sj, &mut buffer)?;
                 }
-                sort_by_keys(&mut buffer, local_keys(block), |id, row| self.eval(row, id))
+                sort_by_keys(&mut buffer, local_keys(block), |id, row| self.eval(row, id))?;
+                if let Some(gw) = &block.group_window {
+                    let WindowBounds { skip, take } = gw.window.resolve(self.params);
+                    let spec = GroupWindowSpec {
+                        keys: gw.keys.clone(),
+                        order: gw.order.clone(),
+                        skip: window_index(skip),
+                        take: take.map(window_index),
+                    };
+                    buffer =
+                        window_by_group::<_, E>(std::mem::take(&mut buffer), &spec, |id, row| {
+                            self.eval(row, id)
+                        })?;
+                }
+                Ok::<(), E>(())
             })?;
         let mut rows = source
             .into_iter()
@@ -282,7 +359,19 @@ impl<'a, E: From<EvalError>> Scan<'a, E> {
             let mut selection = bind_selection(blocks, self.params, |block, mut pending| {
                 assert!(block.semi_joins.is_empty(), "semi-join after grouping");
                 pending.retain(&mut rows, test)?;
-                sort_by_keys(&mut rows, local_keys(block), value)
+                sort_by_keys(&mut rows, local_keys(block), value)?;
+                if let Some(gw) = &block.group_window {
+                    let WindowBounds { skip, take } = gw.window.resolve(self.params);
+                    let spec = GroupWindowSpec {
+                        keys: gw.keys.clone(),
+                        order: gw.order.clone(),
+                        skip: window_index(skip),
+                        take: take.map(window_index),
+                    };
+                    rows =
+                        window_by_group::<_, EvalError>(std::mem::take(&mut rows), &spec, value)?;
+                }
+                Ok::<(), EvalError>(())
             })?;
             if exists && next.is_none() {
                 selection.take(1);
@@ -329,9 +418,7 @@ impl<'a, E: From<EvalError>> Scan<'a, E> {
     ) -> Result<Vec<Scalar>, E> {
         match projection(tpl) {
             None => (0..tpl.schema.columns.len())
-                .map(|i| {
-                    Ok(row.read(FieldId(i as u16))?.checked()?.into_owned())
-                })
+                .map(|i| Ok(row.read(FieldId(i as u16))?.checked()?.into_owned()))
                 .collect(),
             Some(ids) => ids.iter().map(|&id| self.eval_base(row, id)).collect(),
         }

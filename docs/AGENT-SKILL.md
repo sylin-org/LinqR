@@ -10,7 +10,7 @@ saving both questions. Use the [provider playbook](../skills/linqr/references/pr
 to check the answers on SQLite.
 
 The [LinqR skill](../skills/linqr/SKILL.md) includes seven playbooks.
-CI runs their Rust examples against `linqr 0.2.0`.
+CI runs their Rust examples against the source in this checkout. Use the skill and the crate from the same revision.
 
 ## Installing in a project
 

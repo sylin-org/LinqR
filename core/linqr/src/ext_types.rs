@@ -1,4 +1,4 @@
-//! Optional `ColumnType` integrations for ecosystem value crates (`uuid`, `chrono`, `time`, `rust_decimal`).
+//! Optional `ColumnType` integrations for ecosystem value crates (`uuid`, `chrono`, `time`, `jiff`, `rust_decimal`).
 //!
 //! All features are off by default so `linqr` carries no external dependencies unless opted in.
 
@@ -148,9 +148,13 @@ mod time_support {
     // must use the intersection of the host range and LinqR's microseconds.
     const fn timestamp_bound(date: time::PrimitiveDateTime) -> i64 {
         let us = date.assume_utc().unix_timestamp_nanos() / 1_000;
-        if us < i64::MIN as i128 { i64::MIN }
-        else if us > i64::MAX as i128 { i64::MAX }
-        else { us as i64 }
+        if us < i64::MIN as i128 {
+            i64::MIN
+        } else if us > i64::MAX as i128 {
+            i64::MAX
+        } else {
+            us as i64
+        }
     }
 
     #[diagnostic::do_not_recommend]
@@ -222,13 +226,14 @@ mod time_support {
         }
         fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
             match s {
-                Scalar::Timestamp(us) => {
-                    OffsetDateTime::from_unix_timestamp_nanos(i128::from(us) * 1_000).map_err(|_| {
-                        DecodeError(format!(
-                            "timestamp {us} us is out of range for time::OffsetDateTime"
-                        ))
-                    })
-                }
+                Scalar::Timestamp(us) => OffsetDateTime::from_unix_timestamp_nanos(
+                    i128::from(us) * 1_000,
+                )
+                .map_err(|_| {
+                    DecodeError(format!(
+                        "timestamp {us} us is out of range for time::OffsetDateTime"
+                    ))
+                }),
                 other => Err(DecodeError(format!(
                     "expected a timestamp scalar, got {:?}",
                     other.kind()
@@ -240,6 +245,124 @@ mod time_support {
     crate::value::impl_value_type!(
         Date => Scalar::Date(0),
         OffsetDateTime => Scalar::Timestamp(0),
+    );
+}
+
+#[cfg(feature = "jiff")]
+mod jiff_support {
+    use crate::entity::{ColType, ColumnType, DecodeError, EncodeError, ScalarDomain};
+    use crate::ir::Scalar;
+    use crate::value::Date as LinqrDate;
+
+    const fn ymd_to_days(year: i32, month: u32, day: u32) -> i32 {
+        let y = year as i64 - if month <= 2 { 1 } else { 0 };
+        let m = month as i64;
+        let d = day as i64;
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        (era * 146_097 + doe - 719_468) as i32
+    }
+
+    const MIN_JIFF_DAYS: i32 = ymd_to_days(-9999, 1, 1);
+    const MAX_JIFF_DAYS: i32 = ymd_to_days(9999, 12, 31);
+    /// `jiff::Timestamp` reserves `±25:59:59` (`93_599` s) from the civil year extremes.
+    const MAX_OFFSET_SECS: i64 = 25 * 3600 + 59 * 60 + 59;
+    const MIN_JIFF_MICROS: i64 = ((MIN_JIFF_DAYS as i64) * 86_400 + MAX_OFFSET_SECS) * 1_000_000;
+    const MAX_JIFF_MICROS: i64 =
+        ((MAX_JIFF_DAYS as i64 + 1) * 86_400 - 1 - MAX_OFFSET_SECS + 1) * 1_000_000 - 1;
+
+    #[diagnostic::do_not_recommend]
+    impl ColumnType for jiff::civil::Date {
+        const COL: ColType = ColType::Date;
+        const DOMAIN: ScalarDomain = ScalarDomain::Date {
+            min: MIN_JIFF_DAYS,
+            max: MAX_JIFF_DAYS,
+        };
+        fn try_to_scalar(&self) -> Result<Scalar, EncodeError> {
+            LinqrDate::from_ymd(
+                i32::from(self.year()),
+                u32::from(self.month().unsigned_abs()),
+                u32::from(self.day().unsigned_abs()),
+            )
+            .map(|d| Scalar::Date(d.days()))
+            .ok_or_else(|| EncodeError::new("jiff::civil::Date is out of range"))
+        }
+        fn to_scalar(&self) -> Scalar {
+            self.try_to_scalar().unwrap_or_else(Scalar::Invalid)
+        }
+        fn dup(&self) -> Self {
+            *self
+        }
+        fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
+            match s {
+                Scalar::Date(days) => {
+                    if !(MIN_JIFF_DAYS..=MAX_JIFF_DAYS).contains(&days) {
+                        return Err(DecodeError(format!(
+                            "date {days} days is out of range for jiff::civil::Date"
+                        )));
+                    }
+                    let (y, m, d) = LinqrDate::from_days(days).ymd();
+                    let year = i16::try_from(y).map_err(|_| {
+                        DecodeError(format!(
+                            "date {days} days is out of range for jiff::civil::Date"
+                        ))
+                    })?;
+                    jiff::civil::Date::new(year, m as i8, d as i8).map_err(|_| {
+                        DecodeError(format!(
+                            "date {days} days is out of range for jiff::civil::Date"
+                        ))
+                    })
+                }
+                other => Err(DecodeError(format!(
+                    "expected a date scalar, got {:?}",
+                    other.kind()
+                ))),
+            }
+        }
+    }
+
+    #[diagnostic::do_not_recommend]
+    impl ColumnType for jiff::Timestamp {
+        const COL: ColType = ColType::Timestamp;
+        const DOMAIN: ScalarDomain = ScalarDomain::Timestamp {
+            min: MIN_JIFF_MICROS,
+            max: MAX_JIFF_MICROS,
+        };
+        fn try_to_scalar(&self) -> Result<Scalar, EncodeError> {
+            let nanos = self.subsec_nanosecond();
+            if nanos % 1_000 != 0 {
+                return Err(EncodeError::new(format!(
+                    "jiff::Timestamp has sub-microsecond precision ({nanos} ns)"
+                )));
+            }
+            Ok(Scalar::Timestamp(self.as_microsecond()))
+        }
+        fn to_scalar(&self) -> Scalar {
+            self.try_to_scalar().unwrap_or_else(Scalar::Invalid)
+        }
+        fn dup(&self) -> Self {
+            *self
+        }
+        fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
+            match s {
+                Scalar::Timestamp(us) => jiff::Timestamp::from_microsecond(us).map_err(|_| {
+                    DecodeError(format!(
+                        "timestamp {us} us is out of range for jiff::Timestamp"
+                    ))
+                }),
+                other => Err(DecodeError(format!(
+                    "expected a timestamp scalar, got {:?}",
+                    other.kind()
+                ))),
+            }
+        }
+    }
+
+    crate::value::impl_value_type!(
+        jiff::civil::Date => Scalar::Date(0),
+        jiff::Timestamp => Scalar::Timestamp(0),
     );
 }
 
@@ -337,7 +460,10 @@ mod tests {
         let schema = Account::schema();
         assert_eq!(
             schema.columns[0].domain,
-            ScalarDomain::Unsigned { min: 0, max: u64::MAX }
+            ScalarDomain::Unsigned {
+                min: 0,
+                max: u64::MAX
+            }
         );
         assert_eq!(
             schema.columns[1].domain,
@@ -362,12 +488,12 @@ mod tests {
         };
 
         // Round-trip through scalar rows preserves `Some(ValidProfile { note: None, .. })` vs `None`.
-        let rt_some =
-            <Account as FromRow>::try_from_row(&mut present_with_null_note.leaf_scalars().into_iter())
-                .unwrap();
+        let rt_some = <Account as FromRow>::try_from_row(
+            &mut present_with_null_note.leaf_scalars().into_iter(),
+        )
+        .unwrap();
         let rt_none =
-            <Account as FromRow>::try_from_row(&mut absent.leaf_scalars().into_iter())
-                .unwrap();
+            <Account as FromRow>::try_from_row(&mut absent.leaf_scalars().into_iter()).unwrap();
         assert_eq!(rt_some, present_with_null_note);
         assert_eq!(rt_none, absent);
 
@@ -376,7 +502,10 @@ mod tests {
         let &[LogicalStage::Filter(root)] = is_none_filter.stages() else {
             panic!("expected single filter stage");
         };
-        assert!(matches!(is_none_filter.arena().node(root), ExprNode::IsNull(_)));
+        assert!(matches!(
+            is_none_filter.arena().node(root),
+            ExprNode::IsNull(_)
+        ));
         assert_eq!(is_none_filter.matches(&present_with_null_note), Ok(false));
         assert_eq!(is_none_filter.matches(&absent), Ok(true));
     }
@@ -392,15 +521,21 @@ mod tests {
         assert!(chrono::NaiveDate::try_from_scalar(Scalar::Date(min - 1)).is_err());
         assert!(chrono::NaiveDate::try_from_scalar(Scalar::Date(max + 1)).is_err());
 
-        let ScalarDomain::Timestamp { min: tmin, max: tmax } =
-            <chrono::DateTime<chrono::Utc> as ColumnType>::DOMAIN
+        let ScalarDomain::Timestamp {
+            min: tmin,
+            max: tmax,
+        } = <chrono::DateTime<chrono::Utc> as ColumnType>::DOMAIN
         else {
             panic!("expected Timestamp domain");
         };
         assert!(chrono::DateTime::<chrono::Utc>::try_from_scalar(Scalar::Timestamp(tmin)).is_ok());
         assert!(chrono::DateTime::<chrono::Utc>::try_from_scalar(Scalar::Timestamp(tmax)).is_ok());
-        assert!(chrono::DateTime::<chrono::Utc>::try_from_scalar(Scalar::Timestamp(tmin - 1)).is_err());
-        assert!(chrono::DateTime::<chrono::Utc>::try_from_scalar(Scalar::Timestamp(tmax + 1)).is_err());
+        assert!(
+            chrono::DateTime::<chrono::Utc>::try_from_scalar(Scalar::Timestamp(tmin - 1)).is_err()
+        );
+        assert!(
+            chrono::DateTime::<chrono::Utc>::try_from_scalar(Scalar::Timestamp(tmax + 1)).is_err()
+        );
     }
 
     #[cfg(feature = "time")]
@@ -414,8 +549,10 @@ mod tests {
         assert!(time::Date::try_from_scalar(Scalar::Date(min - 1)).is_err());
         assert!(time::Date::try_from_scalar(Scalar::Date(max + 1)).is_err());
 
-        let ScalarDomain::Timestamp { min: tmin, max: tmax } =
-            <time::OffsetDateTime as ColumnType>::DOMAIN
+        let ScalarDomain::Timestamp {
+            min: tmin,
+            max: tmax,
+        } = <time::OffsetDateTime as ColumnType>::DOMAIN
         else {
             panic!("expected Timestamp domain");
         };
@@ -424,8 +561,47 @@ mod tests {
             let value = time::OffsetDateTime::try_from_scalar(Scalar::Timestamp(bound)).unwrap();
             assert_eq!(value.to_scalar(), Scalar::Timestamp(bound));
         }
-        for outside in [tmin.checked_sub(1), tmax.checked_add(1)].into_iter().flatten() {
+        for outside in [tmin.checked_sub(1), tmax.checked_add(1)]
+            .into_iter()
+            .flatten()
+        {
             assert!(time::OffsetDateTime::try_from_scalar(Scalar::Timestamp(outside)).is_err());
         }
+    }
+
+    #[cfg(feature = "jiff")]
+    #[test]
+    fn jiff_domain_bounds_are_exact() {
+        let ScalarDomain::Date { min, max } = <jiff::civil::Date as ColumnType>::DOMAIN else {
+            panic!("expected Date domain");
+        };
+        assert_eq!(
+            jiff::civil::Date::try_from_scalar(Scalar::Date(min)).unwrap(),
+            jiff::civil::Date::MIN
+        );
+        assert_eq!(
+            jiff::civil::Date::try_from_scalar(Scalar::Date(max)).unwrap(),
+            jiff::civil::Date::MAX
+        );
+        assert!(jiff::civil::Date::try_from_scalar(Scalar::Date(min - 1)).is_err());
+        assert!(jiff::civil::Date::try_from_scalar(Scalar::Date(max + 1)).is_err());
+
+        let ScalarDomain::Timestamp {
+            min: tmin,
+            max: tmax,
+        } = <jiff::Timestamp as ColumnType>::DOMAIN
+        else {
+            panic!("expected Timestamp domain");
+        };
+        assert!(tmin < 0 && tmax > 0);
+        for bound in [tmin, tmax] {
+            let value = jiff::Timestamp::try_from_scalar(Scalar::Timestamp(bound)).unwrap();
+            assert_eq!(value.to_scalar(), Scalar::Timestamp(bound));
+        }
+        assert!(jiff::Timestamp::try_from_scalar(Scalar::Timestamp(tmin - 1)).is_err());
+        assert!(jiff::Timestamp::try_from_scalar(Scalar::Timestamp(tmax + 1)).is_err());
+        // Sub-microsecond timestamps are refused on encode.
+        let sub_us = jiff::Timestamp::from_nanosecond(1_500).unwrap();
+        assert!(sub_us.try_to_scalar().is_err());
     }
 }

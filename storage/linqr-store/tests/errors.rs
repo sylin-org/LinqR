@@ -37,22 +37,46 @@ impl Error for InTable {
 fn the_kind_is_shared_and_the_reason_is_the_adapters() {
     let error = StorageError::value(EngineLimit::NoNegativeZero);
     assert!(matches!(error, StorageError::Value(_)) && error.is_refusal());
-    assert_eq!(error.reason::<EngineLimit>(), Some(&EngineLimit::NoNegativeZero));
-    assert!(error.reason::<InTable>().is_none(), "a reason of another type is not found");
-    assert_eq!(error.to_string(), "the adapter cannot hold this value: this engine has no negative zero");
-    assert_eq!(error.source().map(ToString::to_string).as_deref(), Some("this engine has no negative zero"));
+    assert_eq!(
+        error.reason::<EngineLimit>(),
+        Some(&EngineLimit::NoNegativeZero)
+    );
+    assert!(
+        error.reason::<InTable>().is_none(),
+        "a reason of another type is not found"
+    );
+    assert_eq!(
+        error.to_string(),
+        "the adapter cannot hold this value: this engine has no negative zero"
+    );
+    assert_eq!(
+        error.source().map(ToString::to_string).as_deref(),
+        Some("this engine has no negative zero")
+    );
 
     assert!(!StorageError::engine("connection reset").is_refusal());
     let failed: StorageError = EvalError::DivisionByZero.into();
-    assert!(matches!(failed, StorageError::Eval(EvalError::DivisionByZero)) && !failed.is_refusal());
-    assert_eq!(failed.source().map(ToString::to_string).as_deref(), Some("division by zero"));
+    assert!(
+        matches!(failed, StorageError::Eval(EvalError::DivisionByZero)) && !failed.is_refusal()
+    );
+    assert_eq!(
+        failed.source().map(ToString::to_string).as_deref(),
+        Some("division by zero")
+    );
 }
 
 #[test]
 fn a_wrapping_layer_keeps_the_adapters_reason_reachable() {
-    let error = StorageError::unsupported(InTable { table: "people", cause: EngineLimit::NoNegativeZero });
+    let error = StorageError::unsupported(InTable {
+        table: "people",
+        cause: EngineLimit::NoNegativeZero,
+    });
     assert_eq!(error.reason::<InTable>().map(|e| e.table), Some("people"));
-    assert_eq!(error.reason::<EngineLimit>(), Some(&EngineLimit::NoNegativeZero), "found through the wrapper");
+    assert_eq!(
+        error.reason::<EngineLimit>(),
+        Some(&EngineLimit::NoNegativeZero),
+        "found through the wrapper"
+    );
 
     // The chain reads outermost first, as any Rust error chain does.
     let mut chain = Vec::new();
@@ -61,11 +85,14 @@ fn a_wrapping_layer_keeps_the_adapters_reason_reachable() {
         chain.push(e.to_string());
         next = e.source();
     }
-    assert_eq!(chain, [
-        "the adapter cannot express this query: in table `people`",
-        "in table `people`",
-        "this engine has no negative zero",
-    ]);
+    assert_eq!(
+        chain,
+        [
+            "the adapter cannot express this query: in table `people`",
+            "in table `people`",
+            "this engine has no negative zero",
+        ]
+    );
 }
 
 #[test]

@@ -1,5 +1,5 @@
-use super::*;
 use super::shapes::*;
+use super::*;
 use crate::question::Operations;
 
 // ============================================================================
@@ -17,7 +17,10 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         <P::Out as Measure>::Base: Summable,
         F: Fn(&O::Proxy) -> P,
     {
-        self.clone().single(f, |expr| AggregateOp::Sum { expr, total: TotalOf::<P::Out>::KIND })
+        self.clone().single(f, |expr| AggregateOp::Sum {
+            expr,
+            total: TotalOf::<P::Out>::KIND,
+        })
     }
 
     pub fn avg<P, F>(&self, f: F) -> Question<T, Measures<Option<f64>>>
@@ -60,19 +63,26 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         mut self,
         build: impl Fn(Group<O>) -> Sh,
     ) -> Question<T, Measures<Sh::Out>> {
-        let ops = self.capture(
-            |arena| {
-                Operations::build(|emit| {
-                    if let Ok(shape) = Group::<O>::capture(arena, build) {
-                        shape.push_slots(&mut |slot| match slot {
-                            GroupSlot::Aggregate(op) => emit(op),
-                            GroupSlot::Key(_) => { arena.refuse(CaptureError::InvalidReference); }
-                        });
-                    }
-                })
-            },
-            |mut ops, map| { ops.remap(&mut |id| map(id)); ops },
-        ).unwrap_or_else(|_| Operations::build(|_| {}));
+        let ops = self
+            .capture(
+                |arena| {
+                    Operations::build(|emit| {
+                        if let Ok(shape) = Group::<O>::capture(arena, build) {
+                            shape.push_slots(&mut |slot| match slot {
+                                GroupSlot::Aggregate(op) => emit(op),
+                                GroupSlot::Key(_) => {
+                                    arena.refuse(CaptureError::InvalidReference);
+                                }
+                            });
+                        }
+                    })
+                },
+                |mut ops, map| {
+                    ops.remap(&mut |id| map(id));
+                    ops
+                },
+            )
+            .unwrap_or_else(|_| Operations::build(|_| {}));
         Question::reduce(self.logical, ops)
     }
 
@@ -111,13 +121,30 @@ impl<'a, T: Queryable, Out: FromRow> MeasureFold<'a, T, Out> {
     }
 
     fn start(plan: Cow<'a, LogicalPlan<T>>) -> Self {
-        let accs = plan.measures().iter().copied().map(AggregateAcc::from_op).collect();
-        Self { plan, accs, output: PhantomData }
+        let accs = plan
+            .measures()
+            .iter()
+            .copied()
+            .map(AggregateAcc::from_op)
+            .collect();
+        Self {
+            plan,
+            accs,
+            output: PhantomData,
+        }
     }
 
-    fn step(&mut self, read: impl Fn(&PlanArena, ExprId) -> Result<Scalar, EvalError>) -> Result<(), EvalError> {
+    fn step(
+        &mut self,
+        read: impl Fn(&PlanArena, ExprId) -> Result<Scalar, EvalError>,
+    ) -> Result<(), EvalError> {
         let plan = &self.plan;
-        AggregateAcc::step_row(&mut self.accs, plan.measures(), plan.projection_checks(), |id| read(plan.arena(), id))
+        AggregateAcc::step_row(
+            &mut self.accs,
+            plan.measures(),
+            plan.projection_checks(),
+            |id| read(plan.arena(), id),
+        )
     }
 
     pub fn push_row(&mut self, row: &T) -> Result<(), EvalError> {
@@ -125,7 +152,9 @@ impl<'a, T: Queryable, Out: FromRow> MeasureFold<'a, T, Out> {
     }
 
     fn decode(accs: impl Iterator<Item = AggregateAcc>) -> Result<Out, EvalError> {
-        let mut scalars = accs.map(AggregateAcc::finish).collect::<Result<Vec<_>, _>>()?;
+        let mut scalars = accs
+            .map(AggregateAcc::finish)
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Out::take_row(&mut scalars)?)
     }
 
@@ -144,7 +173,8 @@ pub(crate) fn eval_mem_aggregate<S: MemSource, Out: FromRow>(
 ) -> Result<Out, EvalError> {
     let plan = question.plan();
     if plan.has_group() {
-        let (generation, rows) = crate::collections::grouped_population(source, plan, usize::MAX, None)?;
+        let (generation, rows) =
+            crate::collections::grouped_population(source, plan, usize::MAX, None)?;
         let mut fold = MeasureFold::new(question);
         for row in &rows {
             fold.step(|a, id| eval_group_row(&a.nodes, &a.params, id, generation, row))?;
@@ -153,7 +183,11 @@ pub(crate) fn eval_mem_aggregate<S: MemSource, Out: FromRow>(
     }
     // A direct reader can skip the general fold only when there are no
     // preceding output checks to interleave with the measure.
-    let ops = if plan.projection_checks().next().is_none() { plan.measures() } else { &[] };
+    let ops = if plan.projection_checks().next().is_none() {
+        plan.measures()
+    } else {
+        &[]
+    };
     // A saved sum and a count/sum pair share the immediate checked fold.
     let single = match ops {
         [AggregateOp::Sum { expr, total }] => Some((*expr, *total, false)),
@@ -169,20 +203,20 @@ pub(crate) fn eval_mem_aggregate<S: MemSource, Out: FromRow>(
         return Ok(Out::try_from_row(&mut iter)?);
     }
     // Fast path for single-measure `min` / `max` / `avg` via `FoldColumn` direct field visitor.
-    if let [op] = ops {
-        if let Some(expr) = op.expr() {
-            let mut acc = AggregateAcc::from_op(*op);
-            let (source, selection) = prepare(source, plan)?;
-            let consumer = FoldColumn {
-                source,
-                selection,
-                count_rows: false,
-                observe: &mut |val| acc.step_scalar(val),
-            };
-            consumer.measure(plan, expr)?;
-            let out_scalar = acc.finish()?;
-            return Ok(Out::try_from_row(&mut std::iter::once(out_scalar))?);
-        }
+    if let [op] = ops
+        && let Some(expr) = op.expr()
+    {
+        let mut acc = AggregateAcc::from_op(*op);
+        let (source, selection) = prepare(source, plan)?;
+        let consumer = FoldColumn {
+            source,
+            selection,
+            count_rows: false,
+            observe: &mut |val| acc.step_scalar(val),
+        };
+        consumer.measure(plan, expr)?;
+        let out_scalar = acc.finish()?;
+        return Ok(Out::try_from_row(&mut std::iter::once(out_scalar))?);
     }
     // General single-pass multi-measure fold over 64-row selection blocks.
     let (source, mut selection) = prepare(source, plan)?;
@@ -217,34 +251,34 @@ impl<S: MemSource> FoldColumn<'_, '_, S> {
                     }
                     _ => None,
                 };
-                if let Some((field, parameter, field_on_left)) = binding {
-                    if let Scalar::I64(argument) = arena.params[parameter.0 as usize] {
-                        let FoldColumn {
+                if let Some((field, parameter, field_on_left)) = binding
+                    && let Scalar::I64(argument) = arena.params[parameter.0 as usize]
+                {
+                    let FoldColumn {
+                        source,
+                        selection,
+                        count_rows,
+                        observe,
+                    } = self;
+                    let mut adapted = |value: Scalar| {
+                        observe(match value {
+                            Scalar::I64(n) if field_on_left => {
+                                Scalar::I64(op.checked(n, argument)?)
+                            }
+                            Scalar::I64(n) => Scalar::I64(op.checked(argument, n)?),
+                            Scalar::Null => Scalar::Null,
+                            _ => unreachable!("checked arithmetic has an integer operand"),
+                        })
+                    };
+                    return S::Entity::visit_column(
+                        field,
+                        FoldColumn {
                             source,
                             selection,
                             count_rows,
-                            observe,
-                        } = self;
-                        let mut adapted = |value: Scalar| {
-                            observe(match value {
-                                Scalar::I64(n) if field_on_left => {
-                                    Scalar::I64(op.checked(n, argument)?)
-                                }
-                                Scalar::I64(n) => Scalar::I64(op.checked(argument, n)?),
-                                Scalar::Null => Scalar::Null,
-                                _ => unreachable!("checked arithmetic has an integer operand"),
-                            })
-                        };
-                        return S::Entity::visit_column(
-                            field,
-                            FoldColumn {
-                                source,
-                                selection,
-                                count_rows,
-                                observe: &mut adapted,
-                            },
-                        );
-                    }
+                            observe: &mut adapted,
+                        },
+                    );
                 }
                 self.run(|row| value(arena, expr, row))
             }
@@ -370,18 +404,18 @@ fn fold_sum_scalar<S: MemSource>(
     count_rows: bool,
 ) -> Result<(u64, Scalar), EvalError> {
     let (source, selection) = prepare(source, plan)?;
-    if matches!(total, ValueKind::I64 | ValueKind::U64) {
-        if let ExprNode::Field(field) = plan.arena().node(expr) {
-            return S::Entity::visit_column(
-                *field,
-                FoldIntSum {
-                    source,
-                    selection,
-                    total,
-                    count_rows,
-                },
-            );
-        }
+    if matches!(total, ValueKind::I64 | ValueKind::U64)
+        && let ExprNode::Field(field) = plan.arena().node(expr)
+    {
+        return S::Entity::visit_column(
+            *field,
+            FoldIntSum {
+                source,
+                selection,
+                total,
+                count_rows,
+            },
+        );
     }
     let mut acc = AggregateAcc::from_op(AggregateOp::Sum { expr, total });
     let count = FoldColumn {
@@ -393,4 +427,3 @@ fn fold_sum_scalar<S: MemSource>(
     .measure(plan, expr)?;
     Ok((count, acc.finish()?))
 }
-

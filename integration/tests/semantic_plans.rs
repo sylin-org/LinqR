@@ -116,8 +116,8 @@ async fn without_keeps_both_inputs_and_rebinds_across_engines() -> anyhow::Resul
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_join_is_reusable_before_and_after_projection_grouping_and_windowing(
-) -> anyhow::Result<()> {
+async fn a_join_is_reusable_before_and_after_projection_grouping_and_windowing()
+-> anyhow::Result<()> {
     let tickets = tickets();
     let work = work();
     let joined = tickets
@@ -174,8 +174,8 @@ async fn a_join_is_reusable_before_and_after_projection_grouping_and_windowing(
 }
 
 #[test]
-fn repeated_types_bind_by_occurrence_and_nested_relationships_keep_their_inputs(
-) -> anyhow::Result<()> {
+fn repeated_types_bind_by_occurrence_and_nested_relationships_keep_their_inputs()
+-> anyhow::Result<()> {
     let tickets = tickets();
     let work = work();
     let second = vec![Ticket {
@@ -197,7 +197,10 @@ fn repeated_types_bind_by_occurrence_and_nested_relationships_keep_their_inputs(
         .join(work.on(|_, _, s, w| s.id == w.ticket))
         .query(|_, w, _, other| w.points > other.points);
     let plan = joined.plan();
-    let scores = joined.select(|_, w, _, other| (w.points, other.points)).plan().all();
+    let scores = joined
+        .select(|_, w, _, other| (w.points, other.points))
+        .plan()
+        .all();
     assert_eq!((&tickets, &work, &second, &work).ask(&scores)?, [(16, 4)]);
     let pairs = plan.on((&tickets, &work, &second, &work)).tuples()?;
     assert_eq!(pairs.len(), 1);

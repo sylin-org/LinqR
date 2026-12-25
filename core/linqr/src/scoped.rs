@@ -4,9 +4,9 @@
 //! leading `.take(..)` / `.skip(..)` windows — can never inspect, widen, or bypass it.
 //! Storage enforces mandatory row filters on each relation before lowering its user stages.
 
-use crate::collections::{try_run, MemSource, Owned};
+use crate::collections::{MemSource, Owned, try_run};
 use crate::entity::{FromRow, Queryable};
-use crate::ir::{EvalError, Rule, LogicalPlan, OrderState, Plan};
+use crate::ir::{EvalError, LogicalPlan, OrderState, Plan, Rule};
 use crate::query::{Executor, Fetch, IntoFilter, LinqSource};
 use crate::question::{Measures, Question};
 use std::borrow::Borrow;
@@ -178,6 +178,10 @@ pub trait ScopeExt: LinqSource {
 /// let rows = vec![Task { id: 1 }];
 /// let _ = rows.under(&Task::rule(|t| t.id > 0).take(1));
 /// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be restricted with `{G}` via `.under(...)`",
+    note = "pass a `&Rule<T>`, `&Permit<T>`, or `guard.on(&ctx)` to a base source or `Question`; staged windows and derived joins cannot acquire a new scope mid-pipeline"
+)]
 pub trait Under<G>: Sized {
     type Output;
     fn under(self, grant: G) -> Self::Output;
@@ -188,6 +192,14 @@ impl<S: ScopeExt> Under<&Rule<S::Entity>> for S {
 
     fn under(self, rule: &Rule<S::Entity>) -> Self::Output {
         self.seal(rule)
+    }
+}
+
+impl<S: ScopeExt> Under<Rule<S::Entity>> for S {
+    type Output = S::Scoped;
+
+    fn under(self, rule: Rule<S::Entity>) -> Self::Output {
+        self.seal(&rule)
     }
 }
 
@@ -271,7 +283,13 @@ impl<S: MemSource> MemSource for OwnedScoped<S> {
         plan: LogicalPlan<Self::Entity>,
         facts: crate::monitor::RunFacts,
         map: impl FnMut(Self::Item, &LogicalPlan<Self::Entity>) -> Result<Out, EvalError> + 'a,
-    ) -> Result<(crate::monitor::RunFacts, crate::collections::MemRowCursor<'a, Out>), EvalError>
+    ) -> Result<
+        (
+            crate::monitor::RunFacts,
+            crate::collections::MemRowCursor<'a, Out>,
+        ),
+        EvalError,
+    >
     where
         Self: 'a,
         Self::Item: 'a,
@@ -342,7 +360,13 @@ where
         plan: LogicalPlan<Self::Entity>,
         facts: crate::monitor::RunFacts,
         map: impl FnMut(Self::Item, &LogicalPlan<Self::Entity>) -> Result<Out, EvalError> + 'a,
-    ) -> Result<(crate::monitor::RunFacts, crate::collections::MemRowCursor<'a, Out>), EvalError>
+    ) -> Result<
+        (
+            crate::monitor::RunFacts,
+            crate::collections::MemRowCursor<'a, Out>,
+        ),
+        EvalError,
+    >
     where
         Self: 'a,
         Self::Item: 'a,
@@ -398,7 +422,13 @@ impl<S: MemSource + Clone> MemSource for &Scoped<S> {
         plan: LogicalPlan<Self::Entity>,
         facts: crate::monitor::RunFacts,
         map: impl FnMut(Self::Item, &LogicalPlan<Self::Entity>) -> Result<Out, EvalError> + 'a,
-    ) -> Result<(crate::monitor::RunFacts, crate::collections::MemRowCursor<'a, Out>), EvalError>
+    ) -> Result<
+        (
+            crate::monitor::RunFacts,
+            crate::collections::MemRowCursor<'a, Out>,
+        ),
+        EvalError,
+    >
     where
         Self: 'a,
         Self::Item: 'a,

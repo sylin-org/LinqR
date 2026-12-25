@@ -1,8 +1,8 @@
 //! Allocation counts live in their own single-threaded executable so the
 //! timed `frontends` benchmark never pays for the counter.
 use linqr::prelude::*;
-use linqr_stream::Follow;
 use linqr_conformance::fixture::Product;
+use linqr_stream::Follow;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -90,7 +90,9 @@ fn borrowed_expressions() {
             Ok(Scalar::Bool(true))
         );
     });
-    println!("Allocations per 1,000 native comparisons: text {text_slice}, binary {binary_slice}, byte vector {binary_entity}");
+    println!(
+        "Allocations per 1,000 native comparisons: text {text_slice}, binary {binary_slice}, byte vector {binary_entity}"
+    );
     assert_eq!([text_slice, binary_slice, binary_entity], [0, 0, 0]);
     let owned = count(|_| eval_expr(a.nodes(), a.params(), trimmed, black_box(&padded)).unwrap());
     println!(
@@ -128,21 +130,27 @@ fn main() {
             println!("{:<23} {plain} / {explicit}", $name);
         }};
     }
-    report!("flag",
-        |_| Product::rule(|p| p.available),
-        |_| Product::rule(q!(|p| p.available)));
-    report!("integer comparison",
+    report!("flag", |_| Product::rule(|p| p.available), |_| {
+        Product::rule(q!(|p| p.available))
+    });
+    report!(
+        "integer comparison",
         |min| Product::rule(|p| p.price >= min),
-        |min| Product::rule(q!(|p| p.price >= min)));
-    report!("compound predicate",
+        |min| Product::rule(q!(|p| p.price >= min))
+    );
+    report!(
+        "compound predicate",
         |min| Product::rule(|p| p.available && p.price >= min),
-        |min| Product::rule(q!(|p| p.available && p.price >= min)));
-    report!("sum",
-        |_| Product::plan().sum(|p| p.price),
-        |_| Product::plan().sum(q!(|p| p.price)));
-    report!("flag then sum",
+        |min| Product::rule(q!(|p| p.available && p.price >= min))
+    );
+    report!("sum", |_| Product::plan().sum(|p| p.price), |_| {
+        Product::plan().sum(q!(|p| p.price))
+    });
+    report!(
+        "flag then sum",
         |_| Product::rule(|p| p.available).sum(|p| p.price),
-        |_| Product::rule(q!(|p| p.available)).sum(q!(|p| p.price)));
+        |_| Product::rule(q!(|p| p.available)).sum(q!(|p| p.price))
+    );
 
     #[derive(Queryable)]
     struct Ticket {
@@ -159,12 +167,14 @@ fn main() {
     let search = filter.exists();
     let first_q = filter.first();
     let total = filter.sum(|t| t.points);
-    let saved = count(|_| black_box(&tickets).matching(&filter).exists().unwrap());
+    let saved = count(|_| black_box(&tickets).query(filter.test()).exists().unwrap());
     let hit = count(|_| black_box(&tickets).ask(&search).unwrap());
     let one = count(|_| black_box(&tickets).ask(&first_q).unwrap());
     let found = count(|_| black_box(&tickets).find(42).unwrap());
     let sum = count(|_| black_box(&tickets).ask(&total).unwrap());
-    println!("Allocations per 1,000 warm Vec calls: on + exists {saved}, saved exists {hit}, saved first {one}, find(42) {found}, saved sum {sum}");
+    println!(
+        "Allocations per 1,000 warm Vec calls: query + exists {saved}, saved exists {hit}, saved first {one}, find(42) {found}, saved sum {sum}"
+    );
     assert_eq!([saved, hit, one, found, sum], [0; 5]);
 
     // The completed ScalarRow owns its buffer. Width alone must not cause
@@ -181,15 +191,22 @@ fn main() {
     };
     let narrow = dynamic(1);
     let wide = dynamic(64);
-    println!("Dynamic projections per 1,000 calls use {narrow} allocations at width 1 and {wide} at width 64");
+    println!(
+        "Dynamic projections per 1,000 calls use {narrow} allocations at width 1 and {wide} at width 64"
+    );
     assert_eq!(narrow, wide);
-    assert!(wide <= 2_000, "one result vector and one scalar buffer per call");
+    assert!(
+        wide <= 2_000,
+        "one result vector and one scalar buffer per call"
+    );
 
-    use futures_util::{stream, FutureExt};
+    use futures_util::{FutureExt, stream};
     use std::future::IntoFuture;
     let subscriptions = |signals| {
         count(|_| {
-            let answers = (&tickets).follow(stream::iter(0..signals)).ask(&search)
+            let answers = (&tickets)
+                .follow(stream::iter(0..signals))
+                .ask(&search)
                 .into_future()
                 .now_or_never()
                 .unwrap()
@@ -223,5 +240,7 @@ fn main() {
         let got: Option<Ticket> = black_box(&doc_tickets).ask(&first_q).unwrap();
         assert_eq!(got.unwrap().id, 42);
     });
-    println!("Allocations per 1,000 warm adapter calls: Sqlite saved first {sql_one}, Sqlite saved sum {sql_sum}, JsonDoc saved first {doc_one}");
+    println!(
+        "Allocations per 1,000 warm adapter calls: Sqlite saved first {sql_one}, Sqlite saved sum {sql_sum}, JsonDoc saved first {doc_one}"
+    );
 }

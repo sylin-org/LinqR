@@ -5,7 +5,10 @@
 //! Application code supplies the rules and chooses how to handle violations.
 
 use crate::entity::{ColumnDef, Schema};
-use crate::ir::{eval_expr, ColumnUsage, ExprId, ExprNode, FieldId, LogicalPlan, LogicalStage, PlanArena, Rule, Scalar};
+use crate::ir::{
+    ColumnUsage, ExprId, ExprNode, FieldId, LogicalPlan, LogicalStage, PlanArena, Rule, Scalar,
+    eval_expr,
+};
 use crate::query::IntoFilter;
 use crate::{CaptureError, EvalError, PlanAlgebraError, Queryable};
 use std::borrow::Borrow;
@@ -41,14 +44,22 @@ pub struct Clause {
 
 /// Keeps the original input on either a failed decision or an evaluation error.
 pub enum Rejected<S> {
-    Violations { value: S, violations: Vec<Violation> },
-    Evaluation { value: S, error: EvalError },
+    Violations {
+        value: S,
+        violations: Vec<Violation>,
+    },
+    Evaluation {
+        value: S,
+        error: EvalError,
+    },
 }
 
 impl<S> std::fmt::Debug for Rejected<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Violations { violations, .. } => f.debug_tuple("Violations").field(violations).finish(),
+            Self::Violations { violations, .. } => {
+                f.debug_tuple("Violations").field(violations).finish()
+            }
             Self::Evaluation { error, .. } => f.debug_tuple("Evaluation").field(error).finish(),
         }
     }
@@ -141,7 +152,9 @@ impl<T: Queryable> crate::question::Terminal for Policy<T> {
 
 impl<T: Queryable> Clone for Policy<T> {
     fn clone(&self) -> Self {
-        Self { entries: self.entries.clone() }
+        Self {
+            entries: self.entries.clone(),
+        }
     }
 }
 
@@ -161,8 +174,7 @@ impl<T: Queryable> PolicyExt for T {}
 
 pub mod prelude {
     pub use super::{
-        rules, Clause, Policy, PolicyExt, Rejected, RuleError, RuleSeverity, Triage,
-        Violation,
+        Clause, Policy, PolicyExt, Rejected, RuleError, RuleSeverity, Triage, Violation, rules,
     };
 }
 
@@ -181,7 +193,9 @@ impl ScalarPresenter for FieldLabels {
 
 impl<T: Queryable> Policy<T> {
     pub fn new() -> Self {
-        Self { entries: Vec::new() }
+        Self {
+            entries: Vec::new(),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -194,7 +208,10 @@ impl<T: Queryable> Policy<T> {
 
     /// Borrow one declared condition by its code, regardless of severity.
     pub fn rule(&self, code: &str) -> Option<&Rule<T>> {
-        self.entries.iter().find(|entry| entry.code == code).map(|entry| &entry.rule)
+        self.entries
+            .iter()
+            .find(|entry| entry.code == code)
+            .map(|entry| &entry.rule)
     }
 
     /// Appends a required rule directly from an inline or `q!` predicate closure.
@@ -224,11 +241,30 @@ impl<T: Queryable> Policy<T> {
         description: impl Into<String>,
         predicate: impl Fn(&T::Proxy) -> R,
     ) -> Result<Self, RuleError> {
+        let rule = T::try_rule(predicate).map_err(RuleError::Capture)?;
+        let rule = if matches!(rule.stages(), [LogicalStage::Filter(_)]) {
+            rule
+        } else {
+            let mut normalized = Rule::empty();
+            let id = {
+                let prepared = rule.prepare().map_err(RuleError::Capture)?;
+                let mut arena = PlanArena::for_schema(T::schema());
+                let id = prepared.import_predicate(&mut arena, 0);
+                normalized.logical.data_mut().arena = arena;
+                id
+            };
+            normalized
+                .logical
+                .data_mut()
+                .stages
+                .push(LogicalStage::Filter(id));
+            normalized.checked().map_err(RuleError::Capture)?
+        };
         self.insert(Arc::new(RuleEntry {
             code: code.into(),
             severity,
             description: description.into(),
-            rule: T::try_rule(predicate).map_err(RuleError::Capture)?,
+            rule,
         }))?;
         Ok(self)
     }
@@ -238,7 +274,11 @@ impl<T: Queryable> Policy<T> {
             return Err(RuleError::DuplicateCode);
         }
         if self.entries.iter().any(|prior| {
-            prior.rule.arena().cmp_structural(prior.expression(), entry.rule.arena(), entry.expression()).is_eq()
+            prior
+                .rule
+                .arena()
+                .cmp_structural(prior.expression(), entry.rule.arena(), entry.expression())
+                .is_eq()
         }) {
             return Err(RuleError::DuplicatePredicate);
         }
@@ -257,18 +297,27 @@ impl<T: Queryable> Policy<T> {
     /// Keep one severity for an audit. Warnings remain advisory.
     pub fn only(&self, severity: RuleSeverity) -> Self {
         Self {
-            entries: self.entries.iter().filter(|entry| entry.severity == severity).cloned().collect(),
+            entries: self
+                .entries
+                .iter()
+                .filter(|entry| entry.severity == severity)
+                .cloned()
+                .collect(),
         }
     }
 
     fn checks(&self, required_only: bool) -> impl Iterator<Item = &RuleEntry<T>> {
-        self.entries.iter().map(Arc::as_ref)
+        self.entries
+            .iter()
+            .map(Arc::as_ref)
             .filter(move |entry| !required_only || entry.severity == RuleSeverity::Must)
     }
 
     fn conjunction(&self, required_only: bool) -> Rule<T> {
-        self.checks(required_only).map(|entry| entry.rule.clone())
-            .reduce(|left, right| left & right).unwrap_or_default()
+        self.checks(required_only)
+            .map(|entry| entry.rule.clone())
+            .reduce(|left, right| left & right)
+            .unwrap_or_default()
     }
 
     /// Rows that satisfy every required rule. Warnings never reject a submission.
@@ -307,7 +356,14 @@ impl<T: Queryable> Policy<T> {
                 return None;
             }
             let mut clauses = Vec::new();
-            let evaluated = trace(entry.rule.arena(), schema, entry.expression(), row, presenter, &mut clauses);
+            let evaluated = trace(
+                entry.rule.arena(),
+                schema,
+                entry.expression(),
+                row,
+                presenter,
+                &mut clauses,
+            );
             Some(Violation {
                 index,
                 code: entry.code.clone(),
@@ -328,15 +384,18 @@ impl<T: Queryable> Policy<T> {
     /// Validate a whole submission, retaining its original batch type and row indices.
     pub fn validate_batch<B: AsRef<[T]>>(&self, batch: B) -> Result<B, Rejected<B>> {
         let mut failures = Vec::new();
-        let result = self.visit_failures(batch.as_ref(), |_, violations| failures.extend(violations));
+        let result =
+            self.visit_failures(batch.as_ref(), |_, violations| failures.extend(violations));
         decision(batch, result.map(|()| failures))
     }
 
     pub(crate) fn audit_rows(&self, rows: Vec<T>) -> Result<Vec<(T, Vec<Violation>)>, EvalError> {
-        rows.into_iter().map(|row| {
-            let violations = checked(self.explain_at(&row, None, &FieldLabels, false))?;
-            Ok((row, violations))
-        }).collect()
+        rows.into_iter()
+            .map(|row| {
+                let violations = checked(self.explain_at(&row, None, &FieldLabels, false))?;
+                Ok((row, violations))
+            })
+            .collect()
     }
 
     pub fn triage<'a>(&self, rows: &'a [T]) -> Result<Triage<'a, T>, EvalError> {
@@ -459,8 +518,87 @@ fn decision<S>(value: S, result: Result<Vec<Violation>, EvalError>) -> Result<S,
 // The selection can short-circuit on the first failed rule. A later diagnostic
 // can still fail to evaluate. Never return a partial decision as an answer.
 fn checked(violations: impl Iterator<Item = Violation>) -> Result<Vec<Violation>, EvalError> {
-    violations.map(|mut violation| match violation.error.take() {
-        Some(error) => Err(error),
-        None => Ok(violation),
-    }).collect()
+    violations
+        .map(|mut violation| match violation.error.take() {
+            Some(error) => Err(error),
+            None => Ok(violation),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prelude::*;
+
+    #[derive(Queryable, Debug, PartialEq)]
+    struct Item {
+        id: i64,
+        open: bool,
+        points: i64,
+    }
+
+    #[test]
+    fn policy_accepts_multi_stage_and_empty_rule_tests() {
+        let r1 = Item::rule(|i| i.open);
+        let r2 = Item::rule(|i| i.points > 0);
+        let combined = r1.and(|i| i.points > 0);
+        let intersected = &r1 & &r2;
+        let base = Item::policy()
+            .must("open", "must be open", r1.test())
+            .unwrap();
+        let passing = base.passing();
+
+        let p = Item::policy()
+            .must("combo", "open and positive", combined.test())
+            .unwrap()
+            .must("id", "positive id", |i| i.id > 0)
+            .unwrap();
+        let items = vec![
+            Item {
+                id: 1,
+                open: true,
+                points: 5,
+            },
+            Item {
+                id: 2,
+                open: false,
+                points: 5,
+            },
+            Item {
+                id: 3,
+                open: true,
+                points: 0,
+            },
+        ];
+        assert!(p.validate(&items[0]).is_ok());
+        assert!(p.validate(&items[1]).is_err());
+        assert_eq!(p.explain(&items[2])[0].code, "combo");
+        assert_eq!(p.triage(&items).unwrap().rejected.len(), 2);
+        assert_eq!(items.audit(&p).unwrap().len(), 2);
+
+        assert!(matches!(
+            p.clone().must("dup", "duplicate", intersected.test()),
+            Err(RuleError::DuplicatePredicate)
+        ));
+
+        let from_passing = Item::policy()
+            .must("pass", "passes base", passing.test())
+            .unwrap()
+            .must("pos", "positive", |i| i.points > 0)
+            .unwrap();
+        assert!(from_passing.validate(&items[1]).is_err());
+
+        let always = Item::policy()
+            .must("all", "always true", Rule::<Item>::empty().test())
+            .unwrap()
+            .must("id", "positive id", |i| i.id > 0)
+            .unwrap();
+        assert!(always.validate(&items[1]).is_ok());
+        assert!(always.explain(&items[1]).is_empty());
+        assert!(matches!(
+            always.clone().must("dup_all", "dup", |_| true),
+            Err(RuleError::DuplicatePredicate)
+        ));
+    }
 }

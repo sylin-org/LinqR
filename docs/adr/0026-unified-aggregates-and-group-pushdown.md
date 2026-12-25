@@ -1,5 +1,9 @@
 # ADR 0026: Unified aggregates and server-side group pushdown
 
+> [Current API](../QUICKSHEET.md) · Use `rows.aggregate(|r| (r.count(), r.points.sum()))?` for a summary or `rows.group_by(|r| r.team).select(|g| (g.key(), g.points.sum())).all()?` for totals by team.
+>
+> The decision below retains its original terminology.
+
 ## Status
 
 Accepted.

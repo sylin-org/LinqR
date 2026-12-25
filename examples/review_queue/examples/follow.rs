@@ -1,7 +1,7 @@
 //! The host owns the rows, grant and revision numbers. One checked selection
 //! supplies both complete answers and the membership test for new arrivals.
-use linqr::prelude::*;
 use linqr::ir::Delta;
+use linqr::prelude::*;
 use linqr_codec::{CodecError, Console};
 use linqr_stream::{CompleteSnapshot, KeyedError, KeyedView};
 use linqr_wire::{AllOrError, Questions, WireError};
@@ -40,7 +40,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
     assert!(matches!(
         tickets.parse("tickets order_by points desc select id"),
-        Err(CodecError::Refused(WireError::UnsupportedOperation { operation: "order_by", .. }))
+        Err(CodecError::Refused(WireError::UnsupportedOperation {
+            operation: "order_by",
+            ..
+        }))
     ));
 
     let selection = tickets.parse("tickets where open = true and points >= 8 select id, points")?;
@@ -59,9 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut source = vec![ticket(1, 1, 9), ticket(2, 2, 20), ticket(3, 1, 5)];
     let mut state = KeyedView::new(selection.max_rows());
     let mut visible = BTreeMap::new();
-    state
-        .reset(snapshot(&source, 1)?)?
-        .apply(&mut visible);
+    state.reset(snapshot(&source, 1)?)?.apply(&mut visible);
     assert_eq!(
         visible.values().collect::<Vec<_>>(),
         [&json!({"id":1, "points":9})]
@@ -102,7 +103,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     source.push(ticket(5, 1, 8));
     assert!(matches!(
         state.unchanged(8),
-        Err(KeyedError::HistoryLost { expected: 7, observed: 8 })
+        Err(KeyedError::HistoryLost {
+            expected: 7,
+            observed: 8
+        })
     ));
     let reset = state.refresh(snapshot(&source, 8)?)?.unwrap();
     assert!(reset.is_baseline());

@@ -1,7 +1,7 @@
 use linqr::prelude::*;
 use linqr_codec::wire::cbor::{
-    CborItem, decode_cbor_item, decode_cbor_value, encode_cbor_map_with_bytes, encode_cbor_seq_item,
-    encode_cbor_value,
+    CborItem, decode_cbor_item, decode_cbor_value, encode_cbor_map_with_bytes,
+    encode_cbor_seq_item, encode_cbor_value,
 };
 use linqr_codec::wire::protobuf::{
     decode_varint, encode_protobuf_delimited, encode_protobuf_row, encode_protobuf_rows,
@@ -44,21 +44,99 @@ fn build_wire_codec() -> Codec {
 fn parses_wire_format_aliases_mimes_and_accept_headers() {
     let cases = [
         ("json", WireFormat::Json, "application/json", false, false),
-        ("application/json; charset=utf-8", WireFormat::Json, "application/json", false, false),
-        ("ndjson", WireFormat::Ndjson, "application/x-ndjson", false, true),
-        ("jsonl", WireFormat::Ndjson, "application/x-ndjson", false, true),
+        (
+            "application/json; charset=utf-8",
+            WireFormat::Json,
+            "application/json",
+            false,
+            false,
+        ),
+        (
+            "ndjson",
+            WireFormat::Ndjson,
+            "application/x-ndjson",
+            false,
+            true,
+        ),
+        (
+            "jsonl",
+            WireFormat::Ndjson,
+            "application/x-ndjson",
+            false,
+            true,
+        ),
         ("cbor", WireFormat::Cbor, "application/cbor", true, false),
-        ("application/cbor", WireFormat::Cbor, "application/cbor", true, false),
-        ("cbor-seq", WireFormat::CborSeq, "application/cbor-seq", true, true),
-        ("cborseq", WireFormat::CborSeq, "application/cbor-seq", true, true),
-        ("pb", WireFormat::Protobuf, "application/x-protobuf", true, false),
-        ("application/protobuf", WireFormat::Protobuf, "application/x-protobuf", true, false),
-        ("application/vnd.google.protobuf", WireFormat::Protobuf, "application/x-protobuf", true, false),
-        ("proto3", WireFormat::ProtoSchema, "text/x-protobuf", false, false),
-        ("text/x-protobuf", WireFormat::ProtoSchema, "text/x-protobuf", false, false),
+        (
+            "application/cbor",
+            WireFormat::Cbor,
+            "application/cbor",
+            true,
+            false,
+        ),
+        (
+            "cbor-seq",
+            WireFormat::CborSeq,
+            "application/cbor-seq",
+            true,
+            true,
+        ),
+        (
+            "cborseq",
+            WireFormat::CborSeq,
+            "application/cbor-seq",
+            true,
+            true,
+        ),
+        (
+            "pb",
+            WireFormat::Protobuf,
+            "application/x-protobuf",
+            true,
+            false,
+        ),
+        (
+            "application/protobuf",
+            WireFormat::Protobuf,
+            "application/x-protobuf",
+            true,
+            false,
+        ),
+        (
+            "application/vnd.google.protobuf",
+            WireFormat::Protobuf,
+            "application/x-protobuf",
+            true,
+            false,
+        ),
+        (
+            "proto3",
+            WireFormat::ProtoSchema,
+            "text/x-protobuf",
+            false,
+            false,
+        ),
+        (
+            "text/x-protobuf",
+            WireFormat::ProtoSchema,
+            "text/x-protobuf",
+            false,
+            false,
+        ),
         ("sse", WireFormat::Sse, "text/event-stream", false, true),
-        ("multipart/x-mixed-replace; boundary=frame", WireFormat::MultipartMixedReplace, "multipart/x-mixed-replace", true, true),
-        ("mjpeg", WireFormat::MultipartMixedReplace, "multipart/x-mixed-replace", true, true),
+        (
+            "multipart/x-mixed-replace; boundary=frame",
+            WireFormat::MultipartMixedReplace,
+            "multipart/x-mixed-replace",
+            true,
+            true,
+        ),
+        (
+            "mjpeg",
+            WireFormat::MultipartMixedReplace,
+            "multipart/x-mixed-replace",
+            true,
+            true,
+        ),
     ];
 
     for (raw, expected, mime, binary, streaming) in cases {
@@ -73,10 +151,7 @@ fn parses_wire_format_aliases_mimes_and_accept_headers() {
 
     // HTTP Accept header negotiation.
     assert_eq!(WireFormat::from_accept_header("*/*"), None);
-    assert_eq!(
-        WireFormat::from_accept_header("text/html, */*;q=0.8"),
-        None
-    );
+    assert_eq!(WireFormat::from_accept_header("text/html, */*;q=0.8"), None);
     assert_eq!(
         WireFormat::from_accept_header("application/json;q=0.5, application/cbor;q=0.9, */*;q=0.1"),
         Some(WireFormat::Cbor)
@@ -321,7 +396,9 @@ fn protobuf_row_and_batch_encode_exact_proto3_wire_tags_and_values() {
 #[test]
 fn schema_driven_rows_and_presented_answers() {
     let codec = build_wire_codec();
-    let proto = codec.proto_schema("tel", Some("acme.telemetry.v1")).unwrap();
+    let proto = codec
+        .proto_schema("tel", Some("acme.telemetry.v1"))
+        .unwrap();
 
     assert!(proto.starts_with("syntax = \"proto3\";\n\npackage acme.telemetry.v1;\n"));
     assert!(proto.contains("message Telemetry {\n"));
@@ -335,7 +412,10 @@ fn schema_driven_rows_and_presented_answers() {
     assert!(proto.contains("  optional bytes payload = 8;\n"));
     assert!(proto.contains("message TelemetryBatch {\n  repeated Telemetry rows = 1;\n}\n"));
 
-    assert_eq!(codec.proto_schema("telemetry", None).unwrap(), schema_to_proto3(Telemetry::schema(), None));
+    assert_eq!(
+        codec.proto_schema("telemetry", None).unwrap(),
+        schema_to_proto3(Telemetry::schema(), None)
+    );
 
     let rows = vec![json!({
         "id": 1,
@@ -348,22 +428,42 @@ fn schema_driven_rows_and_presented_answers() {
         "payload": "cafe"
     })];
 
-    let pb_bytes = linqr_codec::wire::protobuf::encode_protobuf_rows(Telemetry::schema(), &rows).unwrap();
+    let pb_bytes =
+        linqr_codec::wire::protobuf::encode_protobuf_rows(Telemetry::schema(), &rows).unwrap();
     assert_eq!(parse_raw_pb(&pb_bytes).len(), 1);
     use linqr_wire::{WireResponse, WireSeekPage};
     for answer in [
-        WireResponse::Page(WireSeekPage { items: rows.clone(), next_cursor: Some("next".into()), has_more: true }),
-        WireResponse::Rows(rows), WireResponse::Count(5), WireResponse::Exists(false),
+        WireResponse::Page(WireSeekPage {
+            items: rows.clone(),
+            next_cursor: Some("next".into()),
+            has_more: true,
+        }),
+        WireResponse::Rows(rows),
+        WireResponse::Count(5),
+        WireResponse::Exists(false),
     ] {
         let expected = serde_json::to_value(&answer).unwrap();
-        for format in [WireFormat::Json, WireFormat::Ndjson, WireFormat::Sse, WireFormat::Cbor, WireFormat::CborSeq] {
+        for format in [
+            WireFormat::Json,
+            WireFormat::Ndjson,
+            WireFormat::Sse,
+            WireFormat::Cbor,
+            WireFormat::CborSeq,
+        ] {
             let mut bytes = Vec::new();
             format.write(&answer, &mut bytes).unwrap();
             match format {
-                WireFormat::Cbor | WireFormat::CborSeq => assert_eq!(decode_cbor_value(&bytes).unwrap(), (expected.clone(), bytes.len())),
+                WireFormat::Cbor | WireFormat::CborSeq => assert_eq!(
+                    decode_cbor_value(&bytes).unwrap(),
+                    (expected.clone(), bytes.len())
+                ),
                 _ => {
                     let raw = match format {
-                        WireFormat::Sse => bytes.strip_prefix(b"data: ").unwrap().strip_suffix(b"\n\n").unwrap(),
+                        WireFormat::Sse => bytes
+                            .strip_prefix(b"data: ")
+                            .unwrap()
+                            .strip_suffix(b"\n\n")
+                            .unwrap(),
                         WireFormat::Ndjson => bytes.strip_suffix(b"\n").unwrap(),
                         _ => bytes.as_slice(),
                     };
@@ -371,7 +471,11 @@ fn schema_driven_rows_and_presented_answers() {
                 }
             }
         }
-        for format in [WireFormat::Protobuf, WireFormat::ProtoSchema, WireFormat::MultipartMixedReplace] {
+        for format in [
+            WireFormat::Protobuf,
+            WireFormat::ProtoSchema,
+            WireFormat::MultipartMixedReplace,
+        ] {
             let mut bytes = Vec::new();
             assert!(format.write(&answer, &mut bytes).is_err());
             assert!(bytes.is_empty());

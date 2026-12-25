@@ -2,12 +2,12 @@
 //! async frame keeps the statement and its borrowed Rows together without a
 //! lifetime cast. The session polls it explicitly once per requested batch.
 use super::{
-    engine, read_decoded_scalars, Connection, Scalar, SqlValue, SqliteArtifact, StorageError,
-    CURSOR_BUFFER_CAP,
+    CURSOR_BUFFER_CAP, Connection, Scalar, SqlValue, SqliteArtifact, StorageError, engine,
+    read_decoded_scalars,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::future::{poll_fn, Future};
+use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};

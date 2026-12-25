@@ -1,6 +1,6 @@
 use linqr::prelude::*;
 use linqr_live::mongo as live;
-use linqr_mongodb::{Mongo};
+use linqr_mongodb::Mongo;
 use linqr_sqlite::Sqlite;
 use linqr_store::StorageError;
 use std::future::IntoFuture;
@@ -67,8 +67,7 @@ async fn open_ticket_summary_is_portable() -> anyhow::Result<()> {
     ];
     for (plan, expected) in &cases {
         assert_eq!(
-            plan.on(&rows)
-                .aggregate(|g| (g.count(), g.points.sum()))?,
+            plan.on(&rows).aggregate(|g| (g.count(), g.points.sum()))?,
             *expected
         );
         assert_eq!(
@@ -80,13 +79,15 @@ async fn open_ticket_summary_is_portable() -> anyhow::Result<()> {
     }
     let true_overflow = backlog.skip(2).take(2);
     assert!(matches!(
-        true_overflow.on(sqlite)
+        true_overflow
+            .on(sqlite)
             .aggregate(|g| (g.count(), g.points.sum()))
             .await,
         Err(StorageError::Eval(linqr::EvalError::ArithmeticOverflow))
     ));
     assert_eq!(
-        backlog.on(&sqlite.scoped(|t| t.id < 4))
+        backlog
+            .on(&sqlite.scoped(|t| t.id < 4))
             .aggregate(|g| (g.count(), g.value(q!(|t| t.points)).sum()))
             .await?,
         (2, 8)
@@ -109,13 +110,15 @@ async fn open_ticket_summary_is_portable() -> anyhow::Result<()> {
         );
     }
     assert!(matches!(
-        true_overflow.on(mongo)
+        true_overflow
+            .on(mongo)
             .aggregate(|g| (g.count(), g.points.sum()))
             .await,
         Err(StorageError::Eval(linqr::EvalError::ArithmeticOverflow))
     ));
     assert_eq!(
-        backlog.on(&mongo.scoped(|t| t.id < 4))
+        backlog
+            .on(&mongo.scoped(|t| t.id < 4))
             .aggregate(|g| (g.count(), g.value(q!(|t| t.points)).sum()))
             .await?,
         (2, 8)
@@ -134,7 +137,8 @@ async fn mongo_summary_yields_while_waiting_for_server_handshake() -> anyhow::Re
     let coll_owned = mongo_db.collection_named::<Ticket>("tickets");
     let coll = &coll_owned;
     let plan = Ticket::plan().query(|t| t.open);
-    let result = plan.on(coll)
+    let result = plan
+        .on(coll)
         .aggregate(|g| (g.count(), g.points.sum()))
         .into_future();
     tokio::pin!(result);

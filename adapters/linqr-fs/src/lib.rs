@@ -14,7 +14,7 @@
 //! use linqr_fs::prelude::*;
 //!
 //! fn inspect() -> Result<(), linqr_fs::FeedError> {
-//!     let bytes = fs.files("src").matching("**/*.rs").sum(|f| f.size)?;
+//!     let bytes = fs.files("src").query(|f| f.matches("**/*.rs")).sum(|f| f.size)?;
 //!     println!("{bytes} bytes");
 //!     Ok(())
 //! }
@@ -27,10 +27,10 @@ struct Readme;
 mod scan;
 mod source;
 
+use linqr::SyncAdapter;
 use linqr::ir::{PlanArena, WholeRowMode};
 use linqr::prelude::*;
-use linqr::scoped::{prepend_scope_plan, NarrowScope, ReusableScope};
-use linqr::SyncAdapter;
+use linqr::scoped::{NarrowScope, ReusableScope, prepend_scope_plan};
 use linqr_stream::Feed;
 use std::path::{Path, PathBuf};
 
@@ -40,9 +40,8 @@ pub use source::FsCursor;
 
 pub mod prelude {
     pub use crate::{
-        fs, Change, ChangeKind, FileChanges, DeltaStream, Deltas, Entries, EntryKind,
-        ExplicitPathMatches, FileEntry, FileSystem, FsSignals, PathMatches,
-        ScopedEntries,
+        Change, ChangeKind, DeltaStream, Deltas, Entries, EntryKind, ExplicitPathMatches,
+        FileChanges, FileEntry, FileSystem, FsSignals, PathMatches, ScopedEntries, fs,
     };
     pub use linqr::prelude::*;
 }
@@ -142,7 +141,10 @@ impl ScopeExt for Entries {
     type Scoped = ScopedEntries;
 
     fn seal(self, filter: &Rule<FileEntry>) -> ScopedEntries {
-        ScopedEntries { entries: self, mandatory_scope: filter.clone() }
+        ScopedEntries {
+            entries: self,
+            mandatory_scope: filter.clone(),
+        }
     }
 }
 
@@ -281,18 +283,6 @@ impl FileEntryProxy {
     }
 }
 
-impl linqr::query::IntoRule<FileEntry> for &str {
-    fn into_rule(self) -> Rule<FileEntry> {
-        FileEntry::rule(|file| file.matches(self))
-    }
-}
-
-impl linqr::query::IntoRule<FileEntry> for &String {
-    fn into_rule(self) -> Rule<FileEntry> {
-        self.as_str().into_rule()
-    }
-}
-
 pub type ChangeFeed = Feed<Input<Change>>;
 
 /// Existing matches arrive as additions. The stages before changes describe set membership. Stages after changes
@@ -310,29 +300,47 @@ pub trait Deltas {
 
 // A live input must own the root and preserve every sealed rule.
 trait WatchInput: LinqSource<Entity = FileEntry> + Sized {
-    fn watch_input<M>(self, plan: Plan<FileEntry, FileEntry, M>) -> (Entries, Plan<FileEntry, FileEntry, M>);
+    fn watch_input<M>(
+        self,
+        plan: Plan<FileEntry, FileEntry, M>,
+    ) -> (Entries, Plan<FileEntry, FileEntry, M>);
 }
 
 impl WatchInput for Entries {
-    fn watch_input<M>(self, plan: Plan<FileEntry, FileEntry, M>) -> (Entries, Plan<FileEntry, FileEntry, M>) {
+    fn watch_input<M>(
+        self,
+        plan: Plan<FileEntry, FileEntry, M>,
+    ) -> (Entries, Plan<FileEntry, FileEntry, M>) {
         (self, plan)
     }
 }
 
 impl WatchInput for OwnedScopedEntries {
-    fn watch_input<M>(self, plan: Plan<FileEntry, FileEntry, M>) -> (Entries, Plan<FileEntry, FileEntry, M>) {
-        (self.0.entries, prepend_scope_plan(&self.0.mandatory_scope, &plan))
+    fn watch_input<M>(
+        self,
+        plan: Plan<FileEntry, FileEntry, M>,
+    ) -> (Entries, Plan<FileEntry, FileEntry, M>) {
+        (
+            self.0.entries,
+            prepend_scope_plan(&self.0.mandatory_scope, &plan),
+        )
     }
 }
 
 impl WatchInput for &Entries {
-    fn watch_input<M>(self, plan: Plan<FileEntry, FileEntry, M>) -> (Entries, Plan<FileEntry, FileEntry, M>) {
+    fn watch_input<M>(
+        self,
+        plan: Plan<FileEntry, FileEntry, M>,
+    ) -> (Entries, Plan<FileEntry, FileEntry, M>) {
         self.clone().watch_input(plan)
     }
 }
 
 impl WatchInput for &ScopedEntries {
-    fn watch_input<M>(self, plan: Plan<FileEntry, FileEntry, M>) -> (Entries, Plan<FileEntry, FileEntry, M>) {
+    fn watch_input<M>(
+        self,
+        plan: Plan<FileEntry, FileEntry, M>,
+    ) -> (Entries, Plan<FileEntry, FileEntry, M>) {
         self.clone().into_owned_source().watch_input(plan)
     }
 }

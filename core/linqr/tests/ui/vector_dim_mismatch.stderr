@@ -1,17 +1,31 @@
-error[E0277]: the trait bound `&linqr::Vector<4>: Borrow<linqr::Vector<3>>` is not satisfied
+error[E0277]: `linqr::explicit::Cap<'c, &linqr::Vector<4>>` cannot be used as a query value of type `linqr::Vector<3>`
   --> tests/ui/vector_dim_mismatch.rs:11:62
    |
 11 |     let _ = Doc::plan().order_by(|d| d.embedding.l2_distance(&wrong));
-   |                                                  ----------- ^^^^^^ the trait `Borrow<linqr::Vector<3>>` is not implemented for `&linqr::Vector<4>`
+   |                                                  ----------- ^^^^^^ this side of the expression has the wrong type for the column it is combined with
    |                                                  |
    |                                                  required by a bound introduced by this call
    |
+   = help: the trait `for<'c> linqr::explicit::Operand<linqr::Vector<3>>` is not implemented for `linqr::explicit::Cap<'c, &linqr::Vector<4>>`
+   = note: inside `q!`, a captured Rust value must have the same type as the column it meets
+   = help: the following other types implement trait `linqr::explicit::Operand<T>`:
+             `linqr::explicit::Cap<'_, &T>` implements `linqr::explicit::Operand<T>`
+             `linqr::explicit::Cap<'_, &[u8; N]>` implements `linqr::explicit::Operand<Vec<u8>>`
+             `linqr::explicit::Cap<'_, &[u8]>` implements `linqr::explicit::Operand<Vec<u8>>`
+             `linqr::explicit::Cap<'_, &str>` implements `linqr::explicit::Operand<String>`
+             `linqr::explicit::Cap<'_, Option<&str>>` implements `linqr::explicit::Operand<Option<String>>`
+             `linqr::explicit::Cap<'_, T>` implements `linqr::explicit::Operand<T>`
+             `linqr::explicit::Cap<'_, Val<T>>` implements `linqr::explicit::Operand<T>`
 note: required by a bound in `Val::<linqr::Vector<N>>::l2_distance`
   --> src/capture.rs
    |
-   | impl<const N: usize> Val<crate::value::Vector<N>> {
-   |     /// Euclidean (L2) distance `sqrt(sum_i (a_i - b_i)^2)`.
-   |     pub fn l2_distance(
-   |         self,
-   |         target: impl std::borrow::Borrow<crate::value::Vector<N>>,
-   |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Val::<Vector<N>>::l2_distance`
+   |         impl<const N: usize> Val<$recv> {
+   |             /// Euclidean (L2) distance `sqrt(sum_i (a_i - b_i)^2)`.
+   |             pub fn l2_distance<V>(self, target: V) -> Val<$ret>
+   |             where
+   |                 for<'c> Cap<'c, V>: Operand<crate::value::Vector<N>>,
+   |                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Val::<Vector<N>>::l2_distance`
+...
+   | val_vector_distance!(crate::value::Vector<N> => f64);
+   | ---------------------------------------------------- in this macro invocation
+   = note: this error originates in the macro `val_vector_distance` (in Nightly builds, run with -Z macro-backtrace for more info)

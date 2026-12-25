@@ -33,7 +33,11 @@ impl<F: AsyncStoreFixture> ConformanceTarget for AsyncTarget<'_, F> {
         self.0.block_on(async { store_contract!(source, await) })
     }
 
-    fn execute_rows<T: TckEntity>(&self, seed: &[T], plan: &Plan<T>) -> Result<Vec<T>, StorageError> {
+    fn execute_rows<T: TckEntity>(
+        &self,
+        seed: &[T],
+        plan: &Plan<T>,
+    ) -> Result<Vec<T>, StorageError> {
         let source = self.0.seed(0, seed)?;
         self.0.block_on(plan.on(&source).all())
     }

@@ -3,21 +3,20 @@
 //! using [`RelationalDialect::SqliteHeadless`].
 
 use crate::cursor::{NativeRow, SqlxCursor};
-use crate::shared::{on_target, Target};
+use crate::shared::{Target, on_target};
 use crate::{
-    map_shape_refusal, map_sqlx_error, map_value_issue, push_sqlite_chunks, SqliteChunkCompiler,
-    SqlxRefusal, SQLITE_CACHE,
+    SQLITE_CACHE, SqliteChunkCompiler, SqlxRefusal, map_shape_refusal, map_sqlx_error,
+    map_value_issue, push_sqlite_chunks,
 };
 use linqr::RunFacts;
 use linqr_store::sql::{
-    bind_relational_params, compile_relational, table_name, CompiledRelational, RelationalDialect,
-    RelationalValue,
+    CompiledRelational, RelationalDialect, RelationalValue, bind_relational_params,
+    compile_relational, table_name,
 };
 use linqr_store::{
-    canonical_finite_f64, enum_value, exact_int_to_f64, ArtifactCache,
-    AsyncDriver, BoxFuture, Db, Decimal, DriverBase, ExecutionPlan, ExplainFuture,
-    FromRow, PhysicalRequest, PhysicalTemplate, PlanCompiler, Scalar, Schema,
-    StorageError, ValueKind, ValueType,
+    ArtifactCache, AsyncDriver, BoxFuture, Db, Decimal, DriverBase, ExecutionPlan, ExplainFuture,
+    FromRow, PhysicalRequest, PhysicalTemplate, PlanCompiler, Scalar, Schema, StorageError,
+    ValueKind, ValueType, canonical_finite_f64, enum_value, exact_int_to_f64,
 };
 use sqlx::sqlite::SqliteRow;
 use sqlx::{QueryBuilder, Row, SqliteConnection, SqlitePool, TypeInfo, ValueRef};
@@ -179,8 +178,8 @@ fn decode_sqlite_cell(row: &SqliteRow, idx: usize, ty: ValueType) -> Result<Scal
                         )));
                     }
                     let mut coords = Vec::with_capacity(usize::from(dim));
-                    for chunk in bytes.chunks_exact(4) {
-                        let f = f32::from_le_bytes(chunk.try_into().expect("4-byte chunk"));
+                    for &chunk in bytes.as_chunks::<4>().0 {
+                        let f = f32::from_le_bytes(chunk);
                         if !f.is_finite() {
                             return Err(StorageError::engine(
                                 "non-finite float coordinate in stored vector blob",
@@ -241,7 +240,9 @@ impl SqlxSqlite {
     }
 
     /// Connects a new [`sqlx::SqlitePool`] to `uri` and returns a `'static` LinqR [`Db`].
-    pub async fn connect(uri: &str) -> Result<Db<'static, SqlxSqliteDriver<'static>>, StorageError> {
+    pub async fn connect(
+        uri: &str,
+    ) -> Result<Db<'static, SqlxSqliteDriver<'static>>, StorageError> {
         let pool = SqlitePool::connect(uri).await.map_err(map_sqlx_error)?;
         Ok(Self::from_pool(pool))
     }
@@ -257,7 +258,7 @@ impl SqlxSqlite {
     where
         'c: 'a,
     {
-        let conn: &'a mut SqliteConnection = &mut **tx;
+        let conn: &'a mut SqliteConnection = tx;
         Db::new(SqlxSqliteDriver {
             target: Target::Tx(Arc::new(Mutex::new(conn))),
         })
@@ -297,7 +298,8 @@ impl SqlxSqliteDriver<'_> {
         on_target!(self.target, |executor| {
             let mut builder = bound.query(prefix, art, tables)?;
             builder.build().fetch_all(executor).await
-        }).map_err(map_sqlx_error)
+        })
+        .map_err(map_sqlx_error)
     }
 
     async fn fetch_one_bound(
@@ -310,7 +312,8 @@ impl SqlxSqliteDriver<'_> {
         on_target!(self.target, |executor| {
             let mut builder = bound.query(prefix, art, tables)?;
             builder.build().fetch_one(executor).await
-        }).map_err(map_sqlx_error)
+        })
+        .map_err(map_sqlx_error)
     }
 
     async fn exec_template_projected(
@@ -322,9 +325,7 @@ impl SqlxSqliteDriver<'_> {
         let (art, _) = compile_cached_sqlite(tpl).map_err(StorageError::unsupported)?;
         let bound = SqliteBindings::new(&art, params)?;
         let rows = self.fetch_all_bound("", &bound, &art, tables).await?;
-        rows.iter()
-            .map(|r| r.scalars(&art.outputs))
-            .collect()
+        rows.iter().map(|r| r.scalars(&art.outputs)).collect()
     }
 }
 
@@ -464,11 +465,16 @@ impl<'a> AsyncDriver<'a> for SqlxSqliteDriver<'a> {
                 .map_err(StorageError::unsupported)?;
                 let bound = SqliteBindings::new(&art, &params)?;
 
-                SqlxCursor::start("SQLite stream closed before startup", move |sink| async move {
-                    let mut builder = bound.query("", &art, &relations)?;
-                    let query = builder.build();
-                    sink.forward(query.fetch(&pool), &art.outputs, exact_output_total).await
-                }).await
+                SqlxCursor::start(
+                    "SQLite stream closed before startup",
+                    move |sink| async move {
+                        let mut builder = bound.query("", &art, &relations)?;
+                        let query = builder.build();
+                        sink.forward(query.fetch(&pool), &art.outputs, exact_output_total)
+                            .await
+                    },
+                )
+                .await
             } else {
                 let rows = self
                     .exec_template_projected(&template, &params, &relations)
@@ -484,11 +490,15 @@ impl<'a> linqr_store::VerifySchema for SqlxSqliteDriver<'a> {
 
     fn verify_schema(self, schema: &'static Schema, relation: String) -> Self::Verification {
         Box::pin(async move {
-            use linqr_store::sql::{verify_sqlite_catalog, SqliteColumnInfo};
+            use linqr_store::sql::{SqliteColumnInfo, verify_sqlite_catalog};
             let info_sql = "SELECT name, type, \"notnull\", pk FROM pragma_table_xinfo(?1)";
             let info_rows = on_target!(self.target, |executor| {
-                sqlx::query(info_sql).bind(&relation).fetch_all(executor).await
-            }).map_err(map_sqlx_error)?;
+                sqlx::query(info_sql)
+                    .bind(&relation)
+                    .fetch_all(executor)
+                    .await
+            })
+            .map_err(map_sqlx_error)?;
 
             let mut columns = Vec::with_capacity(info_rows.len());
             for row in &info_rows {
@@ -505,15 +515,23 @@ impl<'a> linqr_store::VerifySchema for SqlxSqliteDriver<'a> {
                 let idx_sql =
                     "SELECT name FROM pragma_index_list(?1) WHERE \"unique\" != 0 AND partial = 0";
                 let idx_rows = on_target!(self.target, |executor| {
-                    sqlx::query(idx_sql).bind(&relation).fetch_all(executor).await
-                }).map_err(map_sqlx_error)?;
+                    sqlx::query(idx_sql)
+                        .bind(&relation)
+                        .fetch_all(executor)
+                        .await
+                })
+                .map_err(map_sqlx_error)?;
 
                 let ii_sql = "SELECT name FROM pragma_index_info(?1)";
                 for row in &idx_rows {
                     let idx_name: String = row.try_get(0).map_err(map_sqlx_error)?;
                     let ii_rows = on_target!(self.target, |executor| {
-                        sqlx::query(ii_sql).bind(&idx_name).fetch_all(executor).await
-                    }).map_err(map_sqlx_error)?;
+                        sqlx::query(ii_sql)
+                            .bind(&idx_name)
+                            .fetch_all(executor)
+                            .await
+                    })
+                    .map_err(map_sqlx_error)?;
                     let mut cols = Vec::new();
                     for r in &ii_rows {
                         if let Some(c) =

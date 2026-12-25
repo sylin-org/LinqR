@@ -11,33 +11,53 @@ pub(crate) fn pagination<D: ConformanceTarget>(
     //     stateless `seek_after` keyset pagination over `PreparedSeek`.
     {
         let cap = CapabilityTag::OptionOrder;
-        check_rows(driver, outcomes, readings,
+        check_rows(
+            driver,
+            outcomes,
+            readings,
             "option_order_i32_asc_unadorned",
             cap,
             Reading::plan().order_by(|r| (r.offset, r.id)),
         );
-        check_rows(driver, outcomes, readings,
+        check_rows(
+            driver,
+            outcomes,
+            readings,
             "option_order_i32_desc_explicit",
             cap,
             Reading::plan().order_by(q!(|r| ((r.offset, SortDir::Desc), r.id))),
         );
-        check_rows(driver, outcomes, seed,
+        check_rows(
+            driver,
+            outcomes,
+            seed,
             "option_order_string_asc_unadorned",
             cap,
             Product::plan().order_by(|p| (p.tag, p.id)),
         );
-        check_rows(driver, outcomes, seed,
+        check_rows(
+            driver,
+            outcomes,
+            seed,
             "option_order_string_desc_explicit",
             cap,
             Product::plan().order_by(q!(|p| ((p.tag, SortDir::Desc), p.id))),
         );
-        check_rows(driver, outcomes, events,
+        check_rows(
+            driver,
+            outcomes,
+            events,
             "option_order_timestamp_desc_unadorned",
             cap,
             Event::plan().order_by(|e| ((e.ended, SortDir::Desc), e.id)),
         );
 
-        fn check_seek<D: ConformanceTarget, T: TckEntity, Out: FromRow + PartialEq + std::fmt::Debug, M>(
+        fn check_seek<
+            D: ConformanceTarget,
+            T: TckEntity,
+            Out: FromRow + PartialEq + std::fmt::Debug,
+            M,
+        >(
             driver: &D,
             outcomes: &mut Vec<TckOutcome>,
             seed: &[T],
@@ -47,17 +67,14 @@ pub(crate) fn pagination<D: ConformanceTarget>(
         ) {
             let mut cursor: Option<linqr::Cursor> = None;
             loop {
-                let mem_page = seed.ask(&plan.seek_after(cursor.as_ref(), page_size))
+                let mem_page = seed
+                    .ask(&plan.seek_after(cursor.as_ref(), page_size))
                     .expect("reference seek_after succeeded");
                 let prepared = plan
                     .prepare_seek(cursor.as_ref(), page_size)
                     .expect("valid seek plan");
-                let (tpl, params) = lower_to_physical(
-                    None,
-                    prepared.logical_plan(),
-                    Fetch::All,
-                )
-                .unwrap();
+                let (tpl, params) =
+                    lower_to_physical(None, prepared.logical_plan(), Fetch::All).unwrap();
                 let fused_rows = eval_fused_projected(&tpl, &params, seed)
                     .expect("fused seek reference succeeded");
                 assert_eq!(prepared.finish_rows(fused_rows).unwrap(), mem_page);
@@ -127,7 +144,7 @@ pub(crate) fn pagination<D: ConformanceTarget>(
             seed,
             "seek_after_nullable_i64_asc_projected",
             Product::plan()
-                .select(|p| (p.id, p.discount, p.tag.clone()))
+                .select(|p| (p.id, p.discount, p.tag))
                 .order_by(|r| (r.1, r.0)),
             2,
         );

@@ -54,6 +54,7 @@ pub(super) fn compile_group_segment(
 
     let last_block = &seg.blocks[seg_len - 1];
     let mut inline_where = if last_block.window != PhysicalWindow::Unbounded
+        || last_block.group_window.is_some()
         || last_block.requires_input
         || last_block.checked_order()
     {
@@ -228,7 +229,10 @@ pub(super) fn compile_group_segment(
     let mut group_keys = Vec::with_capacity(seg.group.keys.len());
     for (k_idx, &k_expr) in seg.group.keys.iter().enumerate() {
         if has_computed_key {
-            group_keys.push(ChunkList::from_raw(format!("{current_alias}.{}gk{k_idx}", ctx.syn)));
+            group_keys.push(ChunkList::from_raw(format!(
+                "{current_alias}.{}gk{k_idx}",
+                ctx.syn
+            )));
         } else {
             group_keys.push(render_binary(ctx, dialect, k_expr, current_alias, binds)?);
         }
@@ -297,14 +301,14 @@ pub(super) fn prepare_pg_nonassoc_sums(
     }
     let mut sums: Vec<(usize, ExprId, ValueKind)> = Vec::new();
     for (idx, op) in ops {
-        if let AggregateOp::Sum { expr, total } = op {
-            if matches!(total, ValueKind::F64 | ValueKind::Decimal) {
-                let input_kind = ctx.ty(expr).kind;
-                if input_kind != total && input_kind != ValueKind::Null {
-                    return Err(RelationalShapeRefusal::SummaryShape);
-                }
-                sums.push((idx, expr, total));
+        if let AggregateOp::Sum { expr, total } = op
+            && matches!(total, ValueKind::F64 | ValueKind::Decimal)
+        {
+            let input_kind = ctx.ty(expr).kind;
+            if input_kind != total && input_kind != ValueKind::Null {
+                return Err(RelationalShapeRefusal::SummaryShape);
             }
+            sums.push((idx, expr, total));
         }
     }
     if sums.is_empty() {
@@ -312,7 +316,9 @@ pub(super) fn prepare_pg_nonassoc_sums(
     }
 
     let extra_gks: Vec<String> = match group_key_spec {
-        Some((keys, true)) => (0..keys.len()).map(|i| format!("{}gk{i}", ctx.syn)).collect(),
+        Some((keys, true)) => (0..keys.len())
+            .map(|i| format!("{}gk{i}", ctx.syn))
+            .collect(),
         _ => Vec::new(),
     };
     let mut step1_select =
@@ -350,7 +356,10 @@ pub(super) fn prepare_pg_nonassoc_sums(
             let mut part_parts = Vec::with_capacity(keys.len());
             for (k_idx, &k_expr) in keys.iter().enumerate() {
                 if has_computed_key {
-                    part_parts.push(ChunkList::from_raw(format!("{current_alias}.{}gk{k_idx}", ctx.syn)));
+                    part_parts.push(ChunkList::from_raw(format!(
+                        "{current_alias}.{}gk{k_idx}",
+                        ctx.syn
+                    )));
                 } else {
                     part_parts.push(render_binary(ctx, dialect, k_expr, current_alias, binds)?);
                 }
@@ -370,20 +379,25 @@ pub(super) fn prepare_pg_nonassoc_sums(
     }
     for &(idx, _, total) in &sums {
         let sval_ref = format!("{current_alias}.{}sval_{idx}", ctx.syn);
-        step2_select.push(ChunkList::from_raw(format!("{sval_ref} AS {}sval_{idx}", ctx.syn)));
+        step2_select.push(ChunkList::from_raw(format!(
+            "{sval_ref} AS {}sval_{idx}",
+            ctx.syn
+        )));
         let mut over = ChunkList::from_raw(" OVER (");
-        if let Some(part) = partition_sql.as_ref() {
-            if !part.is_empty() {
-                over.push_raw("PARTITION BY ");
-                over.append(part.clone());
-                over.push_raw(" ");
-            }
+        if let Some(part) = partition_sql.as_ref()
+            && !part.is_empty()
+        {
+            over.push_raw("PARTITION BY ");
+            over.append(part.clone());
+            over.push_raw(" ");
         }
         over.push_raw("ORDER BY ");
         over.append(order_sql.clone());
         over.push_raw(" ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)");
         let mut rsum = match total {
-            ValueKind::F64 => ChunkList::from_raw(format!("SUM(CAST({sval_ref} AS DOUBLE PRECISION))")),
+            ValueKind::F64 => {
+                ChunkList::from_raw(format!("SUM(CAST({sval_ref} AS DOUBLE PRECISION))"))
+            }
             ValueKind::Decimal => ChunkList::from_raw(format!("SUM({sval_ref})")),
             _ => unreachable!(),
         };
@@ -453,8 +467,15 @@ pub(super) fn render_aggregate_op(
                 RelationalDialect::Postgres | RelationalDialect::PostgresPgVector => {
                     if pg_checked && matches!(total, ValueKind::F64 | ValueKind::Decimal) {
                         let sval = format!("{alias}.{}sval_{op_idx}", ctx.syn);
-                        let check = if total == ValueKind::Decimal { pg_check_decimal } else { pg_check_f64 };
-                        let prefix = check(ChunkList::from_raw(format!("{alias}.{}rsum_{op_idx}", ctx.syn)));
+                        let check = if total == ValueKind::Decimal {
+                            pg_check_decimal
+                        } else {
+                            pg_check_f64
+                        };
+                        let prefix = check(ChunkList::from_raw(format!(
+                            "{alias}.{}rsum_{op_idx}",
+                            ctx.syn
+                        )));
                         let base = check(ChunkList::from_raw(format!("COALESCE(SUM({sval}), 0)")));
                         let mut c = ChunkList::from_raw("(CASE WHEN COUNT(");
                         c.append(prefix);

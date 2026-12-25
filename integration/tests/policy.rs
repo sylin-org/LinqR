@@ -1,7 +1,7 @@
-use linqr::policy::{rules, Policy, PolicyExt};
+use linqr::policy::{Policy, PolicyExt, rules};
 use linqr::prelude::*;
 use linqr_live::mongo as live;
-use linqr_mongodb::{to_document, Mongo, MongoArtifact};
+use linqr_mongodb::{Mongo, MongoArtifact, to_document};
 use linqr_sqlite::Sqlite;
 use linqr_stream::Feed;
 use mongodb::bson::Document;
@@ -58,11 +58,9 @@ fn billing_policy() -> anyhow::Result<Policy<Invoice>> {
             "Invoice has been paid and meets the minimum charge",
             |invoice| invoice.is_billable(MINIMUM_CHARGE),
         )?
-        .warn(
-            "receipt",
-            "Send the customer a receipt",
-            |invoice| invoice.receipt_sent,
-        )?)
+        .warn("receipt", "Send the customer a receipt", |invoice| {
+            invoice.receipt_sent
+        })?)
 }
 
 fn visible_to(tenant: i64) -> Rule<Invoice> {
@@ -94,13 +92,18 @@ async fn rules_partition_vec_feed_and_sqlite_and_seal_the_scope() -> anyhow::Res
     let explicit = Invoice::plan().query(q!(|invoice| invoice.is_billable(MINIMUM_CHARGE)));
     for filter in [&plain, &explicit] {
         assert_eq!(
-            filter.on(&invoices)
+            filter
+                .on(&invoices)
                 .aggregate(|group| (group.count(), (group.charge()).sum()))?,
             (2, 350)
         );
         assert_eq!(
-            filter.on(sqlite)
-                .aggregate(|group| (group.count(), group.value(q!(|invoice| invoice.charge())).sum()))
+            filter
+                .on(sqlite)
+                .aggregate(|group| (
+                    group.count(),
+                    group.value(q!(|invoice| invoice.charge())).sum()
+                ))
                 .await?,
             (2, 350)
         );
@@ -116,10 +119,12 @@ async fn rules_partition_vec_feed_and_sqlite_and_seal_the_scope() -> anyhow::Res
             .collect::<Vec<_>>(),
         ["billable", "receipt"]
     );
-    assert!(explanation[0]
-        .clauses
-        .iter()
-        .any(|clause| clause.expression.contains("Amount charged")));
+    assert!(
+        explanation[0]
+            .clauses
+            .iter()
+            .any(|clause| clause.expression.contains("Amount charged"))
+    );
 
     let triage = policy.triage(&invoices)?;
     let compliant = triage
@@ -145,24 +150,39 @@ async fn rules_partition_vec_feed_and_sqlite_and_seal_the_scope() -> anyhow::Res
     assert_eq!(ids(&sql_audited), [2, 3, 4]);
     assert_eq!(vec_audited[1].1.len(), 1);
     assert_eq!(vec_audited[1].1[0].code, "receipt");
-    assert_eq!(vec_audited[1].1[0].severity, linqr::policy::RuleSeverity::Warn);
-    assert_eq!(ids(&sqlite.order_by(|i| i.id).audit(&policy.only(linqr::policy::RuleSeverity::Must)).await?), [2, 4]);
-    assert_eq!(ids(&sqlite.order_by(|i| i.id).audit(&policy.only(linqr::policy::RuleSeverity::Warn)).await?), [3, 4]);
-    for (plan, expected) in [
-        (policy.passing(), compliant),
-        (policy.failing(), violating),
-    ] {
-        let local: Vec<i64> = invoices.matching(&plan)
+    assert_eq!(
+        vec_audited[1].1[0].severity,
+        linqr::policy::RuleSeverity::Warn
+    );
+    assert_eq!(
+        ids(&sqlite
+            .order_by(|i| i.id)
+            .audit(&policy.only(linqr::policy::RuleSeverity::Must))
+            .await?),
+        [2, 4]
+    );
+    assert_eq!(
+        ids(&sqlite
+            .order_by(|i| i.id)
+            .audit(&policy.only(linqr::policy::RuleSeverity::Warn))
+            .await?),
+        [3, 4]
+    );
+    for (plan, expected) in [(policy.passing(), compliant), (policy.failing(), violating)] {
+        let local: Vec<i64> = invoices
+            .query(plan.test())
             .select(|invoice| invoice.id)
             .all()?;
-        let database: Vec<i64> = sqlite.matching(&plan)
+        let database: Vec<i64> = sqlite
+            .query(plan.test())
             .order_by(|invoice| invoice.id)
             .select(|invoice| invoice.id)
             .all()
             .await?;
         let mut streamed = Vec::new();
         let projection = plan.select(|invoice| invoice.id);
-        let mut cursor = projection.on(Feed::new(futures_util::stream::iter(invoices.clone())))
+        let mut cursor = projection
+            .on(Feed::new(futures_util::stream::iter(invoices.clone())))
             .rows();
         while let Some(id) = cursor.next().await? {
             streamed.push(id);
@@ -182,7 +202,11 @@ async fn rules_partition_vec_feed_and_sqlite_and_seal_the_scope() -> anyhow::Res
     let member = Permit::from(visibility.clone());
     let eligible = Permit::from(policy.passing());
     let permit = member.and(&eligible);
-    let all = (reminder | receipt).order_by(|i| i.id).take(1).select(|i| i.id).all();
+    let all = (reminder | receipt)
+        .order_by(|i| i.id)
+        .take(1)
+        .select(|i| i.id)
+        .all();
     let checked = all.under(&permit)?;
     assert_eq!(invoices.ask(&checked)?, [3]);
     assert_eq!(sqlite.ask(&checked).await?, [3]);
@@ -212,10 +236,7 @@ async fn rules_partition_vec_feed_and_sqlite_and_seal_the_scope() -> anyhow::Res
         id: 6,
         ..invoices[0].clone()
     };
-    sqlite_db.insert_one(
-        authorization.validate(&allowed)
-            .expect("allowed invoice"),
-    )?;
+    sqlite_db.insert_one(authorization.validate(&allowed).expect("allowed invoice"))?;
     assert!(authorization.validate(&denied).is_err());
     let selected: Vec<i64> = (&scoped)
         .order_by(|invoice| invoice.id)
@@ -242,8 +263,12 @@ async fn live_mongo_matches_policy_audits_and_enforces_validator_and_scope() -> 
     let explicit = Invoice::plan().query(q!(|invoice| invoice.is_billable(MINIMUM_CHARGE)));
     for filter in [&plain, &explicit] {
         assert_eq!(
-            filter.on(mongo)
-                .aggregate(|group| (group.count(), group.value(q!(|invoice| invoice.charge())).sum()))
+            filter
+                .on(mongo)
+                .aggregate(|group| (
+                    group.count(),
+                    group.value(q!(|invoice| invoice.charge())).sum()
+                ))
                 .await?,
             (2, 350)
         );
@@ -264,7 +289,8 @@ async fn live_mongo_matches_policy_audits_and_enforces_validator_and_scope() -> 
         (policy.passing(), &expected_compliant),
         (policy.failing(), &expected_violating),
     ] {
-        let selected: Vec<i64> = mongo.matching(&plan)
+        let selected: Vec<i64> = mongo
+            .query(plan.test())
             .order_by(|invoice| invoice.id)
             .select(|invoice| invoice.id)
             .all()
@@ -312,8 +338,7 @@ async fn live_mongo_matches_policy_audits_and_enforces_validator_and_scope() -> 
         id: 6,
         ..invoices[0].clone()
     };
-    let validated = authorization.validate(&allowed)
-        .expect("allowed invoice");
+    let validated = authorization.validate(&allowed).expect("allowed invoice");
     mongo_db
         .insert_ordered_named(scratch.0.name(), std::slice::from_ref(validated))
         .await?;

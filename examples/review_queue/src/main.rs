@@ -8,7 +8,7 @@
 //! - Rule comparison (`except` + `verify`), keeping `Unknown` distinct from proofs and audit errors distinct
 //!   from empty violation lists.
 
-use futures_util::{stream, FutureExt, StreamExt};
+use futures_util::{FutureExt, StreamExt, stream};
 use linqr::entity::ColumnDef;
 use linqr::exec::{AsyncAdapter, SyncAdapter};
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Permit};
@@ -17,14 +17,11 @@ use linqr::prelude::*;
 use linqr::query::{AsyncExecutor, Executor, Fetch, LinqSource};
 use linqr::question::{Measures, Question};
 use linqr_codec::{Clause, Codec};
-use linqr_stream::{
-    KeyedView, Follow, CompleteSnapshot, Feed, KeyedChange, KeyedError,
-};
+use linqr_stream::{CompleteSnapshot, Feed, Follow, KeyedChange, KeyedError, KeyedView};
 use linqr_wire::{
-    AllOrError, Questions, WireDelivery, WireError,
-    WireExecError, WireLimits, WireResponse,
+    AllOrError, Questions, WireDelivery, WireError, WireExecError, WireLimits, WireResponse,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -83,11 +80,13 @@ impl GuardContributor<()> for RevokePoints {
     }
 }
 
+type TicketSnapshots = Arc<Mutex<Vec<Result<Vec<Ticket>, &'static str>>>>;
+
 /// Cloneable snapshot provider backed by the shared live sequence so scalar `follow` and
 /// keyed `KeyedView::follow` observe the exact same mutations and count real provider reads.
 #[derive(Clone)]
 struct LiveTicketProvider {
-    snapshots: Arc<Mutex<Vec<Result<Vec<Ticket>, &'static str>>>>,
+    snapshots: TicketSnapshots,
     step: Arc<AtomicUsize>,
     provider_reads: Arc<AtomicUsize>,
 }
@@ -389,24 +388,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manifest = codec.describe();
     assert_eq!(manifest.entities.len(), 1);
     assert_eq!(manifest.entities[0].name, "tickets");
-    assert!(manifest.entities[0].columns.iter().all(|c| c.name != "secret_note"));
+    assert!(
+        manifest.entities[0]
+            .columns
+            .iter()
+            .all(|c| c.name != "secret_note")
+    );
     let typo = codec.parse("t select secret_not").unwrap_err();
     assert!(!typo.to_string().contains("secret_note"));
 
     let query_desc = answers.describe_tool("query_tickets");
     let keyed_desc = watch.describe_tool("watch_review_queue");
     let keyed_props = keyed_desc["inputSchema"]["properties"].as_object().unwrap();
-    assert_eq!(keyed_props.len(), 2, "keyed discovery advertises only filter and select");
+    assert_eq!(
+        keyed_props.len(),
+        2,
+        "keyed discovery advertises only filter and select"
+    );
     assert!(keyed_props.contains_key("filter"));
     assert!(keyed_props.contains_key("select"));
-    assert_eq!(keyed_desc["inputSchema"]["x-linqr-key-fields"], json!(["id"]));
+    assert_eq!(
+        keyed_desc["inputSchema"]["x-linqr-key-fields"],
+        json!(["id"])
+    );
     let advertised_select = keyed_props["select"]["items"]["enum"].as_array().unwrap();
     assert!(!advertised_select.contains(&json!("secret_note")));
-    assert!(!query_desc["inputSchema"]["properties"]["select"]["items"]["enum"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("secret_note")));
-    println!("[1/6] Permission-aware discovery verified (secret_note hidden; keyed surface = filter + select)");
+    assert!(
+        !query_desc["inputSchema"]["properties"]["select"]["items"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("secret_note"))
+    );
+    println!(
+        "[1/6] Permission-aware discovery verified (secret_note hidden; keyed surface = filter + select)"
+    );
 
     // -------------------------------------------------------------------------
     // 2. Four-surface agreement & explicit refusals (M0 + M1)
@@ -421,7 +436,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let review = Ticket::rule(|t| t.open && t.points >= 8);
     let review_q = Ticket::rule(q!(|t| t.open && t.points >= 8));
 
-    let decoded = codec.decode("tickets where open = true and points >= 8 select id, points watch")?;
+    let decoded =
+        codec.decode("tickets where open = true and points >= 8 select id, points watch")?;
     assert_eq!(decoded.entity, "tickets");
     assert!(decoded.clauses.has_flag("watch"));
     decoded.clauses.reject_unhandled(&["watch"])?;
@@ -461,40 +477,62 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         v
     };
     let authorized = snap0.as_slice().under(&tenant1_permit);
-    let closure_rows = to_sorted(authorized.matching(&review).select(|t| (t.id, t.points)).all()?);
-    let q_rows = to_sorted(authorized.matching(&review_q).select(q!(|t| (t.id, t.points))).all()?);
+    let closure_rows = to_sorted(
+        authorized
+            .query(review.test())
+            .select(|t| (t.id, t.points))
+            .all()?,
+    );
+    let q_rows = to_sorted(
+        authorized
+            .query(review_q.test())
+            .select(q!(|t| (t.id, t.points)))
+            .all()?,
+    );
     let codec_rows = to_sorted(
-        (&snap0).ask(&keyed_from_codec)?
+        (&snap0)
+            .ask(&keyed_from_codec)?
             .into_iter()
-            .map(|(_, value)| (value["id"].as_u64().unwrap(), value["points"].as_i64().unwrap()))
+            .map(|(_, value)| {
+                (
+                    value["id"].as_u64().unwrap(),
+                    value["points"].as_i64().unwrap(),
+                )
+            })
             .collect(),
     );
     let json_rows = to_sorted(
-        (&snap0).ask(&keyed_from_json)?
+        (&snap0)
+            .ask(&keyed_from_json)?
             .into_iter()
-            .map(|(_, value)| (value["id"].as_u64().unwrap(), value["points"].as_i64().unwrap()))
+            .map(|(_, value)| {
+                (
+                    value["id"].as_u64().unwrap(),
+                    value["points"].as_i64().unwrap(),
+                )
+            })
             .collect(),
     );
     assert_eq!(closure_rows, vec![(42, 8), (43, 13)]);
     assert_eq!(closure_rows, q_rows);
     assert_eq!(closure_rows, codec_rows);
     assert_eq!(closure_rows, json_rows);
-    assert_eq!(
-        (&snap0).ask(&prepared_count)?,
-        WireResponse::Count(2)
-    );
+    assert_eq!((&snap0).ask(&prepared_count)?, WireResponse::Count(2));
 
     // Refusals agree across surfaces: protected field, disallowed sort, and unsupported count+take.
-    assert!((&snap0)
-        .under(&tenant1_permit)
-        .select(|t| (t.id, t.secret_note))
-        .all()
-        .is_err());
+    assert!(
+        (&snap0)
+            .under(&tenant1_permit)
+            .select(|t| (t.id, t.secret_note))
+            .all()
+            .is_err()
+    );
     assert!(matches!(
         watch.json(json!({ "select": ["id", "secret_note"] })),
         Err(WireError::AccessDenied(d)) if d.field == "secret_note"
     ));
-    let sorted_text = codec.parse("tickets where open = true order_by points desc select id, points")?;
+    let sorted_text =
+        codec.parse("tickets where open = true order_by points desc select id, points")?;
     assert!(matches!(
         watch.compile(&sorted_text.query),
         Err(WireError::UnsupportedOperation {
@@ -518,7 +556,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // -------------------------------------------------------------------------
     // 3. Worked trace: keyed reconciliation vs scalar count vs append-only feed
     // -------------------------------------------------------------------------
-    let snapshots: Arc<Mutex<Vec<Result<Vec<Ticket>, &'static str>>>> = Arc::new(Mutex::new(vec![
+    let snapshots: TicketSnapshots = Arc::new(Mutex::new(vec![
         // 0: Initial -> 42 (8), 43 (13)
         Ok(snap0.clone()),
         // 1: Hidden assignee change on 42 -> suppressed
@@ -549,7 +587,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Contrast 1: Append-only `Feed::running` folds arrivals monotonically in one pass.
     let arrival_counts: Vec<usize> = Feed::replay(snap0.clone())
         .under(&tenant)
-        .running().query(|t| t.open && t.points >= 8).count()
+        .running()
+        .query(|t| t.open && t.points >= 8)
+        .count()
         .await?;
     assert_eq!(arrival_counts, vec![1, 2]);
 
@@ -568,8 +608,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scalar_stream = stream::unfold(scalar_rx, |mut rx| async move {
         rx.recv().await.map(|()| ((), rx))
     });
-    let mut scalar_watch = scalar_provider.under(&tenant)
-        .follow(scalar_stream).ask(&count_q);
+    let mut scalar_watch = scalar_provider
+        .under(&tenant)
+        .follow(scalar_stream)
+        .ask(&count_q);
     assert_eq!(scalar_watch.next().await.unwrap()?, 2);
     for next_step in 1..=3 {
         scalar_step.store(next_step, Ordering::SeqCst);
@@ -609,7 +651,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         async move {
             // Check snapshot transport health first (simulating mid-read transport error at step 4).
             let _ = provider.current().map_err(std::io::Error::other)?;
-            let keyed_rows = provider.ask(keyed.as_ref()).map_err(std::io::Error::other)?;
+            let keyed_rows = provider
+                .ask(keyed.as_ref())
+                .map_err(std::io::Error::other)?;
             Ok::<_, std::io::Error>(CompleteSnapshot::new(keyed_rows))
         }
     });
@@ -668,7 +712,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(KeyedError::Source(ref e)) if e.to_string() == "connection reset mid-snapshot"
     ));
     assert!(sub.next().await.is_none());
-    assert_eq!(view.len(), 2, "failed refresh must leave consumer view untouched");
+    assert_eq!(
+        view.len(),
+        2,
+        "failed refresh must leave consumer view untouched"
+    );
     assert_eq!(keyed_provider_reads.load(Ordering::SeqCst), 4);
     println!(
         "[3/6] Worked trace verified (keyed_preparations = {keyed_preparations}, scalar_provider_reads = {}, keyed_provider_reads = {}, final view keys = 41, 43)",
@@ -705,9 +753,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 prov.ask(keyed.as_ref())?
             };
-            Ok::<_, WireExecError<linqr::EvalError>>(
-                CompleteSnapshot::new(keyed_rows),
-            )
+            Ok::<_, WireExecError<linqr::EvalError>>(CompleteSnapshot::new(keyed_rows))
         }
     });
 
@@ -735,7 +781,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let race_dropped = Arc::new(AtomicBool::new(false));
     let (entered_tx, mut entered_rx) = tokio::sync::oneshot::channel::<()>();
     let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
-    let gate_cell = Arc::new(Mutex::new(Some((entered_tx, gate_rx, race_dropped.clone()))));
+    let gate_cell = Arc::new(Mutex::new(Some((
+        entered_tx,
+        gate_rx,
+        race_dropped.clone(),
+    ))));
     let (race_tx, race_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let race_stream = stream::unfold(race_rx, |mut rx| async move {
         rx.recv().await.map(|()| ((), rx))
@@ -827,7 +877,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(host.consumer_view.len(), 2);
     assert_eq!(race_entries.load(Ordering::SeqCst), 3);
     assert_eq!(race_completions.load(Ordering::SeqCst), 2);
-    println!("[4/6] Deterministic revocation verified (between reads, running async-provider barrier, and in-hand delivery)");
+    println!(
+        "[4/6] Deterministic revocation verified (between reads, running async-provider barrier, and in-hand delivery)"
+    );
 
     // -------------------------------------------------------------------------
     // 5. Cancellation drops in-flight refresh and signal receiver immediately
@@ -866,7 +918,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let after = Ticket::rule(|t| t.open && (t.points >= 8 || t.priority >= 9));
 
     let added = after.except(&before);
-    assert_eq!(before.except(&after).is_satisfiable(), Satisfiability::Unsatisfiable);
+    assert_eq!(
+        before.except(&after).is_satisfiable(),
+        Satisfiability::Unsatisfiable
+    );
     let witness = added
         .is_satisfiable()
         .materialize()?
@@ -902,12 +957,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ];
     let findings = flagged_rows.audit(&policy)?;
     assert_eq!(findings.len(), 2);
-    assert!(findings.iter().flat_map(|(_, vs)| vs).any(|v| {
-        v.code == "NON_NEGATIVE_POINTS" && v.severity == RuleSeverity::Must
-    }));
-    assert!(findings.iter().flat_map(|(_, vs)| vs).any(|v| {
-        v.code == "LARGE_TICKET_SPLIT" && v.severity == RuleSeverity::Warn
-    }));
+    assert!(
+        findings
+            .iter()
+            .flat_map(|(_, vs)| vs)
+            .any(|v| { v.code == "NON_NEGATIVE_POINTS" && v.severity == RuleSeverity::Must })
+    );
+    assert!(
+        findings
+            .iter()
+            .flat_map(|(_, vs)| vs)
+            .any(|v| { v.code == "LARGE_TICKET_SPLIT" && v.severity == RuleSeverity::Warn })
+    );
 
     // Guard denial during audit returns `Err`, never masquerading as `Ok(vec![])`!
     let revoke_points = Guard::allow_unclassified().with(RevokePoints);
@@ -918,7 +979,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .is_err(),
         "audit failure must stay distinct from a clean zero-violation audit"
     );
-    println!("[6/6] Rule comparison (`except` + `verify`), Unknown distinction, and policy audit verified");
+    println!(
+        "[6/6] Rule comparison (`except` + `verify`), Unknown distinction, and policy audit verified"
+    );
 
     println!("All review_queue checks passed!");
     Ok(())

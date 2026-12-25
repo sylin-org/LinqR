@@ -11,8 +11,8 @@ struct Readme;
 pub mod codec;
 
 pub use linqr_store::kv::{
-    bucket_name, compile_cached_kv, encode_composite_key, encode_scalar_key, kv_cache_stats,
-    prefix_successor, KvAccess, KvCompiler, KvPlan, RelationKvPlan, ResolvedKvAccess,
+    KvAccess, KvCompiler, KvPlan, RelationKvPlan, ResolvedKvAccess, bucket_name, compile_cached_kv,
+    encode_composite_key, encode_scalar_key, kv_cache_stats, prefix_successor,
 };
 pub use linqr_store::{
     Dataset, Db, DriverBase, ExecutionPlan, PhysicalRequest, PlanStep, StepKind, StorageError,
@@ -26,8 +26,8 @@ use linqr_store::{EvalError, InputDriver, InputRow, InputRows, Scalar, Schema};
 use redb::{Database, ReadableTable, TableDefinition};
 use std::ops::Bound;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 type Rows = InputRows<Entry>;
 
@@ -92,7 +92,10 @@ pub struct RedbDriver {
 impl std::fmt::Debug for RedbDriver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RedbDriver")
-            .field("entries_read", &self.inner.entries_read.load(Ordering::Relaxed))
+            .field(
+                "entries_read",
+                &self.inner.entries_read.load(Ordering::Relaxed),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -201,8 +204,11 @@ impl RedbDriver {
             let key = if schema.key.is_empty() {
                 Vec::new()
             } else {
-                let key_parts: Vec<Scalar> =
-                    schema.key.iter().map(|&fid| row.field_scalar(fid)).collect();
+                let key_parts: Vec<Scalar> = schema
+                    .key
+                    .iter()
+                    .map(|&fid| row.field_scalar(fid))
+                    .collect();
                 encode_composite_key(&key_parts).ok_or_else(|| {
                     StorageError::value(RedbRefusal::UnsupportedType(
                         "key column value cannot be encoded as an ordered byte key".into(),
@@ -225,13 +231,17 @@ impl RedbDriver {
             if schema.key.is_empty()
                 && let Some((key, _)) = table.last().map_err(redb_err)?
             {
-                last = u64::from_be_bytes(key.value().try_into()
-                    .map_err(|_| StorageError::engine("invalid keyless sequence"))?);
+                last = u64::from_be_bytes(
+                    key.value()
+                        .try_into()
+                        .map_err(|_| StorageError::engine("invalid keyless sequence"))?,
+                );
             }
             for (key, value) in &encoded {
                 let bytes;
                 let k = if schema.key.is_empty() {
-                    last = last.checked_add(1)
+                    last = last
+                        .checked_add(1)
                         .ok_or_else(|| StorageError::engine("keyless sequence exhausted"))?;
                     bytes = last.to_be_bytes();
                     bytes.as_slice()
@@ -244,7 +254,6 @@ impl RedbDriver {
         write_txn.commit().map_err(redb_err)?;
         Ok(())
     }
-
 }
 
 fn bound_as_slice(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {

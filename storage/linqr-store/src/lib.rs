@@ -30,9 +30,9 @@ pub mod vector;
 
 pub use cache::{ArtifactCache, ArtifactCacheStats, PlanCompiler};
 pub use driver::{
-    AsyncDriver, Collection, Dataset, Db, DriverBase, Open, PhysicalRequest,
-    RelatedDataset, ScopedCollection, ScopedDataset, ScopedTable, Sealed, StoreJoin,
-    StoreJoinedSource, SyncDriver, Table, VerifySchema,
+    AsyncDriver, Collection, Dataset, Db, DriverBase, Open, PhysicalRequest, RelatedDataset,
+    ScopedCollection, ScopedDataset, ScopedTable, Sealed, StoreJoin, StoreJoinedSource, SyncDriver,
+    Table, VerifySchema,
 };
 pub use inspect::*;
 pub use linqr::{AsyncCursor, ReadyCursor, RunFacts, SyncCursor};
@@ -58,15 +58,15 @@ pub(crate) fn default_plural_name(entity: &str) -> String {
         }
         out.extend(ch.to_lowercase());
     }
-    let vowel_before_y =
-        out.len() >= 2 && matches!(out.as_bytes()[out.len() - 2], b'a' | b'e' | b'i' | b'o' | b'u');
+    let vowel_before_y = out.len() >= 2
+        && matches!(
+            out.as_bytes()[out.len() - 2],
+            b'a' | b'e' | b'i' | b'o' | b'u'
+        );
     if out.ends_with('y') && !vowel_before_y {
         out.pop();
         out.push_str("ies");
-    } else if out.ends_with('s')
-        || out.ends_with('x')
-        || out.ends_with("ch")
-        || out.ends_with("sh")
+    } else if out.ends_with('s') || out.ends_with('x') || out.ends_with("ch") || out.ends_with("sh")
     {
         out.push_str("es");
     } else {

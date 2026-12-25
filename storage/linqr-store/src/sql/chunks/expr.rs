@@ -11,9 +11,12 @@ fn pg_checked(expr: ChunkList, check: &str) -> ChunkList {
 }
 
 pub(super) fn pg_check_decimal(expr: ChunkList) -> ChunkList {
-    pg_checked(expr, "CASE WHEN SCALE(TRIM_SCALE(v)) > 28 OR \
+    pg_checked(
+        expr,
+        "CASE WHEN SCALE(TRIM_SCALE(v)) > 28 OR \
         ABS(v * (10::numeric ^ SCALE(TRIM_SCALE(v)))) > 79228162514264337593543950335::numeric \
-        THEN (ABS(v) + 100)::numeric(2, 0) ELSE TRIM_SCALE(v) END")
+        THEN (ABS(v) + 100)::numeric(2, 0) ELSE TRIM_SCALE(v) END",
+    )
 }
 
 pub(super) fn pg_cast_text(expr: ChunkList) -> ChunkList {
@@ -24,24 +27,37 @@ pub(super) fn pg_cast_text(expr: ChunkList) -> ChunkList {
 }
 
 pub(super) fn pg_check_u64(expr: ChunkList) -> ChunkList {
-    pg_checked(expr, "CASE WHEN v < 0 OR v > 18446744073709551615::numeric \
-        THEN (ABS(v) + 100)::numeric(2, 0) ELSE v END")
+    pg_checked(
+        expr,
+        "CASE WHEN v < 0 OR v > 18446744073709551615::numeric \
+        THEN (ABS(v) + 100)::numeric(2, 0) ELSE v END",
+    )
 }
 
 pub(super) fn pg_check_f64(expr: ChunkList) -> ChunkList {
-    pg_checked(expr, "CASE WHEN v IN ('Infinity'::double precision, '-Infinity'::double precision, \
-        'NaN'::double precision) THEN v::bigint::double precision ELSE v END")
+    pg_checked(
+        expr,
+        "CASE WHEN v IN ('Infinity'::double precision, '-Infinity'::double precision, \
+        'NaN'::double precision) THEN v::bigint::double precision ELSE v END",
+    )
 }
 
 // Raises PostgreSQL SQLSTATE 2201E (`invalid_argument_for_logarithm`) so adapters map
 // non-finite vector distances (such as zero-norm cosine distance) to `EvalError::NonFiniteFloat`.
 // Referencing `v` inside `LN(...)` prevents PostgreSQL from constant-folding the error at plan time.
 fn pg_check_finite_f64(expr: ChunkList) -> ChunkList {
-    pg_checked(expr, "CASE WHEN v IN ('Infinity'::double precision, '-Infinity'::double precision, \
-        'NaN'::double precision) THEN LN(CASE WHEN v IS NOT NULL THEN -1.0::double precision ELSE 1.0::double precision END) ELSE v END")
+    pg_checked(
+        expr,
+        "CASE WHEN v IN ('Infinity'::double precision, '-Infinity'::double precision, \
+        'NaN'::double precision) THEN LN(CASE WHEN v IS NOT NULL THEN -1.0::double precision ELSE 1.0::double precision END) ELSE v END",
+    )
 }
 
-pub(super) fn collate_if_text(dialect: RelationalDialect, kind: ValueKind, mut chunks: ChunkList) -> ChunkList {
+pub(super) fn collate_if_text(
+    dialect: RelationalDialect,
+    kind: ValueKind,
+    mut chunks: ChunkList,
+) -> ChunkList {
     if matches!(kind, ValueKind::Str | ValueKind::Enum(_)) {
         match dialect {
             RelationalDialect::Postgres | RelationalDialect::PostgresPgVector => {
@@ -729,22 +745,22 @@ pub(super) fn emit_order(
             if idx > 0 {
                 out.push_raw(", ");
             }
-            if dialect.capabilities().pgvector && key.dir == SortDir::Desc {
-                if let ExprNode::VectorDistance {
+            if dialect.capabilities().pgvector
+                && key.dir == SortDir::Desc
+                && let ExprNode::VectorDistance {
                     metric: linqr::VectorMetric::InnerProduct,
                     lhs,
                     rhs,
                 } = ctx.node(key.expr)
-                {
-                    // `pgvector` HNSW/IVFFlat `vector_ip_ops` indexes accelerate `ORDER BY col <#> $1 ASC`,
-                    // which orders descending inner product with NULLs last identically to `-(col <#> $1) DESC NULLS LAST`.
-                    out.push_raw("(");
-                    emit_expr(ctx, dialect, *lhs, alias, binds, out)?;
-                    out.push_raw(" <#> ");
-                    emit_expr(ctx, dialect, *rhs, alias, binds, out)?;
-                    out.push_raw(") ASC NULLS LAST");
-                    continue;
-                }
+            {
+                // `pgvector` HNSW/IVFFlat `vector_ip_ops` indexes accelerate `ORDER BY col <#> $1 ASC`,
+                // which orders descending inner product with NULLs last identically to `-(col <#> $1) DESC NULLS LAST`.
+                out.push_raw("(");
+                emit_expr(ctx, dialect, *lhs, alias, binds, out)?;
+                out.push_raw(" <#> ");
+                emit_expr(ctx, dialect, *rhs, alias, binds, out)?;
+                out.push_raw(") ASC NULLS LAST");
+                continue;
             }
             emit_ranked(ctx, dialect, key.expr, alias, binds, out)?;
             out.push_raw(match key.dir {

@@ -4,13 +4,13 @@
 //! `cargo test` prints `SKIPPED` and passes; `cargo test -p linqr-mongodb --test live -- --include-ignored`
 //! enforces that a live MongoDB server is reachable.
 
+use linqr::Decimal;
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError, Permit};
 use linqr::ir::ColumnDef;
 use linqr::prelude::*;
-use linqr::Decimal;
 use linqr_conformance::fixture::*;
 use linqr_conformance::*;
-use linqr_live::mongo::{self as live, database, discover_uri, Fixture, Scratch};
+use linqr_live::mongo::{self as live, Fixture, Scratch, database, discover_uri};
 use linqr_mongodb::*;
 use linqr_store::{StorageError, SyncDriver};
 use mongodb::error::{ErrorKind, WriteFailure};
@@ -26,11 +26,22 @@ impl StoreFixture for MongoTarget {
     const SIGNED_STORAGE: bool = true;
 
     fn seed<T: TckEntity>(
-        &self, slot: usize, rows: &[T],
-    ) -> Result<linqr_store::Dataset<'_, impl SyncDriver<
-        Explanation = Result<linqr_store::ExecutionPlan, StorageError>,
-    >, T>, StorageError> {
-        if slot == 0 { self.left.load(rows) } else { self.right.load(rows) }
+        &self,
+        slot: usize,
+        rows: &[T],
+    ) -> Result<
+        linqr_store::Dataset<
+            '_,
+            impl SyncDriver<Explanation = Result<linqr_store::ExecutionPlan, StorageError>>,
+            T,
+        >,
+        StorageError,
+    > {
+        if slot == 0 {
+            self.left.load(rows)
+        } else {
+            self.right.load(rows)
+        }
     }
 }
 
@@ -62,14 +73,18 @@ async fn direct_cursor_stops_after_a_malformed_document() -> anyhow::Result<()> 
     let Some(raw) = database() else { return Ok(()) };
     let fixture = Fixture::new(&MongoSync::from_db(raw.clone()));
     let db = Mongo::connect(&discover_uri().unwrap(), raw.name()).await?;
-    db.raw_collection(fixture.name()).insert_many([
-        doc! { "id": 1, "label": false },
-        doc! { "id": 2, "label": "must not be delivered" },
-    ]).await?;
+    db.raw_collection(fixture.name())
+        .insert_many([
+            doc! { "id": 1, "label": false },
+            doc! { "id": 2, "label": "must not be delivered" },
+        ])
+        .await?;
     let plan = Row::plan().order_by(|r| r.id);
     let (template, params) = lower_to_physical(None, &plan, Fetch::All)?;
-    let (_, mut cursor) = db.into_driver()
-        .open_cursor_async(template, params, vec![fixture.name().to_owned()], false).await?;
+    let (_, mut cursor) = db
+        .into_driver()
+        .open_cursor_async(template, params, vec![fixture.name().to_owned()], false)
+        .await?;
     assert!(cursor.next_item().await.is_err());
     assert!(cursor.next_item().await?.is_none());
     Ok(())
@@ -87,9 +102,18 @@ fn mongodb_is_certified_across_its_supported_capabilities_and_every_mutant_is_ca
 
     // Reuse the scratch collection names and their drop guards. Seeding
     // and querying both go through the native asynchronous client.
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let db = rt.block_on(Mongo::connect(&discover_uri().unwrap(), raw_db.name())).unwrap();
-    let fixture = AsyncMongo { rt, db, names: [target.left.name(), target.right.name()] };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let db = rt
+        .block_on(Mongo::connect(&discover_uri().unwrap(), raw_db.name()))
+        .unwrap();
+    let fixture = AsyncMongo {
+        rt,
+        db,
+        names: [target.left.name(), target.right.name()],
+    };
     assert_capabilities(certify_async(&fixture).unwrap_or_else(|why| panic!("{why}")));
 }
 
@@ -109,7 +133,9 @@ impl AsyncStoreFixture for AsyncMongo<'_> {
     }
 
     fn seed<T: TckEntity>(
-        &self, slot: usize, rows: &[T],
+        &self,
+        slot: usize,
+        rows: &[T],
     ) -> Result<Dataset<'static, Self::Driver, T>, StorageError> {
         let name = self.names[slot];
         self.block_on(self.db.replace_ordered_named(name, rows))?;
@@ -158,8 +184,8 @@ impl GuardContributor<()> for DenyDiscount {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_validators(
-) -> anyhow::Result<()> {
+async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_validators()
+-> anyhow::Result<()> {
     let Some(raw_sync_db) = database() else {
         return Ok(());
     };
@@ -239,12 +265,16 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
     let exact_rs: Vec<u64> = tenant
         .query(|p| p.name.ends_with(".rs"))
         .order_by(|p| p.id)
-        .select(|p| p.id).all().await?;
+        .select(|p| p.id)
+        .all()
+        .await?;
     assert_eq!(exact_rs, vec![1]);
 
     let ci_err = tenant
         .query(|p| p.name.iends_with(".rs"))
-        .select(|p| p.id).all().await
+        .select(|p| p.id)
+        .all()
+        .await
         .unwrap_err();
     assert!(matches!(ci_err, StorageError::Unsupported(_)));
 
@@ -261,7 +291,9 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
     let permitted_ids: Vec<u64> = async_products_owned
         .under(&permit)
         .order_by(|p| p.id)
-        .select(|p| p.id).all().await?;
+        .select(|p| p.id)
+        .all()
+        .await?;
     assert_eq!(permitted_ids, vec![1, 2, 3]);
 
     // Layered boundary permits intersect row scopes and preserve column rules;
@@ -284,9 +316,14 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
     assert_eq!(visible, vec![Some(10)]);
 
     let events = std::sync::Mutex::new(Vec::new());
-    let mut partial = tenant.order_by(|p| p.id).select(|p| p.id).observe(Monitor::new()
-            .on_start(|_| events.lock().unwrap().push(("start", 0)))
-            .on_cancel(|p| events.lock().unwrap().push(("cancel", p.yielded))))
+    let mut partial = tenant
+        .order_by(|p| p.id)
+        .select(|p| p.id)
+        .observe(
+            Monitor::new()
+                .on_start(|_| events.lock().unwrap().push(("start", 0)))
+                .on_cancel(|p| events.lock().unwrap().push(("cancel", p.yielded))),
+        )
         .rows();
     assert_eq!(partial.next().await?, Some(1));
     drop(partial);
@@ -297,7 +334,8 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
         .order_by(|p| p.id)
         .select(|p| p.id)
         .observe(Monitor::new().on_item(|id: &u64, _| seen.lock().unwrap().push(*id)))
-        .with_total().pages(2)?;
+        .with_total()
+        .pages(2)?;
     assert_eq!(pages.next().await?.unwrap(), vec![1, 2]);
     assert_eq!(pages.total(), Some(3));
     assert_eq!(pages.next().await?.unwrap(), vec![3]);
@@ -367,10 +405,7 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
         .order_by(|r| r.0)
         .all()
         .await?;
-    assert_eq!(
-        left_joined,
-        vec![(1, Some("GPU-1".into())), (2, None)]
-    );
+    assert_eq!(left_joined, vec![(1, Some("GPU-1".into())), (2, None)]);
 
     let other_binding = Mongo::connect(&uri, raw_sync_db.name()).await?;
     let foreign_lines = other_binding.collection_named::<LedgerLine>(lines_scratch.0.name());
@@ -439,19 +474,30 @@ async fn mixed_appends_after_deletion_and_ordered_group_folds() -> anyhow::Resul
         rate: f64,
     }
 
-    let Some(raw) = database() else { return Ok(()); };
+    let Some(raw) = database() else {
+        return Ok(());
+    };
     let db = Mongo::connect(&discover_uri().unwrap(), raw.name()).await?;
-    let rows: Vec<_> = (0..=4096).map(|id| Charge {
-        id, account: 1, amount: Decimal::new(25, 2), rate: 0.25,
-    }).collect();
+    let rows: Vec<_> = (0..=4096)
+        .map(|id| Charge {
+            id,
+            account: 1,
+            amount: Decimal::new(25, 2),
+            rate: 0.25,
+        })
+        .collect();
     let scratch = Scratch::seeded(raw, &rows[..2])?;
     let name = scratch.0.name();
-    db.raw_collection(name).delete_one(mongodb::bson::doc! { "id": 0_i64 }).await?;
+    db.raw_collection(name)
+        .delete_one(mongodb::bson::doc! { "id": 0_i64 })
+        .await?;
     scratch.0.driver().insert_ordered_named(name, &rows[2..4])?;
     db.insert_ordered_named(name, &rows[4..]).await?;
 
     let source = db.collection_named::<Charge>(name);
-    let plan = Charge::plan().order_by(|r| r.id).group_by(|r| r.account)
+    let plan = Charge::plan()
+        .order_by(|r| r.id)
+        .group_by(|r| r.account)
         .select(|g| (g.key(), g.count(), g.amount.sum(), g.rate.sum()));
     let expected = plan.on(&rows[1..]).all()?;
     assert_eq!(plan.on(&source).all().await?, expected);
@@ -463,8 +509,9 @@ async fn mixed_appends_after_deletion_and_ordered_group_folds() -> anyhow::Resul
 /// this build does not declare, a value of another type. A mandatory scope decides the same
 /// rows whatever the caller's query adds, and admits no document it cannot read.
 #[test]
-fn a_scope_decides_the_same_rows_in_every_query_and_refuses_what_it_cannot_read() -> anyhow::Result<()> {
-    use mongodb::bson::{doc, Bson};
+fn a_scope_decides_the_same_rows_in_every_query_and_refuses_what_it_cannot_read()
+-> anyhow::Result<()> {
+    use mongodb::bson::{Bson, doc};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Queryable)]
     enum Clearance {
@@ -492,24 +539,43 @@ fn a_scope_decides_the_same_rows_in_every_query_and_refuses_what_it_cannot_read(
                 found
             };
             let plain = ids(scoped.select(|p| p.id).all()?);
-            let checked = ids(scoped.query(|p| p.price * p.qty > 0).select(|p| p.id).all()?);
-            let windowed = ids(
-                scoped.query(|p| p.price * p.qty > 0).order_by(|p| p.id).take(100).select(|p| p.id).all()?,
-            );
+            let checked = ids(scoped
+                .query(|p| p.price * p.qty > 0)
+                .select(|p| p.id)
+                .all()?);
+            let windowed = ids(scoped
+                .query(|p| p.price * p.qty > 0)
+                .order_by(|p| p.id)
+                .take(100)
+                .select(|p| p.id)
+                .all()?);
             let n = plain.len();
-            assert_eq!(checked, plain, "a checked filter changed the rows of the scope");
-            assert_eq!(windowed, plain, "a checked, windowed filter changed the rows of the scope");
+            assert_eq!(
+                checked, plain,
+                "a checked filter changed the rows of the scope"
+            );
+            assert_eq!(
+                windowed, plain,
+                "a checked, windowed filter changed the rows of the scope"
+            );
             assert_eq!(scoped.count()?, n);
             assert_eq!(scoped.query(|p| p.price * p.qty > 0).count()?, n);
             assert_eq!(scoped.query(|p| p.qty > 0).count()?, n);
             assert_eq!(scoped.exists()?, n > 0);
             assert_eq!(scoped.sum(|p| p.qty)?, 3 * n as i64);
-            assert_eq!(scoped.query(|p| p.price * p.qty > 0).sum(|p| p.price * p.qty)?, 6 * n as i64);
+            assert_eq!(
+                scoped
+                    .query(|p| p.price * p.qty > 0)
+                    .sum(|p| p.price * p.qty)?,
+                6 * n as i64
+            );
             plain
         }};
     }
 
-    let Some(raw) = database() else { return Ok(()); };
+    let Some(raw) = database() else {
+        return Ok(());
+    };
     let scratch = Scratch::<Paper>::seeded(raw, &[])?;
     let papers = &scratch.0;
     let stored = |id: i64, level: Bson, clearance: Bson, public: Bson| {
@@ -519,30 +585,58 @@ fn a_scope_decides_the_same_rows_in_every_query_and_refuses_what_it_cannot_read(
         }
         paper
     };
-    papers.driver().raw_collection(papers.name()).insert_many([
-        stored(1, Bson::Int64(1), "Public".into(), true.into()),
-        stored(2, Bson::Int64(9), "Secret".into(), false.into()),
-        // No `level`, and a clearance this build does not declare.
-        stored(3, Bson::Undefined, "TopSecret".into(), true.into()),
-        // A null where the entity requires a value.
-        stored(4, Bson::Null, "Internal".into(), true.into()),
-        // A flag of another type.
-        stored(5, Bson::Int64(2), "Internal".into(), "yes".into()),
-    ]).run()?;
+    papers
+        .driver()
+        .raw_collection(papers.name())
+        .insert_many([
+            stored(1, Bson::Int64(1), "Public".into(), true.into()),
+            stored(2, Bson::Int64(9), "Secret".into(), false.into()),
+            // No `level`, and a clearance this build does not declare.
+            stored(3, Bson::Undefined, "TopSecret".into(), true.into()),
+            // A null where the entity requires a value.
+            stored(4, Bson::Null, "Internal".into(), true.into()),
+            // A flag of another type.
+            stored(5, Bson::Int64(2), "Internal".into(), "yes".into()),
+        ])
+        .run()?;
 
     assert_eq!(seen_through!(papers.scoped(|p| p.level <= 3)), [1, 5]);
     assert_eq!(seen_through!(papers.scoped(|p| p.level != 9)), [1, 5]);
     assert_eq!(seen_through!(papers.scoped(|p| p.level >= 0)), [1, 2, 5]);
     assert_eq!(seen_through!(papers.scoped(|p| p.level <= p.price)), [1, 5]);
     assert_eq!(seen_through!(papers.scoped(|p| p.level != p.price)), [1, 2]);
-    assert_eq!(seen_through!(papers.scoped(|p| p.clearance <= Clearance::Internal)), [1, 4, 5]);
-    assert_eq!(seen_through!(papers.scoped(|p| p.clearance >= Clearance::Public)), [1, 2, 4, 5]);
-    assert_eq!(seen_through!(papers.scoped(|p| p.clearance > Clearance::Secret)), [0i64; 0]);
+    assert_eq!(
+        seen_through!(papers.scoped(|p| p.clearance <= Clearance::Internal)),
+        [1, 4, 5]
+    );
+    assert_eq!(
+        seen_through!(papers.scoped(|p| p.clearance >= Clearance::Public)),
+        [1, 2, 4, 5]
+    );
+    assert_eq!(
+        seen_through!(papers.scoped(|p| p.clearance > Clearance::Secret)),
+        [0i64; 0]
+    );
     assert_eq!(seen_through!(papers.scoped(|p| p.public)), [1, 3, 4]);
-    assert_eq!(seen_through!(papers.scoped(|p| p.public && p.level <= 3)), [1]);
+    assert_eq!(
+        seen_through!(papers.scoped(|p| p.public && p.level <= 3)),
+        [1]
+    );
 
     // Reading a field the document does not hold is an error, never a default value.
-    assert!(papers.scoped(|p| p.id == 3).select(|p| p.level).all().is_err());
-    assert!(papers.scoped(|p| p.id == 3).select(|p| p.clearance).all().is_err());
+    assert!(
+        papers
+            .scoped(|p| p.id == 3)
+            .select(|p| p.level)
+            .all()
+            .is_err()
+    );
+    assert!(
+        papers
+            .scoped(|p| p.id == 3)
+            .select(|p| p.clearance)
+            .all()
+            .is_err()
+    );
     Ok(())
 }

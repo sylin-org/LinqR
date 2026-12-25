@@ -11,11 +11,31 @@ pub(crate) fn distinct<D: ConformanceTarget>(
     {
         // Whole-entity `.distinct()` over duplicate keyless `WorkMeta` rows (`5 -> 3` rows) and keyed `Product` rows.
         let meta_dups = vec![
-            WorkMeta { updated_at: 100, priority: Priority::Low, reviewer: None },
-            WorkMeta { updated_at: 100, priority: Priority::Low, reviewer: None },
-            WorkMeta { updated_at: 200, priority: Priority::High, reviewer: Some("ana".into()) },
-            WorkMeta { updated_at: 200, priority: Priority::High, reviewer: Some("ana".into()) },
-            WorkMeta { updated_at: 300, priority: Priority::Medium, reviewer: Some("bo".into()) },
+            WorkMeta {
+                updated_at: 100,
+                priority: Priority::Low,
+                reviewer: None,
+            },
+            WorkMeta {
+                updated_at: 100,
+                priority: Priority::Low,
+                reviewer: None,
+            },
+            WorkMeta {
+                updated_at: 200,
+                priority: Priority::High,
+                reviewer: Some("ana".into()),
+            },
+            WorkMeta {
+                updated_at: 200,
+                priority: Priority::High,
+                reviewer: Some("ana".into()),
+            },
+            WorkMeta {
+                updated_at: 300,
+                priority: Priority::Medium,
+                reviewer: Some("bo".into()),
+            },
         ];
         let whole_meta_distinct = WorkMeta::plan().distinct();
         check_projected(
@@ -42,7 +62,7 @@ pub(crate) fn distinct<D: ConformanceTarget>(
         );
 
         // Unwindowed single projected column with duplicates (`5 -> 2` rows) in both frontends.
-        let cat_distinct = Product::plan().select(|p| p.category.clone()).distinct();
+        let cat_distinct = Product::plan().select(|p| p.category).distinct();
         check_projected(
             driver,
             outcomes,
@@ -64,10 +84,13 @@ pub(crate) fn distinct<D: ConformanceTarget>(
         );
 
         // Nullable column: multiple `None`s (rows 1, 4, 5) MUST collapse into ONE `None`.
-        let tag_distinct = Product::plan().select(|p| p.tag.clone()).distinct();
+        let tag_distinct = Product::plan().select(|p| p.tag).distinct();
         let tag_expected = eval_unfused_projected(None, &tag_distinct, seed).unwrap();
         assert_eq!(
-            tag_expected.iter().filter(|r| r.as_slice() == [Scalar::Null]).count(),
+            tag_expected
+                .iter()
+                .filter(|r| r.as_slice() == [Scalar::Null])
+                .count(),
             1,
             "reference oracle collapses multiple None tags into one None"
         );
@@ -81,7 +104,7 @@ pub(crate) fn distinct<D: ConformanceTarget>(
             tag_distinct.order_state(OrderState::UnorderedBag),
         );
         let tag_distinct_sorted = Product::plan()
-            .select(|p| p.tag.clone())
+            .select(|p| p.tag)
             .distinct()
             .order_by(|t| *t);
         check_projected(
@@ -124,7 +147,7 @@ pub(crate) fn distinct<D: ConformanceTarget>(
 
         // Composite tuple projection followed by `.order_by(..)` and `.skip(..).take(..)`.
         let tuple_distinct = Product::plan()
-            .select(|p| (p.category.clone(), p.tier))
+            .select(|p| (p.category, p.tier))
             .distinct()
             .order_by(q!(|r| (r.0, r.1)))
             .skip(1)
@@ -145,8 +168,12 @@ pub(crate) fn distinct<D: ConformanceTarget>(
             ("distinct_count_nullable_column", &*tag_distinct),
         ] {
             let expected_cnt = eval_unfused_projected(None, dist_plan, seed).unwrap().len();
-            let (cnt_tpl, cnt_params) = lower_to_physical(None, &dist_plan.clone().counting(None), Fetch::All).unwrap();
-            assert_eq!(eval_fused_count(&cnt_tpl, &cnt_params, seed).unwrap(), expected_cnt);
+            let (cnt_tpl, cnt_params) =
+                lower_to_physical(None, &dist_plan.clone().counting(None), Fetch::All).unwrap();
+            assert_eq!(
+                eval_fused_count(&cnt_tpl, &cnt_params, seed).unwrap(),
+                expected_cnt
+            );
             outcomes.push(match driver.execute_count(seed, &cnt_tpl, &cnt_params) {
                 Ok(c) if c == expected_cnt => TckOutcome::Verified(CapabilityTag::DistinctStage),
                 Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::DistinctStage),

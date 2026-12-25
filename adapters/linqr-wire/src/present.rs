@@ -61,10 +61,14 @@ pub(crate) fn present_row(
             root.insert(field_name(col), value);
             continue;
         }
-        let Some((last, parents)) = col.path.split_last() else { continue };
+        let Some((last, parents)) = col.path.split_last() else {
+            continue;
+        };
         let mut cursor = &mut root;
         for seg in parents {
-            let child = cursor.entry(*seg).or_insert_with(|| Value::Object(Map::new()));
+            let child = cursor
+                .entry(*seg)
+                .or_insert_with(|| Value::Object(Map::new()));
             if !child.is_object() {
                 *child = Value::Object(Map::new());
             }

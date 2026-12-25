@@ -6,23 +6,23 @@
 //! or wire boundary, keeping the core query algebra and physical storage tier completely
 //! governance-agnostic.
 
+use crate::Queryable;
+use crate::entity::ColumnDef;
 #[cfg(test)]
 use crate::entity::FromRow;
-use crate::entity::ColumnDef;
 use crate::exec::{Binding, PrecheckedFuture, QuestionAsync, QuestionSync};
-use crate::ir::{FieldId, Rule, LogicalPlan, Plan, Scalar};
 #[cfg(test)]
 use crate::ir::LogicalStage;
+use crate::ir::{FieldId, LogicalPlan, Plan, Rule, Scalar};
 use crate::monitor::{ActiveRun, Observe, RunFacts, RunReport};
+use crate::query::LinqSource;
 #[cfg(test)]
 use crate::query::{AsyncExecutor, Fetch};
-use crate::query::LinqSource;
-use crate::question::{Question, Terminal};
 #[cfg(test)]
 use crate::question::Measures;
+use crate::question::{Question, Terminal};
 use crate::rows::{AsyncCursor, RowSource, SyncRowSource};
 use crate::scoped::{NarrowScope, OneShotSource, ReusableScope, ScopeExt, Under};
-use crate::Queryable;
 use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::future::Future;
@@ -113,7 +113,9 @@ pub trait GuardContributor<Ctx> {
 
 fn collect_plan_touches<T: Queryable>(plan: &LogicalPlan<T>) -> BTreeSet<(u16, ColumnUsage)> {
     let mut touches = BTreeSet::new();
-    plan.visit_columns(true, |field, usage| { touches.insert((field.0, usage)); });
+    plan.visit_columns(true, |field, usage| {
+        touches.insert((field.0, usage));
+    });
     touches
 }
 
@@ -152,11 +154,16 @@ impl<Ctx> Guard<Ctx> {
 
     /// Allow unclassified columns when no contributor denies the requested use.
     pub fn allow_unclassified() -> Self {
-        Self { strict: false, ..Self::new() }
+        Self {
+            strict: false,
+            ..Self::new()
+        }
     }
 
     fn veil(&self, column: &ColumnDef, context: &Ctx) -> Option<Veil<Ctx>> {
-        self.contributors.iter().find_map(|c| c.veil(column, context))
+        self.contributors
+            .iter()
+            .find_map(|c| c.veil(column, context))
     }
 
     /// Attaches a contributor to this guard.
@@ -165,7 +172,12 @@ impl<Ctx> Guard<Ctx> {
         self
     }
 
-    fn allowed_column(&self, column: &ColumnDef, usage: ColumnUsage, context: &Ctx) -> Result<(), Denied> {
+    fn allowed_column(
+        &self,
+        column: &ColumnDef,
+        usage: ColumnUsage,
+        context: &Ctx,
+    ) -> Result<(), Denied> {
         let deny = |reason| Denied {
             field: column.path.join("."),
             usage,
@@ -184,7 +196,9 @@ impl<Ctx> Guard<Ctx> {
                 return Err(deny("a cursor requires an unmasked key".into()));
             }
             if !permit && matches!(usage, ColumnUsage::Filter | ColumnUsage::Sort) {
-                return Err(deny("querying a masked field requires an explicit permit".into()));
+                return Err(deny(
+                    "querying a masked field requires an explicit permit".into(),
+                ));
             }
         }
         if permit || (!self.strict && column.note("guard", "class").is_none()) {
@@ -229,9 +243,13 @@ impl<Ctx> GuardContributor<Ctx> for Mask {
                 _ => "[REDACTED]".into(),
             },
             "email" => |value, _| match value {
-                Scalar::Str(s) => s.split_once('@')
+                Scalar::Str(s) => s
+                    .split_once('@')
                     .filter(|(local, domain)| !local.is_empty() && !domain.is_empty())
-                    .map_or_else(|| "[REDACTED]".into(), |(_, domain)| format!("***@{domain}")),
+                    .map_or_else(
+                        || "[REDACTED]".into(),
+                        |(_, domain)| format!("***@{domain}"),
+                    ),
                 _ => "[REDACTED]".into(),
             },
             _ => |_, _| "[REDACTED]".into(),
@@ -239,16 +257,13 @@ impl<Ctx> GuardContributor<Ctx> for Mask {
     }
 }
 
-
+mod exec;
 mod permit;
 mod restricted;
-mod exec;
 #[cfg(test)]
 mod tests;
 
+pub use exec::{GuardedCursor, GuardedOpenFuture};
 pub use permit::{Columns, Permit};
 use restricted::AsRestricted;
-pub use restricted::{
-    Checked, GuardedFamily, OwnedRestricted, Restricted,
-};
-pub use exec::{GuardedCursor, GuardedOpenFuture};
+pub use restricted::{Checked, GuardedFamily, OwnedRestricted, Restricted};

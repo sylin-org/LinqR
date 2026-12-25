@@ -47,8 +47,8 @@ fn variable_pulls_share_one_ordered_run() -> Result<(), Box<dyn std::error::Erro
 }
 
 #[test]
-fn filtered_projection_keeps_output_total_unknown_across_blocks(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn filtered_projection_keeps_output_total_unknown_across_blocks()
+-> Result<(), Box<dyn std::error::Error>> {
     let rows: Vec<_> = (0..221).map(|id| Ticket { id, rank: 0 }).collect();
     let mut pages: Pages<'_, _, i64, Projected> = rows
         .into_source()
@@ -56,7 +56,8 @@ fn filtered_projection_keeps_output_total_unknown_across_blocks(
         .skip(10)
         .take(65)
         .select(q!(|t| t.id * 2))
-        .pages(11).unwrap();
+        .pages(11)
+        .unwrap();
     assert_eq!(pages.total(), None);
     let mut output = Vec::new();
     while let Some(page) = pages.next()? {

@@ -2,7 +2,7 @@
 
 use linqr::prelude::*;
 use linqr_fixture::*;
-use linqr_store::{lower_relation_to_physical, lower_to_physical, StorageRelation, Fetch};
+use linqr_store::{Fetch, StorageRelation, lower_relation_to_physical, lower_to_physical};
 use std::cell::Cell;
 
 #[test]
@@ -16,12 +16,17 @@ fn canonicalizes_commuted_and_demorgan_equivalent_closures() {
     let (tpl3, binds3) = lower_to_physical(None, &p3, Fetch::All).unwrap();
 
     // Equal templates share one cache entry and one compiled artifact in every provider.
-    assert!(tpl1 == tpl2, "commuted conjunction lowers to the same template");
-    assert!(tpl1 == tpl3, "mirrored comparison lowers to the same template");
+    assert!(
+        tpl1 == tpl2,
+        "commuted conjunction lowers to the same template"
+    );
+    assert!(
+        tpl1 == tpl3,
+        "mirrored comparison lowers to the same template"
+    );
     assert_eq!(binds1, binds2);
     assert_eq!(binds1, binds3);
 }
-
 
 #[test]
 fn invalid_capture_cannot_be_lowered_or_imported_as_scope() {
@@ -33,12 +38,21 @@ fn invalid_capture_cannot_be_lowered_or_imported_as_scope() {
     let empty = Product::plan();
     let expected = EvalError::Capture(CaptureError::ReplayDrift);
 
-    assert_eq!(lower_to_physical(None, invalid.count().plan(), Fetch::All).unwrap_err(), expected);
-    assert_eq!(lower_to_physical(Some(&invalid), empty.count().plan(), Fetch::All).unwrap_err(), expected);
+    assert_eq!(
+        lower_to_physical(None, invalid.count().plan(), Fetch::All).unwrap_err(),
+        expected
+    );
+    assert_eq!(
+        lower_to_physical(Some(&invalid), empty.count().plan(), Fetch::All).unwrap_err(),
+        expected
+    );
     for relation in [
         StorageRelation::from_table::<Product>((), Some(&invalid)),
         StorageRelation::from_table::<Product>((), None).with_plan(&invalid),
     ] {
-        assert_eq!(lower_relation_to_physical(&relation, empty.count().plan(), Fetch::All).unwrap_err(), expected);
+        assert_eq!(
+            lower_relation_to_physical(&relation, empty.count().plan(), Fetch::All).unwrap_err(),
+            expected
+        );
     }
 }

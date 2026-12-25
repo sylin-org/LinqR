@@ -231,7 +231,9 @@ mod tests {
         let texts: Vec<&str> = toks.iter().map(|t| t.text.as_str()).collect();
         assert_eq!(
             texts,
-            vec!["where", "(", "id", "in", "(", "1", ",", "2", ",", "3", ")", "or", "name=a,b", ")"]
+            vec![
+                "where", "(", "id", "in", "(", "1", ",", "2", ",", "3", ")", "or", "name=a,b", ")"
+            ]
         );
     }
 

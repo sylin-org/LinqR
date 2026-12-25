@@ -2,9 +2,13 @@
 
 Start with the `linqr` crate to run queries, domain policies, and guards on Rust collections. The [standalone ticket example](../examples/tickets/Cargo.toml) depends only on `linqr` by default; its `sqlite` feature adds the SQLite adapter and an async runtime.
 
-The core, storage tier, and most adapters require Rust 1.89 or later. Adapters built on external drivers inherit those drivers' minimums: `linqr-fs` requires 1.91 (`notify`), `linqr-sqlx` requires 1.94 (`sqlx`), and `linqr-mongodb` requires 1.94.1 (`mongodb`). CI checks the declared minimum for each workspace crate and all four standalone examples. The crates use Rust 2024, and downstream crates on either the 2021 or 2024 edition are tested against the macros.
+The core, storage tier, and most adapters require Rust 1.89 or later. Adapters built on external drivers inherit those drivers' minimums: `linqr-fs` requires 1.91 (`notify`), `linqr-sqlx` requires 1.94 (`sqlx`), and `linqr-mongodb` requires 1.94.1 (`mongodb`). CI checks the declared minimum for each workspace crate and standalone example. The crates use Rust 2024, and downstream crates on either the 2021 or 2024 edition are tested against the macros.
 
 LinqR is dual-licensed under [MIT](../LICENSE-MIT) or [Apache-2.0](../LICENSE-APACHE). Each adapter pins the matching core release so Cargo keeps engine and adapters aligned; commit your application's `Cargo.lock`.
+
+The [quicksheet](QUICKSHEET.md) describes the API in this checkout.
+For the exact code used by the examples, use [path dependencies](#using-this-checkout)
+or pin all LinqR crates to the same Git revision.
 
 ## Running the local examples
 
@@ -15,11 +19,19 @@ cargo run --locked --manifest-path examples/tickets/Cargo.toml
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
 ```
 
+[From five numbers to a live monitor](wiki/From-five-numbers-to-a-live-monitor.md) uses `linqr-fs` to watch a temporary log file. The full tour needs Rust 1.91 or later.
+
+```sh
+cargo run --locked --manifest-path examples/disk_monitor/Cargo.toml
+```
+
 The [rule change example](../examples/tickets/examples/rule_change.rs) finds a newly eligible ticket, counts how many sample tickets the new rule admits (2 on `Vec` and SQLite, emitting `[1, 2]` on a `Feed`), and checks the point total against a plain Rust loop in memory:
 
 ```sh
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --example rule_change --features rule-change
 ```
+
+## Using this checkout
 
 To use a local `LinqR` checkout from a sibling project, point both crates at that tree (`linqr::prelude::*` re-exports the derive macros, `Question`, `Rows`, and `Monitor`):
 
@@ -46,6 +58,11 @@ Start with `linqr` from crates.io (see [Run your first query](wiki/Run-the-examp
 
 ## Upgrading
 
-[LinqR:Prelude](../VISION.md#prelude) covers all releases prior to `1.0.0` with no backward-compatibility guarantees; pin exact versions (for example, `linqr = "=0.2.0"`) in `Cargo.toml` if you want to prevent unexpected updates during `cargo update`. Query signatures, adapter contracts, and storage mappings can change without deprecation periods.
+We treat the public query syntax as a working baseline. During
+[LinqR:Prelude](../VISION.md#prelude), releases before `1.0.0` can still
+change signatures, adapter contracts and storage mappings without a
+deprecation period. Pin an exact version or Git revision in `Cargo.toml`.
+Use the documentation for that revision. The [migration table](ROADMAP.md#m124--one-predicate-vocabulary)
+covers named conditions and frozen rules.
 
 After upgrading, rebuild your queries and compare returned rows, ordering, empty inputs, and errors against your fixtures, including scoped handles and database pushdown. Unsupported shapes return typed errors, while index selection, cache residency, and timings can change independently of query results.

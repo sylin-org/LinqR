@@ -50,6 +50,8 @@ fn is_known_non_flag(ty: &Type) -> bool {
 struct FieldAttrs {
     val: bool,
     key: bool,
+    skip: bool,
+    default_expr: Option<syn::Expr>,
     notes: Vec<Ts>,
 }
 
@@ -58,7 +60,8 @@ struct FieldAttrs {
 fn parse_note(m: &syn::meta::ParseNestedMeta) -> Result<Ts> {
     let content;
     syn::parenthesized!(content in m.input);
-    let parts = content.parse_terminated(<syn::LitStr as syn::parse::Parse>::parse, syn::Token![,])?;
+    let parts =
+        content.parse_terminated(<syn::LitStr as syn::parse::Parse>::parse, syn::Token![,])?;
     let [owner, key, value] = parts.iter().collect::<Vec<_>>()[..] else {
         return Err(m.error("a note is `note(\"owner\", \"key\", \"value\")`"));
     };
@@ -66,7 +69,13 @@ fn parse_note(m: &syn::meta::ParseNestedMeta) -> Result<Ts> {
 }
 
 fn field_attrs(attrs: &[syn::Attribute]) -> Result<FieldAttrs> {
-    let mut out = FieldAttrs { val: false, key: false, notes: Vec::new() };
+    let mut out = FieldAttrs {
+        val: false,
+        key: false,
+        skip: false,
+        default_expr: None,
+        notes: Vec::new(),
+    };
     for a in attrs.iter().filter(|a| a.path().is_ident("linqr")) {
         a.parse_nested_meta(|m| {
             if m.path.is_ident("val") {
@@ -75,23 +84,49 @@ fn field_attrs(attrs: &[syn::Attribute]) -> Result<FieldAttrs> {
             } else if m.path.is_ident("key") {
                 out.key = true;
                 Ok(())
+            } else if m.path.is_ident("skip") {
+                out.skip = true;
+                Ok(())
+            } else if m.path.is_ident("default") {
+                let value = m.value()?;
+                let lit: syn::LitStr = value.parse()?;
+                let expr: syn::Expr = lit.parse().map_err(|e| {
+                    Error::new(lit.span(), format!("invalid `#[linqr(default = \"...\")]` expression: {e}"))
+                })?;
+                out.default_expr = Some(expr);
+                Ok(())
             } else if m.path.is_ident("note") {
                 out.notes.push(parse_note(&m)?);
                 Ok(())
             } else {
-                Err(m.error("unknown #[linqr(..)] field option (expected `val` or `key`)"))
+                Err(m.error("unknown #[linqr(..)] field option (expected `val`, `key`, `skip`, or `default = \"...\"`)"))
             }
         })?;
     }
     Ok(out)
 }
 
-fn named_fields(input: &DeriveInput, what: &str) -> Result<syn::punctuated::Punctuated<syn::Field, syn::token::Comma>> {
-    let err = || Error::new(input.span(), format!("{what} can only be derived for a struct with named fields"));
-    let Data::Struct(data) = &input.data else { return Err(err()) };
-    let Fields::Named(named) = &data.fields else { return Err(err()) };
+fn named_fields(
+    input: &DeriveInput,
+    what: &str,
+) -> Result<syn::punctuated::Punctuated<syn::Field, syn::token::Comma>> {
+    let err = || {
+        Error::new(
+            input.span(),
+            format!("{what} can only be derived for a struct with named fields"),
+        )
+    };
+    let Data::Struct(data) = &input.data else {
+        return Err(err());
+    };
+    let Fields::Named(named) = &data.fields else {
+        return Err(err());
+    };
     if !input.generics.params.is_empty() {
-        return Err(Error::new(input.generics.span(), format!("{what} does not support generic structs")));
+        return Err(Error::new(
+            input.generics.span(),
+            format!("{what} does not support generic structs"),
+        ));
     }
     Ok(named.named.clone())
 }
@@ -151,20 +186,48 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
 
     // Nested structs contribute a leaf count known only to rustc.
     // Compute offsets once in an O(F) const array instead of O(F^2) nested sums.
-    let field_count = named.len();
-    let offsets_len = field_count + 1;
-    let mut prev_indices: Vec<usize> = Vec::with_capacity(field_count);
-    let mut next_indices: Vec<usize> = Vec::with_capacity(field_count);
-    let mut step_exprs: Vec<Ts> = Vec::with_capacity(field_count);
+    let mut col_count: usize = 0;
+    let mut prev_indices: Vec<usize> = Vec::with_capacity(named.len());
+    let mut next_indices: Vec<usize> = Vec::with_capacity(named.len());
+    let mut step_exprs: Vec<Ts> = Vec::with_capacity(named.len());
     let mut nested_visit_leaves = Vec::new();
     let mut witness_steps: Vec<Box<dyn FnOnce(Ts) -> Ts>> = Vec::new();
 
     // Projection fields are columns by contract, including custom `ColumnType`-only types.
-    for (idx, f) in named.iter().enumerate() {
+    for f in &named {
         let fname = f.ident.as_ref().unwrap();
         let fty = &f.ty;
         let fvis = &f.vis;
         let attrs = field_attrs(&f.attrs)?;
+        if attrs.default_expr.is_some() && !attrs.skip {
+            return Err(Error::new(
+                f.span(),
+                "Queryable: `#[linqr(default = \"...\")]` requires `#[linqr(skip)]`",
+            ));
+        }
+        if attrs.skip {
+            if projection {
+                return Err(Error::new(
+                    f.span(),
+                    "Projection: `#[linqr(skip)]` is not supported on projections",
+                ));
+            }
+            if attrs.key || attrs.val || !attrs.notes.is_empty() {
+                return Err(Error::new(
+                    f.span(),
+                    "Queryable: `#[linqr(skip)]` cannot be combined with `key`, `val`, or adapter options",
+                ));
+            }
+            let init = match attrs.default_expr {
+                Some(expr) => quote! { #expr },
+                None => quote! { ::core::default::Default::default() },
+            };
+            from_row.push(quote! { #fname: #init, });
+            duplicate.push(quote! { #fname: #init, });
+            continue;
+        }
+        let idx = col_count;
+        col_count += 1;
         let col = fname.to_string();
         let lo = quote! { #fields_ty::__OFFSETS[#idx] };
         let force_val = attrs.val || (projection && last_ident(fty).as_deref() != Some("bool"));
@@ -201,12 +264,16 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
         if !force_val {
             from_row.push(quote! { #fname: #fld::try_field_from_row(__it)?, });
         } else {
-            from_row.push(quote! { #fname: <#fty as #root::entity::FromRow>::try_from_row(__it)?, });
+            from_row
+                .push(quote! { #fname: <#fty as #root::entity::FromRow>::try_from_row(__it)?, });
         }
 
         let nav = format_ident!("__{}", fname);
         if !projection {
-            if fname == "is_none" || fname == "is_some" {
+            if matches!(
+                col.as_str(),
+                "is_none" | "is_some" | "is_some_and" | "is_none_or"
+            ) {
                 has_opt_method_collision = true;
             }
             opt_proxy_fields.push(quote! { #fvis #fname: #fld::NullableProxy, });
@@ -225,7 +292,9 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
         }
 
         let konst = format_ident!("F_{}", col.to_uppercase());
-        field_consts.push(quote! { pub const #konst: #root::ir::FieldId = #root::ir::FieldId((#lo) as u16); });
+        field_consts.push(
+            quote! { pub const #konst: #root::ir::FieldId = #root::ir::FieldId((#lo) as u16); },
+        );
 
         if !force_val {
             let n = quote! { #fld::LEAVES };
@@ -313,7 +382,8 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
         }
 
         // Forced `Val<T>` column (`#[linqr(val)]` or non-bool projection field).
-        direct_fields.push(quote! { [stringify!(#fname)] => Some(#root::ir::FieldId((#lo) as u16)), });
+        direct_fields
+            .push(quote! { [stringify!(#fname)] => Some(#root::ir::FieldId((#lo) as u16)), });
         duplicate.push(quote! { #fname: #root::entity::ColumnType::dup(&self.#fname), });
         let fid = quote! { #root::ir::FieldId(field_base + (#lo) as u16) };
         columns.push(quote! { out.push(#root::entity::leaf_column::<#fty>(prefix, #col)); });
@@ -365,7 +435,8 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
         }
     }
 
-    let leaf_off = quote! { #fields_ty::__OFFSETS[#field_count] };
+    let offsets_len = col_count + 1;
+    let leaf_off = quote! { #fields_ty::__OFFSETS[#col_count] };
 
     let mut first_non_null_leaf = quote! { ::core::option::Option::None };
     for step in witness_steps.into_iter().rev() {
@@ -415,8 +486,11 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
         let (parent, previous) = if i == 0 {
             (proxy.clone(), quote! { false })
         } else {
-            let prev = &views[i-1].2;
-            (format_ident!("__{name}Field{}", i-1), quote! { #prev::NATIVE_FLAG })
+            let prev = &views[i - 1].2;
+            (
+                format_ident!("__{name}Field{}", i - 1),
+                quote! { #prev::NATIVE_FLAG },
+            )
         };
         layers.push(quote! {
             #[doc(hidden)]
@@ -507,41 +581,57 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
         }
     };
 
-    let opt_proxy_methods = (!has_opt_method_collision).then(|| quote! {
-        #[allow(dead_code)]
-        impl #opt_proxy {
-            pub fn is_none(&self) -> bool {
-                #root::capture::opt_struct_is_none(
-                    self,
-                    <#name as #q>::LEAVES,
-                    <#name as #root::entity::OptionalField>::WITNESS_LEAF,
-                )
-            }
-            pub fn is_some(&self) -> bool {
-                !self.is_none()
-            }
-            #[doc(hidden)]
-            pub fn __linqr_q_is_none(&self) -> #root::explicit::Q<#root::explicit::Ex<bool>> {
-                #root::explicit::with_input(self, |__a, __base| {
-                    #root::explicit::Q(#root::expression::opt_struct_is_none(
-                        __a,
-                        __base,
+    let opt_proxy_methods = (!has_opt_method_collision).then(|| {
+        quote! {
+            #[allow(dead_code)]
+            impl #opt_proxy {
+                pub fn is_none(&self) -> bool {
+                    #root::capture::opt_struct_is_none(
+                        self,
                         <#name as #q>::LEAVES,
                         <#name as #root::entity::OptionalField>::WITNESS_LEAF,
-                    ))
-                })
-            }
-            #[doc(hidden)]
-            pub fn __linqr_q_is_some(&self) -> #root::explicit::Q<#root::explicit::Ex<bool>> {
-                #root::explicit::with_input(self, |__a, __base| {
-                    let n = #root::expression::opt_struct_is_none(
-                        __a,
-                        __base,
-                        <#name as #q>::LEAVES,
+                    )
+                }
+                pub fn is_some(&self) -> bool {
+                    !self.is_none()
+                }
+                pub fn is_some_and(&self, f: impl Fn(&#proxy) -> bool) -> bool {
+                    #root::capture::opt_struct_is_some_and::<#name>(
+                        self,
                         <#name as #root::entity::OptionalField>::WITNESS_LEAF,
-                    );
-                    #root::explicit::Q(#root::expression::ops::not(__a, n))
-                })
+                        f,
+                    )
+                }
+                pub fn is_none_or(&self, f: impl Fn(&#proxy) -> bool) -> bool {
+                    #root::capture::opt_struct_is_none_or::<#name>(
+                        self,
+                        <#name as #root::entity::OptionalField>::WITNESS_LEAF,
+                        f,
+                    )
+                }
+                #[doc(hidden)]
+                pub fn __linqr_q_is_none(&self) -> #root::explicit::Q<#root::explicit::Ex<bool>> {
+                    #root::explicit::with_input(self, |__a, __base| {
+                        #root::explicit::Q(#root::expression::opt_struct_is_none(
+                            __a,
+                            __base,
+                            <#name as #q>::LEAVES,
+                            <#name as #root::entity::OptionalField>::WITNESS_LEAF,
+                        ))
+                    })
+                }
+                #[doc(hidden)]
+                pub fn __linqr_q_is_some(&self) -> #root::explicit::Q<#root::explicit::Ex<bool>> {
+                    #root::explicit::with_input(self, |__a, __base| {
+                        let n = #root::expression::opt_struct_is_none(
+                            __a,
+                            __base,
+                            <#name as #q>::LEAVES,
+                            <#name as #root::entity::OptionalField>::WITNESS_LEAF,
+                        );
+                        #root::explicit::Q(#root::expression::ops::not(__a, n))
+                    })
+                }
             }
         }
     });
@@ -596,6 +686,24 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
             pub fn is_some(self, a: &mut #root::ir::PlanArena) -> #root::explicit::Ex<bool> {
                 let n = self.is_none(a);
                 #root::expression::ops::not(a, n)
+            }
+            #[doc(hidden)]
+            pub fn is_some_and<F>(self, a: &mut #root::ir::PlanArena, f: F) -> #root::explicit::Ex<bool>
+            where
+                F: FnOnce(&mut #root::ir::PlanArena, #fields_ty) -> #root::explicit::Ex<bool>,
+            {
+                let some = self.is_some(a);
+                let cond = f(a, #fields_ty { __base: self.__base });
+                #root::expression::ops::and(a, some, cond)
+            }
+            #[doc(hidden)]
+            pub fn is_none_or<F>(self, a: &mut #root::ir::PlanArena, f: F) -> #root::explicit::Ex<bool>
+            where
+                F: FnOnce(&mut #root::ir::PlanArena, #fields_ty) -> #root::explicit::Ex<bool>,
+            {
+                let none = self.is_none(a);
+                let cond = f(a, #fields_ty { __base: self.__base });
+                #root::expression::ops::or(a, none, cond)
             }
         }
 
@@ -838,7 +946,10 @@ pub fn projection(input: &DeriveInput) -> Result<Ts> {
     let params: Vec<_> = (0..names.len()).map(|i| format_ident!("__P{i}")).collect();
     let n = names.len();
     if n == 0 {
-        return Err(Error::new(Span::call_site(), "Projection needs at least one field"));
+        return Err(Error::new(
+            Span::call_site(),
+            "Projection needs at least one field",
+        ));
     }
 
     let row = struct_row(input, true)?;
@@ -850,7 +961,7 @@ pub fn projection(input: &DeriveInput) -> Result<Ts> {
         }
 
         /// Build this projection in an unadorned closure using its struct name (`Summary(p.a, p.b)`).
-        #[allow(non_snake_case, dead_code)]
+        #[allow(non_snake_case, dead_code, clippy::too_many_arguments)]
         #vis fn #name<#(#params),*>(#(#names: #params),*) -> #proj<#(#params),*> {
             #proj { #(#names),* }
         }
@@ -969,10 +1080,16 @@ fn to_delimited_case(variant: &str, sep: char, upper: bool) -> String {
 
 pub fn queryable_enum(input: &DeriveInput) -> Result<Ts> {
     let Data::Enum(data) = &input.data else {
-        return Err(Error::new(input.span(), "Queryable can only be derived for a struct with named fields or a unit enum"));
+        return Err(Error::new(
+            input.span(),
+            "Queryable can only be derived for a struct with named fields or a unit enum",
+        ));
     };
     if data.variants.is_empty() {
-        return Err(Error::new(input.span(), "Queryable: an enum needs at least one variant"));
+        return Err(Error::new(
+            input.span(),
+            "Queryable: an enum needs at least one variant",
+        ));
     }
     let mut rename_all: Option<RenameRule> = None;
     for a in input.attrs.iter().filter(|a| a.path().is_ident("linqr")) {
@@ -991,7 +1108,10 @@ pub fn queryable_enum(input: &DeriveInput) -> Result<Ts> {
     }
     for v in &data.variants {
         if !matches!(v.fields, Fields::Unit) {
-            return Err(Error::new(v.span(), "Queryable: an enum may have unit variants only"));
+            return Err(Error::new(
+                v.span(),
+                "Queryable: an enum may have unit variants only",
+            ));
         }
     }
     let name = &input.ident;
@@ -1017,7 +1137,9 @@ pub fn queryable_enum(input: &DeriveInput) -> Result<Ts> {
                     explicit_rename = Some(lit);
                     Ok(())
                 } else {
-                    Err(m.error("unknown #[linqr(..)] enum variant option (expected `rename = \"...\"`)"))
+                    Err(m.error(
+                        "unknown #[linqr(..)] enum variant option (expected `rename = \"...\"`)",
+                    ))
                 }
             })?;
         }

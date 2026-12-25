@@ -2,26 +2,24 @@
 //! [`linqr_store::Db`] and [`linqr_store::Collection`].
 
 use crate::inspect::explain_async;
+use crate::{
+    MongoArtifact, MongoRefusal, compile_cached_counted_mongo, decode, decode_count_docs,
+    document_values_by_schema, engine, mongo_error, prepare_pipeline, simple_collation,
+    to_document,
+};
 #[cfg(feature = "sync")]
 use crate::{inspect::explain_sync, off_runtime_static};
 #[cfg(feature = "sync")]
 use linqr::SyncAdapter;
+use linqr::{AsyncAdapter, BoxFuture, Queryable};
+use linqr_store::doc::{COUNTED_ROW_FIELD, COUNTED_TOTAL_FIELD, DocumentResult, collection_name};
+use linqr_store::{
+    AsyncCursor, AsyncDriver, Collection, Db, DriverBase, ExplainFuture, PhysicalRequest,
+    PhysicalTemplate, RunFacts, Scalar, Schema, StorageError,
+};
 #[cfg(feature = "sync")]
 use linqr_store::{ExecutionPlan, SyncDriver};
-use crate::{
-    compile_cached_counted_mongo, decode, decode_count_docs,
-    document_values_by_schema, engine, mongo_error, prepare_pipeline,
-    simple_collation, to_document, MongoArtifact, MongoRefusal,
-};
-use linqr::{AsyncAdapter, BoxFuture, Queryable};
-use linqr_store::doc::{
-    collection_name, DocumentResult, COUNTED_ROW_FIELD, COUNTED_TOTAL_FIELD,
-};
-use linqr_store::{
-    AsyncCursor, AsyncDriver, Collection, Db, DriverBase, ExplainFuture,
-    PhysicalRequest, PhysicalTemplate, RunFacts, Scalar, Schema, StorageError,
-};
-use mongodb::bson::{doc, Bson, Document};
+use mongodb::bson::{Bson, Document, doc};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -129,7 +127,10 @@ fn decode_row_doc(
     if matches!(pipeline.result, DocumentResult::Documents) {
         document_values_by_schema(schema, doc)
     } else {
-        pipeline.columns().map(|(key, ty)| decode(ty, doc.get(key))).collect()
+        pipeline
+            .columns()
+            .map(|(key, ty)| decode(ty, doc.get(key)))
+            .collect()
     }
 }
 
@@ -146,21 +147,17 @@ fn decode_pipeline_docs(
     )
 }
 
-fn extract_counted_doc<'a>(
-    envelope: &'a Document,
-) -> Result<(u64, &'a Document), StorageError> {
+fn extract_counted_doc(envelope: &Document) -> Result<(u64, &Document), StorageError> {
     let total = match envelope.get(COUNTED_TOTAL_FIELD) {
         Some(Bson::Int32(n)) => u64::try_from(*n).map_err(engine)?,
         Some(Bson::Int64(n)) => u64::try_from(*n).map_err(engine)?,
         other => {
             return Err(engine(format!(
                 "missing counted total field `{COUNTED_TOTAL_FIELD}`: {other:?}"
-            )))
+            )));
         }
     };
-    let row = envelope
-        .get_document(COUNTED_ROW_FIELD)
-        .map_err(engine)?;
+    let row = envelope.get_document(COUNTED_ROW_FIELD).map_err(engine)?;
     Ok((total, row))
 }
 
@@ -206,7 +203,10 @@ impl<'a> MongoDriver<'a> {
         if rows.is_empty() {
             return Ok(());
         }
-        let docs = rows.iter().map(to_document).collect::<Result<Vec<_>, _>>()?;
+        let docs = rows
+            .iter()
+            .map(to_document)
+            .collect::<Result<Vec<_>, _>>()?;
         let coll = self.db.collection::<Document>(name);
         coll.insert_many(docs).await.map(|_| ()).map_err(engine)
     }
@@ -223,7 +223,10 @@ impl<'a> MongoDriver<'a> {
         name: &str,
         rows: &[T],
     ) -> Result<(), StorageError> {
-        let docs = rows.iter().map(to_document).collect::<Result<Vec<_>, _>>()?;
+        let docs = rows
+            .iter()
+            .map(to_document)
+            .collect::<Result<Vec<_>, _>>()?;
         let coll = self.db.collection::<Document>(name);
         coll.delete_many(doc! {}).await.map_err(engine)?;
         if !docs.is_empty() {
@@ -266,7 +269,10 @@ impl AsyncCursor for MongoCursor {
         self.total
     }
 
-    fn poll_next_item(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<Option<Self::Item>, Self::Error>> {
+    fn poll_next_item(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<Option<Self::Item>, Self::Error>> {
         use futures_core::Stream;
         use std::task::{Poll, ready};
         if let Some(first) = self.peeked.take() {
@@ -280,7 +286,11 @@ impl AsyncCursor for MongoCursor {
             return Poll::Ready(Ok(None));
         };
         let decoded = row.map_err(mongo_error).and_then(|doc| {
-            let inner = if self.counted { extract_counted_doc(&doc)?.1 } else { &doc };
+            let inner = if self.counted {
+                extract_counted_doc(&doc)?.1
+            } else {
+                &doc
+            };
             decode_row_doc(self.schema, &self.art, inner)
         });
         self.exhausted = decoded.is_err();
@@ -405,8 +415,8 @@ impl<'a> AsyncDriver<'a> for MongoDriver<'a> {
     {
         Box::pin(async move {
             let (art, pipeline) = if exact_output_total {
-                let (art, _) = compile_cached_counted_mongo(&template)
-                    .map_err(StorageError::unsupported)?;
+                let (art, _) =
+                    compile_cached_counted_mongo(&template).map_err(StorageError::unsupported)?;
                 let pipe = art.bind_with_relations(&params, &relations)?;
                 (art, pipe)
             } else {
@@ -490,11 +500,12 @@ impl<'a> MongoSyncDriver<'a> {
         if rows.is_empty() {
             return Ok(());
         }
-        let docs = rows.iter().map(to_document).collect::<Result<Vec<_>, _>>()?;
+        let docs = rows
+            .iter()
+            .map(to_document)
+            .collect::<Result<Vec<_>, _>>()?;
         let coll = self.db.collection::<Document>(name);
-        off_runtime_static(move || {
-            coll.insert_many(docs).run().map(|_| ()).map_err(engine)
-        })
+        off_runtime_static(move || coll.insert_many(docs).run().map(|_| ()).map_err(engine))
     }
 
     pub fn replace_ordered<T: Queryable>(&self, rows: &[T]) -> Result<(), StorageError> {
@@ -507,7 +518,10 @@ impl<'a> MongoSyncDriver<'a> {
         name: &str,
         rows: &[T],
     ) -> Result<(), StorageError> {
-        let docs = rows.iter().map(to_document).collect::<Result<Vec<_>, _>>()?;
+        let docs = rows
+            .iter()
+            .map(to_document)
+            .collect::<Result<Vec<_>, _>>()?;
         let coll = self.db.collection::<Document>(name);
         off_runtime_static(move || {
             coll.delete_many(doc! {}).run().map_err(engine)?;
@@ -611,7 +625,10 @@ impl<'a> SyncDriver for MongoSyncDriver<'a> {
         Self: 'c,
     {
         let exact = req.exact_output_total;
-        Ok(linqr_store::FusedCursor::buffered(self.query_rows_sync(req)?, exact))
+        Ok(linqr_store::FusedCursor::buffered(
+            self.query_rows_sync(req)?,
+            exact,
+        ))
     }
 }
 

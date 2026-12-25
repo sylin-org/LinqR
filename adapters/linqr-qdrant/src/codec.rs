@@ -1,8 +1,8 @@
+use linqr::Decimal;
 use linqr::entity::{ColType, ColumnDef, Queryable, Schema};
 use linqr::ir::{EvalError, FieldId, Real, Scalar, VectorData, VectorMetric};
-use linqr::Decimal;
-use linqr_store::{enum_value, vector::RelationVectorPlan, FieldValue, StorageError};
-use serde_json::{json, Map, Number, Value};
+use linqr_store::{FieldValue, StorageError, enum_value, vector::RelationVectorPlan};
+use serde_json::{Map, Number, Value, json};
 use std::fmt::Write as _;
 use std::str::FromStr;
 
@@ -72,12 +72,12 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn hex_decode(s: &str) -> Result<Vec<u8>, StorageError> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err(StorageError::engine("odd-length hex payload in Qdrant"));
     }
     let mut out = Vec::with_capacity(s.len() / 2);
     let bytes = s.as_bytes();
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = (pair[0] as char)
             .to_digit(16)
             .ok_or_else(|| StorageError::engine("invalid hex byte in Qdrant payload"))?;
@@ -170,7 +170,9 @@ pub(crate) fn encode_point<T: Queryable>(row: &T) -> Result<Value, StorageError>
                 }
             }
             Scalar::List(_) => {
-                return Err(StorageError::value("list scalar cannot be stored as a column"));
+                return Err(StorageError::value(
+                    "list scalar cannot be stored as a column",
+                ));
             }
             Scalar::Invalid(e) => {
                 return Err(StorageError::value(e));
@@ -237,7 +239,8 @@ pub(crate) fn decode_field<'a>(
     if val.is_null() {
         if !col.nullable {
             return Err(StorageError::engine(linqr::DecodeError(format!(
-                "NULL stored in non-nullable Qdrant column '{}'", payload_key(col)
+                "NULL stored in non-nullable Qdrant column '{}'",
+                payload_key(col)
             ))));
         }
         return Ok(FieldValue::owned(Scalar::Null));
@@ -383,7 +386,9 @@ fn payload_text_aliases_json_and_hex_requires_decoding() {
 fn reject_null_required_payload() {
     use linqr::prelude::*;
     #[derive(Queryable)]
-    struct Doc { score: i64 }
+    struct Doc {
+        score: i64,
+    }
     let (tpl, _) =
         linqr_store::lower_to_physical(None, Doc::plan().all().plan(), linqr::Fetch::All).unwrap();
     let (plan, _) = linqr_store::vector::compile_cached_vector(&tpl);

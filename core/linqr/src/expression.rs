@@ -11,26 +11,46 @@ pub struct Ex<T> {
     _m: PhantomData<fn() -> T>,
 }
 impl<T> Clone for Ex<T> {
-    fn clone(&self) -> Self { *self }
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 impl<T> Copy for Ex<T> {}
 impl<T> Ex<T> {
     #[doc(hidden)]
-    pub fn new(id: ExprId) -> Self { Self { id, owner: crate::capture::Owner::current(), _m: PhantomData } }
-    pub fn desc(self, _: &mut PlanArena) -> (Self, SortDir) { (self, SortDir::Desc) }
-    pub fn asc(self, _: &mut PlanArena) -> (Self, SortDir) { (self, SortDir::Asc) }
+    pub fn new(id: ExprId) -> Self {
+        Self {
+            id,
+            owner: crate::capture::Owner::current(),
+            _m: PhantomData,
+        }
+    }
+    pub fn desc(self, _: &mut PlanArena) -> (Self, SortDir) {
+        (self, SortDir::Desc)
+    }
+    pub fn asc(self, _: &mut PlanArena) -> (Self, SortDir) {
+        (self, SortDir::Asc)
+    }
 }
 impl<T: ColumnType> Ex<T> {
     #[doc(hidden)]
     pub fn resolve(self, a: &mut PlanArena) -> ExprId {
         match self.owner.check() {
-            Ok(()) => a.resolve::<T>(self.id),
+            Ok(()) => {
+                let id = a.resolve::<T>(self.id);
+                if !T::NULLABLE && T::COL == ColType::Bool && a.ty(id).nullable {
+                    a.compare_literal(CmpOp::Eq, id, Scalar::Bool(true))
+                } else {
+                    id
+                }
+            }
             Err(error) => a.refuse(error),
         }
     }
 
     pub(crate) fn pending(self, ctx: &crate::explicit::Capture) -> Option<KnownExpr> {
-        ctx.pending::<T>().filter(|expr| self.owner.check().is_ok() && self.id == expr.root())
+        ctx.pending::<T>()
+            .filter(|expr| self.owner.check().is_ok() && self.id == expr.root())
     }
 
     /// Tests whether this column equals any supplied value, including `None` for null columns.
@@ -43,12 +63,9 @@ impl<T: ColumnType> Ex<T> {
 }
 impl<T: Ordered> Ex<T> {
     /// Tests an inclusive range using the column's ordering.
-    pub fn between(self, a: &mut PlanArena, lo: T, hi: T) -> Ex<bool>
-    where
-        for<'v> Cap<'v, T>: Operand<T>,
-    {
-        let lower = ops::ge(a, self, Cap(&lo));
-        let upper = ops::le(a, self, Cap(&hi));
+    pub fn between(self, a: &mut PlanArena, lo: impl Operand<T>, hi: impl Operand<T>) -> Ex<bool> {
+        let lower = ops::ge(a, self, lo);
+        let upper = ops::le(a, self, hi);
         ops::and(a, lower, upper)
     }
 }
@@ -65,16 +82,24 @@ pub struct Cap<'a, V: ?Sized>(pub &'a V);
 pub trait Operand<T> {
     fn into_ex(self, a: &mut PlanArena) -> Ex<T>;
     #[doc(hidden)]
-    fn compare_to(self, a: &mut PlanArena, left: Ex<T>, op: CmpOp) -> ExprId where Self: Sized, T: ColumnType {
+    fn compare_to(self, a: &mut PlanArena, left: Ex<T>, op: CmpOp) -> ExprId
+    where
+        Self: Sized,
+        T: ColumnType,
+    {
         let right = self.into_ex(a);
         let (l, r) = (left.resolve(a), right.resolve(a));
         a.compare(op, l, r)
     }
     #[doc(hidden)]
-    fn integer_filter(&self, _field: FieldId, _op: CmpOp) -> Option<KnownExpr> { None }
+    fn integer_filter(&self, _field: FieldId, _op: CmpOp) -> Option<KnownExpr> {
+        None
+    }
 }
 impl<T> Operand<T> for Ex<T> {
-    fn into_ex(self, _: &mut PlanArena) -> Ex<T> { self }
+    fn into_ex(self, _: &mut PlanArena) -> Ex<T> {
+        self
+    }
 }
 
 // A column already declares its encoding and nullability. Reuse that declaration
@@ -92,8 +117,21 @@ impl<T: ColumnType> Operand<T> for Cap<'_, T> {
         a.compare_literal(op, id, self.0.to_scalar())
     }
     fn integer_filter(&self, field: FieldId, op: CmpOp) -> Option<KnownExpr> {
-        if T::NULLABLE || !matches!(T::COL, ColType::I64 | ColType::U64) { return None; }
+        if T::NULLABLE || !matches!(T::COL, ColType::I64 | ColType::U64) {
+            return None;
+        }
         KnownExpr::integer(field, op, &self.0.to_scalar())
+    }
+}
+impl<T: ColumnType> Operand<T> for Cap<'_, &T> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<T> {
+        Cap(*self.0).into_ex(a)
+    }
+    fn compare_to(self, a: &mut PlanArena, left: Ex<T>, op: CmpOp) -> ExprId {
+        Cap(*self.0).compare_to(a, left, op)
+    }
+    fn integer_filter(&self, field: FieldId, op: CmpOp) -> Option<KnownExpr> {
+        Cap(*self.0).integer_filter(field, op)
     }
 }
 impl Operand<String> for Cap<'_, &str> {
@@ -102,10 +140,14 @@ impl Operand<String> for Cap<'_, &str> {
     }
 }
 impl Operand<Vec<u8>> for Cap<'_, &[u8]> {
-    fn into_ex(self, a: &mut PlanArena) -> Ex<Vec<u8>> { Ex::new(a.bind_param(Scalar::Bytes(self.0.to_vec()))) }
+    fn into_ex(self, a: &mut PlanArena) -> Ex<Vec<u8>> {
+        Ex::new(a.bind_param(Scalar::Bytes(self.0.to_vec())))
+    }
 }
 impl<const N: usize> Operand<Vec<u8>> for Cap<'_, &[u8; N]> {
-    fn into_ex(self, a: &mut PlanArena) -> Ex<Vec<u8>> { Ex::new(a.bind_param(Scalar::Bytes(self.0.to_vec()))) }
+    fn into_ex(self, a: &mut PlanArena) -> Ex<Vec<u8>> {
+        Ex::new(a.bind_param(Scalar::Bytes(self.0.to_vec())))
+    }
 }
 impl Operand<Option<String>> for Cap<'_, Option<&str>> {
     fn into_ex(self, a: &mut PlanArena) -> Ex<Option<String>> {
@@ -140,10 +182,14 @@ impl PlanArena {
     // Normalize integer thresholds before binding. The successor may not exist,
     // in which case the original comparison (and any checked operand) must remain.
     pub(crate) fn compare_literal(&mut self, op: CmpOp, left: ExprId, value: Scalar) -> ExprId {
-        if let Some(error) = self.capture_error() { return self.refuse(error); }
+        if let Some(error) = self.capture_error() {
+            return self.refuse(error);
+        }
         let (op, value) = if matches!(self.node(left), ExprNode::Field(_)) {
             crate::ir::integer_successor(op, &value).unwrap_or((op, value))
-        } else { (op, value) };
+        } else {
+            (op, value)
+        };
         let right = match value {
             Scalar::Bool(b) if !self.ty(left).nullable => self.intern(ExprNode::ConstBool(b)),
             _ => self.bind_param(value),
@@ -154,12 +200,15 @@ impl PlanArena {
     // Macro expansion, probed comparisons, direct integer plans and scoped expressions
     // all arrive here. Nullability belongs to the operands, including computed fields.
     pub(crate) fn compare(&mut self, op: CmpOp, left: ExprId, right: ExprId) -> ExprId {
-        if let Some(error) = self.capture_error() { return self.refuse(error); }
+        if let Some(error) = self.capture_error() {
+            return self.refuse(error);
+        }
         if op.is_ordered() {
             return self.intern(ExprNode::Cmp(op, left, right));
         }
         let eq = if self.ty(left).nullable || self.ty(right).nullable {
-            let null = |id| matches!(self.node(id), ExprNode::Param(p) if *self.param(*p) == Scalar::Null);
+            let null =
+                |id| matches!(self.node(id), ExprNode::Param(p) if *self.param(*p) == Scalar::Null);
             if null(right) {
                 self.intern(ExprNode::IsNull(left))
             } else if null(left) {
@@ -180,7 +229,11 @@ impl PlanArena {
                 _ => return self.intern(ExprNode::Cmp(op, left, right)),
             }
         };
-        if op == CmpOp::Ne { self.mk_negated(eq) } else { eq }
+        if op == CmpOp::Ne {
+            self.mk_negated(eq)
+        } else {
+            eq
+        }
     }
 }
 
@@ -188,13 +241,44 @@ impl PlanArena {
 /// Adding a new built-in column type starts here so trait registrations stay aligned.
 macro_rules! for_all_column_types {
     (ordered_non_text => $mac:ident) => {
-        $mac!(bool, i64, u64, usize, i8, i16, i32, u8, u16, u32, f64, f32, Vec<u8>, char);
+        $mac!(
+            bool,
+            i64,
+            u64,
+            usize,
+            i8,
+            i16,
+            i32,
+            u8,
+            u16,
+            u32,
+            f64,
+            f32,
+            Vec<u8>,
+            char
+        );
     };
     (numeric => $mac:ident) => {
         $mac!(i64, i32, i16, i8, u64, u32, u16, u8, usize, f64, f32);
     };
     (primitives => $mac:ident) => {
-        $mac!(bool, char, i8, i16, i32, i64, u8, u16, u32, u64, usize, f32, f64, String, Vec<u8>);
+        $mac!(
+            bool,
+            char,
+            i8,
+            i16,
+            i32,
+            i64,
+            u8,
+            u16,
+            u32,
+            u64,
+            usize,
+            f32,
+            f64,
+            String,
+            Vec<u8>
+        );
     };
     (value_types => $mac:ident) => {
         $mac!(crate::Date, crate::Timestamp, crate::Uuid, crate::Decimal);
@@ -225,13 +309,19 @@ macro_rules! numeric {
 for_all_column_types!(numeric => numeric);
 
 pub(crate) fn in_set(arena: &mut PlanArena, id: ExprId, values: Vec<Scalar>) -> ExprId {
-    if let Some(error) = arena.capture_error() { return arena.refuse(error); }
+    if let Some(error) = arena.capture_error() {
+        return arena.refuse(error);
+    }
     let param = arena.alloc_param_id(Scalar::List(values));
     arena.intern(ExprNode::InSet(id, param))
 }
 
 pub(crate) fn capture_needles<N: AsRef<str>>(needles: impl IntoIterator<Item = N>) -> Vec<String> {
-    needles.into_iter().take(MAX_ARENA_NODES + 1).map(|needle| needle.as_ref().to_owned()).collect()
+    needles
+        .into_iter()
+        .take(MAX_ARENA_NODES + 1)
+        .map(|needle| needle.as_ref().to_owned())
+        .collect()
 }
 
 pub(crate) fn contains_at_least(
@@ -240,16 +330,25 @@ pub(crate) fn contains_at_least(
     needles: Vec<String>,
     minimum: usize,
 ) -> ExprId {
-    if needles.is_empty() { return arena.intern(ExprNode::ConstBool(minimum == 0)); }
-    if needles.len() > MAX_ARENA_NODES { return arena.refuse(CaptureError::ArenaNodes); }
+    if needles.is_empty() {
+        return arena.intern(ExprNode::ConstBool(minimum == 0));
+    }
+    if needles.len() > MAX_ARENA_NODES {
+        return arena.refuse(CaptureError::ArenaNodes);
+    }
     let zero = arena.bind_param(Scalar::I64(0));
     let one = arena.bind_param(Scalar::I64(1));
     let mut terms = Vec::with_capacity(needles.len());
     for needle in needles {
         let parameter = arena.alloc_param_id(Scalar::Str(needle));
         let condition = arena.intern(ExprNode::Contains(text, parameter));
-        let term = arena.intern(ExprNode::CaseWhen { arms: vec![(condition, one)], else_expr: zero });
-        if let Some(error) = arena.capture_error() { return arena.refuse(error); }
+        let term = arena.intern(ExprNode::CaseWhen {
+            arms: vec![(condition, one)],
+            else_expr: zero,
+        });
+        if let Some(error) = arena.capture_error() {
+            return arena.refuse(error);
+        }
         terms.push(term);
     }
     // Pair adjacent terms to keep the expression tree shallow and evaluate in input order.
@@ -261,7 +360,8 @@ pub(crate) fn contains_at_least(
                 Some(right) => arena.intern(ExprNode::Arith(ArithOp::Add, left, right)),
                 None => left,
             })
-        }).collect();
+        })
+        .collect();
     }
     let threshold = arena.bind_param(Scalar::I64(i64::try_from(minimum).unwrap_or(i64::MAX)));
     arena.compare(CmpOp::Ge, terms[0], threshold)
@@ -285,32 +385,77 @@ pub mod ops {
         let x = x.into_ex(a).resolve(a);
         Ex::new(a.mk_negated(x))
     }
-    pub(crate) fn compare<T: ColumnType>(a: &mut PlanArena, op: CmpOp, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> {
+    pub(crate) fn compare<T: ColumnType>(
+        a: &mut PlanArena,
+        op: CmpOp,
+        l: impl Operand<T>,
+        r: impl Operand<T>,
+    ) -> Ex<bool> {
         let left = l.into_ex(a);
         Ex::new(r.compare_to(a, left, op))
     }
-    pub fn eq<T: ColumnType>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Eq, l, r) }
-    pub fn ne<T: ColumnType>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Ne, l, r) }
-    pub fn lt<T: Ordered>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Lt, l, r) }
-    pub fn le<T: Ordered>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Le, l, r) }
-    pub fn gt<T: Ordered>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Gt, l, r) }
-    pub fn ge<T: Ordered>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Ge, l, r) }
+    pub fn eq<T: ColumnType>(
+        a: &mut PlanArena,
+        l: impl Operand<T>,
+        r: impl Operand<T>,
+    ) -> Ex<bool> {
+        compare(a, CmpOp::Eq, l, r)
+    }
+    pub fn ne<T: ColumnType>(
+        a: &mut PlanArena,
+        l: impl Operand<T>,
+        r: impl Operand<T>,
+    ) -> Ex<bool> {
+        compare(a, CmpOp::Ne, l, r)
+    }
+    pub fn lt<T: Ordered>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> {
+        compare(a, CmpOp::Lt, l, r)
+    }
+    pub fn le<T: Ordered>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> {
+        compare(a, CmpOp::Le, l, r)
+    }
+    pub fn gt<T: Ordered>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> {
+        compare(a, CmpOp::Gt, l, r)
+    }
+    pub fn ge<T: Ordered>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> {
+        compare(a, CmpOp::Ge, l, r)
+    }
 
-    fn arith<T: NumSem>(a: &mut PlanArena, op: ArithOp, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> {
+    fn arith<T: NumSem>(
+        a: &mut PlanArena,
+        op: ArithOp,
+        l: impl Operand<T>,
+        r: impl Operand<T>,
+    ) -> Ex<T> {
         let (l, r) = (l.into_ex(a).resolve(a), r.into_ex(a).resolve(a));
         Ex::new(a.intern(ExprNode::Arith(op, l, r)))
     }
-    pub fn add<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> { arith(a, ArithOp::Add, l, r) }
-    pub fn sub<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> { arith(a, ArithOp::Sub, l, r) }
-    pub fn mul<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> { arith(a, ArithOp::Mul, l, r) }
-    pub fn div<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> { arith(a, ArithOp::Div, l, r) }
+    pub fn add<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> {
+        arith(a, ArithOp::Add, l, r)
+    }
+    pub fn sub<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> {
+        arith(a, ArithOp::Sub, l, r)
+    }
+    pub fn mul<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> {
+        arith(a, ArithOp::Mul, l, r)
+    }
+    pub fn div<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> {
+        arith(a, ArithOp::Div, l, r)
+    }
 
     /// Pins an operand to an `Ex<V>` (the `else` value of an `if` / `match`).
-    pub fn value<V>(a: &mut PlanArena, x: impl Operand<V>) -> Ex<V> { x.into_ex(a) }
+    pub fn value<V>(a: &mut PlanArena, x: impl Operand<V>) -> Ex<V> {
+        x.into_ex(a)
+    }
 
     /// `if c { t } else { e }` and one `match` arm. Lowered to `ExprNode::CaseWhen`; when `e` is
     /// another conditional, append its arms and evaluate the chain from top to bottom.
-    pub fn case<V: ColumnType>(a: &mut PlanArena, c: impl Operand<bool>, t: impl Operand<V>, e: impl Operand<V>) -> Ex<V> {
+    pub fn case<V: ColumnType>(
+        a: &mut PlanArena,
+        c: impl Operand<bool>,
+        t: impl Operand<V>,
+        e: impl Operand<V>,
+    ) -> Ex<V> {
         let (c, t, e) = (c.into_ex(a), t.into_ex(a), e.into_ex(a));
         let (c, t, e) = (c.resolve(a), t.resolve(a), e.resolve(a));
         let (mut arms, else_expr) = match a.node(e) {
@@ -324,7 +469,12 @@ pub mod ops {
 
 // Both the macro and the proxy adapters pass text operations through these handles.
 impl Ex<String> {
-    pub fn matches_pattern(self, a: &mut PlanArena, pattern: &str, separator: Option<char>) -> Ex<bool> {
+    pub fn matches_pattern(
+        self,
+        a: &mut PlanArena,
+        pattern: &str,
+        separator: Option<char>,
+    ) -> Ex<bool> {
         let pid = a.alloc_param_id(Scalar::Str(pattern.to_owned()));
         let id = self.resolve(a);
         Ex::new(a.intern(ExprNode::Matches(id, pid, separator)))
@@ -434,14 +584,59 @@ impl<T: ColumnType> Ex<Option<T>> {
         let cond = f(a, Ex::new(id));
         ops::and(a, some, cond)
     }
-    pub fn unwrap_or<'v, V>(self, a: &mut PlanArena, fallback: V) -> Ex<T>
-    where
-        V: 'v,
-        for<'c> Cap<'c, V>: Operand<T>,
-    {
-        let fb = Cap(&fallback).into_ex(a).resolve(a);
+    #[doc(hidden)]
+    pub fn is_none_or<F: FnOnce(&mut PlanArena, Ex<T>) -> Ex<bool>>(
+        self,
+        a: &mut PlanArena,
+        f: F,
+    ) -> Ex<bool> {
+        let id = self.resolve(a);
+        let none = Ex::new(a.intern(ExprNode::IsNull(id)));
+        let cond = f(a, Ex::new(id));
+        ops::or(a, none, cond)
+    }
+    pub fn unwrap_or(self, a: &mut PlanArena, fallback: impl Operand<T>) -> Ex<T> {
+        let fb = fallback.into_ex(a).resolve(a);
         let id = self.resolve(a);
         Ex::new(a.intern(ExprNode::Coalesce(id, fb)))
+    }
+    pub fn unwrap_or_default(self, a: &mut PlanArena) -> Ex<T>
+    where
+        T: Default,
+    {
+        let fb = Cap(&T::default()).into_ex(a).resolve(a);
+        let id = self.resolve(a);
+        Ex::new(a.intern(ExprNode::Coalesce(id, fb)))
+    }
+    #[doc(hidden)]
+    pub fn map<U: ColumnType, F: FnOnce(&mut PlanArena, Ex<T>) -> Ex<U>>(
+        self,
+        a: &mut PlanArena,
+        f: F,
+    ) -> Ex<Option<U>> {
+        let id = self.resolve(a);
+        let some = a.intern(ExprNode::IsNotNull(id));
+        let then_id = f(a, Ex::new(id)).resolve(a);
+        let else_id = a.bind_param(Scalar::Null);
+        Ex::new(a.intern(ExprNode::CaseWhen {
+            arms: vec![(some, then_id)],
+            else_expr: else_id,
+        }))
+    }
+    #[doc(hidden)]
+    pub fn and_then<U: ColumnType, F: FnOnce(&mut PlanArena, Ex<T>) -> Ex<Option<U>>>(
+        self,
+        a: &mut PlanArena,
+        f: F,
+    ) -> Ex<Option<U>> {
+        let id = self.resolve(a);
+        let some = a.intern(ExprNode::IsNotNull(id));
+        let then_id = f(a, Ex::new(id)).resolve(a);
+        let else_id = a.bind_param(Scalar::Null);
+        Ex::new(a.intern(ExprNode::CaseWhen {
+            arms: vec![(some, then_id)],
+            else_expr: else_id,
+        }))
     }
 }
 
@@ -486,18 +681,21 @@ for_all_column_types!(primitives => argument);
 
 /// Called only by the typed q! factory. Never mutate a previously issued plan.
 #[doc(hidden)]
-pub fn bind_arguments<T: Queryable, const N: usize>(template: &Rule<T>, args: [Scalar; N]) -> Rule<T> {
-    if template.capture_error().is_some() { return template.clone(); }
+pub fn bind_arguments<T: Queryable, const N: usize>(
+    template: &Rule<T>,
+    args: [Scalar; N],
+) -> Rule<T> {
+    if template.capture_error().is_some() {
+        return template.clone();
+    }
     if let [LogicalStage::Filter(id)] = template.stages() {
         let a = template.arena();
-        if let ExprNode::Cmp(op, l, r) = a.node(*id) {
-            if let (ExprNode::Field(field), ExprNode::Param(slot)) = (a.node(*l), a.node(*r)) {
-                if let Some(value) = args.get(usize::from(slot.0)) {
-                    if let Some(known) = KnownExpr::integer(*field, *op, value) {
-                        return Plan::from_logical(LogicalPlan::from_known_filter(known));
-                    }
-                }
-            }
+        if let ExprNode::Cmp(op, l, r) = a.node(*id)
+            && let (ExprNode::Field(field), ExprNode::Param(slot)) = (a.node(*l), a.node(*r))
+            && let Some(value) = args.get(usize::from(slot.0))
+            && let Some(known) = KnownExpr::integer(*field, *op, value)
+        {
+            return Plan::from_logical(LogicalPlan::from_known_filter(known));
         }
     }
     let mut plan = template.clone();
@@ -513,10 +711,10 @@ impl<const N: usize> Ex<crate::value::Vector<N>> {
         self,
         a: &mut PlanArena,
         metric: VectorMetric,
-        target: impl std::borrow::Borrow<crate::value::Vector<N>>,
+        target: impl Operand<crate::value::Vector<N>>,
     ) -> Ex<f64> {
         let lhs = self.resolve(a);
-        let rhs = a.bind_param(target.borrow().to_scalar());
+        let rhs = target.into_ex(a).resolve(a);
         Ex::new(a.intern(ExprNode::VectorDistance { metric, lhs, rhs }))
     }
 
@@ -524,7 +722,7 @@ impl<const N: usize> Ex<crate::value::Vector<N>> {
     pub fn l2_distance(
         self,
         a: &mut PlanArena,
-        target: impl std::borrow::Borrow<crate::value::Vector<N>>,
+        target: impl Operand<crate::value::Vector<N>>,
     ) -> Ex<f64> {
         self.distance(a, VectorMetric::L2, target)
     }
@@ -533,7 +731,7 @@ impl<const N: usize> Ex<crate::value::Vector<N>> {
     pub fn cosine_distance(
         self,
         a: &mut PlanArena,
-        target: impl std::borrow::Borrow<crate::value::Vector<N>>,
+        target: impl Operand<crate::value::Vector<N>>,
     ) -> Ex<f64> {
         self.distance(a, VectorMetric::Cosine, target)
     }
@@ -542,7 +740,7 @@ impl<const N: usize> Ex<crate::value::Vector<N>> {
     pub fn inner_product(
         self,
         a: &mut PlanArena,
-        target: impl std::borrow::Borrow<crate::value::Vector<N>>,
+        target: impl Operand<crate::value::Vector<N>>,
     ) -> Ex<f64> {
         self.distance(a, VectorMetric::InnerProduct, target)
     }
@@ -553,10 +751,10 @@ impl<const N: usize> Ex<Option<crate::value::Vector<N>>> {
         self,
         a: &mut PlanArena,
         metric: VectorMetric,
-        target: impl std::borrow::Borrow<crate::value::Vector<N>>,
+        target: impl Operand<crate::value::Vector<N>>,
     ) -> Ex<Option<f64>> {
         let lhs = self.resolve(a);
-        let rhs = a.bind_param(target.borrow().to_scalar());
+        let rhs = target.into_ex(a).resolve(a);
         Ex::new(a.intern(ExprNode::VectorDistance { metric, lhs, rhs }))
     }
 
@@ -564,7 +762,7 @@ impl<const N: usize> Ex<Option<crate::value::Vector<N>>> {
     pub fn l2_distance(
         self,
         a: &mut PlanArena,
-        target: impl std::borrow::Borrow<crate::value::Vector<N>>,
+        target: impl Operand<crate::value::Vector<N>>,
     ) -> Ex<Option<f64>> {
         self.distance(a, VectorMetric::L2, target)
     }
@@ -573,7 +771,7 @@ impl<const N: usize> Ex<Option<crate::value::Vector<N>>> {
     pub fn cosine_distance(
         self,
         a: &mut PlanArena,
-        target: impl std::borrow::Borrow<crate::value::Vector<N>>,
+        target: impl Operand<crate::value::Vector<N>>,
     ) -> Ex<Option<f64>> {
         self.distance(a, VectorMetric::Cosine, target)
     }
@@ -582,7 +780,7 @@ impl<const N: usize> Ex<Option<crate::value::Vector<N>>> {
     pub fn inner_product(
         self,
         a: &mut PlanArena,
-        target: impl std::borrow::Borrow<crate::value::Vector<N>>,
+        target: impl Operand<crate::value::Vector<N>>,
     ) -> Ex<Option<f64>> {
         self.distance(a, VectorMetric::InnerProduct, target)
     }

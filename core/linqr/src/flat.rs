@@ -51,11 +51,15 @@ macro_rules! flat_metadata {
 }
 impl<C: ColumnType> QProxy for Val<C> {
     type Fields = Column<C>;
-    fn direct_field(path: &[&str]) -> Option<FieldId> { path.is_empty().then_some(FieldId(0)) }
+    fn direct_field(path: &[&str]) -> Option<FieldId> {
+        path.is_empty().then_some(FieldId(0))
+    }
     fn fields_at(base: u16) -> Self::Fields {
         Column(base, PhantomData)
     }
-    fn checked_base(&self) -> Result<u16, crate::ir::CaptureError> { self.field_base() }
+    fn checked_base(&self) -> Result<u16, crate::ir::CaptureError> {
+        self.field_base()
+    }
 }
 impl<C: ColumnType> Queryable for C {
     type Proxy = Val<C>;
@@ -67,10 +71,21 @@ impl<C: ColumnType> Queryable for C {
         Val::field(FieldId(base))
     }
     fn scan_field(field: FieldId) -> Option<crate::collections::prepared::Field<Self>> {
-        if field.0 == 0 { crate::collections::prepared::scalar_field::<Self, C, 0>() } else { None }
+        if field.0 == 0 {
+            crate::collections::prepared::scalar_field::<Self, C, 0>()
+        } else {
+            None
+        }
     }
-    fn visit_column<V: crate::collections::prepared::ColumnVisitor<Self>>(field: FieldId, visitor: V) -> V::Out {
-        if field.0 == 0 { visitor.column(|v| v) } else { visitor.indirect(field) }
+    fn visit_column<V: crate::collections::prepared::ColumnVisitor<Self>>(
+        field: FieldId,
+        visitor: V,
+    ) -> V::Out {
+        if field.0 == 0 {
+            visitor.column(|v| v)
+        } else {
+            visitor.indirect(field)
+        }
     }
     fn field_scalar(&self, f: FieldId) -> Scalar {
         assert_eq!(f.0, 0);
@@ -89,7 +104,11 @@ impl<C: ColumnType> FlatProxy for Val<C> {
 
 pub trait FlatRow: FromRow {
     type Proxy: FlatProxy;
-    fn push_columns_at(prefix: &[&'static str], name: Option<&'static str>, out: &mut Vec<ColumnDef>);
+    fn push_columns_at(
+        prefix: &[&'static str],
+        name: Option<&'static str>,
+        out: &mut Vec<ColumnDef>,
+    );
     fn leaf_col(offset: usize) -> (ColType, bool);
     fn make_proxy_at(base: u16) -> Self::Proxy;
     fn visit_at<Root: Queryable, V: crate::collections::prepared::ColumnVisitor<Root>>(
@@ -103,7 +122,11 @@ pub trait FlatRow: FromRow {
 
 impl<C: ColumnType> FlatRow for C {
     type Proxy = Val<C>;
-    fn push_columns_at(prefix: &[&'static str], name: Option<&'static str>, out: &mut Vec<ColumnDef>) {
+    fn push_columns_at(
+        prefix: &[&'static str],
+        name: Option<&'static str>,
+        out: &mut Vec<ColumnDef>,
+    ) {
         out.push(leaf_column::<C>(prefix, name.unwrap_or("value")));
     }
     fn leaf_col(offset: usize) -> (ColType, bool) {
@@ -132,7 +155,9 @@ impl<C: ColumnType> FlatRow for C {
     }
 }
 
-fn scan_flat_field<T: Queryable + FlatRow>(field: FieldId) -> Option<crate::collections::prepared::Field<T>> {
+fn scan_flat_field<T: Queryable + FlatRow>(
+    field: FieldId,
+) -> Option<crate::collections::prepared::Field<T>> {
     use crate::collections::prepared::scalar_field_by_col;
     let idx = usize::from(field.0);
     if idx >= T::WIDTH {
@@ -148,9 +173,8 @@ fn scan_flat_field<T: Queryable + FlatRow>(field: FieldId) -> Option<crate::coll
         };
     }
     dispatch!(
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
-        32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+        25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
         48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63
     )
 }
@@ -299,10 +323,10 @@ macro_rules! tuple_row {
         }
     };
 }
-tuple_row!(A.0,B.1);
-tuple_row!(A.0,B.1,C.2);
-tuple_row!(A.0,B.1,C.2,D.3);
-tuple_row!(A.0,B.1,C.2,D.3,E.4);
-tuple_row!(A.0,B.1,C.2,D.3,E.4,F.5);
-tuple_row!(A.0,B.1,C.2,D.3,E.4,F.5,G.6);
-tuple_row!(A.0,B.1,C.2,D.3,E.4,F.5,G.6,H.7);
+tuple_row!(A.0, B.1);
+tuple_row!(A.0, B.1, C.2);
+tuple_row!(A.0, B.1, C.2, D.3);
+tuple_row!(A.0, B.1, C.2, D.3, E.4);
+tuple_row!(A.0, B.1, C.2, D.3, E.4, F.5);
+tuple_row!(A.0, B.1, C.2, D.3, E.4, F.5, G.6);
+tuple_row!(A.0, B.1, C.2, D.3, E.4, F.5, G.6, H.7);

@@ -20,9 +20,11 @@ struct Ticket {
     assignee: String,
 }
 
+type SnapshotQueue = Arc<Mutex<Vec<Result<Vec<Ticket>, &'static str>>>>;
+
 #[derive(Clone)]
 struct SnapshotStore {
-    snapshots: Arc<Mutex<Vec<Result<Vec<Ticket>, &'static str>>>>,
+    snapshots: SnapshotQueue,
     cursor: Arc<AtomicUsize>,
     reads: Arc<AtomicUsize>,
 }
@@ -469,7 +471,8 @@ fn take_zero_poll_budget_fairness_mid_read_signal_retention_and_cancellation() {
     let active_reads = Arc::new(AtomicUsize::new(0));
     let max_concurrent = Arc::new(AtomicUsize::new(0));
     let started_reads = Arc::new(AtomicUsize::new(0));
-    let gates: Arc<Mutex<Vec<oneshot::Receiver<Vec<(u64, i64)>>>>> = Arc::new(Mutex::new(vec![]));
+    type GateQueue = Arc<Mutex<Vec<oneshot::Receiver<Vec<(u64, i64)>>>>>;
+    let gates: GateQueue = Arc::new(Mutex::new(vec![]));
     let (tx1, rx1) = oneshot::channel();
     let (tx2, rx2) = oneshot::channel();
     gates.lock().unwrap().push(rx2);
@@ -1028,28 +1031,44 @@ async fn one_shot_baselines_and_unchanged_refreshes_do_not_clone_values() {
 #[test]
 fn full_edits_deliver_only_the_net_change_from_the_last_visible_answer() {
     let mut view = KeyedView::new(2);
-    view.reset(CompleteSnapshot::with_revision(vec![(1, "one"), (3, "three")], 1)).unwrap();
+    view.reset(CompleteSnapshot::with_revision(
+        vec![(1, "one"), (3, "three")],
+        1,
+    ))
+    .unwrap();
     let mut refresh = view.clone();
     let edit = |before, after| Delta::Modified { before, after };
-    let moved = view.advance(2, [
-        edit((3, "ignored"), (2, "two")),
-        edit((1, "one"), (1, "intermediate")),
-        edit((1, "intermediate"), (1, "final")),
-    ]).unwrap();
-    assert_eq!(moved, Some(KeyedChange::Batch(vec![
-        Delta::Exited((3, "three")),
-        edit((1, "one"), (1, "final")),
-        Delta::Entered((2, "two")),
-    ])));
+    let moved = view
+        .advance(
+            2,
+            [
+                edit((3, "ignored"), (2, "two")),
+                edit((1, "one"), (1, "intermediate")),
+                edit((1, "intermediate"), (1, "final")),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        moved,
+        Some(KeyedChange::Batch(vec![
+            Delta::Exited((3, "three")),
+            edit((1, "one"), (1, "final")),
+            Delta::Entered((2, "two")),
+        ]))
+    );
     let snapshot = CompleteSnapshot::with_revision(vec![(2, "two"), (1, "final")], 2);
     assert_eq!(refresh.refresh(snapshot).unwrap(), moved);
     let cancelled = [edit((2, "two"), (4, "temp")), edit((4, "temp"), (2, "two"))];
     assert_eq!(view.advance(3, cancelled), Ok(None));
-    assert_eq!(view.advance(4, Delta::between(Some((2, "two")), Some((2, "two")))), Ok(None));
+    assert_eq!(
+        view.advance(4, Delta::between(Some((2, "two")), Some((2, "two")))),
+        Ok(None)
+    );
     assert_eq!(view.last_revision(), Some(4));
-    assert_eq!(view.advance(5, [Delta::Exited((1, "ignored"))]), Ok(Some(
-        KeyedChange::Batch(vec![Delta::Exited((1, "final"))])
-    )));
+    assert_eq!(
+        view.advance(5, [Delta::Exited((1, "ignored"))]),
+        Ok(Some(KeyedChange::Batch(vec![Delta::Exited((1, "final"))])))
+    );
 }
 
 #[test]
@@ -1242,9 +1261,17 @@ async fn the_declared_composite_key_identifies_each_borrowed_row_in_field_order(
 fn modification_requires_a_present_key_in_the_staged_view() {
     for after_key in [1, 2] {
         let mut view = KeyedView::new(2);
-        view.reset(CompleteSnapshot::with_revision(vec![(1,10)], 7)).unwrap();
-        let update = KeyedEdit::Modified { before_key: 1, after_key, after_value: 11 };
-        assert_eq!(view.advance(8, [KeyedEdit::Exited(1), update]), Err(KeyedError::MissingKey));
+        view.reset(CompleteSnapshot::with_revision(vec![(1, 10)], 7))
+            .unwrap();
+        let update = KeyedEdit::Modified {
+            before_key: 1,
+            after_key,
+            after_value: 11,
+        };
+        assert_eq!(
+            view.advance(8, [KeyedEdit::Exited(1), update]),
+            Err(KeyedError::MissingKey)
+        );
         assert!(!view.has_baseline());
     }
 }

@@ -3,7 +3,7 @@
 use crate::{KvPlan, RedbRefusal};
 use linqr::ir::{ColType, ColumnDef, FieldId};
 use linqr::{Decimal, DecodeError, Queryable};
-use linqr_store::{enum_value, FieldValue, InputRow, Real, Scalar, StorageError};
+use linqr_store::{FieldValue, InputRow, Real, Scalar, StorageError, enum_value};
 
 const TAG_NULL: u8 = 0;
 const TAG_BOOL: u8 = 1;
@@ -58,7 +58,9 @@ pub fn encode_entity<T: Queryable>(row: &T) -> Result<Vec<u8>, StorageError> {
                 out.push(TAG_STR);
                 let bytes = s.as_bytes();
                 let len = u32::try_from(bytes.len()).map_err(|_| {
-                    StorageError::value(RedbRefusal::UnsupportedType("string exceeds u32 length".into()))
+                    StorageError::value(RedbRefusal::UnsupportedType(
+                        "string exceeds u32 length".into(),
+                    ))
                 })?;
                 out.extend_from_slice(&len.to_le_bytes());
                 out.extend_from_slice(bytes);
@@ -67,7 +69,9 @@ pub fn encode_entity<T: Queryable>(row: &T) -> Result<Vec<u8>, StorageError> {
                 out.push(TAG_SYM);
                 let bytes = sym.name().as_bytes();
                 let len = u32::try_from(bytes.len()).map_err(|_| {
-                    StorageError::value(RedbRefusal::UnsupportedType("symbol exceeds u32 length".into()))
+                    StorageError::value(RedbRefusal::UnsupportedType(
+                        "symbol exceeds u32 length".into(),
+                    ))
                 })?;
                 out.extend_from_slice(&len.to_le_bytes());
                 out.extend_from_slice(bytes);
@@ -75,7 +79,9 @@ pub fn encode_entity<T: Queryable>(row: &T) -> Result<Vec<u8>, StorageError> {
             Scalar::Bytes(b) => {
                 out.push(TAG_BYTES);
                 let len = u32::try_from(b.len()).map_err(|_| {
-                    StorageError::value(RedbRefusal::UnsupportedType("bytes exceed u32 length".into()))
+                    StorageError::value(RedbRefusal::UnsupportedType(
+                        "bytes exceed u32 length".into(),
+                    ))
                 })?;
                 out.extend_from_slice(&len.to_le_bytes());
                 out.extend_from_slice(&b);

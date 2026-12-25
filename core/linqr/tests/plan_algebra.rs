@@ -1,6 +1,6 @@
+use linqr::PlanAlgebraError;
 use linqr::ir::{CmpOp, ExprNode, FieldId, Scalar};
 use linqr::prelude::*;
-use linqr::PlanAlgebraError;
 
 #[derive(Queryable)]
 struct Row {
@@ -40,20 +40,26 @@ fn the_complement_includes_null_and_respects_set_algebra() {
     let value = above(20);
     let open = Row::rule(|row| row.open);
     let both = &value & &open;
-    assert_eq!(rows.matching(&both).count().unwrap(), 1);
-    assert_eq!(rows.matching(!&both).count().unwrap(), 3);
+    assert_eq!(rows.query(both.test()).count().unwrap(), 1);
+    assert_eq!(rows.query((!&both).test()).count().unwrap(), 3);
     let de_morgan = !&value | !&open;
-    assert_eq!(rows.matching(&de_morgan).count().unwrap(), 3);
+    assert_eq!(rows.query(de_morgan.test()).count().unwrap(), 3);
     let commuted = !&open | !&value;
     let complemented = !&both;
     assert_eq!(de_morgan.to_string(), commuted.to_string());
     assert_eq!(de_morgan.to_string(), complemented.to_string());
-    assert_eq!(rows.matching(!Rule::<Row>::empty()).count().unwrap(), 0);
+    assert_eq!(
+        rows.query((!Rule::<Row>::empty()).test()).count().unwrap(),
+        0
+    );
     assert!(matches!(
         Rule::try_from(both.take(1)),
         Err(PlanAlgebraError::ExpectedFilterOnly)
     ));
-    let query = rows.matching(&both).skip(None).take(Some(1))
+    let query = rows
+        .query(both.test())
+        .skip(None)
+        .take(Some(1))
         .when(false, |_| false)
         .when_some(None::<i64>, |r, n| r.value == Some(n));
     assert_eq!(query.count().unwrap(), 1);
@@ -62,8 +68,14 @@ fn the_complement_includes_null_and_respects_set_algebra() {
 #[test]
 fn optional_windows_omit_absent_stages_and_keep_zero() {
     let rows = vec![
-        Row { value: Some(2), open: true },
-        Row { value: Some(5), open: true },
+        Row {
+            value: Some(2),
+            open: true,
+        },
+        Row {
+            value: Some(5),
+            open: true,
+        },
     ];
     let open = Row::rule(|r| r.open);
     let unbounded = open.skip(None).take(None);
@@ -73,7 +85,10 @@ fn optional_windows_omit_absent_stages_and_keep_zero() {
     let values = open.select(|r| r.value);
     let page = values.skip(Some(1)).take(Some(1)).all();
     assert_eq!(rows.ask(&page).unwrap(), [Some(5)]);
-    assert_eq!(rows.ask(&page).unwrap(), rows.ask(&values.skip(1).take(1).all()).unwrap());
+    assert_eq!(
+        rows.ask(&page).unwrap(),
+        rows.ask(&values.skip(1).take(1).all()).unwrap()
+    );
 }
 
 #[derive(Queryable)]
@@ -147,13 +162,14 @@ fn typed_filter_composes_infallibly_and_widens_on_sort_or_window() {
     let complement: Rule<Row> = !&conj;
     let de_morgan: Rule<Row> = !high | !&open;
     assert_eq!(complement.to_string(), de_morgan.to_string());
-    assert_eq!(rows.matching(&conj).count().unwrap(), 1);
-    assert_eq!(rows.matching(&complement).count().unwrap(), 3);
+    assert_eq!(rows.query(conj.test()).count().unwrap(), 1);
+    assert_eq!(rows.query(complement.test()).count().unwrap(), 3);
 
     // Borrowing rows (`&Row`), `group_by`, and dead-sort pruning work directly on `Rule<Row>`:
-    let borrowed: Vec<&Row> = rows.matching(&open).all().unwrap();
+    let borrowed: Vec<&Row> = rows.query(open.test()).all().unwrap();
     assert_eq!(borrowed.len(), 3);
-    let grouped: Vec<(bool, u64)> = rows.matching(&open)
+    let grouped: Vec<(bool, u64)> = rows
+        .query(open.test())
         .group_by(|r| r.open)
         .select(|g| (g.key(), g.count()))
         .all()
@@ -167,8 +183,19 @@ fn typed_filter_composes_infallibly_and_widens_on_sort_or_window() {
     assert_eq!(staged.on(&rows).count().unwrap(), 1);
 
     // Dead-sort pruning on collections preserves exact count/existence and fallible sort errors:
-    assert_eq!(rows.query(|r| r.open).order_by(|r| r.value).count().unwrap(), 3);
-    assert!(rows.query(|r| r.open).order_by(|r| r.value).exists().unwrap());
+    assert_eq!(
+        rows.query(|r| r.open)
+            .order_by(|r| r.value)
+            .count()
+            .unwrap(),
+        3
+    );
+    assert!(
+        rows.query(|r| r.open)
+            .order_by(|r| r.value)
+            .exists()
+            .unwrap()
+    );
 }
 
 #[test]
@@ -254,34 +281,64 @@ fn every_dynamic_operand_is_checked_before_simplification() {
             b.ieq(n, "7")
         }),
     ] {
-        assert!(matches!(bad, Err(PlanAlgebraError::Capture(CaptureError::InvalidOperands))));
+        assert!(matches!(
+            bad,
+            Err(PlanAlgebraError::Capture(CaptureError::InvalidOperands))
+        ));
     }
 }
 
 #[test]
 fn disjunction_is_part_of_a_rule_before_it_joins_the_query() {
     let rows = vec![
-        Row { value: Some(1), open: true },
-        Row { value: Some(2), open: true },
-        Row { value: Some(2), open: false },
+        Row {
+            value: Some(1),
+            open: true,
+        },
+        Row {
+            value: Some(2),
+            open: true,
+        },
+        Row {
+            value: Some(2),
+            open: false,
+        },
     ];
     let either = Row::rule(|r| r.value == Some(1)).or(|r| r.value == Some(2));
     let open = Row::rule(|r| r.open);
-    assert_eq!(rows.matching(&open & &either).count(), Ok(2));
-    assert_eq!(rows.matching(&open).then(&either).count(), Ok(2));
-    assert_eq!(rows.matching(&open).take(1).then(&either).count(), Ok(1));
-    assert_eq!(rows.matching(open.or(|r| r.value == Some(2))).count(), Ok(3));
+    assert_eq!(rows.query((&open & &either).test()).count(), Ok(2));
+    assert_eq!(rows.query(open.test()).then(&either).count(), Ok(2));
+    assert_eq!(rows.query(open.test()).take(1).then(&either).count(), Ok(1));
+    assert_eq!(
+        rows.query(open.or(|r| r.value == Some(2)).test()).count(),
+        Ok(3)
+    );
 }
 
 #[test]
 fn text_order_works_with_both_inputs_and_ordered_vectors() {
     #[derive(Queryable, PartialEq, Eq, PartialOrd, Ord)]
-    struct Name { value: String, alias: Option<String>, initial: char }
-    let rows: Vec<_> = ["A", "M", "É"].into_iter().map(|s| Name {
-        value: s.to_owned(), alias: None, initial: s.chars().next().unwrap(),
-    }).collect();
-    assert_eq!(rows.query(|r| r.value >= "M" && r.alias == None).count(), Ok(2));
+    struct Name {
+        value: String,
+        alias: Option<String>,
+        initial: char,
+    }
+    let rows: Vec<_> = ["A", "M", "É"]
+        .into_iter()
+        .map(|s| Name {
+            value: s.to_owned(),
+            alias: None,
+            initial: s.chars().next().unwrap(),
+        })
+        .collect();
+    assert_eq!(
+        rows.query(|r| r.value >= "M" && r.alias == None).count(),
+        Ok(2)
+    );
     assert_eq!(rows.query(q!(|r| r.value >= "M")).count(), Ok(2));
-    assert_eq!(rows.query(|r| r.initial >= 'M').max(|r| r.initial), Ok(Some('É')));
+    assert_eq!(
+        rows.query(|r| r.initial >= 'M').max(|r| r.initial),
+        Ok(Some('É'))
+    );
     assert_eq!(LinqSource::min(&rows, |r| r.initial), Ok(Some('A')));
 }

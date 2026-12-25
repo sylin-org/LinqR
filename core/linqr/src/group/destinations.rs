@@ -4,13 +4,15 @@ use super::*;
 // Destinations for member-retaining in-memory grouping (`Aggregated` and `Grouped`)
 // ============================================================================
 
+type GroupEntry<K, Item> = (K, Vec<Item>);
+
 impl<S: MemSource, K: FromRow, I: QueryInput<S>> Grouped<S, K, I> {
-    fn eval_vec(self) -> Result<Vec<(K, Vec<S::Item>)>, EvalError> {
+    fn eval_vec(self) -> Result<Vec<GroupEntry<K, S::Item>>, EvalError> {
         self.with_members().eval_vec()
     }
 
     /// Materializes groups and their members in order of first appearance.
-    pub fn all(self) -> Result<Vec<(K, Vec<S::Item>)>, EvalError> {
+    pub fn all(self) -> Result<Vec<GroupEntry<K, S::Item>>, EvalError> {
         self.eval_vec()
     }
 

@@ -2,10 +2,16 @@ use linqr::prelude::*;
 use linqr_store::sql::{column_name, relational, table_name};
 
 #[derive(Queryable)]
-enum Role { Admin, Guest }
+enum Role {
+    Admin,
+    Guest,
+}
 
 #[derive(Queryable)]
-struct Contact { email: String, phone: Option<String> }
+struct Contact {
+    email: String,
+    phone: Option<String>,
+}
 
 #[relational(table = "people")]
 #[derive(Queryable)]
@@ -27,10 +33,15 @@ struct Category {
 }
 
 #[derive(Queryable)]
-struct UserAccount { id: u64, active: bool }
+struct UserAccount {
+    id: u64,
+    active: bool,
+}
 
 #[derive(Queryable)]
-struct Box { id: u64 }
+struct Box {
+    id: u64,
+}
 
 fn columns(schema: &linqr::entity::Schema) -> Vec<String> {
     schema.columns.iter().map(column_name).collect()
@@ -39,9 +50,16 @@ fn columns(schema: &linqr::entity::Schema) -> Vec<String> {
 #[test]
 fn names_come_from_the_attribute_or_from_the_default_rule() {
     assert_eq!(table_name(Person::schema()), "people");
-    assert_eq!(columns(Person::schema()), ["id", "full_name", "kind", "contact_email", "contact_phone"]);
+    assert_eq!(
+        columns(Person::schema()),
+        ["id", "full_name", "kind", "contact_email", "contact_phone"]
+    );
 
-    assert_eq!(table_name(Category::schema()), "categories", "no table given: the default rule");
+    assert_eq!(
+        table_name(Category::schema()),
+        "categories",
+        "no table given: the default rule"
+    );
     assert_eq!(columns(Category::schema()), ["id", "label"]);
 
     assert_eq!(table_name(UserAccount::schema()), "user_accounts");
@@ -56,16 +74,54 @@ fn the_entity_itself_is_unchanged() {
     assert_eq!(schema.entity, "Person");
     assert_eq!(schema.columns[1].path, ["name"]);
     assert_eq!(schema.note("relational", "table"), Some("people"));
-    assert_eq!(schema.note("document", "table"), None, "a note belongs to its owner");
+    assert_eq!(
+        schema.note("document", "table"),
+        None,
+        "a note belongs to its owner"
+    );
     assert!(UserAccount::schema().notes.is_empty());
 
     let people = vec![
-        Person { id: 1, name: "Ada".into(), role: Role::Admin, contact: Contact { email: "a@x".into(), phone: None } },
-        Person { id: 2, name: "Bo".into(), role: Role::Guest, contact: Contact { email: "b@x".into(), phone: None } },
+        Person {
+            id: 1,
+            name: "Ada".into(),
+            role: Role::Admin,
+            contact: Contact {
+                email: "a@x".into(),
+                phone: None,
+            },
+        },
+        Person {
+            id: 2,
+            name: "Bo".into(),
+            role: Role::Guest,
+            contact: Contact {
+                email: "b@x".into(),
+                phone: None,
+            },
+        },
     ];
-    let found: Vec<&Person> = people.query(q!(|p| p.role == Role::Guest && p.name == "Bo")).all().unwrap();
+    let found: Vec<&Person> = people
+        .query(q!(|p| p.role == Role::Guest && p.name == "Bo"))
+        .all()
+        .unwrap();
     assert_eq!(found.len(), 1);
-    let _ = (&found[0].contact.phone, Role::Admin, UserAccount { id: 1, active: true }.active, Box { id: 1 }.id, Category { id: 1, title: String::new() }.title.len());
+    let _ = (
+        &found[0].contact.phone,
+        Role::Admin,
+        UserAccount {
+            id: 1,
+            active: true,
+        }
+        .active,
+        Box { id: 1 }.id,
+        Category {
+            id: 1,
+            title: String::new(),
+        }
+        .title
+        .len(),
+    );
 }
 
 #[linqr_store::sql(table = "custom_items")]
@@ -114,22 +170,35 @@ fn sql_attribute_matches_relational_attribute() {
         CustomItem {
             id: 1,
             value: "alpha".into(),
-            contact: Contact { email: "a@x".into(), phone: None },
+            contact: Contact {
+                email: "a@x".into(),
+                phone: None,
+            },
         },
         CustomItem {
             id: 2,
             value: "beta".into(),
-            contact: Contact { email: "b@x".into(), phone: Some("123".into()) },
+            contact: Contact {
+                email: "b@x".into(),
+                phone: Some("123".into()),
+            },
         },
     ];
     let found: Vec<&CustomItem> = items.query(|i| i.value == "beta").all().unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id, 2);
-    let _ = (&found[0].contact.phone, RelationalItem {
-        id: 0,
-        value: String::new(),
-        contact: Contact { email: String::new(), phone: None },
-    }.id);
+    let _ = (
+        &found[0].contact.phone,
+        RelationalItem {
+            id: 0,
+            value: String::new(),
+            contact: Contact {
+                email: String::new(),
+                phone: None,
+            },
+        }
+        .id,
+    );
 }
 
 #[test]

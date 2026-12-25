@@ -1,6 +1,12 @@
 //! Assemble only the documentation tests. Prose and fixtures live in separate files.
 use std::{env, fs, path::PathBuf};
 
+// A tour can quote one runnable program instead of duplicating its setup in cases.rs.
+fn excerpt(text: &str) -> String {
+    let lines = text.lines().map(str::trim_start).collect::<Vec<_>>();
+    format!("\n{}\n", lines.join("\n"))
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=..");
     let mut tests = fs::read_to_string("cases.rs").unwrap();
@@ -18,10 +24,39 @@ fn main() {
 
     for path in guides {
         let guide = fs::read_to_string(&path).unwrap();
+        let source = guide.lines().find_map(|line| {
+            let name = line.strip_prefix("<!-- source: ")?.strip_suffix(" -->")?;
+            let file = path.with_file_name(name);
+            println!("cargo:rerun-if-changed={}", file.display());
+            Some(excerpt(
+                &fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display())),
+            ))
+        });
         let mut lines = guide.lines().enumerate();
         let mut previous = "";
         while let Some((i, line)) = lines.next() {
             if line.trim_start().starts_with("```rust") {
+                let mut code = String::new();
+                loop {
+                    let (_, line) = lines
+                        .next()
+                        .unwrap_or_else(|| panic!("{}:{} unclosed example", path.display(), i + 1));
+                    if line.trim() == "```" {
+                        break;
+                    }
+                    code.push_str(line);
+                    code.push('\n');
+                }
+                if let Some(program) = &source {
+                    let block = excerpt(&code);
+                    assert!(
+                        !code.trim().is_empty() && program.contains(&block),
+                        "{}:{} excerpt differs from the runnable example",
+                        path.display(),
+                        i + 1
+                    );
+                    continue;
+                }
                 let name = previous
                     .strip_prefix("<!-- example: ")
                     .and_then(|s| s.strip_suffix(" -->"))
@@ -34,17 +69,6 @@ fn main() {
                     "missing fixture or duplicate example {name} in {}",
                     path.display()
                 );
-                let mut code = String::new();
-                loop {
-                    let (_, line) = lines
-                        .next()
-                        .unwrap_or_else(|| panic!("unclosed example {name}"));
-                    if line.trim() == "```" {
-                        break;
-                    }
-                    code.push_str(line);
-                    code.push('\n');
-                }
                 tests = tests.replace(&marker, &code);
             }
             previous = line.trim();

@@ -186,16 +186,15 @@ impl<A> ArtifactCache<A> {
         if let Some(entry) = guard.find(hash, tpl) {
             return Ok((Arc::clone(&entry.artifact), false));
         }
-        if guard.entries.len() == guard.capacity {
-            if let Some((oldest_idx, _)) = guard
+        if guard.entries.len() == guard.capacity
+            && let Some((oldest_idx, _)) = guard
                 .entries
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
-            {
-                guard.entries.swap_remove(oldest_idx);
-                self.evictions.fetch_add(1, Ordering::Relaxed);
-            }
+        {
+            guard.entries.swap_remove(oldest_idx);
+            self.evictions.fetch_add(1, Ordering::Relaxed);
         }
         let tick = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
         guard.entries.push(CacheEntry {
@@ -217,7 +216,7 @@ impl<A> Default for ArtifactCache<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::{lower_to_physical, Fetch, LogicalPlan, TerminalDemand};
+    use crate::plan::{Fetch, LogicalPlan, TerminalDemand, lower_to_physical};
     use linqr::Queryable;
     use linqr_fixture::Product;
     use std::io;

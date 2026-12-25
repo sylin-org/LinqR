@@ -78,7 +78,9 @@ impl Field for Money {
     fn nullable_leaf_at(a: &mut PlanArena, b: u16) -> Self::NullableLeaf {
         Ex::new(a.intern(ExprNode::Field(FieldId(b))))
     }
-    fn try_field_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Self, entity::DecodeError> {
+    fn try_field_from_row(
+        it: &mut dyn Iterator<Item = Scalar>,
+    ) -> Result<Self, entity::DecodeError> {
         <Self as linqr::entity::FromRow>::try_from_row(it)
     }
 }
@@ -163,8 +165,14 @@ fn a_custom_scalar_column_reports_encoding_failures_in_predicates_and_sorts() {
     ));
 
     let projected = || rows.select(q!(|r| r.cents));
-    assert!(matches!(projected().count(), Err(EvalError::InvalidValue(_))));
-    assert!(matches!(projected().exists(), Err(EvalError::InvalidValue(_))));
+    assert!(matches!(
+        projected().count(),
+        Err(EvalError::InvalidValue(_))
+    ));
+    assert!(matches!(
+        projected().exists(),
+        Err(EvalError::InvalidValue(_))
+    ));
     assert_eq!(rows.take(0).select(q!(|r| r.cents)).count(), Ok(0));
     let pairs = vec![(Money(Rc::new(i64::MIN)), 1i64)];
     assert!(matches!(
@@ -176,8 +184,14 @@ fn a_custom_scalar_column_reports_encoding_failures_in_predicates_and_sorts() {
 #[test]
 fn projection_materialization_propagates_decode_errors() {
     let rows = vec![
-        Item { cents: Money(Rc::new(25)), code: 1 },
-        Item { cents: Money(Rc::new(-1)), code: 2 },
+        Item {
+            cents: Money(Rc::new(25)),
+            code: 1,
+        },
+        Item {
+            cents: Money(Rc::new(-1)),
+            code: 2,
+        },
     ];
     let projection = Item::plan().select(q!(|r| r.cents));
     assert_eq!(*projection.on(&rows).first().unwrap().unwrap().0, 25);
@@ -186,8 +200,7 @@ fn projection_materialization_propagates_decode_errors() {
         Err(EvalError::Decode(_))
     ));
     assert!(matches!(
-        projection.on(&rows)
-            .for_each(|_| {}),
+        projection.on(&rows).for_each(|_| {}),
         Err(EvalError::Decode(_))
     ));
 }

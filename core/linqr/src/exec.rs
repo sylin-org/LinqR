@@ -5,17 +5,18 @@ use crate::collections::{self, MemCollect, MemSource};
 use crate::entity::{ColumnType, FromRow, HasKey, Queryable};
 use crate::group::Group;
 use crate::ir::{
-    EvalError, LogicalPlan, LogicalStage, Plan, Projected, Scalar, ScalarRow, SortDir,
-    WholeRowMode,
+    EvalError, LogicalPlan, LogicalStage, Plan, Projected, Scalar, ScalarRow, SortDir, WholeRowMode,
 };
-use crate::monitor::{unmonitored_report, ActiveRun, Observe, Reporting, RunFacts, RunReport};
+use crate::monitor::{ActiveRun, Observe, Reporting, RunFacts, RunReport, unmonitored_report};
+#[cfg(feature = "policy")]
+use crate::policy::Policy;
 use crate::query::{
     AsyncExecutor, Collect, Executor, Fetch, IntoFilter, IntoOrder, IntoSelect, LinqSource, Query,
     StagedMode,
 };
-#[cfg(feature = "policy")]
-use crate::policy::Policy;
-use crate::question::{Cardinality, CountAnswer, Exists, Measures, NotExists, Question, RowCount, Terminal};
+use crate::question::{
+    Cardinality, CountAnswer, Exists, Measures, NotExists, Question, RowCount, Terminal,
+};
 use crate::seek::{Cursor, SeekError, SeekLayout, SeekPage};
 use std::fmt::Display;
 use std::future::Future;
@@ -51,6 +52,10 @@ pub struct AsyncAdapter;
 // ============================================================================
 
 /// Synchronous execution capability for an operation `Self` against source `S`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be answered directly on `{S}`",
+    note = "finish a `Rule` or `Plan` with a terminal such as `.all()`, `.first()`, or `.count()` before calling `.ask(...)`, or bind it with `rule.on(source)`"
+)]
 pub trait ExecSync<S, Mon = ()> {
     type Item: ?Sized;
     type Output;
@@ -62,6 +67,10 @@ pub trait ExecSync<S, Mon = ()> {
 }
 
 /// Asynchronous execution capability for an operation `Self` against source `S`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be answered asynchronously on `{S}`",
+    note = "finish a `Rule` or `Plan` with a terminal such as `.all()`, `.first()`, or `.count()` before calling `.ask(...)`, or bind it with `rule.on(source)`"
+)]
 pub trait ExecAsync<S, Mon = ()> {
     type Item: ?Sized;
     type Output;
@@ -91,6 +100,10 @@ pub trait QuestionSync<S: LinqSource, Mon, Family>: Sized {
 /// The same execution path accepts a freshly built or a saved question.
 /// Only a driver taking ownership of the plan needs to detach a borrow.
 #[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a saved question that can be passed to `.ask(...)`",
+    note = "finish a `Rule` or `Plan` with a terminal such as `.all()`, `.first()`, or `.count()`, or bind it with `rule.on(source)`"
+)]
 pub trait Binding: Sized {
     type Entity: Queryable;
     type Op;
@@ -180,6 +193,10 @@ where
 /// A terminal chooses its value. Its source chooses when the value arrives.
 /// Guarded sources delegate timing only, keeping the complete source for execution.
 #[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`{K}` cannot be answered directly on `{S}`",
+    note = "pass a saved `Question` (such as `rule.all()`, `rule.first()`, or `rule.count()`), a reviewed `Checked` question, or bind a `Rule`/`Plan` with `.on(source)`"
+)]
 pub trait Answer<S: LinqSource, K, Family = <S as LinqSource>::Family> {
     type Output;
     fn answer(self, source: S, question: K) -> Self::Output;
@@ -197,12 +214,16 @@ pub trait Delivery {
 
 impl Delivery for () {
     type Value<T> = T;
-    fn finish<T>((value, _): (T, RunReport)) -> T { value }
+    fn finish<T>((value, _): (T, RunReport)) -> T {
+        value
+    }
 }
 
 impl<M> Delivery for Reporting<M> {
     type Value<T> = (T, RunReport);
-    fn finish<T>(result: (T, RunReport)) -> Self::Value<T> { result }
+    fn finish<T>(result: (T, RunReport)) -> Self::Value<T> {
+        result
+    }
 }
 
 impl<S, K, R, F: Ready> Answer<S, K, F> for R
@@ -307,8 +328,10 @@ impl<Out, Mode> Terminal for FirstOp<Out, Mode> {
     }
 }
 
+type CollectPhantom<Out, Dest, Mode> = PhantomData<fn() -> (Out, Dest, Mode)>;
+
 /// Terminal collecting matching rows into a container `Dest`.
-pub struct CollectOp<Out, Dest, Mode>(PhantomData<fn() -> (Out, Dest, Mode)>);
+pub struct CollectOp<Out, Dest, Mode>(CollectPhantom<Out, Dest, Mode>);
 
 impl<Out, Dest, Mode> Default for CollectOp<Out, Dest, Mode> {
     fn default() -> Self {
@@ -339,22 +362,24 @@ impl<Out, Dest: Collect<Out>, Mode> Terminal for CollectOp<Out, Dest, Mode> {
 pub struct SeekOp<Out>(PhantomData<fn() -> Out>);
 
 impl<Out> Clone for SeekOp<Out> {
-    fn clone(&self) -> Self { Self(PhantomData) }
+    fn clone(&self) -> Self {
+        Self(PhantomData)
+    }
 }
 
 impl<Out> Terminal for SeekOp<Out> {
-    fn describe<T: Queryable>(&self, _: &LogicalPlan<T>) -> String { "seek_after".into() }
+    fn describe<T: Queryable>(&self, _: &LogicalPlan<T>) -> String {
+        "seek_after".into()
+    }
 }
 
+mod adapter;
 mod futures;
 mod memory;
-mod adapter;
 mod terminals;
 
-pub use futures::{
-    Dispatch, ObserveRowsFuture, ObserveScalarFuture, PrecheckedFuture,
-};
 #[cfg(feature = "policy")]
 pub use adapter::ExplainAuditFuture;
 pub use adapter::{FinishCount, FinishSeekFuture};
-pub use terminals::{After, KeyArg};
+pub use futures::{Dispatch, ObserveRowsFuture, ObserveScalarFuture, PrecheckedFuture};
+pub use terminals::{After, AskTarget, KeyArg};

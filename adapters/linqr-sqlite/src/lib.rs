@@ -33,9 +33,9 @@
 //!         Ticket { id: 43, open: true, assignee: None, points: 13 },
 //!     ])?;
 //!
-//!     let unassigned = Ticket::rule(|t| t.open && t.assignee.is_none());
-//!     let ids = tickets.matching(&unassigned).order_by(|t| t.id).select(|t| t.id).all()?;
-//!     let points = tickets.matching(&unassigned).sum(|t| t.points)?;
+//!     let unassigned = Ticket::value(|t| t.open && t.assignee.is_none());
+//!     let ids = tickets.query(&unassigned).order_by(|t| t.id).select(|t| t.id).all()?;
+//!     let points = tickets.query(&unassigned).sum(|t| t.points)?;
 //!
 //!     assert_eq!((ids, points), (vec![41, 43], 16));
 //!     Ok(())
@@ -52,12 +52,12 @@ mod emission;
 mod udf;
 
 pub use driver::{SqliteCursor, SqliteDriver};
-pub use emission::{compile_sqlite, sqlite_emission_cache_stats, SqliteStatement};
+pub use emission::{SqliteStatement, compile_sqlite, sqlite_emission_cache_stats};
 
 pub use linqr_store::sql::{
-    bind_relational_params, column_name, compile_relational, compile_relational_where, quote_ident,
-    relational, sql, table_name, BindRecipe, ChunkList, PlaceholderStyle, RelationalDialect,
-    RelationalShapeRefusal, RelationalValue, RelationalValueIssue,
+    BindRecipe, ChunkList, PlaceholderStyle, RelationalDialect, RelationalShapeRefusal,
+    RelationalValue, RelationalValueIssue, bind_relational_params, column_name, compile_relational,
+    compile_relational_where, quote_ident, relational, sql, table_name,
 };
 pub use linqr_store::{Db, Table};
 
@@ -66,7 +66,7 @@ use linqr_store::{
     ArtifactCache, ArtifactCacheStats, PhysicalTemplate, PlanCompiler, Scalar, StorageError,
     ValueType,
 };
-use rusqlite::{types::Value as SqlValue, Connection};
+use rusqlite::{Connection, types::Value as SqlValue};
 use std::path::Path;
 use std::sync::Arc;
 use udf::engine;
@@ -101,11 +101,15 @@ pub enum SqliteRefusal {
     CheckedSum,
     SummaryShape,
     /// SQLite's text functions stop at a NUL character.
-    EmbeddedNul { param_index: usize },
+    EmbeddedNul {
+        param_index: usize,
+    },
     /// SQLite stores NaN as NULL.
     NonFiniteFloat,
     /// SQLite integers are signed 64-bit.
-    UnsignedOverflow { value: u64 },
+    UnsignedOverflow {
+        value: u64,
+    },
     /// Headless SQLite cannot evaluate checked decimal arithmetic or averages without UDFs.
     DecimalArithmetic,
     /// SQLite's native pattern operators have different wildcard rules.
@@ -192,7 +196,9 @@ impl From<RelationalShapeRefusal> for SqliteRefusal {
             RelationalShapeRefusal::FloatMembership => SqliteRefusal::FloatMembership,
             RelationalShapeRefusal::UncheckedIntegerArithmetic => SqliteRefusal::IntegerArithmetic,
             RelationalShapeRefusal::UncheckedDecimalArithmetic => SqliteRefusal::DecimalArithmetic,
-            RelationalShapeRefusal::UnsupportedOperator(op) => SqliteRefusal::UnsupportedOperator(op),
+            RelationalShapeRefusal::UnsupportedOperator(op) => {
+                SqliteRefusal::UnsupportedOperator(op)
+            }
         }
     }
 }
@@ -348,12 +354,18 @@ mod tests {
             panic!("expected a source error")
         };
         assert!(matches!(row_err, StorageError::Engine(_)), "{row_err:?}");
-        assert!(row_err.reason::<linqr::DecodeError>().is_some(), "{row_err:?}");
+        assert!(
+            row_err.reason::<linqr::DecodeError>().is_some(),
+            "{row_err:?}"
+        );
 
         db.execute_batch("UPDATE sensors SET tiny = 10, grade = 'AB' WHERE id = 1;")?;
         let char_err = block_on_waker(db.table::<Sensor>().select(|s| s.grade).all()).unwrap_err();
         assert!(matches!(char_err, StorageError::Engine(_)), "{char_err:?}");
-        assert!(char_err.reason::<linqr::DecodeError>().is_some(), "{char_err:?}");
+        assert!(
+            char_err.reason::<linqr::DecodeError>().is_some(),
+            "{char_err:?}"
+        );
         Ok(())
     }
 
@@ -443,9 +455,7 @@ mod tests {
             release.send(())
         });
 
-        let (count, sum) = (&buckets)
-            .aggregate(|g| (g.count(), g.val.sum()))
-            .await?;
+        let (count, sum) = (&buckets).aggregate(|g| (g.count(), g.val.sum())).await?;
         assert!(probe.await?.is_ok());
         holder.join().unwrap();
         assert_eq!((count, sum), (1, 7));

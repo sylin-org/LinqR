@@ -1,5 +1,9 @@
 # 0056. Reusable boundary handles, streaming federated seams, pure-Rust Parquet, and exact vector search
 
+> [Current API](../QUICKSHEET.md) · See the [Parquet adapter](../../adapters/linqr-parquet/README.md) and [provider matrix](../PROVIDERS.md#conformance-matrix) for the current constructors and supported operations.
+>
+> The decision below retains its original terminology.
+
 Date: 2026-12-17
 Status: Accepted
 Refines: 0008, 0013, 0035, 0043, 0048, and 0055

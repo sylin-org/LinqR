@@ -1,5 +1,5 @@
-use crate::{map_value_issue, SqlxRefusal};
-use linqr_store::sql::{bind_relational_params, BindRecipe, RelationalDialect, RelationalValue};
+use crate::{SqlxRefusal, map_value_issue};
+use linqr_store::sql::{BindRecipe, RelationalDialect, RelationalValue, bind_relational_params};
 use linqr_store::{ColType, Scalar, StorageError};
 use sqlx::encode::IsNull;
 use sqlx::error::BoxDynError;

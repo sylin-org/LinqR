@@ -1,5 +1,9 @@
 # 0030. Execution confidence
 
+> [Current API](../QUICKSHEET.md) · Use `tickets.query(&is_urgent)` for a named closure, `tickets.query(urgent.test())` for a captured rule and `plan.on(&tickets)` for an ordered selection.
+>
+> The decision below retains its original terminology.
+
 **Status** Accepted
 
 ## Context

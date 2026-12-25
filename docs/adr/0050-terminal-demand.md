@@ -1,5 +1,9 @@
 # ADR 0050 — Terminal demand and expression ownership
 
+> [Current API](../QUICKSHEET.md) · Use `Rule::try_build` for dynamic expressions and `T::try_rule` for a checked closure.
+>
+> The decision below retains its original terminology.
+
 Accepted. Refines [ADR 0046](0046-question-binding-run.md) and
 [ADR 0049](0049-expression-ownership.md).
 

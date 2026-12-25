@@ -2,7 +2,7 @@
 
 [Run your first query](wiki/Run-the-example.md) · [Operator quicksheet](QUICKSHEET.md) · [Recipes](SCENARIOS.md) · [Provider support](PROVIDERS.md)
 
-Stages run in the order you write them. Filter with `query` for an inline condition or `matching` for a saved rule. Use `select` to choose the output for each row. See [why stage order matters](wiki/Build-a-queue.md#why-stage-order-matters) for an example with `take(2)`.
+Stages run in the order you write them. Use `query` to filter rows. Write the condition inline or give it a name and pass `&ready`. Use `select` to choose the output for each row. See [why stage order matters](wiki/Build-a-queue.md#why-stage-order-matters) for an example with `take(2)`.
 
 - [Save a rule, plan or question](#rules-plans-and-questions) and [compare two rules](#bind-and-compare-rules)
 - [Order and page results](#order-windows-and-keyset-pagination), [stream rows incrementally](#reading-rows-and-pages), or [observe progress](#observe-a-run-with-monitor)
@@ -50,7 +50,10 @@ Mark one to eight non-nullable fields with `#[linqr(key)]` to declare a custom o
 primary key (overriding `id`); composite keys are queried with a tuple in `.find((k1, k2))`,
 establish sort and `seek_after` uniqueness only once every key column is present in the sort
 prefix, and emit a composite `PRIMARY KEY` in SQL DDL.
-A nested struct (including `Option<Nested>`) contributes its leaf columns. For example,
+A nested struct (including `Option<Nested>`) contributes its leaf columns. Mark non-persisted
+runtime fields (such as caches or handles) with `#[linqr(skip)]` (or
+`#[linqr(skip, default = "expr")]`) to exclude them from the schema, proxies, and row deltas
+while initializing them during decoding and duplication. For example,
 `Ticket::schema().entity` is `"Ticket"` and `Ticket::schema().columns.len()` is eight.
 Enums contribute one column and compare in declaration order. By default, each variant's
 canonical symbol name (`QueryableEnum::VARIANTS`, used by `linqr-wire`, `explain`, cursors,
@@ -71,8 +74,8 @@ idiomatic `PascalCase` Rust variants and declaration-order comparison. See
 | `Decimal` | exact base-10 fixed-point (96-bit, scale 0..=28) | `==` `<` | `linqr::Decimal` (or optional `rust_decimal::Decimal`) supports checked `+ - * /`, `sum`, `min`, `max`, `avg`, and `group_by` keys |
 | `String`, `char` | text | `==` `<` | `String` supports `starts_with`, `ends_with`, `contains`, `to_lowercase`, `to_uppercase`, `istarts_with`, `iends_with`, `icontains`, `ieq`, `len`, `chars().count()` and Unicode whitespace `trim` |
 | `Vec<u8>` | byte string | `==` `<` | sorts byte-wise, a prefix first |
-| `Timestamp` | an instant, to the microsecond, UTC | `==` `<` | `linqr::Timestamp` (optional `chrono::DateTime<Utc>`, `time::OffsetDateTime`) |
-| `Date` | a calendar day | `==` `<` | `linqr::Date` (optional `chrono::NaiveDate`, `time::Date`) |
+| `Timestamp` | an instant, to the microsecond, UTC | `==` `<` | `linqr::Timestamp` (optional `chrono::DateTime<Utc>`, `time::OffsetDateTime`, `jiff::Timestamp`) |
+| `Date` | a calendar day | `==` `<` | `linqr::Date` (optional `chrono::NaiveDate`, `time::Date`, `jiff::civil::Date`) |
 | `Uuid` | 16 bytes | `==` `<` | `linqr::Uuid` sorts byte-wise (optional `uuid::Uuid`) |
 | `Vector<N>` | fixed-dimension `f32` vector (`1 <= N <= 65535`) | `==` | Finite coordinates (`-0.0 == 0.0`). Supports exact `l2_distance`, `cosine_distance` and `inner_product` returning `f64` (orderable for exact Top-K) in both closures and `q!`. |
 | a `#[derive(Queryable)]` enum | one of its variants | `==` `<` | declaration order |
@@ -88,6 +91,8 @@ For a row with optional fields `have` and `want`, both frontends include rows wh
 let plain = rows.query(|r| r.have == r.want);
 let explicit = rows.query(q!(|r| r.have == r.want));
 ```
+
+Both frontends also support `is_some`, `is_none`, `is_some_and`, `is_none_or`, `unwrap_or` (with a literal or another column), `unwrap_or_default`, `map`, and `and_then` on `Option<T>`, as well as `is_some_and` and `is_none_or` on `Option<NestedStruct>` passing the unwrapped nested proxy. `between` and vector distance methods (`l2_distance`, `cosine_distance`, `inner_product`) also accept either literals or columns across both frontends.
 
 Text compares in Unicode scalar order (`t.title >= "M"` works in both closures and `q!`), case-sensitively and independent of locale.
 
@@ -108,7 +113,7 @@ let by_closure = tickets.query(|t| t.open && t.points >= min).all()?;
 let by_macro = tickets.query(q!(|t| t.open && t.points >= min)).all()?;
 
 let urgent = Ticket::rule(q!(|t| t.meta.priority >= Priority::High));
-let urgent_open = tickets.matching(urgent.and(|t| t.open)).all()?;
+let urgent_open = tickets.query(urgent.and(|t| t.open).test()).all()?;
 ```
 
 ### Differences between the frontends
@@ -127,39 +132,47 @@ common messages.
 
 ## Rules, plans and questions
 
-A **rule** decides whether one row qualifies. Capture it once with
-`let open = Ticket::rule(|t| t.open);`. Check a ticket with `open.matches(&ticket)?`
-or use `tickets.matching(&open)` to start a query. Narrow it with
-`let urgent = open.and(|t| t.points >= 8);`. Both rules stay available.
-
-- `urgent.or(|t| t.id == 7)` accepts urgent tickets and ticket 7.
-- Combine saved rules with `&open & &large`, `&open | &large`, `!&open` or `open.except(&large)`.
-- Pass `open.test()` wherever a predicate closure is expected, for example
-  `tickets.every(open.test())?` or `tickets.retain_matching(open.test())?`.
-- Name a reusable calculation with `let price = Ticket::value(|t| t.points * 2);`.
-  Both `tickets.select(&price).all()?` and `tickets.sum(&price)?` infer the input type.
-  Each use captures the calculation with its current inputs.
-
-A Boolean calculation can go straight into any predicate position. Use
-`Ticket::rule(&qualifies)` when you want to keep the inputs it has now.
+Use `Ticket::rule` to name a reusable condition once. Bind it at the start
+of a query with `urgent.on(&tickets)`, or lend `urgent.test()` to any
+predicate position (after `take`, `under`, or inside `every` / `Policy::must`).
+Use `Ticket::value` to name a reusable value calculation for projections and
+measures (`let price = Ticket::value(|t| t.points * 2);`).
 
 <!-- example: named_condition -->
 ```rust
-let qualifies = Ticket::value(|t| t.open && t.points >= 8);
-let count = tickets.query(&qualifies).count()?;
-let everyone = tickets.every(&qualifies)?;
+let urgent = Ticket::rule(|t| t.open && t.points >= 8);
+let count = urgent.on(&tickets).count()?;
+let everyone = tickets.every(urgent.test())?;
+let nobody = tickets.none(urgent.test())?;
+assert_eq!(nobody, count == 0);
+let first_qualifies = urgent.matches(&tickets[0])?;
 
-let urgent = Ticket::rule(&qualifies);
 let total = urgent.count();
 assert_eq!(tickets.ask(&total)?, count);
+assert_eq!(urgent.matches(&tickets[0])?, first_qualifies);
 ```
+
+A **rule** decides whether one row qualifies. Check it with
+`urgent.matches(&ticket)?`. To use the rule inside a query stage or predicate
+position, pass `urgent.test()` wherever you would write the closure.
+
+- `urgent.on(&tickets).all()?` returns the urgent tickets.
+- `tickets.every(urgent.test())?` checks the whole queue.
+- `urgent.and(|t| t.id > 7)` narrows the rule. `urgent.or(|t| t.id == 7)`
+  admits ticket 7 as well. Both leave `urgent` available.
+- Combine rules with `&urgent & &large`, `&urgent | &large`, `!&urgent`
+  or `urgent.except(&large)`.
+- A `T::value` calculation returns a column value: with `let price = Ticket::value(|t| t.points * 2);`
+  both `tickets.select(&price).all()?` and `tickets.sum(&price)?` infer the row type.
+  Note that a plain closure helper works inside unadorned closures, while `rule.test()`
+  and `q!` helpers compose inside `q!` expressions.
 
 A **plan** can also contain ordering, windows or projections. For example,
 `let top = urgent.order_by(|t| (t.points.desc(), t.id)).take(2);`
 describes a selection whose membership depends on other rows. It cannot test
 one ticket. Use `top.on(&tickets)`, or append a saved selection after a stage
 with `then(&next)`. Later predicates see the surviving rows in the current shape.
-Bind a one-shot feed by value, as in `feed.matching(&open)`. A bound query consumes that input when you ask for an answer.
+Bind a one-shot feed by value, as in `feed.query(&qualifies)`. A bound query consumes that input when you ask for an answer.
 
 A **question** fixes the answer shape. Save `let count = urgent.count();`
 and reuse `tickets.ask(&count)?` or `table.ask(&count).await?`.
@@ -251,7 +264,7 @@ The verifier supports Booleans, unit enums, `InSet`, signed and unsigned integer
 floats, `Date`, `Timestamp`, `Uuid`, `char`, `String` prefixes/suffixes and ordering, byte strings,
 field-to-field inequality chains, `Witness::materialize()`, and `policy.audit_rules()`.
 
-Define `let added = after.except(&before);` once. Count newly admitted rows with `tickets.matching(&added).count()?`. Reverse the operands for rows leaving the set. The [rule change example](../examples/tickets/examples/rule_change.rs) runs one question across `Vec`, SQLite, and a `Feed`.
+Define `let added = after.except(&before);` once. Count newly admitted rows with `tickets.query(added.test()).count()?`. Reverse the operands for rows leaving the set. The [rule change example](../examples/tickets/examples/rule_change.rs) runs one question across `Vec`, SQLite, and a `Feed`.
 
 To search for a distinguishing row without data, use `added.is_satisfiable()`. Calling `materialize()` constructs an entity that satisfies `after` and fails `before`, filling unconstrained required fields of nested structs with valid defaults while leaving independent optional fields `None`. Inspect the verdict before calling `materialize()` if you need to tell `Unsatisfiable` apart from `Unknown`, since both return `Ok(None)`.
 
@@ -354,7 +367,7 @@ A source carrying column checks cannot become a join input.
 ```rust
 let tenant = sqlite.scoped(|t| t.tenant_id == 42);
 let any_status = Ticket::rule(|t| t.open).or(|t| !t.open);
-let widened: Vec<Ticket> = tenant.matching(any_status)
+let widened: Vec<Ticket> = tenant.query(any_status.test())
     .order_by(|t| t.id).all().await?;
 let first_two: Vec<Ticket> = (&tenant)
     .order_by(|t| (t.points, SortDir::Desc)).take(2).all().await?;
@@ -372,7 +385,7 @@ For double credit on estimates of eight points or more, use an ordinary `if`.
 <!-- example: measure_inputs -->
 ```rust
 let open = Ticket::rule(|t| t.open);
-let credit = tickets.matching(&open).aggregate(|t| {
+let credit = tickets.query(open.test()).aggregate(|t| {
     let earned = if t.points >= 8 { t.points * 2 } else { t.points };
     (t.points.sum(), earned.sum())
 })?;
@@ -436,6 +449,19 @@ let busiest = tickets.group_by(|t| t.tenant_id)
 assert_eq!(busiest, Some((42, 4)));
 ```
 
+To keep the top or bottom `n` rows *within each group* (per-group Top-K / SQL `ROW_NUMBER() OVER (PARTITION BY ...)`), chain `.top(n, key)`, `.bottom(n, key)`, or `.order_by(key).skip(s).take(t)` after `group_by`:
+
+<!-- example: group_window -->
+```rust
+let top_per_tenant = tickets
+    .group_by(|t| t.tenant_id)
+    .top(2, |t| (t.points, t.id))
+    .order_by(|t| t.id)
+    .all()?;
+```
+
+Per-group windows emit rows in unspecified cross-partition order (like `group_by`), so append `.order_by(..)` when a total delivery order is needed. They push down across SQLite, PostgreSQL, JsonDoc, MongoDB, Parquet, Redb, and Qdrant.
+
 ## Joins and relationships
 
 Name the two roles once. `join` emits each matching pair. `left_join` also
@@ -477,9 +503,14 @@ let by_region: Vec<(String, u64, Decimal)> = orders
 assert_eq!(by_region, [("NA".into(), 2, dec("36.00"))]);
 ```
 
-`lines.on(items.matching(&shipped))` limits the children **before**
-counting or summing. `every` holds for an empty set, and both `at_least(0)`
-and `sum(value).above(-1)` admit a parent with no matching children.
+`lines.on(items.query(&shipped))` limits the children **before**
+counting or summing. Quantifiers include `at_least(n)`, `at_most(n)`,
+`exactly(n)`, `every(rule.test())`, `every_with(|o, i| ...)`, and
+`sum(value).{above, at_least, below, at_most}(threshold)`. Semi-join `on`
+predicates can also carry correlated cross-entity residuals alongside equijoin
+keys (for example, `o.id == i.order_id && i.unit_price * o.tax_rate >= threshold`).
+`every` and `every_with` hold vacuously for an empty set, and `at_least(0)`,
+`at_most(n)`, and `sum(value).above(-1)` admit a parent with no matching children.
 See [per-parent tests](SCENARIOS.md#20-which-orders-have-enough-qualifying-items).
 
 To save a question before either source exists, start with a parent rule.
@@ -581,7 +612,7 @@ checks column access and skips the caller predicate on excluded rows.
 
 A reusable business rule becomes a mandatory restriction only when the
 host seals it on a source or in a grant. `tickets.under(&policy.passing())`
-restricts rows. `tickets.matching(policy.passing())` is a caller selection.
+restricts rows. `tickets.query(policy.passing().test())` is a caller selection.
 Keep the unrestricted source with the host.
 
 To review a saved question, use `let checked = question.under(&permit)?;`.

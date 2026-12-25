@@ -1,7 +1,7 @@
 //! M5 cross-tier equivalence tests: compare live `Feed::new`, deterministic `Feed::replay`,
 //! and fresh bounded LinqR collection queries on every explicit-time tick boundary.
 
-use futures_util::{stream, StreamExt};
+use futures_util::{StreamExt, stream};
 use linqr::prelude::*;
 use linqr::value::Timestamp;
 use linqr_stream::{Feed, FeedError, TimeWindowError, TimedInput, WindowCount};
@@ -97,10 +97,10 @@ fn m5_live_replay_and_fresh_bounded_collection_query_agree_at_every_tick() {
                     } => {
                         let mut candidate = now_us + (delta_us as i64);
                         // Ensure legal ordered input strictly after any completed tick.
-                        if let Some(lt) = last_tick_us {
-                            if candidate <= lt {
-                                candidate = lt + 1;
-                            }
+                        if let Some(lt) = last_tick_us
+                            && candidate <= lt
+                        {
+                            candidate = lt + 1;
                         }
                         now_us = candidate;
                         let at = Timestamp::from_micros(now_us);
@@ -149,7 +149,8 @@ fn m5_live_replay_and_fresh_bounded_collection_query_agree_at_every_tick() {
                     TimedInput::Tick(tick_at) => {
                         let cutoff = Timestamp::from_micros(tick_at.micros() - window_us);
                         let tick_ts = *tick_at;
-                        let fresh_count = seen_rows.matching(&filter)
+                        let fresh_count = seen_rows
+                            .query(filter.test())
                             .query(move |r| r.at > cutoff && r.at <= tick_ts)
                             .count()
                             .unwrap();
@@ -163,7 +164,9 @@ fn m5_live_replay_and_fresh_bounded_collection_query_agree_at_every_tick() {
 
             // 1. Replay through Feed::replay.
             let (replay_ticks, replay_err) = rt.block_on(async {
-                let mut s = Feed::replay(inputs.clone()).window(window, 128).ask(&filter.count());
+                let mut s = Feed::replay(inputs.clone())
+                    .window(window, 128)
+                    .ask(&filter.count());
                 let mut ok = Vec::new();
                 let mut err = None;
                 while let Some(res) = s.next().await {
@@ -197,7 +200,9 @@ fn m5_live_replay_and_fresh_bounded_collection_query_agree_at_every_tick() {
                     idx += 1;
                     std::task::Poll::Ready(Some(item))
                 });
-                let mut s = Feed::new(live_stream).window(window, 128).ask(&filter.count());
+                let mut s = Feed::new(live_stream)
+                    .window(window, 128)
+                    .ask(&filter.count());
                 let mut ok = Vec::new();
                 let mut err = None;
                 while let Some(res) = s.next().await {

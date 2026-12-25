@@ -1,9 +1,6 @@
 use super::*;
 
-pub(crate) fn joins<D: ConformanceTarget>(
-    driver: &D,
-    outcomes: &mut Vec<TckOutcome>,
-) {
+pub(crate) fn joins<D: ConformanceTarget>(driver: &D, outcomes: &mut Vec<TckOutcome>) {
     // 27. SemiJoinWithWithout: `.with(..)` and `.without(..)` lowered via `StorageRelation<()>` +
     //     `lower_relation_to_physical` and compared against `eval_fused_multi_projected` and
     //     in-memory execution.
@@ -19,12 +16,9 @@ pub(crate) fn joins<D: ConformanceTarget>(
                         trailing_plan: Plan<LedgerOrder>,
                         order_state: OrderState,
                         mem_rows: Vec<&LedgerOrder>| {
-            let (tpl, params, rels) = lower_relation_to_physical(
-                &rel_src.0,
-                &trailing_plan,
-                Fetch::All,
-            )
-            .expect("valid semi-join lowering");
+            let (tpl, params, rels) =
+                lower_relation_to_physical(&rel_src.0, &trailing_plan, Fetch::All)
+                    .expect("valid semi-join lowering");
             let mem_scalars: Vec<Vec<Scalar>> =
                 mem_rows.into_iter().map(Queryable::leaf_scalars).collect();
             check_multi_projected(
@@ -83,16 +77,26 @@ pub(crate) fn joins<D: ConformanceTarget>(
         // A qualified membership test returns a left row once per qualifying key.
         {
             let q = TckTable::<LedgerOrder>::new()
-                .with(linqr::Rel::<LedgerOrder, LedgerLine>::new(|o, l| o.id == l.order_id)
-                    .on(TckTable::<LedgerLine>::new()).at_least(2))
+                .with(
+                    linqr::Rel::<LedgerOrder, LedgerLine>::new(|o, l| o.id == l.order_id)
+                        .on(TckTable::<LedgerLine>::new())
+                        .at_least(2),
+                )
                 .order_by(|o| o.id);
             let (src, plan) = q.into_parts();
-            let mut expected: Vec<_> = orders_seed.iter().filter(|o|
-                lines_seed.iter().filter(|l| l.order_id == o.id).count() >= 2
-            ).collect();
+            let mut expected: Vec<_> = orders_seed
+                .iter()
+                .filter(|o| lines_seed.iter().filter(|l| l.order_id == o.id).count() >= 2)
+                .collect();
             expected.sort_by_key(|o| o.id);
-            run_semi(outcomes, "semi_join_qualified_by_count", src, plan,
-                     OrderState::TotalOrder, expected);
+            run_semi(
+                outcomes,
+                "semi_join_qualified_by_count",
+                src,
+                plan,
+                OrderState::TotalOrder,
+                expected,
+            );
         }
 
         // 2. Basic `.without(..)`.
@@ -181,7 +185,8 @@ pub(crate) fn joins<D: ConformanceTarget>(
             let q = left_scoped
                 .clone()
                 .with(
-                    right_scoped.clone()
+                    right_scoped
+                        .clone()
                         .query(|l| l.line_no >= 2)
                         .on(|o, l| o.id == l.order_id),
                 )
@@ -190,7 +195,11 @@ pub(crate) fn joins<D: ConformanceTarget>(
             let mem_left = (&orders_seed).scoped(|o| o.tenant_id == 7);
             let mem_right = (&lines_seed).scoped(|l| l.rebate.is_none());
             let mem: Vec<&LedgerOrder> = mem_left
-                .with(mem_right.query(|l| l.line_no >= 2).on(|o, l| o.id == l.order_id))
+                .with(
+                    mem_right
+                        .query(|l| l.line_no >= 2)
+                        .on(|o, l| o.id == l.order_id),
+                )
                 .order_by(|o| o.id)
                 .all()
                 .expect("valid conformance fixture");
@@ -218,7 +227,11 @@ pub(crate) fn joins<D: ConformanceTarget>(
             let mem_left2 = (&orders_seed).scoped(|o| o.tenant_id == 7);
             let mem_right2 = (&lines_seed).scoped(|l| l.rebate.is_none());
             let mem2: Vec<&LedgerOrder> = mem_left2
-                .with(mem_right2.query(|l| l.line_no >= 1).on(|o, l| o.id == l.order_id))
+                .with(
+                    mem_right2
+                        .query(|l| l.line_no >= 1)
+                        .on(|o, l| o.id == l.order_id),
+                )
                 .order_by(|o| o.id)
                 .all()
                 .expect("valid conformance fixture");
@@ -296,6 +309,129 @@ pub(crate) fn joins<D: ConformanceTarget>(
                 mem,
             );
         }
+
+        // 7. Count quantifiers (`at_most`, `exactly`) and `RelatedSum` bounds (`at_least`, `below`, `at_most`).
+        {
+            let rel = linqr::Rel::<LedgerOrder, LedgerLine>::new(|o, l| o.id == l.order_id);
+            let q_at_most = TckTable::<LedgerOrder>::new()
+                .with(
+                    rel.on(TckTable::<LedgerLine>::new().query(|l| l.line_no >= 1))
+                        .at_most(1),
+                )
+                .order_by(|o| o.id);
+            let (src, plan) = q_at_most.into_parts();
+            let mem: Vec<&LedgerOrder> = (&orders_seed)
+                .with(rel.on((&lines_seed).query(|l| l.line_no >= 1)).at_most(1))
+                .order_by(|o| o.id)
+                .all()
+                .expect("valid conformance fixture");
+            run_semi(
+                outcomes,
+                "semi_join_at_most_one",
+                src,
+                plan,
+                OrderState::TotalOrder,
+                mem,
+            );
+
+            let q_exactly = TckTable::<LedgerOrder>::new()
+                .with(
+                    rel.on(TckTable::<LedgerLine>::new().query(|l| l.line_no >= 1))
+                        .exactly(1),
+                )
+                .order_by(|o| o.id);
+            let (src, plan) = q_exactly.into_parts();
+            let mem: Vec<&LedgerOrder> = (&orders_seed)
+                .with(rel.on((&lines_seed).query(|l| l.line_no >= 1)).exactly(1))
+                .order_by(|o| o.id)
+                .all()
+                .expect("valid conformance fixture");
+            run_semi(
+                outcomes,
+                "semi_join_exactly_one",
+                src,
+                plan,
+                OrderState::TotalOrder,
+                mem,
+            );
+        }
+
+        // 8. Correlated semi-join residual (`Rel::new(|o, l| o.id == l.order_id && ...)`) and `.every_with(|o, l| ...)`.
+        {
+            let min_line = 1_i64;
+            let corr_rel = linqr::Rel::<LedgerOrder, LedgerLine>::new(move |o, l| {
+                o.id == l.order_id && l.line_no >= min_line && l.sku > o.customer
+            });
+            let q_corr = TckTable::<LedgerOrder>::new()
+                .with(corr_rel.on(TckTable::<LedgerLine>::new()))
+                .order_by(|o| o.id);
+            let (src, plan) = q_corr.into_parts();
+            let mem: Vec<&LedgerOrder> = (&orders_seed)
+                .with(corr_rel.on(&lines_seed))
+                .order_by(|o| o.id)
+                .all()
+                .expect("valid conformance fixture");
+            assert_eq!(mem.iter().map(|o| o.id).collect::<Vec<_>>(), vec![1, 3, 4]);
+            run_semi(
+                outcomes,
+                "semi_join_correlated_residual",
+                src,
+                plan,
+                OrderState::TotalOrder,
+                mem,
+            );
+
+            // Non-capturing inline `.on(|o, l| ...)` with correlated column comparison.
+            let q_inline = TckTable::<LedgerOrder>::new()
+                .with(
+                    TckTable::<LedgerLine>::new()
+                        .on(|o, l| o.id == l.order_id && l.sku > o.customer),
+                )
+                .order_by(|o| o.id);
+            let (src_in, plan_in) = q_inline.into_parts();
+            let mem_in: Vec<&LedgerOrder> = (&orders_seed)
+                .with((&lines_seed).on(|o, l| o.id == l.order_id && l.sku > o.customer))
+                .order_by(|o| o.id)
+                .all()
+                .expect("valid conformance fixture");
+            run_semi(
+                outcomes,
+                "semi_join_inline_correlated_residual",
+                src_in,
+                plan_in,
+                OrderState::TotalOrder,
+                mem_in,
+            );
+
+            let rel = linqr::Rel::<LedgerOrder, LedgerLine>::new(|o, l| o.id == l.order_id);
+            let q_every = TckTable::<LedgerOrder>::new()
+                .with(
+                    rel.on(TckTable::<LedgerLine>::new())
+                        .every_with(move |o, l| l.line_no >= 0 && l.sku > o.customer),
+                )
+                .order_by(|o| o.id);
+            let (src, plan) = q_every.into_parts();
+            let mem: Vec<&LedgerOrder> = (&orders_seed)
+                .with(
+                    rel.on(&lines_seed)
+                        .every_with(move |o, l| l.line_no >= 0 && l.sku > o.customer),
+                )
+                .order_by(|o| o.id)
+                .all()
+                .expect("valid conformance fixture");
+            assert_eq!(
+                mem.iter().map(|o| o.id).collect::<Vec<_>>(),
+                vec![1, 2, 3, 4]
+            );
+            run_semi(
+                outcomes,
+                "semi_join_every_with_correlated",
+                src,
+                plan,
+                OrderState::TotalOrder,
+                mem,
+            );
+        }
     }
 
     // 28. InnerJoinProjectAndGroup: multi-relation equijoin `.join(..)` + post-join `.query(..)` +
@@ -313,20 +449,19 @@ pub(crate) fn joins<D: ConformanceTarget>(
             let q1 = TckTable::<LedgerOrder>::new()
                 .join(TckTable::<LedgerLine>::new().on(|o, l| o.id == l.order_id))
                 .query(move |o, l| o.tenant_id == 7 && l.qty >= two)
-                .select(|o, l| (o.customer.clone(), l.sku.clone(), l.unit_price * l.qty))
-                .order_by(|r| (r.0.clone(), r.1.clone(), r.2));
+                .select(|o, l| (o.customer, l.sku, l.unit_price * l.qty))
+                .order_by(|r| (r.0, r.1, r.2));
             let (src1, plan1) = q1.into_parts();
             let (tpl1, params1, rels1) = lower_join_to_physical(src1.tree(), &plan1, Fetch::All)
                 .expect("valid inner join projection lowering");
             let mem1: Vec<(String, String, Decimal)> = (&orders_seed)
                 .join((&lines_seed).on(|o, l| o.id == l.order_id))
                 .query(move |o, l| o.tenant_id == 7 && l.qty >= two)
-                .select(|o, l| (o.customer.clone(), l.sku.clone(), l.unit_price * l.qty))
-                .order_by(|r| (r.0.clone(), r.1.clone(), r.2))
+                .select(|o, l| (o.customer, l.sku, l.unit_price * l.qty))
+                .order_by(|r| (r.0, r.1, r.2))
                 .all()
                 .expect("valid conformance fixture");
-            let mem1_scalars: Vec<Vec<Scalar>> =
-                mem1.iter().map(Queryable::leaf_scalars).collect();
+            let mem1_scalars: Vec<Vec<Scalar>> = mem1.iter().map(Queryable::leaf_scalars).collect();
             check_multi_projected(
                 driver,
                 outcomes,
@@ -353,11 +488,11 @@ pub(crate) fn joins<D: ConformanceTarget>(
                         .query(|l| l.line_no >= 1)
                         .on(|o, l| o.id == l.order_id),
                 )
-                .select(|o, l| (o.region.clone(), l.unit_price * l.qty))
-                .group_by(|r| r.0.clone())
+                .select(|o, l| (o.region, l.unit_price * l.qty))
+                .group_by(|r| r.0)
                 .select(|g| (g.key(), g.count(), g.1.sum()))
                 .query(|g| g.1 >= 2)
-                .order_by(|g| g.0.clone());
+                .order_by(|g| g.0);
             let (src2, plan2) = q2.into_parts();
             let order_state2 = plan2.order_state(OrderState::UnorderedBag);
             assert_eq!(order_state2, OrderState::TotalOrder);
@@ -370,11 +505,11 @@ pub(crate) fn joins<D: ConformanceTarget>(
                         .query(|l| l.line_no >= 1)
                         .on(|o, l| o.id == l.order_id),
                 )
-                .select(|o, l| (o.region.clone(), l.unit_price * l.qty))
-                .group_by(|r| r.0.clone())
+                .select(|o, l| (o.region, l.unit_price * l.qty))
+                .group_by(|r| r.0)
                 .select(|g| (g.key(), g.count(), g.1.sum()))
                 .query(|g| g.1 >= 2)
-                .order_by(|g| g.0.clone())
+                .order_by(|g| g.0)
                 .all()
                 .expect("valid conformance fixture");
             assert_eq!(
@@ -384,8 +519,7 @@ pub(crate) fn joins<D: ConformanceTarget>(
                     ("NA".to_owned(), 4, dec("701")),
                 ]
             );
-            let mem2_scalars: Vec<Vec<Scalar>> =
-                mem2.iter().map(Queryable::leaf_scalars).collect();
+            let mem2_scalars: Vec<Vec<Scalar>> = mem2.iter().map(Queryable::leaf_scalars).collect();
             check_multi_projected(
                 driver,
                 outcomes,
@@ -409,9 +543,10 @@ pub(crate) fn joins<D: ConformanceTarget>(
             assert!(lines_seed.iter().any(|l| l.line_no == 0 && l.order_id == 3));
             let scoped_orders =
                 TckTable::<LedgerOrder>::scoped(LedgerOrder::plan().query(|o| o.tenant_id == 7));
-            let scoped_lines = TckTable::<LedgerLine>::scoped(LedgerLine::plan().query(|l| {
-                l.line_no == 1 || l.line_no == 2 || l.line_no == 3 || l.line_no == 4
-            }));
+            let scoped_lines =
+                TckTable::<LedgerLine>::scoped(LedgerLine::plan().query(|l| {
+                    l.line_no == 1 || l.line_no == 2 || l.line_no == 3 || l.line_no == 4
+                }));
             let q3 = scoped_orders
                 .join(scoped_lines.on(|o, l| o.id == l.order_id))
                 .query(|_, l| 12 / l.line_no >= 4)
@@ -431,8 +566,7 @@ pub(crate) fn joins<D: ConformanceTarget>(
                 .all()
                 .expect("the scope hides the line the filter fails on");
             assert_eq!(mem3.len(), 7);
-            let mem3_scalars: Vec<Vec<Scalar>> =
-                mem3.iter().map(Queryable::leaf_scalars).collect();
+            let mem3_scalars: Vec<Vec<Scalar>> = mem3.iter().map(Queryable::leaf_scalars).collect();
             check_multi_projected(
                 driver,
                 outcomes,
@@ -445,6 +579,112 @@ pub(crate) fn joins<D: ConformanceTarget>(
                 rels3.len(),
                 OrderState::TotalOrder,
                 Some(&mem3_scalars),
+            );
+        }
+
+        // 4. RelatedSum bounds (`at_least`, `below`, `at_most`) and Decimal arithmetic correlated semi-join.
+        {
+            use linqr::prelude::With;
+            let rel = linqr::Rel::<LedgerOrder, LedgerLine>::new(|o, l| o.id == l.order_id);
+            let four = dec("4");
+            let run_rel_sum = |outcomes: &mut Vec<TckOutcome>,
+                               case_name: &'static str,
+                               src: TckRelated<LedgerOrder>,
+                               plan: Plan<LedgerOrder>,
+                               mem: Vec<&LedgerOrder>| {
+                let (tpl, params, rels) =
+                    lower_relation_to_physical(&src.0, &plan, Fetch::All).expect("valid lowering");
+                let mem_scalars: Vec<Vec<Scalar>> =
+                    mem.into_iter().map(Queryable::leaf_scalars).collect();
+                check_multi_projected(
+                    driver,
+                    outcomes,
+                    &orders_seed,
+                    &lines_seed,
+                    case_name,
+                    CapabilityTag::InnerJoinProjectAndGroup,
+                    &tpl,
+                    &params,
+                    rels.len(),
+                    OrderState::TotalOrder,
+                    Some(&mem_scalars),
+                );
+            };
+            let (s1, p1) = TckTable::<LedgerOrder>::new()
+                .with(
+                    rel.on(TckTable::<LedgerLine>::new())
+                        .sum(|l| l.qty)
+                        .at_least(four),
+                )
+                .order_by(|o| o.id)
+                .into_parts();
+            run_rel_sum(
+                outcomes,
+                "semi_join_related_sum_at_least",
+                s1,
+                p1,
+                (&orders_seed)
+                    .with(rel.on(&lines_seed).sum(|l| l.qty).at_least(four))
+                    .order_by(|o| o.id)
+                    .all()
+                    .expect("valid conformance fixture"),
+            );
+            let (s2, p2) = TckTable::<LedgerOrder>::new()
+                .with(
+                    rel.on(TckTable::<LedgerLine>::new())
+                        .sum(|l| l.qty)
+                        .below(four),
+                )
+                .order_by(|o| o.id)
+                .into_parts();
+            run_rel_sum(
+                outcomes,
+                "semi_join_related_sum_below",
+                s2,
+                p2,
+                (&orders_seed)
+                    .with(rel.on(&lines_seed).sum(|l| l.qty).below(four))
+                    .order_by(|o| o.id)
+                    .all()
+                    .expect("valid conformance fixture"),
+            );
+            let (s3, p3) = TckTable::<LedgerOrder>::new()
+                .with(
+                    rel.on(TckTable::<LedgerLine>::new())
+                        .sum(|l| l.qty)
+                        .at_most(four),
+                )
+                .order_by(|o| o.id)
+                .into_parts();
+            run_rel_sum(
+                outcomes,
+                "semi_join_related_sum_at_most",
+                s3,
+                p3,
+                (&orders_seed)
+                    .with(rel.on(&lines_seed).sum(|l| l.qty).at_most(four))
+                    .order_by(|o| o.id)
+                    .all()
+                    .expect("valid conformance fixture"),
+            );
+            let twenty = dec("20.00");
+            let high_tax_line = linqr::Rel::<LedgerOrder, LedgerLine>::new(move |o, l| {
+                o.id == l.order_id && l.unit_price * o.tax_rate >= twenty
+            });
+            let (s4, p4) = TckTable::<LedgerOrder>::new()
+                .with(high_tax_line.on(TckTable::<LedgerLine>::new()))
+                .order_by(|o| o.id)
+                .into_parts();
+            run_rel_sum(
+                outcomes,
+                "semi_join_correlated_decimal_arith",
+                s4,
+                p4,
+                (&orders_seed)
+                    .with(high_tax_line.on(&lines_seed))
+                    .order_by(|o| o.id)
+                    .all()
+                    .expect("valid conformance fixture"),
             );
         }
     }

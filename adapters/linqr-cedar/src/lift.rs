@@ -8,7 +8,7 @@ use linqr::entity::{Schema, SymVal};
 use linqr::ir::{
     CmpOp, ExprNode, FieldId, PredicateBuilder, PredicateExpr, Scalar, ValueKind, ValueType,
 };
-use linqr::{Rule, Queryable};
+use linqr::{Queryable, Rule};
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -73,9 +73,7 @@ impl std::error::Error for CedarLiftRefusal {}
 /// Optional (`Option<T>`) attributes in the schema must be guarded in Cedar by `resource has attr`
 /// (in a conjunction) or `!(resource has attr)` (in a disjunction); unguarded reads of optional
 /// attributes are refused because Cedar skips a policy on `AttrDoesNotExist`.
-pub fn authorized<T: Queryable>(
-    response: &PartialResponse,
-) -> Result<Rule<T>, CedarLiftRefusal> {
+pub fn authorized<T: Queryable>(response: &PartialResponse) -> Result<Rule<T>, CedarLiftRefusal> {
     if response.definitely_errored().next().is_some() {
         return Err(CedarLiftRefusal::PolicyEvaluationError);
     }
@@ -169,18 +167,17 @@ impl<'id> Lift<'_, 'id> {
         match expr {
             Expr::HasAttr { expr, attrs } => {
                 let mut out = BTreeSet::new();
-                if let Ok(path) = extract_has_path(expr, attrs) {
-                    if let Some((idx, col)) = self
+                if let Ok(path) = extract_has_path(expr, attrs)
+                    && let Some((idx, col)) = self
                         .schema
                         .columns
                         .iter()
                         .enumerate()
                         .find(|(_, col)| col.path == path)
-                    {
-                        if col.nullable && supports_kind(col.value_type().kind) {
-                            out.insert(FieldId(idx as u16));
-                        }
-                    }
+                    && col.nullable
+                    && supports_kind(col.value_type().kind)
+                {
+                    out.insert(FieldId(idx as u16));
                 }
                 out
             }
@@ -243,9 +240,7 @@ impl<'id> Lift<'_, 'id> {
             Expr::Literal(Literal::Bool(value)) => {
                 Ok(self.arena.intern(ExprNode::ConstBool(*value)))
             }
-            Expr::Literal(Literal::Long(value)) => {
-                Ok(self.arena.bind_param(Scalar::I64(*value)))
-            }
+            Expr::Literal(Literal::Long(value)) => Ok(self.arena.bind_param(Scalar::I64(*value))),
             Expr::Literal(Literal::String(value)) => {
                 Ok(self.arena.bind_param(Scalar::Str(value.to_string())))
             }
@@ -463,8 +458,9 @@ fn extract_has_path<'a>(
 ) -> Result<Vec<&'a str>, CedarLiftRefusal> {
     // Only a resource-rooted path has total presence semantics.
     match expr {
-        Expr::Unknown { name } if name.as_str() == "\"resource\"" =>
-            Ok(attrs.iter().map(SmolStr::as_str).collect()),
+        Expr::Unknown { name } if name.as_str() == "\"resource\"" => {
+            Ok(attrs.iter().map(SmolStr::as_str).collect())
+        }
         Expr::GetAttr { .. } => Err(CedarLiftRefusal::UnsupportedExpression),
         _ => Err(CedarLiftRefusal::NonResourceAttribute),
     }

@@ -1,5 +1,9 @@
 # ADR 0021: Satellite substrates over the public plan IR
 
+> [Current API](../QUICKSHEET.md) · Use `candidate.implies(&guardrail)` for containment and `router.route(&event)?` for subscriptions.
+>
+> The decision below retains its original terminology.
+
 ## Status
 
 Partly implemented. Static verification and standing-query routing are the `verify` and `router`

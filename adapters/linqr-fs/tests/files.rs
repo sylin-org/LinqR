@@ -1,9 +1,9 @@
 use futures_util::StreamExt;
-use linqr_fs::prelude::*;
 use linqr_fs::FeedError;
+use linqr_fs::prelude::*;
 use linqr_stream::Follow;
 use std::{fs as disk, time::Duration};
-use tempfile::{tempdir, TempDir};
+use tempfile::{TempDir, tempdir};
 use tokio::time::timeout;
 
 fn tree() -> TempDir {
@@ -66,19 +66,33 @@ async fn buffered_questions_match_the_same_inventory_in_memory() {
     let files = (&entries).under(&scope);
     let plan = FileEntry::plan().order_by(|f| f.path).skip(1);
     let summary = plan.aggregate(|g| (g.count(), g.size.sum(), g.depth.sum()));
-    assert_eq!((&files).ask(&summary).unwrap(), (&memory).ask(&summary).unwrap());
+    assert_eq!(
+        (&files).ask(&summary).unwrap(),
+        (&memory).ask(&summary).unwrap()
+    );
     let selected = plan.select(|f| f.size);
     let expected = selected.on(&memory).all().unwrap();
     assert_eq!(selected.on(&files).all().unwrap(), expected);
-    assert_eq!(selected.on(&files).first().unwrap(), expected.first().copied());
+    assert_eq!(
+        selected.on(&files).first().unwrap(),
+        expected.first().copied()
+    );
     assert_eq!(selected.on(&files).count().unwrap(), expected.len());
     assert_eq!(selected.on(&files).exists().unwrap(), !expected.is_empty());
     assert_eq!(selected.on(&files).exactly(1).unwrap(), expected.len() == 1);
-    assert_eq!(selected.on(&files).rows().pull(9).unwrap().unwrap(), expected);
-    let grouped = FileEntry::plan().group_by(|f| f.depth)
-        .select(|g| (g.key(), g.size.sum())).sum(|g| g.1);
+    assert_eq!(
+        selected.on(&files).rows().pull(9).unwrap().unwrap(),
+        expected
+    );
+    let grouped = FileEntry::plan()
+        .group_by(|f| f.depth)
+        .select(|g| (g.key(), g.size.sum()))
+        .sum(|g| g.1);
     assert_eq!((&files).ask(&grouped).unwrap(), 9);
-    assert_eq!((&entries).ask(&grouped).unwrap(), (&rows).ask(&grouped).unwrap());
+    assert_eq!(
+        (&entries).ask(&grouped).unwrap(),
+        (&rows).ask(&grouped).unwrap()
+    );
 }
 
 #[tokio::test]
@@ -90,44 +104,59 @@ async fn one_predicate_across_every_spelling_and_destination() {
     assert_eq!(files().count().unwrap(), 5);
 
     let pat = "**/*.rs";
+    let rust = FileEntry::rule(|f| f.matches(pat));
     let reference = files().query(|f| f.path.matches(pat)).plan();
     for other in [
         files().query(|f| f.matches(pat)).plan(),
-        files().matching(FileEntry::rule(|f| f.matches(pat))).plan(),
-        files().matching(pat).plan(),
+        files().query(rust.test()).plan(),
+        rust.on(files()).plan(),
     ] {
         assert_same(&reference, &other);
     }
     // The same predicate must keep its position on either side of a window.
     let window = || files().order_by(|f| f.path).take(1);
     assert_same(
-        &window().matching(pat).plan(),
+        &window().query(|f| f.matches(pat)).plan(),
         &window().query(|f| f.path.matches(pat)).plan(),
     );
-    assert!(!window().matching(pat).exists().unwrap());
-    assert!(files()
-        .matching(pat)
-        .order_by(|f| f.path)
-        .take(1)
-        .exists()
-        .unwrap());
+    assert!(!window().query(|f| f.matches(pat)).exists().unwrap());
+    assert!(
+        files()
+            .query(|f| f.matches(pat))
+            .order_by(|f| f.path)
+            .take(1)
+            .exists()
+            .unwrap()
+    );
     let explicit = files().query(q!(|f| f.path.matches(pat))).plan();
     assert_same(&explicit, &files().query(q!(|f| f.matches(pat))).plan());
     // Import the reachable expressions to ignore unused proxy handles.
-    assert_same(&FileEntry::plan().then(&reference), &FileEntry::plan().then(&explicit));
+    assert_same(
+        &FileEntry::plan().then(&reference),
+        &FileEntry::plan().then(&explicit),
+    );
     assert_eq!(reference.describe(), explicit.describe());
     assert!(!reference.describe().contains(pat));
-    let captured: Vec<_> = files().matching(pat).all().unwrap();
+    let captured: Vec<_> = files().query(|f| f.matches(pat)).all().unwrap();
     assert_eq!(captured.len(), 3);
     let all = files().all().unwrap();
     let pattern = String::from(pat);
-    assert_eq!(all.matching(&pattern).count().unwrap(), 3);
+    assert_eq!(all.query(|f| f.matches(&pattern)).count().unwrap(), 3);
     assert_eq!(reference.on(&all).count().unwrap(), 3);
     assert_eq!(reference.on(files()).count().unwrap(), 3);
-    assert_eq!(files().matching("*.rs").count().unwrap(), 1);
-    assert_eq!(files().matching("nested/?*.rs").count().unwrap(), 1);
-    assert_eq!(files().matching("**/?.rs").count().unwrap(), 1);
-    assert_eq!(files().matching(pat).sum(|f| f.size).unwrap(), 9);
+    assert_eq!(files().query(|f| f.matches("*.rs")).count().unwrap(), 1);
+    assert_eq!(
+        files()
+            .query(|f| f.matches("nested/?*.rs"))
+            .count()
+            .unwrap(),
+        1
+    );
+    assert_eq!(files().query(|f| f.matches("**/?.rs")).count().unwrap(), 1);
+    assert_eq!(
+        files().query(|f| f.matches(pat)).sum(|f| f.size).unwrap(),
+        9
+    );
     assert_eq!(
         files()
             .query(|f| f.matches(pat) && f.size > 2)
@@ -146,7 +175,7 @@ async fn one_predicate_across_every_spelling_and_destination() {
     assert_eq!(
         files()
             .query(|f| f.depth == 1)
-            .matching(pat)
+            .query(|f| f.matches(pat))
             .count()
             .unwrap(),
         1
@@ -160,13 +189,7 @@ async fn one_predicate_across_every_spelling_and_destination() {
     let scoped_rs = dir_entries
         .scoped(|f| f.kind == EntryKind::File)
         .scoped(|f| f.path.ends_with(".rs"));
-    assert_eq!(
-        (&scoped_rs)
-            .query(|_| true)
-            .count()
-            .unwrap(),
-        3
-    );
+    assert_eq!((&scoped_rs).query(|_| true).count().unwrap(), 3);
     assert_eq!(
         (&scoped_rs)
             .order_by(|f| f.path)
@@ -177,18 +200,16 @@ async fn one_predicate_across_every_spelling_and_destination() {
         "main.rs"
     );
 
-    assert!(files().matching("main.rs").exists().unwrap());
-    assert!(files().matching("*.rs").exactly(1).unwrap());
+    assert!(files().query(|f| f.matches("main.rs")).exists().unwrap());
+    assert!(files().query(|f| f.matches("*.rs")).exactly(1).unwrap());
     let second = tempdir().unwrap();
-    assert!(!reference.on(&fs.files(second.path()))
-        .exists()
-        .unwrap());
+    assert!(!reference.on(&fs.files(second.path())).exists().unwrap());
 }
 
 #[tokio::test]
 async fn finite_barriers_progress_and_pages() {
     let dir = tree();
-    let query = || fs.files(dir.path()).matching("**/*.rs");
+    let query = || fs.files(dir.path()).query(|f| f.matches("**/*.rs"));
     let sizes = query()
         .order_by(|f| f.size.desc())
         .take(2)
@@ -242,8 +263,18 @@ async fn errors_are_not_exhaustion_and_unsupported_views_fail_before_open() {
         fs.files(&missing).all(),
         Err(FeedError::Input(std::io::ErrorKind::NotFound, _))
     ));
-    assert!(fs.files(&missing).matching("*").count().is_err());
-    assert!(fs.files(&missing).matching("*").exists().is_err());
+    assert!(
+        fs.files(&missing)
+            .query(|f| f.matches("*"))
+            .count()
+            .is_err()
+    );
+    assert!(
+        fs.files(&missing)
+            .query(|f| f.matches("*"))
+            .exists()
+            .is_err()
+    );
     assert!(fs.files(&missing).sum(|f| f.size).is_err());
     assert!(fs.files(&missing).rows().next().is_err());
 
@@ -254,25 +285,27 @@ async fn errors_are_not_exhaustion_and_unsupported_views_fail_before_open() {
             .observe(Monitor::new().on_item(|_, _| opened = true))
             .for_each(async |_| {})
             .await,
-        Err(FeedError::Input(
-            std::io::ErrorKind::NotFound,
-            _
-        ))
+        Err(FeedError::Input(std::io::ErrorKind::NotFound, _))
     ));
     assert!(!opened);
     assert!(fs.files(&missing).rows().pull(1).is_err());
     assert!(matches!(
-        fs.files(&missing).take(5).changes().ask(&linqr_fs::Change::plan().first()).await,
+        fs.files(&missing)
+            .take(5)
+            .changes()
+            .ask(&linqr_fs::Change::plan().first())
+            .await,
         Err(FeedError::Input(std::io::ErrorKind::InvalidInput, _))
     ));
-    assert!(fs
-        .files(&missing)
-        .changes()
-        .take(0)
-        .all()
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        fs.files(&missing)
+            .changes()
+            .take(0)
+            .all()
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         fs.files(&missing)
             .changes()
@@ -295,9 +328,9 @@ async fn live_changes_reconcile_membership_on_every_spelling() {
         disk::write(&a, "old").unwrap();
         let source = fs.files(root);
         let query = match spelling {
-            0 => source.matching("**/*.rs"),
+            0 => source.query(q!(|f| f.matches("**/*.rs"))),
             1 => source.query(|f| f.matches("**/*.rs")),
-            2 => source.matching(FileEntry::rule(|f| f.matches("**/*.rs"))),
+            2 => source.query(FileEntry::rule(|f| f.matches("**/*.rs")).test()),
             _ => source.query(|f| f.path.matches("**/*.rs")),
         };
         let mut seen = vec![];
@@ -346,7 +379,11 @@ async fn live_changes_reconcile_membership_on_every_spelling() {
 #[tokio::test]
 async fn initial_rows_are_additions_and_event_streams_are_queryable() {
     let dir = tree();
-    let feed = || fs.files(dir.path()).matching("**/*.rs").changes();
+    let feed = || {
+        fs.files(dir.path())
+            .query(|f| f.matches("**/*.rs"))
+            .changes()
+    };
     let events = timeout(
         Duration::from_secs(5),
         feed()
@@ -371,7 +408,7 @@ async fn initial_rows_are_additions_and_event_streams_are_queryable() {
     let mut changes = Vec::new();
     let run = fs
         .files(dir.path())
-        .matching("**/*.rs")
+        .query(|f| f.matches("**/*.rs"))
         .changes()
         .query(|c| c.kind == ChangeKind::Removed)
         .take(1)
@@ -395,7 +432,7 @@ async fn initial_snapshot_and_live_updates_share_one_subscription() {
     let mut events = vec![];
     let run = fs
         .files(root)
-        .matching("**/*.rs")
+        .query(|f| f.matches("**/*.rs"))
         .changes()
         .take(4)
         .observe(Monitor::new().on_start(|_| {
@@ -432,7 +469,7 @@ async fn notify_deltas_and_follow_observe_filesystem_events_without_polling() {
     // 1. Typed `Delta<FileEntry>` stream via `Delta::matching`:
     let mut deltas = fs
         .files(root)
-        .matching("**/*.rs")
+        .query(|f| f.matches("**/*.rs"))
         .query(|f| f.size >= 3)
         .deltas()
         .take(3);
@@ -517,10 +554,7 @@ fn bounded_counts_preserve_buffered_errors() {
     let err = FeedError::Evaluation(EvalError::DivisionByZero);
     for k in [0, 1, 2, 6] {
         assert_eq!(plan.on(&entries).at_least(k), Err(err.clone()));
-        assert_eq!(
-            plan.on(&entries).take(k).count(),
-            Err(err.clone())
-        );
+        assert_eq!(plan.on(&entries).take(k).count(), Err(err.clone()));
     }
 }
 
@@ -545,16 +579,14 @@ fn file_terminals_observe_the_same_window_as_the_inventory() {
             expected.map_err(PageError::Source)
         );
         for k in [0, 1, 2, rows.len() + 1] {
-            let target = p.on(&rows)
+            let target = p
+                .on(&rows)
                 .take(k)
                 .count()
                 .map(|n| n >= k)
                 .map_err(FeedError::Evaluation);
             assert_eq!((&entries).ask(&p.at_least(k)), target);
-            assert_eq!(
-                p.on(&entries).take(k).count().map(|n| n >= k),
-                target
-            );
+            assert_eq!(p.on(&entries).take(k).count().map(|n| n >= k), target);
             let suffix = u64::plan().take(k);
             assert_eq!(
                 p.on(&entries).ask(&suffix.all()),
@@ -567,7 +599,10 @@ fn file_terminals_observe_the_same_window_as_the_inventory() {
 #[test]
 fn a_file_dated_outside_the_nanosecond_range_is_listed_without_a_time() {
     let dir = tree();
-    let far = disk::File::options().write(true).open(dir.path().join("other.txt")).unwrap();
+    let far = disk::File::options()
+        .write(true)
+        .open(dir.path().join("other.txt"))
+        .unwrap();
     // The year 2302. Nanoseconds in an `i64` end in 2262.
     let dated = std::time::UNIX_EPOCH + Duration::from_secs(332 * 365 * 86_400);
     if far.set_modified(dated).is_err() {
@@ -581,21 +616,37 @@ fn a_file_dated_outside_the_nanosecond_range_is_listed_without_a_time() {
     assert_eq!(entries.query(|f| f.matches("**/*.rs")).count().unwrap(), 3);
     assert_eq!(entries.count().unwrap(), 5);
     // The time is neither before nor after any moment, and can be asked for by its absence.
-    let undated = entries.query(|f| f.modified_ns.is_none()).select(|f| f.path).all().unwrap();
+    let undated = entries
+        .query(|f| f.modified_ns.is_none())
+        .select(|f| f.path)
+        .all()
+        .unwrap();
     assert_eq!(undated, ["other.txt"]);
-    assert_eq!(entries.query(|f| f.modified_ns > Some(0)).count().unwrap(), 4);
-    assert_eq!(entries.query(|f| f.modified_ns < Some(i64::MAX)).count().unwrap(), 4);
+    assert_eq!(
+        entries.query(|f| f.modified_ns > Some(0)).count().unwrap(),
+        4
+    );
+    assert_eq!(
+        entries
+            .query(|f| f.modified_ns < Some(i64::MAX))
+            .count()
+            .unwrap(),
+        4
+    );
 }
 
 #[test]
 fn exact_totals_count_selected_files_on_each_handle() {
     let dir = tree();
     let files = fs.files(dir.path());
-    let mut rows = (&files).matching("**/*.rs").with_total().rows();
+    let mut rows = (&files).query(|f| f.matches("**/*.rs")).with_total().rows();
     assert!(rows.next().unwrap().is_some());
     assert_eq!(rows.total(), Some(3));
     let scoped = (&files).under(&FileEntry::rule(|f| f.size > 1));
-    let mut selected = (&scoped).matching("**/*.rs").with_total().rows();
+    let mut selected = (&scoped)
+        .query(|f| f.matches("**/*.rs"))
+        .with_total()
+        .rows();
     assert!(selected.next().unwrap().is_some());
     assert_eq!(selected.total(), Some(2));
 }
@@ -606,11 +657,22 @@ async fn owned_watchers_keep_the_sealed_input() {
     let dir = tree();
     let sealed = ScopeExt::seal(fs.files(dir.path()), &FileEntry::rule(|f| f.size == 3));
     let owned = sealed.into_owned_source();
-    assert_eq!(owned.clone().matching("**/*.rs").count().unwrap(), 1);
+    assert_eq!(
+        owned
+            .clone()
+            .query(|f| f.matches("**/*.rs"))
+            .count()
+            .unwrap(),
+        1
+    );
     let change = owned.clone().changes().take(1).all().await.unwrap();
     assert_eq!(change[0].file.name, "main.rs");
-    let mut delta = owned.matching("**/*.rs").deltas().take(1);
-    let item = timeout(Duration::from_secs(5), delta.next()).await.unwrap().unwrap().unwrap();
+    let mut delta = owned.query(|f| f.matches("**/*.rs")).deltas().take(1);
+    let item = timeout(Duration::from_secs(5), delta.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert!(matches!(item, Delta::Entered(f) if f.name == "main.rs"));
 }
 

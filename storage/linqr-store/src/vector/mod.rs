@@ -15,12 +15,11 @@
 
 use crate::cache::{ArtifactCache, PlanCompiler};
 use crate::plan::{
-    visit_infallible_prefix, PhysicalOrdering, PhysicalTemplate, PhysicalWindow, TerminalDemand,
+    PhysicalOrdering, PhysicalTemplate, PhysicalWindow, TerminalDemand, visit_infallible_prefix,
 };
 use linqr::entity::{ColType, Schema};
 use linqr::ir::{
-    CmpOp, ExprId, ExprNode, FieldId, ParamId, Scalar, SortDir, TypedNode,
-    VectorMetric,
+    CmpOp, ExprId, ExprNode, FieldId, ParamId, Scalar, SortDir, TypedNode, VectorMetric,
 };
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -31,7 +30,8 @@ pub const OWNER: &str = "vector";
 /// Read the vector collection mapping, falling back to the relational table
 /// and then the pluralized entity name.
 pub fn collection_name(schema: &Schema) -> String {
-    schema.note(OWNER, "collection")
+    schema
+        .note(OWNER, "collection")
         .or_else(|| schema.note("relational", "table"))
         .map_or_else(|| crate::default_plural_name(schema.entity), str::to_owned)
 }
@@ -198,7 +198,10 @@ pub fn compile_cached_vector(template: &PhysicalTemplate) -> (Arc<VectorPlan>, b
 pub fn compile_vector_plan(template: &PhysicalTemplate) -> VectorPlan {
     let relations = template.map_inputs(|schema, nodes, filter| {
         let (pre_filter, fully_pushed_filter) = extract_block0_filter(schema, nodes, filter);
-        VectorAccess { pre_filter, fully_pushed_filter }
+        VectorAccess {
+            pre_filter,
+            fully_pushed_filter,
+        }
     });
     VectorPlan {
         relations,
@@ -258,7 +261,9 @@ fn lower_infallible_filter(
             Some(VectorFilter::BoolEq(*fid, !negated))
         }
         ExprNode::IsNull(inner) | ExprNode::IsNotNull(inner) => {
-            let ExprNode::Field(fid) = nodes[inner.0 as usize].op else { return None };
+            let ExprNode::Field(fid) = nodes[inner.0 as usize].op else {
+                return None;
+            };
             Some(if matches!(node, ExprNode::IsNull(_)) != negated {
                 VectorFilter::IsNull(fid)
             } else {
@@ -341,6 +346,7 @@ fn extract_search_op(template: &PhysicalTemplate) -> Option<VectorSearchOp> {
         || !template.groups.is_empty()
         || template.blocks.len() != 1
         || !template.blocks[0].semi_joins.is_empty()
+        || template.blocks[0].group_window.is_some()
         || !matches!(
             template.demand,
             TerminalDemand::Rows(_) | TerminalDemand::First(_)
@@ -455,7 +461,10 @@ mod tests {
             .take(4);
         let (ip_tpl, ip_params) = lower_to_physical(None, &ip, Fetch::All).unwrap();
         let ip_vp = compile_vector_plan(&ip_tpl);
-        let ip_op = ip_vp.search.as_ref().expect("expected inner_product VectorSearchOp");
+        let ip_op = ip_vp
+            .search
+            .as_ref()
+            .expect("expected inner_product VectorSearchOp");
         assert_eq!(ip_op.metric, VectorMetric::InnerProduct);
         assert!(ip_op.has_tie_breakers);
         assert_eq!(ip_op.resolve_window(&ip_params), Some((2, Some(4))));

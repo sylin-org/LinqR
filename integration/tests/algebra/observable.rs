@@ -224,14 +224,16 @@ fn proptest_observable_compositions_match_rust() {
         check!(query.skip(1), exists, Err(overflow.clone()));
         check!(query, count, Err(overflow.clone()));
     }
-    let filter = Line::rule(|l| l.price + 1 > 0)
-        .and(|l| l.price / l.units > 0);
+    let filter = Line::rule(|l| l.price + 1 > 0).and(|l| l.price / l.units > 0);
     for suffix in [filter.clone(), !!filter] {
         let query = Line::plan().order_by(|l| l.id).then(&suffix);
         check!(query.clone(), exists, Err(zero.clone()));
         check!(query, count, Err(zero.clone()));
     }
-    let members = lines.iter().filter(|l| [2, 5].contains(&(l.id + 1))).count();
+    let members = lines
+        .iter()
+        .filter(|l| [2, 5].contains(&(l.id + 1)))
+        .count();
     both!(
         Line::rule(|l| (l.id + 1).is_in([2, 5])),
         Line::rule(q!(|l| (l.id + 1).is_in([2, 5]))),
@@ -239,14 +241,16 @@ fn proptest_observable_compositions_match_rust() {
         Ok(members)
     );
     check!(
-        Line::rule(|l| (l.price / l.units).is_in(&[])),
+        Line::rule(|l| (l.price / l.units).is_in([])),
         count,
         Err(zero.clone())
     );
     let checked = Line::plan().order_by(|l| l.price / l.units);
     let include = false;
     check!(
-        Line::plan().query(|_| false).order_by(|l| l.price / l.units),
+        Line::plan()
+            .query(|_| false)
+            .order_by(|l| l.price / l.units),
         count,
         Ok(0)
     );
@@ -267,7 +271,9 @@ fn proptest_observable_compositions_match_rust() {
             zero.clone(),
         ),
         (
-            Line::plan().order_by(|l| l.price / l.units).order_by(|l| l.id),
+            Line::plan()
+                .order_by(|l| l.price / l.units)
+                .order_by(|l| l.id),
             zero.clone(),
         ),
         (
@@ -432,11 +438,7 @@ fn proptest_observable_compositions_match_rust() {
         .group_by(|l| l.owner)
         .select(|g| (g.key(), g.price.sum()));
     check!(totals.clone(), count, Err(EvalError::ArithmeticOverflow));
-    check!(
-        totals.take(0),
-        exists,
-        Err(EvalError::ArithmeticOverflow)
-    );
+    check!(totals.take(0), exists, Err(EvalError::ArithmeticOverflow));
     check!(
         totals.query(|g| g.0 == Some(9)),
         all,
@@ -522,7 +524,7 @@ fn proptest_observable_compositions_match_rust() {
                     else { peers.all(|r| !r.exempt) }
                 }).map(|l| l.id).collect::<Vec<_>>();
                 let same_units = Rel::<Line, Line>::new(|l, r| l.units == r.units);
-                let peers = same_units.on(lines.matching(range(lo, hi)));
+                let peers = same_units.on(lines.query(range(lo, hi).test()));
                 let matches = if shape == 13 { peers.at_least(take) }
                     else if shape == 14 { peers.sum(|r| r.id).above(delta) }
                     else { peers.every(q!(|r| !r.exempt)) };
@@ -546,6 +548,7 @@ fn proptest_observable_compositions_match_rust() {
             1 | 2 => {
                 let expected = population.try_fold(0_usize, |n, l| {
                     let positive = || l.price.checked_div(l.units).map(|v| v > delta).ok_or(EvalError::DivisionByZero);
+                    #[allow(clippy::if_same_then_else)]
                     let include = if shape == 1 { l.exempt || positive()? } else { positive()? || l.exempt };
                     Ok(n + usize::from(include))
                 });

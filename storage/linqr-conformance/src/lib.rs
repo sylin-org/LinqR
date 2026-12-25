@@ -17,9 +17,9 @@ use fixture::{
     EmbeddingDoc, Event, LedgerLine, LedgerOrder, Measurement, Priority, Product, Reading, Tier,
     WorkItem, WorkMeta,
 };
-use linqr_store::*;
-use linqr::{q, Under};
 use linqr::{Date, Decimal, LinqSource, Timestamp, Uuid, Vector};
+use linqr::{Under, q};
+use linqr_store::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
@@ -69,7 +69,7 @@ mod sync_fixture;
 use seeds::*;
 pub use sync_fixture::StoreFixture;
 mod async_fixture;
-pub use async_fixture::{certify_async, AsyncStoreFixture};
+pub use async_fixture::{AsyncStoreFixture, certify_async};
 
 #[cfg(feature = "proptest")]
 mod arbitrary;
@@ -152,6 +152,8 @@ pub enum CapabilityTag {
     CompositeAndLeftJoin,
     /// Fixed-dimension `Vector<N>` storage, equality, and exact `l2_distance`, `cosine_distance`, and `inner_product` with pre-filtering.
     VectorDistance,
+    /// Per-group top-K / partition-order-slice windows (`group_by(..).top(..)`, `.bottom(..)`, `.order_by(..).skip(..).take(..)`).
+    GroupWindow,
 }
 
 impl CapabilityTag {
@@ -199,6 +201,7 @@ impl CapabilityTag {
         CapabilityTag::OptionOrder,
         CapabilityTag::CompositeAndLeftJoin,
         CapabilityTag::VectorDistance,
+        CapabilityTag::GroupWindow,
     ];
 }
 
@@ -232,11 +235,16 @@ pub struct TckReport {
 
 impl TckReport {
     pub fn is_compliant(&self) -> bool {
-        let has_failures = self.outcomes.iter().any(|o| matches!(o, TckOutcome::Failed { .. }));
+        let has_failures = self
+            .outcomes
+            .iter()
+            .any(|o| matches!(o, TckOutcome::Failed { .. }));
         !has_failures && self.missing_mandatory.is_empty()
     }
     pub fn failed(&self, cap: CapabilityTag) -> bool {
-        self.outcomes.iter().any(|o| matches!(o, TckOutcome::Failed { capability, .. } if *capability == cap))
+        self.outcomes
+            .iter()
+            .any(|o| matches!(o, TckOutcome::Failed { capability, .. } if *capability == cap))
     }
 }
 
@@ -260,23 +268,50 @@ pub trait ConformanceTarget {
     fn name(&self) -> &'static str {
         Self::NAME
     }
-    fn execute_rows<T: TckEntity>(&self, seed: &[T], plan: &Plan<T>) -> Result<Vec<T>, StorageError> {
+    fn execute_rows<T: TckEntity>(
+        &self,
+        seed: &[T],
+        plan: &Plan<T>,
+    ) -> Result<Vec<T>, StorageError> {
         let (tpl, params) = lower_to_physical(None, plan, Fetch::All).unwrap();
         self.execute_template_rows(seed, &tpl, &params)
     }
 
     /// Executes deliberately altered physical inputs that cannot be represented by a plan.
     fn execute_template_rows<T: TckEntity>(
-        &self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar],
+        &self,
+        seed: &[T],
+        tpl: &PhysicalTemplate,
+        params: &[Scalar],
     ) -> Result<Vec<T>, StorageError> {
         decode_rows(self.execute_projected(seed, tpl, params)?)
     }
-    fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError>;
-    fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, StorageError>;
-    fn execute_aggregate<T: TckEntity>(&self, _: &[T], _: &PhysicalTemplate, _: &[Scalar]) -> Result<Vec<Scalar>, StorageError> {
+    fn execute_count<T: TckEntity>(
+        &self,
+        seed: &[T],
+        tpl: &PhysicalTemplate,
+        params: &[Scalar],
+    ) -> Result<usize, StorageError>;
+    fn execute_exists<T: TckEntity>(
+        &self,
+        seed: &[T],
+        tpl: &PhysicalTemplate,
+        params: &[Scalar],
+    ) -> Result<bool, StorageError>;
+    fn execute_aggregate<T: TckEntity>(
+        &self,
+        _: &[T],
+        _: &PhysicalTemplate,
+        _: &[Scalar],
+    ) -> Result<Vec<Scalar>, StorageError> {
         Err(StorageError::unsupported("whole-query aggregate"))
     }
-    fn execute_projected<T: TckEntity>(&self, _: &[T], _: &PhysicalTemplate, _: &[Scalar]) -> Result<Vec<Vec<Scalar>>, StorageError> {
+    fn execute_projected<T: TckEntity>(
+        &self,
+        _: &[T],
+        _: &PhysicalTemplate,
+        _: &[Scalar],
+    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
         Err(StorageError::unsupported("projected or grouped rows"))
     }
     /// Executes a multi-relation template (`.with(..)`, `.without(..)`, or `.join(..)`) over two
@@ -303,18 +338,28 @@ impl ConformanceTarget for RejectAllDriver {
     fn execute_rows<T: TckEntity>(&self, _: &[T], _: &Plan<T>) -> Result<Vec<T>, StorageError> {
         Err(StorageError::unsupported("this mutant refuses everything"))
     }
-    fn execute_count<T: TckEntity>(&self, _: &[T], _: &PhysicalTemplate, _: &[Scalar]) -> Result<usize, StorageError> {
+    fn execute_count<T: TckEntity>(
+        &self,
+        _: &[T],
+        _: &PhysicalTemplate,
+        _: &[Scalar],
+    ) -> Result<usize, StorageError> {
         Err(StorageError::unsupported("this mutant refuses everything"))
     }
-    fn execute_exists<T: TckEntity>(&self, _: &[T], _: &PhysicalTemplate, _: &[Scalar]) -> Result<bool, StorageError> {
+    fn execute_exists<T: TckEntity>(
+        &self,
+        _: &[T],
+        _: &PhysicalTemplate,
+        _: &[Scalar],
+    ) -> Result<bool, StorageError> {
         Err(StorageError::unsupported("this mutant refuses everything"))
     }
 }
 
-mod source;
 mod mutants;
-use source::*;
+mod source;
 pub use mutants::*;
+use source::*;
 
 // ============================================================================
 // Bag vs. sequence comparison and the suite runner
@@ -329,8 +374,12 @@ pub fn rows_match_by_order_state<T: Ord>(expected: &[T], actual: &[T], state: Or
             }
             let mut multiset_a: BTreeMap<&T, usize> = BTreeMap::new();
             let mut multiset_b: BTreeMap<&T, usize> = BTreeMap::new();
-            for r in expected { *multiset_a.entry(r).or_default() += 1; }
-            for r in actual { *multiset_b.entry(r).or_default() += 1; }
+            for r in expected {
+                *multiset_a.entry(r).or_default() += 1;
+            }
+            for r in actual {
+                *multiset_b.entry(r).or_default() += 1;
+            }
             multiset_a == multiset_b
         }
     }
@@ -351,6 +400,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     suites::pagination(driver, &mut outcomes, &seed, &readings, &events);
     suites::left_join(driver, &mut outcomes);
     suites::vector(driver, &mut outcomes);
+    suites::group_window(driver, &mut outcomes, &seed);
 
     // Compute the verified capability matrix and check the mandatory baseline.
     let mut cap_states: BTreeMap<CapabilityTag, bool> = BTreeMap::new();
@@ -383,4 +433,3 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         missing_mandatory,
     }
 }
-

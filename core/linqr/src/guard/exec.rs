@@ -84,7 +84,10 @@ impl<C: AsyncCursor> AsyncCursor for GuardedCursor<C> {
         self.0.take_seen_input()
     }
 
-    fn poll_next_item(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Self::Item>, Self::Error>> {
+    fn poll_next_item(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<Self::Item>, Self::Error>> {
         self.0.poll_next_item(cx).map_err(GuardedError::Source)
     }
 }
@@ -105,7 +108,8 @@ where
         let this = self.get_mut();
         match this {
             Self::Denied(slot) => Poll::Ready(Err(GuardedError::Denied(
-                slot.take().expect("GuardedOpenFuture polled after completion"),
+                slot.take()
+                    .expect("GuardedOpenFuture polled after completion"),
             ))),
             Self::Opening(fut) => Pin::new(fut).poll(cx).map(|res| {
                 res.map(|(facts, cursor)| (facts, GuardedCursor(cursor)))

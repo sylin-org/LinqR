@@ -80,11 +80,14 @@ pub trait AsyncCursor {
     /// Poll the next row. Keep pending work and the registered waker in the
     /// cursor. Cancelling a wait must preserve the next result, including errors.
     fn poll_next_item(
-        &mut self, cx: &mut std::task::Context<'_>,
+        &mut self,
+        cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<Option<Self::Item>, Self::Error>>;
 
     /// Wait for one row, or `None` on clean exhaustion.
-    fn next_item(&mut self) -> impl Future<Output = Result<Option<Self::Item>, Self::Error>> + Unpin {
+    fn next_item(
+        &mut self,
+    ) -> impl Future<Output = Result<Option<Self::Item>, Self::Error>> + Unpin {
         std::future::poll_fn(|cx| self.poll_next_item(cx))
     }
 }
@@ -121,7 +124,10 @@ impl<C: SyncCursor> AsyncCursor for ReadyCursor<C> {
         self.0.take_seen_input()
     }
 
-    fn poll_next_item(&mut self, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<Option<Self::Item>, Self::Error>> {
+    fn poll_next_item(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<Option<Self::Item>, Self::Error>> {
         std::task::Poll::Ready(self.0.next_item())
     }
 }
@@ -178,9 +184,7 @@ pub trait SyncRowSource<Out, Mode>: RowSource<Out, Mode> {
         Mode: 'a;
 
     /// Pulls the next row synchronously from an open cursor.
-    fn next_row_sync<'a>(
-        cursor: &mut Self::Cursor<'a>,
-    ) -> Result<Option<Self::Item>, Self::Error>
+    fn next_row_sync<'a>(cursor: &mut Self::Cursor<'a>) -> Result<Option<Self::Item>, Self::Error>
     where
         Self: 'a,
         Out: 'a,
@@ -223,9 +227,24 @@ enum State<S: RowSource<O, M>, O, M, D: Observe<S::Item>, F, C> {
 /// A single, lazy traversal. The source determines whether a read needs an await.
 /// Dropping a wait preserves the open, the cursor and any undelivered rows.
 /// Dropping the traversal cancels a started, unfinished run.
-pub type Rows<'a, S, O = <S as LinqSource>::Entity, M = WholeRow, D = (), Step = (),
-    Timing = <<S as LinqSource>::Family as RowFamily>::Timing> =
-    Traversal<S, O, M, D, Step, Timing, <S as RowSource<O, M>>::OpenFuture<'a>, <S as RowSource<O, M>>::Cursor<'a>>;
+pub type Rows<
+    'a,
+    S,
+    O = <S as LinqSource>::Entity,
+    M = WholeRow,
+    D = (),
+    Step = (),
+    Timing = <<S as LinqSource>::Family as RowFamily>::Timing,
+> = Traversal<
+    S,
+    O,
+    M,
+    D,
+    Step,
+    Timing,
+    <S as RowSource<O, M>>::OpenFuture<'a>,
+    <S as RowSource<O, M>>::Cursor<'a>,
+>;
 
 // Resolve the provider's associated cursor and opening future once. Auto
 // traits then depend on the concrete state carried across each suspension.
@@ -246,7 +265,13 @@ where
     S: RowSource<O, M> + 'a,
     D: Observe<S::Item>,
 {
-    pub(crate) fn start(source: S, plan: Plan<S::Entity, O, M>, monitor: D, total: bool, step: Step) -> Self {
+    pub(crate) fn start(
+        source: S,
+        plan: Plan<S::Entity, O, M>,
+        monitor: D,
+        total: bool,
+        step: Step,
+    ) -> Self {
         let facts = source.initial_facts(&plan);
         Self {
             state: State::New(source, plan, monitor, facts, total),
@@ -259,7 +284,8 @@ where
 
 impl<S: RowSource<O, M>, O, M, D: Observe<S::Item>, Step, Timing, F, C>
     Traversal<S, O, M, D, Step, Timing, F, C>
-where C: AsyncCursor<Item = S::Item, Error = S::Error>
+where
+    C: AsyncCursor<Item = S::Item, Error = S::Error>,
 {
     /// Only delivered rows count toward the output position.
     pub fn progress(&self) -> Progress {
@@ -271,9 +297,15 @@ where C: AsyncCursor<Item = S::Item, Error = S::Error>
         }
     }
 
-    pub fn position(&self) -> u64 { self.progress().yielded }
-    pub fn total(&self) -> Option<u64> { self.progress().facts.output_total }
-    pub fn percent(&self) -> Option<u8> { self.progress().output_percent() }
+    pub fn position(&self) -> u64 {
+        self.progress().yielded
+    }
+    pub fn total(&self) -> Option<u64> {
+        self.progress().facts.output_total
+    }
+    pub fn percent(&self) -> Option<u8> {
+        self.progress().output_percent()
+    }
 
     /// Available only after clean exhaustion.
     pub fn report(&self) -> Option<RunReport> {
@@ -310,10 +342,13 @@ where C: AsyncCursor<Item = S::Item, Error = S::Error>
         }
     }
 
-    fn read(&mut self, step: Result<Option<S::Item>, S::Error>)
-        -> Result<Option<S::Item>, S::Error>
-    {
-        let State::Active(cursor, run) = &mut self.state else { unreachable!() };
+    fn read(
+        &mut self,
+        step: Result<Option<S::Item>, S::Error>,
+    ) -> Result<Option<S::Item>, S::Error> {
+        let State::Active(cursor, run) = &mut self.state else {
+            unreachable!()
+        };
         run.advance_input(cursor.take_seen_input());
         match step {
             Ok(item) => {
@@ -324,7 +359,9 @@ where C: AsyncCursor<Item = S::Item, Error = S::Error>
             }
             Err(error) => {
                 self.buffer.clear();
-                let State::Active(_, run) = self.take_state() else { unreachable!() };
+                let State::Active(_, run) = self.take_state() else {
+                    unreachable!()
+                };
                 run.fail(&error);
                 Err(error)
             }
@@ -340,7 +377,9 @@ where C: AsyncCursor<Item = S::Item, Error = S::Error>
                 run.observe_item(item);
             }
             if exhausted {
-                let State::Active(_, run) = self.take_state() else { unreachable!() };
+                let State::Active(_, run) = self.take_state() else {
+                    unreachable!()
+                };
                 self.state = State::Finished(run.complete());
             }
         }
@@ -369,13 +408,17 @@ where
 {
     async fn read_one(&mut self) -> Result<Option<S::Item>, S::Error> {
         if matches!(self.state, State::New(..)) {
-            let State::New(source, plan, monitor, facts, total) = self.take_state() else { unreachable!() };
+            let State::New(source, plan, monitor, facts, total) = self.take_state() else {
+                unreachable!()
+            };
             let run = ActiveRun::opening(monitor, Instant::now(), facts);
             self.state = State::Opening(source.open_rows(plan, total), run);
         }
         if let State::Opening(pending, _) = &mut self.state {
             let result = pending.await;
-            let State::Opening(_, run) = self.take_state() else { unreachable!() };
+            let State::Opening(_, run) = self.take_state() else {
+                unreachable!()
+            };
             self.opened(run, result)?;
         }
         match &mut self.state {
@@ -398,7 +441,9 @@ where
 {
     fn read_one(&mut self) -> Result<Option<S::Item>, S::Error> {
         if matches!(self.state, State::New(..)) {
-            let State::New(source, plan, monitor, facts, total) = self.take_state() else { unreachable!() };
+            let State::New(source, plan, monitor, facts, total) = self.take_state() else {
+                unreachable!()
+            };
             let run = ActiveRun::opening(monitor, Instant::now(), facts);
             self.opened(run, source.open_rows_sync(plan, total))?;
         }
@@ -433,13 +478,17 @@ impl RowDelivery for () {
 impl<M> RowDelivery for Reporting<M> {
     type Observer = M;
     const TOTAL: bool = false;
-    fn observer(self) -> M { self.0 }
+    fn observer(self) -> M {
+        self.0
+    }
 }
 
 impl<D: RowDelivery> RowDelivery for WithTotal<D> {
     type Observer = D::Observer;
     const TOTAL: bool = true;
-    fn observer(self) -> Self::Observer { self.0.observer() }
+    fn observer(self) -> Self::Observer {
+        self.0.observer()
+    }
 }
 
 impl<S: LinqSource, O, M, I: QueryInput<S>, D: crate::exec::Delivery> Query<S, O, M, I, D> {
@@ -454,9 +503,10 @@ impl<S: LinqSource, O, M, I: QueryInput<S>> Query<S, O, M, I, WithTotal<()>> {
         self.map_delivery(|_| WithTotal(Reporting(observer)))
     }
 
-    pub fn on_progress<'p>(self, f: impl FnMut(Progress) + Send + 'p)
-        -> Query<S, O, M, I, WithTotal<Reporting<crate::Monitor<'p>>>>
-    {
+    pub fn on_progress<'p>(
+        self,
+        f: impl FnMut(Progress) + Send + 'p,
+    ) -> Query<S, O, M, I, WithTotal<Reporting<crate::Monitor<'p>>>> {
         self.observe(crate::Monitor::new().on_progress(f))
     }
 }
@@ -470,27 +520,59 @@ where
 {
     /// Open on the first read. Dropping an unopened traversal does no work.
     pub fn rows<'a>(self) -> Rows<'a, S, O, M, D::Observer>
-    where S: 'a, O: 'a, M: 'a {
-        Rows::start(self.source.resolve(), self.plan, self.delivery.observer(), D::TOTAL, ())
+    where
+        S: 'a,
+        O: 'a,
+        M: 'a,
+    {
+        Rows::start(
+            self.source.resolve(),
+            self.plan,
+            self.delivery.observer(),
+            D::TOTAL,
+            (),
+        )
     }
 
     /// Choose a positive batch size before opening the source.
-    pub fn pages<'a>(self, size: usize) -> Result<Pages<'a, S, O, M, D::Observer>, PageError<S::Error>>
-    where S: 'a, O: 'a, M: 'a {
+    #[allow(clippy::type_complexity)]
+    pub fn pages<'a>(
+        self,
+        size: usize,
+    ) -> Result<Pages<'a, S, O, M, D::Observer>, PageError<S::Error>>
+    where
+        S: 'a,
+        O: 'a,
+        M: 'a,
+    {
         let size = NonZeroUsize::new(size).ok_or(PageError::ZeroSize)?;
-        Ok(Rows::start(self.source.resolve(), self.plan, self.delivery.observer(), D::TOTAL, size))
+        Ok(Rows::start(
+            self.source.resolve(),
+            self.plan,
+            self.delivery.observer(),
+            D::TOTAL,
+            size,
+        ))
     }
 }
 
 /// Pull unfiltered rows or pages directly from a source.
-pub trait RowsExt<E: crate::entity::Queryable>: RowSource<E, WholeRow, Entity = E, Family: RowFamily> {
+pub trait RowsExt<E: crate::entity::Queryable>:
+    RowSource<E, WholeRow, Entity = E, Family: RowFamily>
+{
     fn rows<'a>(self) -> Rows<'a, Self, E>
-    where Self: 'a, E: 'a {
+    where
+        Self: 'a,
+        E: 'a,
+    {
         Query::start(self, Plan::new()).rows()
     }
 
     fn pages<'a>(self, size: usize) -> Result<Pages<'a, Self, E>, PageError<Self::Error>>
-    where Self: 'a, E: 'a {
+    where
+        Self: 'a,
+        E: 'a,
+    {
         Query::start(self, Plan::new()).pages(size)
     }
 
@@ -499,7 +581,10 @@ pub trait RowsExt<E: crate::entity::Queryable>: RowSource<E, WholeRow, Entity = 
     }
 }
 
-impl<E: crate::entity::Queryable, S: RowSource<E, WholeRow, Entity = E, Family: RowFamily>> RowsExt<E> for S {}
+impl<E: crate::entity::Queryable, S: RowSource<E, WholeRow, Entity = E, Family: RowFamily>>
+    RowsExt<E> for S
+{
+}
 
 // The open and read endpoints differ. Delivery, cancellation and batching do not.
 macro_rules! traversal {
@@ -512,6 +597,7 @@ macro_rules! traversal {
             D: Observe<S::Item>,
         {
             /// Deliver a single row, or None on clean exhaustion.
+            #[allow(clippy::should_implement_trait)]
             pub $($async)* fn next(&mut self) -> Result<Option<S::Item>, PageError<S::Error>> {
                 if self.is_closed() { return Err(PageError::Closed); }
                 self.advance()$($wait)*.map_err(PageError::Source)
@@ -562,6 +648,7 @@ macro_rules! traversal {
             D: Observe<S::Item>,
         {
             /// Read one page without looking ahead into the next.
+            #[allow(clippy::should_implement_trait)]
             pub $($async)* fn next(&mut self) -> Result<Option<Vec<S::Item>>, PageError<S::Error>> {
                 self.pull_batch(self.step)$($wait)*
             }
@@ -633,10 +720,10 @@ traversal!(AsyncAdapter, RowSource, AsyncForEach, AsyncFnMut, [async], [.await])
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::monitor::Monitor;
     use crate::Queryable;
+    use crate::monitor::Monitor;
     use std::collections::VecDeque;
-    use std::future::{ready, Ready};
+    use std::future::{Ready, ready};
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll, Waker};
@@ -690,7 +777,10 @@ mod tests {
         type Item = ItemRow;
         type Error = MockError;
 
-        fn poll_next_item(&mut self, _: &mut Context<'_>) -> Poll<Result<Option<ItemRow>, MockError>> {
+        fn poll_next_item(
+            &mut self,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<Option<ItemRow>, MockError>> {
             match self.steps.front() {
                 Some(Step::PendingThenItem(_)) if !self.seen_pending => {
                     self.seen_pending = true;
@@ -720,7 +810,11 @@ mod tests {
             self.initial
         }
 
-        fn open_rows<'a>(self, _plan: Plan<Self::Entity, ItemRow, WholeRow>, _: bool) -> Self::OpenFuture<'a> {
+        fn open_rows<'a>(
+            self,
+            _plan: Plan<Self::Entity, ItemRow, WholeRow>,
+            _: bool,
+        ) -> Self::OpenFuture<'a> {
             if let Some(err) = self.open_error {
                 ready(Err(err))
             } else {
@@ -777,7 +871,10 @@ mod tests {
         assert_eq!(block_on_ready(rows.pull(0)), Err(PageError::ZeroSize));
         assert!(!rows.is_closed());
 
-        assert_eq!(block_on_ready(rows.pull(5)), Ok(Some(vec![ItemRow { id: 3 }])));
+        assert_eq!(
+            block_on_ready(rows.pull(5)),
+            Ok(Some(vec![ItemRow { id: 3 }]))
+        );
         assert_eq!(rows.position(), 3);
         assert_eq!(rows.percent(), Some(100));
         assert!(rows.report().is_some());
@@ -787,10 +884,7 @@ mod tests {
         let failing = MockSource::new(
             RunFacts::output(2),
             RunFacts::output(2),
-            vec![
-                Step::Item(ItemRow { id: 10 }),
-                Step::Err(MockError("boom")),
-            ],
+            vec![Step::Item(ItemRow { id: 10 }), Step::Err(MockError("boom"))],
         );
         let mut failing_rows = failing.rows();
         assert_eq!(
@@ -820,11 +914,19 @@ mod tests {
             Monitor::new()
                 .on_start({
                     let log = log.clone();
-                    move |facts| log.lock().unwrap().push(format!("start:{:?}", facts.output_total))
+                    move |facts| {
+                        log.lock()
+                            .unwrap()
+                            .push(format!("start:{:?}", facts.output_total))
+                    }
                 })
                 .on_item({
                     let log = log.clone();
-                    move |item: &ItemRow, p| log.lock().unwrap().push(format!("item:{}:{}", item.id, p.yielded))
+                    move |item: &ItemRow, p| {
+                        log.lock()
+                            .unwrap()
+                            .push(format!("item:{}:{}", item.id, p.yielded))
+                    }
                 })
                 .on_finish({
                     let log = log.clone();
@@ -836,7 +938,11 @@ mod tests {
                 })
                 .on_error({
                     let log = log.clone();
-                    move |err, p| log.lock().unwrap().push(format!("error:{err}:{}", p.yielded))
+                    move |err, p| {
+                        log.lock()
+                            .unwrap()
+                            .push(format!("error:{err}:{}", p.yielded))
+                    }
                 })
                 .on_cancel(move |p| log.lock().unwrap().push(format!("cancel:{}", p.yielded)))
         };
@@ -845,13 +951,12 @@ mod tests {
         let ok_source = MockSource::new(
             RunFacts::output(2),
             RunFacts::output(2),
-            vec![
-                Step::Item(ItemRow { id: 1 }),
-                Step::Item(ItemRow { id: 2 }),
-            ],
+            vec![Step::Item(ItemRow { id: 1 }), Step::Item(ItemRow { id: 2 })],
         );
-        let mut pages = ok_source.observe(make_monitor(events.clone()))
-            .pages(2).unwrap();
+        let mut pages = ok_source
+            .observe(make_monitor(events.clone()))
+            .pages(2)
+            .unwrap();
         assert_eq!(
             block_on_ready(pages.next()),
             Ok(Some(vec![ItemRow { id: 1 }, ItemRow { id: 2 }]))
@@ -891,8 +996,7 @@ mod tests {
                 Step::PendingThenItem(ItemRow { id: 12 }),
             ],
         );
-        let mut cancel_rows =
-            cancel_source.observe(make_monitor(events.clone())).rows();
+        let mut cancel_rows = cancel_source.observe(make_monitor(events.clone())).rows();
         {
             let fut = cancel_rows.pull(2);
             let mut pinned = Box::pin(fut);
@@ -900,7 +1004,10 @@ mod tests {
         }
         assert!(!cancel_rows.is_closed());
         assert_eq!(cancel_rows.position(), 0);
-        assert_eq!(block_on_ready(cancel_rows.next()), Ok(Some(ItemRow { id: 11 })));
+        assert_eq!(
+            block_on_ready(cancel_rows.next()),
+            Ok(Some(ItemRow { id: 11 }))
+        );
         assert_eq!(
             block_on_ready(cancel_rows.next()),
             Ok(Some(ItemRow { id: 12 }))
@@ -954,25 +1061,23 @@ mod tests {
 
         let input = vec![ItemRow { id: 1 }, ItemRow { id: 2 }];
         let mut collected = Vec::new();
-        let report = input.query(|_| true).for_each(|row| collected.push(row.id)).unwrap();
+        let report = input
+            .query(|_| true)
+            .for_each(|row| collected.push(row.id))
+            .unwrap();
         assert_eq!(collected, [1, 2]);
         assert_eq!(report.progress.yielded, 2);
 
         let async_source = MockSource::new(
             RunFacts::output(2),
             RunFacts::output(2),
-            vec![
-                Step::Item(ItemRow { id: 3 }),
-                Step::Item(ItemRow { id: 4 }),
-            ],
+            vec![Step::Item(ItemRow { id: 3 }), Step::Item(ItemRow { id: 4 })],
         );
         let mut async_collected = Vec::new();
-        let async_report = block_on_ready(
-            async_source.try_for_each::<MockError, _>(async |row| {
-                async_collected.push(row.id);
-                Ok(())
-            }),
-        )
+        let async_report = block_on_ready(async_source.try_for_each::<MockError, _>(async |row| {
+            async_collected.push(row.id);
+            Ok(())
+        }))
         .unwrap();
         assert_eq!(async_collected, vec![3, 4]);
         assert_eq!(async_report.progress.yielded, 2);
@@ -1027,5 +1132,4 @@ mod tests {
         drop(rows);
         assert_eq!(*cancelled_yielded.lock().unwrap(), Some(2));
     }
-
 }

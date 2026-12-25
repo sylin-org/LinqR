@@ -1,9 +1,11 @@
 use linqr_store::sql::sqlite_udf;
-use linqr_store::{AggregateAcc, AggregateOp, ArithOp, EvalError, ExprId, Real, Scalar, StorageError};
+use linqr_store::{
+    AggregateAcc, AggregateOp, ArithOp, EvalError, ExprId, Real, Scalar, StorageError,
+};
 use rusqlite::{
+    Connection,
     functions::FunctionFlags,
     types::{Value as SqlValue, ValueRef},
-    Connection,
 };
 
 pub(crate) const SQLITE_DIV_ZERO_MARKER: &str = "linqr.eval.div_zero";
@@ -30,7 +32,9 @@ pub(crate) fn engine(e: rusqlite::Error) -> StorageError {
 
 fn eval_err_to_sqlite(err: EvalError) -> rusqlite::Error {
     match err {
-        EvalError::DivisionByZero => rusqlite::Error::UserFunctionError(SQLITE_DIV_ZERO_MARKER.into()),
+        EvalError::DivisionByZero => {
+            rusqlite::Error::UserFunctionError(SQLITE_DIV_ZERO_MARKER.into())
+        }
         EvalError::InexactDivision => {
             rusqlite::Error::UserFunctionError(SQLITE_INEXACT_DIV_MARKER.into())
         }
@@ -227,9 +231,9 @@ impl rusqlite::functions::Aggregate<linqr::Decimal, SqlValue> for CheckedSumDeci
         acc: &mut linqr::Decimal,
     ) -> rusqlite::Result<()> {
         if let Some(d) = decode_decimal_arg(ctx.get_raw(0))? {
-            *acc = acc.checked_add(d).ok_or_else(|| {
-                rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into())
-            })?;
+            *acc = acc
+                .checked_add(d)
+                .ok_or_else(|| rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into()))?;
         }
         Ok(())
     }
@@ -283,7 +287,7 @@ impl rusqlite::functions::Aggregate<AggregateAcc, SqlValue> for CheckedAvg {
             other => {
                 return Err(rusqlite::Error::UserFunctionError(
                     format!("expected number in _linqr_avg, got {other:?}").into(),
-                ))
+                ));
             }
         };
         acc.step_scalar(scalar).map_err(eval_err_to_sqlite)
@@ -340,7 +344,11 @@ pub(crate) fn register_checked_functions(conn: &Connection) -> Result<(), Storag
             Ok(SqlValue::Real(v))
         }
         other => Err(rusqlite::Error::UserFunctionError(
-            format!("expected integer bits in {}, got {other:?}", sqlite_udf::F64).into(),
+            format!(
+                "expected integer bits in {}, got {other:?}",
+                sqlite_udf::F64
+            )
+            .into(),
         )),
     })
     .map_err(engine)?;
@@ -444,7 +452,8 @@ pub(crate) fn register_checked_functions(conn: &Connection) -> Result<(), Storag
             ) else {
                 return Ok(SqlValue::Null);
             };
-            let res = op(a, b).map_err(|marker| rusqlite::Error::UserFunctionError(marker.into()))?;
+            let res =
+                op(a, b).map_err(|marker| rusqlite::Error::UserFunctionError(marker.into()))?;
             if !res.is_finite() {
                 return Err(rusqlite::Error::UserFunctionError(
                     SQLITE_OVERFLOW_MARKER.into(),
@@ -498,7 +507,7 @@ pub(crate) fn register_checked_functions(conn: &Connection) -> Result<(), Storag
                     ValueRef::Null => Ok(None),
                     ValueRef::Blob(bytes) if bytes.len().is_multiple_of(4) && !bytes.is_empty() => {
                         let mut out = Vec::with_capacity(bytes.len() / 4);
-                        for chunk in bytes.chunks_exact(4) {
+                        for chunk in bytes.as_chunks::<4>().0 {
                             let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                             if !f.is_finite() {
                                 return Err(rusqlite::Error::UserFunctionError(

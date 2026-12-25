@@ -24,10 +24,13 @@ pub(super) fn drop_having(t: &mut PhysicalTemplate) {
 /// Ignores membership predicates over ordinary columns.
 pub(super) fn ignore_membership(t: &mut PhysicalTemplate) {
     for i in 0..t.nodes.len() {
-        if let ExprNode::InSet(operand, _) = t.nodes[i].op {
-            if !matches!(t.nodes[operand.0 as usize].ty.kind, linqr::ir::ValueKind::Enum(_)) {
-                t.nodes[i].op = ExprNode::ConstBool(true);
-            }
+        if let ExprNode::InSet(operand, _) = t.nodes[i].op
+            && !matches!(
+                t.nodes[operand.0 as usize].ty.kind,
+                linqr::ir::ValueKind::Enum(_)
+            )
+        {
+            t.nodes[i].op = ExprNode::ConstBool(true);
         }
     }
 }
@@ -38,7 +41,11 @@ pub(super) fn reverse_sort(t: &mut PhysicalTemplate) {
         for b in &mut seg.blocks {
             if let PhysicalOrdering::By(keys) = &mut b.ordering {
                 for k in keys {
-                    k.dir = if k.dir == SortDir::Asc { SortDir::Desc } else { SortDir::Asc };
+                    k.dir = if k.dir == SortDir::Asc {
+                        SortDir::Desc
+                    } else {
+                        SortDir::Asc
+                    };
                 }
             }
         }
@@ -46,7 +53,11 @@ pub(super) fn reverse_sort(t: &mut PhysicalTemplate) {
     for b in &mut t.blocks {
         if let PhysicalOrdering::By(keys) = &mut b.ordering {
             for k in keys {
-                k.dir = if k.dir == SortDir::Asc { SortDir::Desc } else { SortDir::Asc };
+                k.dir = if k.dir == SortDir::Asc {
+                    SortDir::Desc
+                } else {
+                    SortDir::Asc
+                };
             }
         }
     }
@@ -70,11 +81,11 @@ pub(super) fn ignore_offset(t: &mut PhysicalTemplate) {
 
 /// Drops windows before the final block of a count.
 pub(super) fn drop_earlier_count_windows(t: &mut PhysicalTemplate) {
-    if matches!(t.demand, TerminalDemand::Count) {
-        if let Some((_, preceding)) = t.blocks.split_last_mut() {
-            for block in preceding {
-                block.window = PhysicalWindow::Unbounded;
-            }
+    if matches!(t.demand, TerminalDemand::Count)
+        && let Some((_, preceding)) = t.blocks.split_last_mut()
+    {
+        for block in preceding {
+            block.window = PhysicalWindow::Unbounded;
         }
     }
 }
@@ -134,9 +145,8 @@ pub(super) fn drop_distinct(t: &mut PhysicalTemplate) {
     {
         match t.demand {
             TerminalDemand::Rows(_) => {
-                t.demand = TerminalDemand::Rows(ProjectionShape::Exprs(
-                    t.groups[0].group.keys.clone(),
-                ));
+                t.demand =
+                    TerminalDemand::Rows(ProjectionShape::Exprs(t.groups[0].group.keys.clone()));
                 t.blocks = std::mem::take(&mut t.groups[0].blocks);
                 t.groups.clear();
             }
@@ -239,7 +249,10 @@ fn graft(
         ExprNode::NeNullable(a, b) => ExprNode::NeNullable(copy(a)?, copy(b)?),
         _ => return None,
     };
-    to.push(TypedNode { op, ..source.clone() });
+    to.push(TypedNode {
+        op,
+        ..source.clone()
+    });
     Some(ExprId(u16::try_from(to.len() - 1).ok()?))
 }
 
@@ -260,47 +273,81 @@ fn conjunction(
 pub(super) fn sink_group_key_filter(t: &mut PhysicalTemplate) {
     let [seg] = &mut t.groups[..] else { return };
     let [input] = &mut seg.blocks[..] else { return };
-    let (Some(below), Some(above)) = (input.filter, t.blocks[0].filter) else { return };
+    let (Some(below), Some(above)) = (input.filter, t.blocks[0].filter) else {
+        return;
+    };
     if !expression_is_fallible(&t.nodes, above) {
         return;
     }
     let group = &seg.group;
     let key = |node: &ExprNode| match node {
-        ExprNode::GroupSlot { generation, slot, .. } if *generation == group.generation => {
-            match group.slots.get(usize::from(*slot))? {
-                GroupSlot::Key(key) => Some(Grafted::Existing(group.keys[*key])),
-                GroupSlot::Aggregate(_) => None,
-            }
-        }
+        ExprNode::GroupSlot {
+            generation, slot, ..
+        } if *generation == group.generation => match group.slots.get(usize::from(*slot))? {
+            GroupSlot::Key(key) => Some(Grafted::Existing(group.keys[*key])),
+            GroupSlot::Aggregate(_) => None,
+        },
         _ => None,
     };
     let source = t.nodes.clone();
-    let Some(sunk) = graft(&source, above, &mut t.nodes, &key) else { return };
+    let Some(sunk) = graft(&source, above, &mut t.nodes, &key) else {
+        return;
+    };
     input.filter = Some(conjunction(&mut t.nodes, sunk, [below]));
 }
 
 /// Tests each inner-join input's own filter after the filter that reads the join, as a
 /// planner does when it merges an input into the join and orders the predicates by cost.
 pub(super) fn defer_join_input_filters(t: &mut PhysicalTemplate) {
-    let PhysicalTemplate { nodes: root, join: Some(join), groups, blocks, .. } = t else { return };
-    if join.steps.iter().any(|step| !matches!(step.kind, PhysicalJoinKind::Inner)) {
+    let PhysicalTemplate {
+        nodes: root,
+        join: Some(join),
+        groups,
+        blocks,
+        ..
+    } = t
+    else {
+        return;
+    };
+    if join
+        .steps
+        .iter()
+        .any(|step| !matches!(step.kind, PhysicalJoinKind::Inner))
+    {
         return;
     }
     let reader = &mut groups.first_mut().map_or(blocks, |seg| &mut seg.blocks)[0];
-    let Some(above) = reader.filter.filter(|&filter| expression_is_fallible(root, filter)) else {
+    let Some(above) = reader
+        .filter
+        .filter(|&filter| expression_is_fallible(root, filter))
+    else {
         return;
     };
-    let rights = join.steps.iter_mut().map(|step| (&mut step.right, step.left_width));
+    let rights = join
+        .steps
+        .iter_mut()
+        .map(|step| (&mut step.right, step.left_width));
     let mut deferred = Vec::new();
     for (input, offset) in std::iter::once((&mut join.base, 0)).chain(rights) {
-        let PhysicalSubquery { nodes, groups, blocks, .. } = input;
-        let ([], [block]) = (&groups[..], &mut blocks[..]) else { continue };
+        let PhysicalSubquery {
+            nodes,
+            groups,
+            blocks,
+            ..
+        } = input;
+        let ([], [block]) = (&groups[..], &mut blocks[..]) else {
+            continue;
+        };
         let plain = block.semi_joins.is_empty()
             && block.window == PhysicalWindow::Unbounded
             && matches!(block.ordering, PhysicalOrdering::Unordered);
-        let Some(filter) = block.filter.filter(|_| plain) else { continue };
+        let Some(filter) = block.filter.filter(|_| plain) else {
+            continue;
+        };
         let shifted = |node: &ExprNode| match node {
-            ExprNode::Field(field) => Some(Grafted::Node(ExprNode::Field(FieldId(field.0 + offset)))),
+            ExprNode::Field(field) => {
+                Some(Grafted::Node(ExprNode::Field(FieldId(field.0 + offset))))
+            }
             _ => None,
         };
         if let Some(moved) = graft(nodes, filter, root, &shifted) {
@@ -399,4 +446,35 @@ pub(super) fn drop_second_join_key(t: &mut PhysicalTemplate) {
             }
         }
     }
+}
+
+/// Drops per-group top-K / window barriers (`QueryBlock::group_window`).
+pub(super) fn drop_group_window(t: &mut PhysicalTemplate) {
+    for seg in &mut t.groups {
+        for b in &mut seg.blocks {
+            b.group_window = None;
+        }
+    }
+    for b in &mut t.blocks {
+        b.group_window = None;
+    }
+}
+
+/// Drops correlated residual predicates from semi-joins.
+pub(super) fn drop_semi_join_residual(t: &mut PhysicalTemplate) {
+    fn clear_blocks(blocks: &mut [QueryBlock]) {
+        for b in blocks {
+            for sj in &mut b.semi_joins {
+                sj.residual = None;
+                for seg in &mut sj.right.groups {
+                    clear_blocks(&mut seg.blocks);
+                }
+                clear_blocks(&mut sj.right.blocks);
+            }
+        }
+    }
+    for seg in &mut t.groups {
+        clear_blocks(&mut seg.blocks);
+    }
+    clear_blocks(&mut t.blocks);
 }

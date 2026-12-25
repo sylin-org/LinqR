@@ -5,9 +5,18 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
     outcomes: &mut Vec<TckOutcome>,
     work: &[WorkItem],
 ) {
-    let sum = WorkItem::plan().query(|w| !w.done).order_by(|w| w.id).skip(1).sum(|w| w.points);
+    let sum = WorkItem::plan()
+        .query(|w| !w.done)
+        .order_by(|w| w.id)
+        .skip(1)
+        .sum(|w| w.points);
     let (tpl, params) = lower_to_physical(None, sum.plan(), Fetch::All).unwrap();
-    let want: i64 = work.iter().filter(|w| !w.done).skip(1).map(|w| w.points).sum();
+    let want: i64 = work
+        .iter()
+        .filter(|w| !w.done)
+        .skip(1)
+        .map(|w| w.points)
+        .sum();
     outcomes.push(match driver.execute_aggregate(work, &tpl, &params) {
         Ok(vals) if vals == [Scalar::I64(want)] => TckOutcome::Verified(CapabilityTag::CheckedSum),
         Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::CheckedSum),
@@ -29,12 +38,15 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
         ),
         (
             "sum_associative_cancellation_desc",
-            WorkItem::plan().order_by(|w| w.id.desc()).select(|w| w.points),
+            WorkItem::plan()
+                .order_by(|w| w.id.desc())
+                .select(|w| w.points),
         ),
     ] {
         let sum = selection.sum(|points| *points);
         let (tpl, params) = lower_to_physical(None, sum.plan(), Fetch::All).unwrap();
-        let want = eval_fused_aggregate(&tpl, &params, &extremes).expect("associative i128 sum fits in i64");
+        let want = eval_fused_aggregate(&tpl, &params, &extremes)
+            .expect("associative i128 sum fits in i64");
         assert_eq!(want, vec![Scalar::I64(i64::MAX)]);
         outcomes.push(match driver.execute_aggregate(&extremes, &tpl, &params) {
             Ok(vals) if vals == want => TckOutcome::Verified(CapabilityTag::CheckedSum),
@@ -42,7 +54,10 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
             other => TckOutcome::Failed {
                 case_name,
                 capability: CapabilityTag::CheckedSum,
-                reason: format!("expected associative sum [I64({})], got {other:?}", i64::MAX),
+                reason: format!(
+                    "expected associative sum [I64({})], got {other:?}",
+                    i64::MAX
+                ),
             },
         });
     }
@@ -51,17 +66,21 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
     let selection = WorkItem::plan().order_by(|w| w.id).select(|w| w.points);
     let sum = selection.sum(|points| *points);
     let (tpl, params) = lower_to_physical(None, sum.plan(), Fetch::All).unwrap();
-    outcomes.push(match driver.execute_aggregate(&overflow_pair, &tpl, &params) {
-        Err(StorageError::Eval(EvalError::ArithmeticOverflow)) => {
-            TckOutcome::Verified(CapabilityTag::CheckedSum)
-        }
-        Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::CheckedSum),
-        other => TckOutcome::Failed {
-            case_name: "sum_final_total_overflow",
-            capability: CapabilityTag::CheckedSum,
-            reason: format!("expected overflow for final total outside i64 range, got {other:?}"),
+    outcomes.push(
+        match driver.execute_aggregate(&overflow_pair, &tpl, &params) {
+            Err(StorageError::Eval(EvalError::ArithmeticOverflow)) => {
+                TckOutcome::Verified(CapabilityTag::CheckedSum)
+            }
+            Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::CheckedSum),
+            other => TckOutcome::Failed {
+                case_name: "sum_final_total_overflow",
+                capability: CapabilityTag::CheckedSum,
+                reason: format!(
+                    "expected overflow for final total outside i64 range, got {other:?}"
+                ),
+            },
         },
-    });
+    );
 
     let selection = WorkItem::plan()
         .query(|w| !w.done)
@@ -96,17 +115,21 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
             reason: format!("expected {want:?}, got {other:?}"),
         },
     });
-    outcomes.push(match driver.execute_aggregate(&overflow_pair, &tpl, &params) {
-        Err(StorageError::Eval(EvalError::ArithmeticOverflow)) => {
-            TckOutcome::Verified(CapabilityTag::CountAndCheckedSum)
-        }
-        Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::CountAndCheckedSum),
-        other => TckOutcome::Failed {
-            case_name: "summary_final_total_overflow",
-            capability: CapabilityTag::CountAndCheckedSum,
-            reason: format!("expected overflow for final total outside i64 range, got {other:?}"),
+    outcomes.push(
+        match driver.execute_aggregate(&overflow_pair, &tpl, &params) {
+            Err(StorageError::Eval(EvalError::ArithmeticOverflow)) => {
+                TckOutcome::Verified(CapabilityTag::CountAndCheckedSum)
+            }
+            Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::CountAndCheckedSum),
+            other => TckOutcome::Failed {
+                case_name: "summary_final_total_overflow",
+                capability: CapabilityTag::CountAndCheckedSum,
+                reason: format!(
+                    "expected overflow for final total outside i64 range, got {other:?}"
+                ),
+            },
         },
-    });
+    );
 
     // WholeQueryExtremesAndAvg: `min`, `max` (including declaration-order enums & empty/null populations),
     // `avg`, and multi-measure `aggregate`.
@@ -138,29 +161,49 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
         };
 
         let mut cancellation = work[..3].to_vec();
-        for (item, points) in cancellation.iter_mut().zip([1_i64 << 54, 1, -(1_i64 << 54)]) {
+        for (item, points) in cancellation
+            .iter_mut()
+            .zip([1_i64 << 54, 1, -(1_i64 << 54)])
+        {
             item.points = points;
         }
-        let pair = WorkItem::plan().order_by(|w| w.id).select(|w| (w.points, w.points + 0));
+        let pair = WorkItem::plan()
+            .order_by(|w| w.id)
+            .select(|w| (w.points, w.points + 0));
         let means = pair.aggregate(|g| (g.0.avg(), g.1.avg()));
-        check_agg(outcomes, "equivalent_integer_means", &cancellation, means.plan());
+        check_agg(
+            outcomes,
+            "equivalent_integer_means",
+            &cancellation,
+            means.plan(),
+        );
 
         // A mean is finite even when neither the naive total nor the raw
         // difference in a running update is representable.
-        let values = [(1, f64::MAX), (2, f64::MAX), (3, -f64::MAX)]
-            .map(|(id, ratio)| Measurement { id, ratio, level: 0.0, drift: None });
+        let values =
+            [(1, f64::MAX), (2, f64::MAX), (3, -f64::MAX)].map(|(id, ratio)| Measurement {
+                id,
+                ratio,
+                level: 0.0,
+                drift: None,
+            });
         let plan = Measurement::plan().order_by(|m| m.id).select(|m| m.ratio);
         let mean = plan.aggregate(|g| g.avg());
         let (tpl, params) = lower_to_physical(None, mean.plan(), Fetch::All).unwrap();
         let target = f64::MAX / 3.0;
         let capability = CapabilityTag::WholeQueryExtremesAndAvg;
         outcomes.push(match driver.execute_aggregate(&values, &tpl, &params) {
-            Ok(row) if matches!(&row[..], [Scalar::F64(Real(x))]
-                if x.to_bits().abs_diff(target.to_bits()) <= 1) => TckOutcome::Verified(capability),
+            Ok(row)
+                if matches!(&row[..], [Scalar::F64(Real(x))]
+                if x.to_bits().abs_diff(target.to_bits()) <= 1) =>
+            {
+                TckOutcome::Verified(capability)
+            }
             Err(e) if e.is_refusal() => TckOutcome::Unsupported(capability),
             other => TckOutcome::Failed {
                 case_name: "finite_mean_overflowing_total",
-                capability, reason: format!("expected {target:e} within one ULP, got {other:?}"),
+                capability,
+                reason: format!("expected {target:e} within one ULP, got {other:?}"),
             },
         });
 
@@ -169,25 +212,44 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
         let open_proj = WorkItem::plan()
             .query(|w| !w.done)
             .select(|w| (w.points, w.meta.priority, w.meta.reviewer));
-        let open = open_proj.aggregate(|g| (
-            g.count(), (g.0.min(), g.0.max(), g.0.avg()),
-            (g.1.min(), g.1.max()), (g.2.min(), g.2.max()),
-        ));
-        check_agg(outcomes, "whole_query_open_extremes_enum_and_avg", work, open.plan());
+        let open = open_proj.aggregate(|g| {
+            (
+                g.count(),
+                (g.0.min(), g.0.max(), g.0.avg()),
+                (g.1.min(), g.1.max()),
+                (g.2.min(), g.2.max()),
+            )
+        });
+        check_agg(
+            outcomes,
+            "whole_query_open_extremes_enum_and_avg",
+            work,
+            open.plan(),
+        );
 
         // 2. Empty population (`count = 0`, `min/max/avg = Null`).
         let empty_proj = WorkItem::plan()
             .query(|w| w.id > 9_999)
             .select(|w| (w.points, w.meta.priority));
-        let empty = empty_proj.aggregate(|g| (
-            g.count(), g.0.min(), g.0.max(), g.0.avg(), g.1.min(),
-        ));
-        check_agg(outcomes, "whole_query_empty_extremes_and_avg", work, empty.plan());
+        let empty =
+            empty_proj.aggregate(|g| (g.count(), g.0.min(), g.0.max(), g.0.avg(), g.1.min()));
+        check_agg(
+            outcomes,
+            "whole_query_empty_extremes_and_avg",
+            work,
+            empty.plan(),
+        );
 
         // 3. Non-empty population where the nullable measure is all-null (`count = 3`, `min/max = Null`).
-        let all_null_rev = WorkItem::plan().query(|w| w.meta.reviewer.is_none())
+        let all_null_rev = WorkItem::plan()
+            .query(|w| w.meta.reviewer.is_none())
             .aggregate(|g| (g.count(), g.meta.reviewer.min(), g.meta.reviewer.max()));
-        check_agg(outcomes, "whole_query_all_null_measure_extremes", work, all_null_rev.plan());
+        check_agg(
+            outcomes,
+            "whole_query_all_null_measure_extremes",
+            work,
+            all_null_rev.plan(),
+        );
     }
 
     // GroupByAggregate: single, nullable, enum, and composite keys + measures + post-group HAVING, ORDER BY, windows, Count & Exists.
@@ -197,13 +259,9 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
                              data: &[WorkItem],
                              plan: &LogicalPlan<WorkItem>,
                              order_state: OrderState| {
-            let expected =
-                eval_unfused_projected(None, plan, data).expect("reference grouped query succeeded");
-            let (tpl, params) = lower_to_physical(
-                None,
-                plan,
-                Fetch::All,
-            ).unwrap();
+            let expected = eval_unfused_projected(None, plan, data)
+                .expect("reference grouped query succeeded");
+            let (tpl, params) = lower_to_physical(None, plan, Fetch::All).unwrap();
             assert_eq!(
                 eval_fused_projected(&tpl, &params, data).expect("fused grouped query succeeded"),
                 expected,
@@ -287,26 +345,26 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
             eval_unfused_projected(None, &cancel_group, &group_overflow_rows),
             Err(EvalError::ArithmeticOverflow),
         );
-        let (ov_tpl, ov_params) = lower_to_physical(
-            None,
-            &cancel_group,
-            Fetch::All,
-        ).unwrap();
+        let (ov_tpl, ov_params) = lower_to_physical(None, &cancel_group, Fetch::All).unwrap();
         assert_eq!(
             eval_fused_projected(&ov_tpl, &ov_params, &group_overflow_rows),
             Err(EvalError::ArithmeticOverflow),
         );
-        outcomes.push(match driver.execute_projected(&group_overflow_rows, &ov_tpl, &ov_params) {
-            Err(StorageError::Eval(EvalError::ArithmeticOverflow)) => {
-                TckOutcome::Verified(CapabilityTag::GroupByAggregate)
-            }
-            Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::GroupByAggregate),
-            other => TckOutcome::Failed {
-                case_name: "group_by_checked_sum_overflow",
-                capability: CapabilityTag::GroupByAggregate,
-                reason: format!("expected per-group checked overflow, got {other:?}"),
+        outcomes.push(
+            match driver.execute_projected(&group_overflow_rows, &ov_tpl, &ov_params) {
+                Err(StorageError::Eval(EvalError::ArithmeticOverflow)) => {
+                    TckOutcome::Verified(CapabilityTag::GroupByAggregate)
+                }
+                Err(e) if e.is_refusal() => {
+                    TckOutcome::Unsupported(CapabilityTag::GroupByAggregate)
+                }
+                other => TckOutcome::Failed {
+                    case_name: "group_by_checked_sum_overflow",
+                    capability: CapabilityTag::GroupByAggregate,
+                    reason: format!("expected per-group checked overflow, got {other:?}"),
+                },
             },
-        });
+        );
 
         // 4. Group by composite key `(done, priority)` + post-group `Count` and `Exists`.
         let by_composite = WorkItem::plan()
@@ -320,10 +378,15 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
             &by_composite,
             by_composite.order_state(OrderState::UnorderedBag),
         );
-        let expected_group_cnt = eval_unfused_projected(None, &by_composite, work).unwrap().len();
-        let (cnt_tpl, cnt_params) = lower_to_physical(None, by_composite.count().plan(), Fetch::All).unwrap();
+        let expected_group_cnt = eval_unfused_projected(None, &by_composite, work)
+            .unwrap()
+            .len();
+        let (cnt_tpl, cnt_params) =
+            lower_to_physical(None, by_composite.count().plan(), Fetch::All).unwrap();
         outcomes.push(match driver.execute_count(work, &cnt_tpl, &cnt_params) {
-            Ok(c) if c == expected_group_cnt => TckOutcome::Verified(CapabilityTag::GroupByAggregate),
+            Ok(c) if c == expected_group_cnt => {
+                TckOutcome::Verified(CapabilityTag::GroupByAggregate)
+            }
             Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::GroupByAggregate),
             other => TckOutcome::Failed {
                 case_name: "group_by_post_group_count",
@@ -338,10 +401,19 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
     let mut candidates = work[..2].to_vec();
     candidates[0].points = i64::MAX;
     candidates[1].points = -1;
-    let selected = WorkItem::plan().order_by(|w| (w.points, w.id)).take(1)
+    let selected = WorkItem::plan()
+        .order_by(|w| (w.points, w.id))
+        .take(1)
         .select(|w| w.points + 1);
-    check_projected(driver, outcomes, &candidates, "checked_output_after_take",
-        CapabilityTag::CheckedProjection, &selected, OrderState::TotalOrder);
+    check_projected(
+        driver,
+        outcomes,
+        &candidates,
+        "checked_output_after_take",
+        CapabilityTag::CheckedProjection,
+        &selected,
+        OrderState::TotalOrder,
+    );
 
     // A terminal may suppress the row, never an error produced by the group or key.
     let mut pair = work[..2].to_vec();
@@ -352,46 +424,83 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
     // Reverse the established order to put the same failure inside the prefix.
     let capability = CapabilityTag::MultiBlockStageBarrier;
     for (name, plan, expected) in [
-        ("decisive_prefix", WorkItem::plan().order_by(|w| w.id), Ok(true)),
-        ("failure_in_prefix", WorkItem::plan().order_by(|w| w.id.desc()), Err(EvalError::DivisionByZero)),
+        (
+            "decisive_prefix",
+            WorkItem::plan().order_by(|w| w.id),
+            Ok(true),
+        ),
+        (
+            "failure_in_prefix",
+            WorkItem::plan().order_by(|w| w.id.desc()),
+            Err(EvalError::DivisionByZero),
+        ),
     ] {
         let plan = plan.query(|w| 10 / w.points > 0);
         let (tpl, params) = lower_to_physical(None, plan.exists().plan(), Fetch::All).unwrap();
         outcomes.push(match driver.execute_exists(&pair, &tpl, &params) {
             Ok(v) if expected == Ok(v) => TckOutcome::Verified(capability),
-            Err(StorageError::Eval(e)) if expected.as_ref().err() == Some(&e) => TckOutcome::Verified(capability),
+            Err(StorageError::Eval(e)) if expected.as_ref().err() == Some(&e) => {
+                TckOutcome::Verified(capability)
+            }
             Err(e) if e.is_refusal() => TckOutcome::Unsupported(capability),
             other => TckOutcome::Failed {
-                case_name: name, capability, reason: format!("expected {expected:?}, got {other:?}"),
+                case_name: name,
+                capability,
+                reason: format!("expected {expected:?}, got {other:?}"),
             },
         });
     }
-    let grouped = WorkItem::plan().group_by(|w| w.id)
+    let grouped = WorkItem::plan()
+        .group_by(|w| w.id)
         .select(|g| (g.key(), ((g.points + 10) / g.points).sum()))
-        .order_by(|g| g.0.desc()).take(1);
-    let distinct = WorkItem::plan().order_by(|w| w.id)
-        .select(|w| (w.points + 10) / w.points).distinct().take(1);
-    let ranked = WorkItem::plan().order_by(|w| (w.points + 10) / w.points)
-        .order_by(|w| w.id).select(|w| w.id);
+        .order_by(|g| g.0.desc())
+        .take(1);
+    let distinct = WorkItem::plan()
+        .order_by(|w| w.id)
+        .select(|w| (w.points + 10) / w.points)
+        .distinct()
+        .take(1);
+    let ranked = WorkItem::plan()
+        .order_by(|w| (w.points + 10) / w.points)
+        .order_by(|w| w.id)
+        .select(|w| w.id);
     for (capability, plan) in [
         (CapabilityTag::MultiBlockStageBarrier, &*ranked),
         (CapabilityTag::GroupByAggregate, &*grouped),
         (CapabilityTag::DistinctStage, &*distinct),
     ] {
-        check_projected_error(driver, outcomes, &pair, "checked_stage_rows",
-            capability, plan, EvalError::DivisionByZero);
+        check_projected_error(
+            driver,
+            outcomes,
+            &pair,
+            "checked_stage_rows",
+            capability,
+            plan,
+            EvalError::DivisionByZero,
+        );
         for limit in [None, Some(1)] {
-            let (tpl, params) = lower_to_physical(None, &plan.clone().counting(limit), Fetch::All).unwrap();
+            let (tpl, params) =
+                lower_to_physical(None, &plan.clone().counting(limit), Fetch::All).unwrap();
             let (case_name, result) = if tpl.demand == TerminalDemand::Exists {
-                ("checked_stage_exists", driver.execute_exists(&pair, &tpl, &params).map(usize::from))
+                (
+                    "checked_stage_exists",
+                    driver.execute_exists(&pair, &tpl, &params).map(usize::from),
+                )
             } else {
-                ("checked_stage_count", driver.execute_count(&pair, &tpl, &params))
+                (
+                    "checked_stage_count",
+                    driver.execute_count(&pair, &tpl, &params),
+                )
             };
             outcomes.push(match result {
-                Err(StorageError::Eval(EvalError::DivisionByZero)) => TckOutcome::Verified(capability),
+                Err(StorageError::Eval(EvalError::DivisionByZero)) => {
+                    TckOutcome::Verified(capability)
+                }
                 Err(e) if e.is_refusal() => TckOutcome::Unsupported(capability),
                 other => TckOutcome::Failed {
-                    case_name, capability, reason: format!("expected division by zero, got {other:?}"),
+                    case_name,
+                    capability,
+                    reason: format!("expected division by zero, got {other:?}"),
                 },
             });
         }
@@ -403,14 +512,27 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
     // finds there by cost, divides first.
     let seen = WorkItem::plan()
         .query(|w| w.points == 1 || w.points == 2 || w.points == 3 || w.points == 4);
-    let grouped = seen.clone().group_by(|w| w.points).select(|g| (g.key(), g.count()))
+    let grouped = seen
+        .clone()
+        .group_by(|w| w.points)
+        .select(|g| (g.key(), g.count()))
         .query(|g| 10 / g.0 > 0);
-    let distinct = seen.select(|w| w.points).distinct().query(|points| 10 / *points > 0);
+    let distinct = seen
+        .select(|w| w.points)
+        .distinct()
+        .query(|points| 10 / *points > 0);
     for (capability, plan) in [
         (CapabilityTag::GroupByAggregate, &*grouped),
         (CapabilityTag::DistinctStage, &*distinct),
     ] {
-        check_projected(driver, outcomes, &pair, "filter_over_group_key_stays_above_the_grouping",
-            capability, plan, OrderState::UnorderedBag);
+        check_projected(
+            driver,
+            outcomes,
+            &pair,
+            "filter_over_group_key_stays_above_the_grouping",
+            capability,
+            plan,
+            OrderState::UnorderedBag,
+        );
     }
 }

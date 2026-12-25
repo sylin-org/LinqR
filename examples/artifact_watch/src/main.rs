@@ -35,7 +35,8 @@ async fn watch(
     let unsigned = Artifact::rule(|a| !a.signed);
 
     if signing_only {
-        releases.matching(&unsigned)
+        releases
+            .query(unsigned.test())
             .for_each(check_signature)
             .await?;
         return Ok(());

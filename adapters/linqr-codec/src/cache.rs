@@ -26,6 +26,7 @@ pub struct HotCodecStats {
     /// Cached commands accepted by the requested operation.
     pub hits: u64,
     /// Lookups that required decoding, including rejected input.
+    /// A rejected `parse_hot` / `parse_command_hot` cache hit increments neither `hits` nor `misses`.
     pub misses: u64,
     pub evictions: u64,
     pub entries: usize,
@@ -38,8 +39,10 @@ pub struct HotCodecStats {
 /// Hot in-memory prepared decode cache wrapping an immutable [`Arc<Codec>`].
 ///
 /// Entries are keyed by `(canonical_entity, input, epoch)`. Bumping `epoch`
-/// (for instance when a `Permit` or host policy rotates)
-/// immediately bypasses stale entries without needing a global lock pause.
+/// (for instance when host policy rotates) immediately bypasses stale entries
+/// without needing a global lock pause. A `Codec` built with
+/// `CodecBuilder::questions` freezes its offered fields at build time, so
+/// rebuild the `Codec`/`Console` when column grants change.
 pub struct HotCodecCache {
     codec: Arc<Codec>,
     capacity: usize,

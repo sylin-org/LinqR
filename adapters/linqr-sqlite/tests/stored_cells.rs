@@ -12,12 +12,20 @@ struct Note {
 }
 
 #[tokio::test]
-async fn a_text_cell_that_is_not_utf8_is_an_error_and_the_handle_keeps_working() -> Result<(), StorageError> {
+async fn a_text_cell_that_is_not_utf8_is_an_error_and_the_handle_keeps_working()
+-> Result<(), StorageError> {
     let db = Sqlite::in_memory()?;
     let notes = db.create_table_named::<Note>("notes")?;
-    db.insert_named("notes", &[Note { id: 1, title: "fine".into() }])?;
+    db.insert_named(
+        "notes",
+        &[Note {
+            id: 1,
+            title: "fine".into(),
+        }],
+    )?;
     // SQLite stores these bytes with the text storage class and does not check them.
-    db.driver().execute_batch("INSERT INTO notes (id, title) VALUES (2, CAST(x'ff' AS TEXT))")?;
+    db.driver()
+        .execute_batch("INSERT INTO notes (id, title) VALUES (2, CAST(x'ff' AS TEXT))")?;
 
     let direct = db.blocking().table_named::<Note>("notes");
     let healthy = || (&notes).query(|n| n.id == 1).select(|n| n.title);
@@ -25,12 +33,21 @@ async fn a_text_cell_that_is_not_utf8_is_an_error_and_the_handle_keeps_working()
 
     // The synchronous path, twice: the first failure must not disable the connection.
     for _ in 0..2 {
-        assert!(matches!(direct.order_by(|n| n.id).select(|n| n.title).all(), Err(StorageError::Engine(_))));
-        assert_eq!(direct.query(|n| n.id == 1).select(|n| n.title).all()?, ["fine"]);
+        assert!(matches!(
+            direct.order_by(|n| n.id).select(|n| n.title).all(),
+            Err(StorageError::Engine(_))
+        ));
+        assert_eq!(
+            direct.query(|n| n.id == 1).select(|n| n.title).all()?,
+            ["fine"]
+        );
     }
     // The worker thread behind `.await`, twice, and a pulled cursor.
     for _ in 0..2 {
-        assert!(matches!(ordered().all().await, Err(StorageError::Engine(_))));
+        assert!(matches!(
+            ordered().all().await,
+            Err(StorageError::Engine(_))
+        ));
         assert_eq!(healthy().all().await?, ["fine"]);
     }
     let mut pulled = ordered().rows();
@@ -47,7 +64,13 @@ async fn a_text_cell_that_is_not_utf8_is_an_error_and_the_handle_keeps_working()
 fn a_panic_in_a_callers_own_closure_does_not_disable_the_connection() -> Result<(), StorageError> {
     let db = Sqlite::in_memory()?.blocking();
     let notes = db.create_table_named::<Note>("notes")?;
-    db.insert_named("notes", &[Note { id: 1, title: "fine".into() }])?;
+    db.insert_named(
+        "notes",
+        &[Note {
+            id: 1,
+            title: "fine".into(),
+        }],
+    )?;
 
     let driver = db.driver().clone();
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

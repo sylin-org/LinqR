@@ -2,8 +2,7 @@ use crate::{supports_kind, supports_kind_cmp};
 use cedar_policy::pst::{BinaryOp, Clause, Expr, Literal, NonEmpty, PatternElem, UnaryOp, Var};
 use linqr::entity::Schema;
 use linqr::ir::{
-    CmpOp, ExprId, ExprNode, FieldId, LogicalStage, PlanArena, Scalar, ValueKind,
-    ValueType,
+    CmpOp, ExprId, ExprNode, FieldId, LogicalStage, PlanArena, Scalar, ValueKind, ValueType,
 };
 use linqr::{CaptureError, Queryable, Rule};
 use std::fmt;

@@ -14,7 +14,7 @@ pub use crate::cache::{ArtifactCache, ArtifactCacheStats, PlanCompiler};
 pub use crate::plan::{PhysicalTemplate, RelationSlot};
 
 use crate::plan::{
-    visit_infallible_prefix, CmpOp, ColType, ExprId, ExprNode, ParamId, Scalar, Schema, TypedNode,
+    CmpOp, ColType, ExprId, ExprNode, ParamId, Scalar, Schema, TypedNode, visit_infallible_prefix,
 };
 use std::convert::Infallible;
 use std::ops::Bound;
@@ -418,7 +418,9 @@ pub fn kv_cache_stats() -> ArtifactCacheStats {
 /// Compiles a [`PhysicalTemplate`] into a [`KvPlan`] without caching.
 pub fn plan_kv(tpl: &PhysicalTemplate) -> KvPlan {
     let relations = tpl.map_inputs(|schema, nodes, filter| {
-        filter.map_or(KvAccess::FullScan, |id| extract_kv_access(schema, nodes, id))
+        filter.map_or(KvAccess::FullScan, |id| {
+            extract_kv_access(schema, nodes, id)
+        })
     });
     KvPlan { relations }
 }
@@ -521,7 +523,7 @@ fn extract_kv_access(schema: &Schema, nodes: &[TypedNode], root: ExprId) -> KvAc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::{lower_to_physical, Fetch, Real};
+    use crate::plan::{Fetch, Real, lower_to_physical};
     use linqr::prelude::*;
     use linqr_fixture::Product;
 

@@ -1,5 +1,9 @@
 # ADR 0018 Pull pages from one execution
 
+> [Current API](../QUICKSHEET.md) · Start a traversal with `let mut cursor = table.rows();` and read a batch with `cursor.pull(n).await?`. [ADR 0046](0046-question-binding-run.md) covers cancellation.
+>
+> The decision below retains its original terminology.
+
 ## Status
 
 Accepted for standard collections and the asynchronous SQLite and MongoDB handles.

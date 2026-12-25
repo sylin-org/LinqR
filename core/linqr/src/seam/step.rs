@@ -131,8 +131,9 @@ pub(super) fn join_fields<M: LocalTiming, T: Queryable>(
             JoinTree::Invalid(_) => 0,
             JoinTree::Source(leaf) => leaf.limit,
             JoinTree::Filter(inner, _) => limit(inner),
-            JoinTree::Inner { left, right, .. } | JoinTree::Left { left, right, .. } =>
-                limit(left).min(right.limit),
+            JoinTree::Inner { left, right, .. } | JoinTree::Left { left, right, .. } => {
+                limit(left).min(right.limit)
+            }
         }
     }
     let limit = limit(tree);
@@ -144,11 +145,21 @@ pub(super) fn join_fields<M: LocalTiming, T: Queryable>(
         fields.insert(id);
     });
     // Cap the left pull, never the source. Rejected rows can require more pulls.
-    let batch = plan.stages().iter().filter_map(|stage| match stage {
-        LogicalStage::Take(n) => Some(*n),
-        _ => None,
-    }).chain(plan.count_limit()).min().unwrap_or(SEAM_IN_BATCH).clamp(1, SEAM_IN_BATCH);
-    Demand { fields, budget: Budget::new(limit, batch) }
+    let batch = plan
+        .stages()
+        .iter()
+        .filter_map(|stage| match stage {
+            LogicalStage::Take(n) => Some(*n),
+            _ => None,
+        })
+        .chain(plan.count_limit())
+        .min()
+        .unwrap_or(SEAM_IN_BATCH)
+        .clamp(1, SEAM_IN_BATCH);
+    Demand {
+        fields,
+        budget: Budget::new(limit, batch),
+    }
 }
 
 fn branch_fields(fields: &BTreeSet<FieldId>, offset: usize, width: usize) -> Vec<FieldId> {
@@ -160,7 +171,11 @@ fn branch_fields(fields: &BTreeSet<FieldId>, offset: usize, width: usize) -> Vec
     needed
 }
 
-pub(super) fn expand_rows(rows: Vec<ScalarRow>, fields: &[FieldId], width: usize) -> Vec<Vec<Scalar>> {
+pub(super) fn expand_rows(
+    rows: Vec<ScalarRow>,
+    fields: &[FieldId],
+    width: usize,
+) -> Vec<Vec<Scalar>> {
     rows.into_iter()
         .map(|row| expand_pruned_row(row, fields, width))
         .collect()

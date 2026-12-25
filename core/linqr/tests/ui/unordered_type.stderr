@@ -23,6 +23,6 @@ help: the trait `linqr::expression::OrdSem` is not implemented for `OpaqueId`
 note: required by a bound in `linqr::expression::ops::ge`
   --> src/expression.rs
    |
-   |     pub fn ge<T: Ordered>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Ge, l, r) }
+   |     pub fn ge<T: Ordered>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> {
    |                  ^^^^^^^ required by this bound in `ge`
    = note: this error originates in the macro `q` (in Nightly builds, run with -Z macro-backtrace for more info)

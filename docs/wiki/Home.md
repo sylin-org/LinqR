@@ -1,6 +1,12 @@
 # The LinqR tour
 
-A support team has four tickets. Which ones still need an owner?
+[From five numbers to a live monitor](From-five-numbers-to-a-live-monitor.md) starts with a vector of disk readings. One disk fills up just as another recovers. The count stays the same. How do we find out which disks changed?
+
+[Run the program](../../examples/disk_monitor/README.md) or start with a ticket queue below.
+
+## Which tickets still need an owner?
+
+A support team has four tickets.
 
 | Ticket | Open | Assignee | Points |
 | ---: | :---: | --- | ---: |
@@ -12,7 +18,7 @@ A support team has four tickets. Which ones still need an owner?
 <!-- example: wiki_count -->
 ```rust
 let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
-let queue = tickets.matching(&waiting).select(|t| t.id).all()?;
+let queue = waiting.on(&tickets).select(|t| t.id).all()?;
 ```
 
 The answer is `[41, 43]`. Jo already owns 42 and ticket 44 is closed.

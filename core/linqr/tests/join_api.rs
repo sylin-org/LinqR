@@ -150,7 +150,7 @@ fn joined_sum_reads_only_the_selected_measure() -> Result<(), EvalError> {
 
 #[test]
 fn native_vector_join_keeps_its_normal_spelling() {
-    let words = vec![String::from("orders"), String::from("items")];
+    let words = [String::from("orders"), String::from("items")];
     assert_eq!(words.join("/"), "orders/items");
     assert_eq!(["orders", "items"].join("/"), "orders/items");
 }
@@ -203,17 +203,48 @@ impl TenantLine {
 #[test]
 fn composite_keys_preserve_pairs_membership_and_group_thresholds() -> Result<(), EvalError> {
     let orders = vec![
-        TenantOrder { tenant: 1, id: 10, paid: true, total: 500 },
-        TenantOrder { tenant: 1, id: 20, paid: false, total: 100 },
-        TenantOrder { tenant: 2, id: 10, paid: true, total: 800 },
+        TenantOrder {
+            tenant: 1,
+            id: 10,
+            paid: true,
+            total: 500,
+        },
+        TenantOrder {
+            tenant: 1,
+            id: 20,
+            paid: false,
+            total: 100,
+        },
+        TenantOrder {
+            tenant: 2,
+            id: 10,
+            paid: true,
+            total: 800,
+        },
     ];
     let lines = vec![
-        TenantLine { tenant: 1, order_id: 10, qty: 2, price: 30 },
-        TenantLine { tenant: 1, order_id: 10, qty: 4, price: 25 },
-        TenantLine { tenant: 2, order_id: 10, qty: 3, price: 20 },
+        TenantLine {
+            tenant: 1,
+            order_id: 10,
+            qty: 2,
+            price: 30,
+        },
+        TenantLine {
+            tenant: 1,
+            order_id: 10,
+            qty: 4,
+            price: 25,
+        },
+        TenantLine {
+            tenant: 2,
+            order_id: 10,
+            qty: 3,
+            price: 20,
+        },
     ];
 
-    let items = Rel::<TenantOrder, TenantLine>::new(|o, l| o.tenant == l.tenant && o.id == l.order_id);
+    let items =
+        Rel::<TenantOrder, TenantLine>::new(|o, l| o.tenant == l.tenant && o.id == l.order_id);
     let inner = orders
         .join(items.on(&lines))
         .select(|o, l| (o.tenant, o.id, l.qty))
@@ -262,7 +293,11 @@ fn composite_f64_keys_keep_neg_zero_eq_and_reject_nan() {
     }
 
     let left = vec![LeftF { bucket: 1, k: -0.0 }];
-    let right = vec![RightF { bucket: 1, k: 0.0, v: 42 }];
+    let right = vec![RightF {
+        bucket: 1,
+        k: 0.0,
+        v: 42,
+    }];
     assert_eq!(
         left.left_join(right.on(|l, r| l.bucket == r.bucket && l.k == r.k))
             .select(|_, r| r.v)
@@ -270,7 +305,11 @@ fn composite_f64_keys_keep_neg_zero_eq_and_reject_nan() {
         Ok(vec![Some(42)])
     );
 
-    let nan_right = vec![RightF { bucket: 1, k: f64::NAN, v: 1 }];
+    let nan_right = vec![RightF {
+        bucket: 1,
+        k: f64::NAN,
+        v: 1,
+    }];
     assert_eq!(
         left.join(nan_right.on(|l, r| l.bucket == r.bucket && l.k == r.k))
             .count(),
@@ -281,13 +320,36 @@ fn composite_f64_keys_keep_neg_zero_eq_and_reject_nan() {
 #[test]
 fn left_join_pairs_filter_select_sum_and_empty_right() -> Result<(), EvalError> {
     let orders = vec![
-        TenantOrder { tenant: 1, id: 10, paid: true, total: 500 },
-        TenantOrder { tenant: 1, id: 20, paid: false, total: 100 },
-        TenantOrder { tenant: 2, id: 10, paid: true, total: 800 },
+        TenantOrder {
+            tenant: 1,
+            id: 10,
+            paid: true,
+            total: 500,
+        },
+        TenantOrder {
+            tenant: 1,
+            id: 20,
+            paid: false,
+            total: 100,
+        },
+        TenantOrder {
+            tenant: 2,
+            id: 10,
+            paid: true,
+            total: 800,
+        },
     ];
     let refunds = vec![
-        TenantRefund { tenant: 1, order_id: 10, cents: 50 },
-        TenantRefund { tenant: 2, order_id: 10, cents: 250 },
+        TenantRefund {
+            tenant: 1,
+            order_id: 10,
+            cents: 50,
+        },
+        TenantRefund {
+            tenant: 2,
+            order_id: 10,
+            cents: 250,
+        },
     ];
 
     let pairs = orders
@@ -334,16 +396,50 @@ fn left_join_pairs_filter_select_sum_and_empty_right() -> Result<(), EvalError> 
 #[test]
 fn multi_binding_q_and_rules_on_two_and_three_bindings() -> Result<(), EvalError> {
     let orders = vec![
-        TenantOrder { tenant: 1, id: 10, paid: true, total: 500 },
-        TenantOrder { tenant: 1, id: 20, paid: false, total: 100 },
-        TenantOrder { tenant: 2, id: 10, paid: true, total: 800 },
+        TenantOrder {
+            tenant: 1,
+            id: 10,
+            paid: true,
+            total: 500,
+        },
+        TenantOrder {
+            tenant: 1,
+            id: 20,
+            paid: false,
+            total: 100,
+        },
+        TenantOrder {
+            tenant: 2,
+            id: 10,
+            paid: true,
+            total: 800,
+        },
     ];
     let lines = vec![
-        TenantLine { tenant: 1, order_id: 10, qty: 2, price: 30 },
-        TenantLine { tenant: 1, order_id: 10, qty: 5, price: 20 },
-        TenantLine { tenant: 2, order_id: 10, qty: 3, price: 25 },
+        TenantLine {
+            tenant: 1,
+            order_id: 10,
+            qty: 2,
+            price: 30,
+        },
+        TenantLine {
+            tenant: 1,
+            order_id: 10,
+            qty: 5,
+            price: 20,
+        },
+        TenantLine {
+            tenant: 2,
+            order_id: 10,
+            qty: 3,
+            price: 25,
+        },
     ];
-    let refunds = vec![TenantRefund { tenant: 1, order_id: 10, cents: 50 }];
+    let refunds = vec![TenantRefund {
+        tenant: 1,
+        order_id: 10,
+        cents: 50,
+    }];
     let min_sub = 70_i64;
 
     let via_q = orders
@@ -357,15 +453,23 @@ fn multi_binding_q_and_rules_on_two_and_three_bindings() -> Result<(), EvalError
     assert_eq!(
         via_q,
         vec![
-            LineSummary { order_id: 10, subtotal: 100 },
-            LineSummary { order_id: 10, subtotal: 75 },
+            LineSummary {
+                order_id: 10,
+                subtotal: 100
+            },
+            LineSummary {
+                order_id: 10,
+                subtotal: 75
+            },
         ]
     );
 
     let sum_3way_q = orders
         .join(lines.on(q!(|o, l| o.tenant == l.tenant && o.id == l.order_id)))
         .left_join(refunds.on(q!(|o, _, r| o.tenant == r.tenant && o.id == r.order_id)))
-        .query(q!(|o, l, r| o.is_active() && l.subtotal() >= min_sub && r.is_some()))
+        .query(q!(|o, l, r| o.is_active()
+            && l.subtotal() >= min_sub
+            && r.is_some()))
         .sum(q!(|_, l, _| l.subtotal()))?;
     assert_eq!(sum_3way_q, 100);
     Ok(())
@@ -374,27 +478,59 @@ fn multi_binding_q_and_rules_on_two_and_three_bindings() -> Result<(), EvalError
 #[test]
 fn named_relationships_compose_with_captured_filters() -> Result<(), EvalError> {
     let orders = vec![
-        TenantOrder { tenant: 1, id: 10, paid: true, total: 500 },
-        TenantOrder { tenant: 1, id: 20, paid: false, total: 100 },
+        TenantOrder {
+            tenant: 1,
+            id: 10,
+            paid: true,
+            total: 500,
+        },
+        TenantOrder {
+            tenant: 1,
+            id: 20,
+            paid: false,
+            total: 100,
+        },
     ];
     let lines = vec![
-        TenantLine { tenant: 1, order_id: 10, qty: 2, price: 30 },
-        TenantLine { tenant: 1, order_id: 20, qty: 1, price: 40 },
+        TenantLine {
+            tenant: 1,
+            order_id: 10,
+            qty: 2,
+            price: 30,
+        },
+        TenantLine {
+            tenant: 1,
+            order_id: 20,
+            qty: 1,
+            price: 40,
+        },
     ];
-    let refunds = vec![TenantRefund { tenant: 1, order_id: 10, cents: 50 }];
+    let refunds = vec![TenantRefund {
+        tenant: 1,
+        order_id: 10,
+        cents: 50,
+    }];
 
-    let order_lines = Rel::<TenantOrder, TenantLine>::new(|o, l| o.tenant == l.tenant && o.id == l.order_id);
-    let refunded_by = Rel::<TenantOrder, TenantRefund>::new(|o, r| o.tenant == r.tenant && o.id == r.order_id);
+    let order_lines =
+        Rel::<TenantOrder, TenantLine>::new(|o, l| o.tenant == l.tenant && o.id == l.order_id);
+    let refunded_by =
+        Rel::<TenantOrder, TenantRefund>::new(|o, r| o.tenant == r.tenant && o.id == r.order_id);
     let via_rel = orders
         .join(order_lines.on(&lines))
         .select(|o, l| (o.id, l.subtotal()))
         .all()?;
     assert_eq!(via_rel, vec![(10, 60), (20, 40)]);
 
-    let with_refund = orders.with(refunded_by.on(&refunds)).select(|o| o.id).all()?;
+    let with_refund = orders
+        .with(refunded_by.on(&refunds))
+        .select(|o| o.id)
+        .all()?;
     assert_eq!(with_refund, vec![10]);
 
-    let no_refund = orders.without(refunded_by.on(&refunds)).select(|o| o.id).all()?;
+    let no_refund = orders
+        .without(refunded_by.on(&refunds))
+        .select(|o| o.id)
+        .all()?;
     assert_eq!(no_refund, vec![20]);
 
     let min_qty = 2_i64;
@@ -410,9 +546,23 @@ fn named_relationships_compose_with_captured_filters() -> Result<(), EvalError> 
 fn join_tree_needed_branch_fields_prunes_unused_columns() {
     use linqr::join::JoinedTreeSource;
 
-    let orders = vec![TenantOrder { tenant: 1, id: 10, paid: true, total: 500 }];
-    let lines = vec![TenantLine { tenant: 1, order_id: 10, qty: 2, price: 30 }];
-    let refunds = vec![TenantRefund { tenant: 1, order_id: 10, cents: 50 }];
+    let orders = vec![TenantOrder {
+        tenant: 1,
+        id: 10,
+        paid: true,
+        total: 500,
+    }];
+    let lines = vec![TenantLine {
+        tenant: 1,
+        order_id: 10,
+        qty: 2,
+        price: 30,
+    }];
+    let refunds = vec![TenantRefund {
+        tenant: 1,
+        order_id: 10,
+        cents: 50,
+    }];
 
     let q = orders
         .join(lines.on(|o, l| o.tenant == l.tenant && o.id == l.order_id))
@@ -423,15 +573,31 @@ fn join_tree_needed_branch_fields_prunes_unused_columns() {
     let (source, plan) = q.into_parts();
     let tree = source.join_tree().expect("join tree");
     let needed = tree.needed_branch_fields(
-        &[TenantOrder::LEAVES, TenantLine::LEAVES, TenantRefund::LEAVES],
+        &[
+            TenantOrder::LEAVES,
+            TenantLine::LEAVES,
+            TenantRefund::LEAVES,
+        ],
         |f| plan.mentions(f),
     );
     assert_eq!(
         needed,
         vec![
-            vec![TenantOrder::F_TENANT, TenantOrder::F_ID, TenantOrder::F_PAID],
-            vec![TenantLine::F_TENANT, TenantLine::F_ORDER_ID, TenantLine::F_QTY],
-            vec![TenantRefund::F_TENANT, TenantRefund::F_ORDER_ID, TenantRefund::F_CENTS],
+            vec![
+                TenantOrder::F_TENANT,
+                TenantOrder::F_ID,
+                TenantOrder::F_PAID
+            ],
+            vec![
+                TenantLine::F_TENANT,
+                TenantLine::F_ORDER_ID,
+                TenantLine::F_QTY
+            ],
+            vec![
+                TenantRefund::F_TENANT,
+                TenantRefund::F_ORDER_ID,
+                TenantRefund::F_CENTS
+            ],
         ]
     );
 }

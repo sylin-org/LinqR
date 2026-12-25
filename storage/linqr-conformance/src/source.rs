@@ -52,7 +52,10 @@ impl<T: Queryable> JoinSource for TckTable<T> {
 impl<T: Queryable> JoinStart for TckTable<T> {}
 
 #[derive(Clone)]
-pub(super) struct TckRelated<T>(pub(super) StorageRelation<()>, std::marker::PhantomData<fn() -> T>);
+pub(super) struct TckRelated<T>(
+    pub(super) StorageRelation<()>,
+    std::marker::PhantomData<fn() -> T>,
+);
 
 impl<T: Queryable> LinqSource for TckRelated<T> {
     type Entity = T;

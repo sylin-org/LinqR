@@ -31,6 +31,7 @@ full = ["policy", "guard", "verify", "router"]
 uuid = ["dep:uuid"]
 chrono = ["dep:chrono"]
 time = ["dep:time"]
+jiff = ["dep:jiff"]
 rust_decimal = ["dep:rust_decimal"]
 
 [dependencies]
@@ -38,6 +39,7 @@ linqr-macros.workspace = true
 uuid = { version = "1", default-features = false, optional = true }
 chrono = { version = "0.4", default-features = false, optional = true }
 time = { version = "0.3", default-features = false, optional = true }
+jiff = { version = "1", default-features = false, optional = true }
 rust_decimal = { version = "1.36", default-features = false, optional = true }
 
 [dev-dependencies]

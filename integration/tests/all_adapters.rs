@@ -8,22 +8,20 @@
 //!   7. `linqr::policy`, `linqr-garde`, `linqr-cedar`, `linqr-wire`, and multi-relation `Guard::join`
 
 use futures_util::Stream;
-use linqr::entity::ColumnDef;
-use linqr::guard::{
-    guard, AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError,
-};
-use linqr::policy::{rules, PolicyExt};
-use linqr::prelude::*;
 use linqr::Decimal;
+use linqr::entity::ColumnDef;
+use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError, guard};
+use linqr::policy::{PolicyExt, rules};
+use linqr::prelude::*;
 use linqr_conformance::fixture::Tier;
 use linqr_garde::GardePolicyExt;
-use linqr_jsondoc::{compile_cached_jsondoc, JsonDoc};
+use linqr_jsondoc::{JsonDoc, compile_cached_jsondoc};
 use linqr_live::mongo as mongo_live;
-use linqr_mongodb::{compile_cached_mongo, Mongo, MongoSync};
-use linqr_sqlite::Sqlite;
 use linqr_live::postgres as pg_live;
+use linqr_mongodb::{Mongo, MongoSync, compile_cached_mongo};
+use linqr_sqlite::Sqlite;
 use linqr_sqlx::Postgres;
-use linqr_store::{lower_to_physical, Fetch};
+use linqr_store::{Fetch, lower_to_physical};
 use linqr_stream::{Feed, FeedError};
 use std::pin::Pin;
 use std::str::FromStr;
@@ -98,6 +96,7 @@ impl<T: Unpin> Stream for CountingStream<T> {
 
 fn counting_feed<T: Clone + Unpin>(rows: &[T]) -> (Feed<CountingStream<T>>, Arc<AtomicUsize>) {
     let polls = Arc::new(AtomicUsize::new(0));
+    #[allow(clippy::unnecessary_to_owned)]
     let stream = CountingStream {
         items: rows.to_vec().into_iter(),
         polls: Arc::clone(&polls),
@@ -255,18 +254,8 @@ fn document_compiler_shares_cached_doc_pipeline_across_jsondoc_and_mongodb() {
             .distinct()
             .order_by(|r| *r)
     };
-    let (tpl_a, _) = lower_to_physical(
-        None,
-        &build("Acme.", dec("0.05")),
-        Fetch::All,
-    )
-    .unwrap();
-    let (tpl_b, _) = lower_to_physical(
-        None,
-        &build("Globex*", dec("0.15")),
-        Fetch::All,
-    )
-    .unwrap();
+    let (tpl_a, _) = lower_to_physical(None, &build("Acme.", dec("0.05")), Fetch::All).unwrap();
+    let (tpl_b, _) = lower_to_physical(None, &build("Globex*", dec("0.15")), Fetch::All).unwrap();
     assert_eq!(tpl_a, tpl_b);
 
     let (json_art, _) = compile_cached_jsondoc(&tpl_a).unwrap();
@@ -434,11 +423,17 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
 
     // 3. `linqr_sqlite::Sqlite`
     let sqlite_db = Sqlite::in_memory().unwrap();
-    let sq_orders_raw = sqlite_db.create_table_named::<InvoiceOrder>("orders").unwrap();
+    let sq_orders_raw = sqlite_db
+        .create_table_named::<InvoiceOrder>("orders")
+        .unwrap();
     sqlite_db.insert_named("orders", &orders).unwrap();
-    let sq_lines_raw = sqlite_db.create_table_named::<InvoiceLine>("lines").unwrap();
+    let sq_lines_raw = sqlite_db
+        .create_table_named::<InvoiceLine>("lines")
+        .unwrap();
     sqlite_db.insert_named("lines", &lines).unwrap();
-    let sq_refunds_raw = sqlite_db.create_table_named::<RefundClaim>("refunds").unwrap();
+    let sq_refunds_raw = sqlite_db
+        .create_table_named::<RefundClaim>("refunds")
+        .unwrap();
     sqlite_db.insert_named("refunds", &refunds).unwrap();
     let sq_orders_owned = sq_orders_raw.scoped(|o| o.tenant_id == 1);
     let sq_lines_owned = sq_lines_raw.scoped(|l| l.tenant_id == 1);
@@ -466,10 +461,7 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
         sq_orders
             .without(sq_refunds.on(|o, r| o.id == r.order_id))
             .join(sq_lines.on(|o, l| o.id == l.order_id))
-            .select(move |o, l| (
-                o.tier,
-                l.qty * l.unit_price - l.rebate.unwrap_or(zero)
-            ))
+            .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
             .group_by(q!(|row| row.0))
             .select(|g| (g.key(), g.count(), g.value(q!(|row| row.1)).sum()))
             .order_by(q!(|r| r.0))
@@ -596,9 +588,10 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
             .group_by(|row| row.0)
             .select(|g| (g.key(), g.count(), g.1.sum()))
             .order_by(|r| r.0)
-            .observe(Monitor::new().on_item(|row: &(Tier, u64, Decimal), _| {
-                watched_pg.lock().unwrap().push(*row)
-            }))
+            .observe(
+                Monitor::new()
+                    .on_item(|row: &(Tier, u64, Decimal), _| watched_pg.lock().unwrap().push(*row)),
+            )
             .with_total()
             .for_each(async |_| {})
             .await
@@ -632,10 +625,7 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
         let m_lines = &m_lines_owned;
         let m_refunds = &m_refunds_owned;
 
-        assert_eq!(
-            distinct_plan.on(m_orders).all().unwrap(),
-            expected_regions
-        );
+        assert_eq!(distinct_plan.on(m_orders).all().unwrap(), expected_regions);
         assert_eq!(distinct_plan.on(m_orders).count().unwrap(), 2);
         assert!(distinct_plan.on(m_orders).exists().unwrap());
         assert_eq!(
@@ -777,9 +767,11 @@ async fn satellites_rules_garde_cedar_and_multi_relation_guard_join_work_togethe
             o.valid_customer()
         })
         .unwrap()
-        .must("ORD-TAX", "Tax rate must stay within [0, 0.25]", q!(|o| {
-            o.valid_tax_rate()
-        }))
+        .must(
+            "ORD-TAX",
+            "Tax rate must stay within [0, 0.25]",
+            q!(|o| { o.valid_tax_rate() }),
+        )
         .unwrap();
     assert!(policy.validate_batch(orders.clone()).is_ok());
 
@@ -793,14 +785,10 @@ async fn satellites_rules_garde_cedar_and_multi_relation_guard_join_work_togethe
         credit: None,
     };
     let garde_err = policy.validate_garde(&bad).unwrap_err();
-    let reported_paths: Vec<String> = garde_err
-        .iter()
-        .map(|(path, _)| path.to_string())
-        .collect();
+    let reported_paths: Vec<String> = garde_err.iter().map(|(path, _)| path.to_string()).collect();
     assert_eq!(reported_paths, vec!["customer", "tax_rate"]);
 
-    let contains_filter =
-        InvoiceOrder::rule(|o| o.customer.contains("Acme.") && o.region == "NA");
+    let contains_filter = InvoiceOrder::rule(|o| o.customer.contains("Acme.") && o.region == "NA");
     let cedar_when = linqr_cedar::when(&contains_filter).unwrap();
     let cedar_rendered = cedar_when.to_string();
     assert!(
@@ -838,9 +826,13 @@ async fn satellites_rules_garde_cedar_and_multi_relation_guard_join_work_togethe
     );
 
     let sqlite_db = Sqlite::in_memory().unwrap();
-    let sq_orders_owned = sqlite_db.create_table_named::<InvoiceOrder>("orders").unwrap();
+    let sq_orders_owned = sqlite_db
+        .create_table_named::<InvoiceOrder>("orders")
+        .unwrap();
     sqlite_db.insert_named("orders", &orders).unwrap();
-    let sq_lines_owned = sqlite_db.create_table_named::<InvoiceLine>("lines").unwrap();
+    let sq_lines_owned = sqlite_db
+        .create_table_named::<InvoiceLine>("lines")
+        .unwrap();
     sqlite_db.insert_named("lines", &lines).unwrap();
     let sq_orders = &sq_orders_owned;
     let sq_lines = &sq_lines_owned;

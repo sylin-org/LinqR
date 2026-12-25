@@ -49,10 +49,10 @@ fn rebind_rows_to_template_enums(
         if let (ExprNode::Field(fid), ValueKind::Enum(meta)) = (&node.op, node.ty.kind) {
             let idx = fid.0 as usize;
             for row in &mut rows {
-                if let Some(Scalar::Sym(sym)) = row.get(idx) {
-                    if let Some(rebound) = enum_value(meta, sym.name()) {
-                        row[idx] = rebound;
-                    }
+                if let Some(Scalar::Sym(sym)) = row.get(idx)
+                    && let Some(rebound) = enum_value(meta, sym.name())
+                {
+                    row[idx] = rebound;
                 }
             }
         }
@@ -66,10 +66,10 @@ fn rebind_params_to_template_enums(params: &[Scalar], nodes: &[TypedNode]) -> Ve
         match (&node.op, node.ty.kind) {
             (ExprNode::Param(pid), ValueKind::Enum(meta)) => {
                 let idx = pid.0 as usize;
-                if let Some(Scalar::Sym(sym)) = out.get(idx) {
-                    if let Some(rebound) = enum_value(meta, sym.name()) {
-                        out[idx] = rebound;
-                    }
+                if let Some(Scalar::Sym(sym)) = out.get(idx)
+                    && let Some(rebound) = enum_value(meta, sym.name())
+                {
+                    out[idx] = rebound;
                 }
             }
             (ExprNode::InSet(fid, pid), _) => {
@@ -77,10 +77,10 @@ fn rebind_params_to_template_enums(params: &[Scalar], nodes: &[TypedNode]) -> Ve
                     let idx = pid.0 as usize;
                     if let Some(Scalar::List(items)) = out.get_mut(idx) {
                         for item in items {
-                            if let Scalar::Sym(sym) = item {
-                                if let Some(rebound) = enum_value(meta, sym.name()) {
-                                    *item = rebound;
-                                }
+                            if let Scalar::Sym(sym) = item
+                                && let Some(rebound) = enum_value(meta, sym.name())
+                            {
+                                *item = rebound;
                             }
                         }
                     }
@@ -92,15 +92,18 @@ fn rebind_params_to_template_enums(params: &[Scalar], nodes: &[TypedNode]) -> Ve
     out
 }
 
-fn restore_output_enums(rows: Vec<Vec<Scalar>>, schema: &'static linqr::entity::Schema) -> Vec<Vec<Scalar>> {
+fn restore_output_enums(
+    rows: Vec<Vec<Scalar>>,
+    schema: &'static linqr::entity::Schema,
+) -> Vec<Vec<Scalar>> {
     rows.into_iter()
         .map(|mut row| {
             if row.len() == schema.columns.len() {
                 for (val, col) in row.iter_mut().zip(&schema.columns) {
-                    if let (Scalar::Sym(sym), Some(variants)) = (val.clone(), col.variants) {
-                        if let Some(orig) = enum_value(EnumMeta { variants }, sym.name()) {
-                            *val = orig;
-                        }
+                    if let (Scalar::Sym(sym), Some(variants)) = (val.clone(), col.variants)
+                        && let Some(orig) = enum_value(EnumMeta { variants }, sym.name())
+                    {
+                        *val = orig;
                     }
                 }
             }
@@ -113,7 +116,10 @@ impl ConformanceTarget for ReferenceDriver {
     const NAME: &'static str = "ReferenceDriver";
 
     fn execute_template_rows<T: TckEntity>(
-        &self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar],
+        &self,
+        seed: &[T],
+        tpl: &PhysicalTemplate,
+        params: &[Scalar],
     ) -> Result<Vec<T>, StorageError> {
         let rows = self.execute_projected(seed, tpl, params)?;
         decode_rows(restore_output_enums(rows, T::schema()))
@@ -163,14 +169,12 @@ impl ConformanceTarget for ReferenceDriver {
         // Restore canonical schema enum variants on aggregate outputs when original variants exist:
         if let TerminalDemand::Aggregate(ops) = &tpl.demand {
             for (val, op) in vals.iter_mut().zip(ops) {
-                if let (Scalar::Sym(sym), Some(expr)) = (val.clone(), op.expr()) {
-                    if let ExprNode::Field(fid) = tpl.node(expr) {
-                        if let Some(variants) = T::schema().col(*fid).variants {
-                            if let Some(orig) = enum_value(EnumMeta { variants }, sym.name()) {
-                                *val = orig;
-                            }
-                        }
-                    }
+                if let (Scalar::Sym(sym), Some(expr)) = (val.clone(), op.expr())
+                    && let ExprNode::Field(fid) = tpl.node(expr)
+                    && let Some(variants) = T::schema().col(*fid).variants
+                    && let Some(orig) = enum_value(EnumMeta { variants }, sym.name())
+                {
+                    *val = orig;
                 }
             }
         }
@@ -251,9 +255,29 @@ fn a_driver_that_rejects_everything_is_not_compliant() {
 #[test]
 fn a_total_order_is_compared_as_a_sequence_and_anything_else_as_a_bag() {
     use linqr_store::OrderState::*;
-    assert!(rows_match_by_order_state(&[1, 2, 2], &[2, 1, 2], UnorderedBag));
-    assert!(rows_match_by_order_state(&[1, 2, 2], &[2, 1, 2], PartialOrder));
-    assert!(!rows_match_by_order_state(&[1, 2, 2], &[2, 1, 2], TotalOrder));
-    assert!(!rows_match_by_order_state(&[1, 2, 2], &[1, 1, 2], UnorderedBag));
-    assert!(!rows_match_by_order_state(&[1, 2], &[1, 2, 2], UnorderedBag));
+    assert!(rows_match_by_order_state(
+        &[1, 2, 2],
+        &[2, 1, 2],
+        UnorderedBag
+    ));
+    assert!(rows_match_by_order_state(
+        &[1, 2, 2],
+        &[2, 1, 2],
+        PartialOrder
+    ));
+    assert!(!rows_match_by_order_state(
+        &[1, 2, 2],
+        &[2, 1, 2],
+        TotalOrder
+    ));
+    assert!(!rows_match_by_order_state(
+        &[1, 2, 2],
+        &[1, 1, 2],
+        UnorderedBag
+    ));
+    assert!(!rows_match_by_order_state(
+        &[1, 2],
+        &[1, 2, 2],
+        UnorderedBag
+    ));
 }

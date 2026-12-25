@@ -123,9 +123,7 @@ fn format_filter(filter: &WireFilter, parent_prec: u8) -> String {
         WireFilter::Not { not } => {
             // `not not x` needs no parens; `not (a and b)` / `not (a or b)` needs parens.
             let inner = match not.as_ref() {
-                WireFilter::Not { .. } | WireFilter::Predicate { .. } => {
-                    format_filter(not, 0)
-                }
+                WireFilter::Not { .. } | WireFilter::Predicate { .. } => format_filter(not, 0),
                 WireFilter::And { .. } | WireFilter::Or { .. } => {
                     format!("({})", format_filter(not, 0))
                 }
@@ -137,11 +135,9 @@ fn format_filter(filter: &WireFilter, parent_prec: u8) -> String {
             WireOp::IsNotNull => format!("{field} is not null"),
             WireOp::In => {
                 let items = match value {
-                    Some(Value::Array(arr)) => arr
-                        .iter()
-                        .map(format_value)
-                        .collect::<Vec<_>>()
-                        .join(", "),
+                    Some(Value::Array(arr)) => {
+                        arr.iter().map(format_value).collect::<Vec<_>>().join(", ")
+                    }
                     Some(other) => format_value(other),
                     None => String::new(),
                 };

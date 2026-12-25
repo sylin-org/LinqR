@@ -1,15 +1,15 @@
 use crate::udf::{engine, register_checked_functions};
 use crate::{
-    column_name, compile_cached_counted_sqlite, compile_cached_sqlite, quote_ident, table_name,
-    validate_and_bind_params, PlaceholderStyle, SqliteArtifact, SqliteRefusal,
+    PlaceholderStyle, SqliteArtifact, SqliteRefusal, column_name, compile_cached_counted_sqlite,
+    compile_cached_sqlite, quote_ident, table_name, validate_and_bind_params,
 };
 use linqr::{AsyncAdapter, AsyncCursor, BoxFuture, Queryable, RunFacts, SyncCursor};
 use linqr_store::{
-    canonical_finite_f64, enum_value, exact_int_to_f64, AsyncDriver, ColType, DriverBase,
-    ExecutionPlan, FieldId, PhysicalRequest, PhysicalTemplate, Scalar, Schema,
-    StorageError, SyncDriver, Table, ValueKind, ValueType,
+    AsyncDriver, ColType, DriverBase, ExecutionPlan, FieldId, PhysicalRequest, PhysicalTemplate,
+    Scalar, Schema, StorageError, SyncDriver, Table, ValueKind, ValueType, canonical_finite_f64,
+    enum_value, exact_int_to_f64,
 };
-use rusqlite::{types::Value as SqlValue, Connection};
+use rusqlite::{Connection, types::Value as SqlValue};
 
 mod session;
 use session::{Batch, Session};
@@ -61,7 +61,10 @@ pub struct SqliteDriver<F = AsyncAdapter> {
 
 impl<F> Clone for SqliteDriver<F> {
     fn clone(&self) -> Self {
-        Self { inner: self.inner.clone(), family: std::marker::PhantomData }
+        Self {
+            inner: self.inner.clone(),
+            family: std::marker::PhantomData,
+        }
     }
 }
 
@@ -86,7 +89,10 @@ impl SqliteDriver {
 
     /// Use the calling thread for queries against this same connection.
     pub fn blocking(&self) -> linqr_store::Db<'static, SqliteDriver<linqr::SyncAdapter>> {
-        linqr_store::Db::new(SqliteDriver { inner: self.inner.clone(), family: std::marker::PhantomData })
+        linqr_store::Db::new(SqliteDriver {
+            inner: self.inner.clone(),
+            family: std::marker::PhantomData,
+        })
     }
 }
 
@@ -96,7 +102,11 @@ impl<F: 'static> SqliteDriver<F> {
     /// poisoned. SQLite keeps the connection consistent, so later callers proceed, as the
     /// worker thread does.
     fn lock_conn(&self) -> Result<MutexGuard<'_, Session>, StorageError> {
-        let mut session = self.inner.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut session = self
+            .inner
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         session.reap();
         Ok(session)
     }
@@ -135,10 +145,11 @@ impl<F: 'static> SqliteDriver<F> {
     ) -> BoxFuture<'static, Result<R, StorageError>> {
         let driver = self.clone();
         Box::pin(async move {
-            driver.submit(move |conn, slot| slot.complete(job(conn)))?.await
+            driver
+                .submit(move |conn, slot| slot.complete(job(conn)))?
+                .await
         })
     }
-
 }
 
 impl<F: 'static> SqliteDriver<F>
@@ -262,7 +273,10 @@ pub struct SqliteCursor {
 
 impl SqliteCursor {
     fn new<F>(driver: SqliteDriver<F>) -> Self {
-        let driver = SqliteDriver { inner: driver.inner, family: std::marker::PhantomData };
+        let driver = SqliteDriver {
+            inner: driver.inner,
+            family: std::marker::PhantomData,
+        };
         Self {
             driver,
             token: Some(Arc::new(())),
@@ -322,7 +336,10 @@ impl AsyncCursor for SqliteCursor {
     fn output_total(&self) -> Option<u64> {
         self.total
     }
-    fn poll_next_item(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Self::Item>, Self::Error>> {
+    fn poll_next_item(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<Self::Item>, Self::Error>> {
         if self.batch.needs_refill() {
             if self.refill.is_none() {
                 let key = self.key();
@@ -419,7 +436,13 @@ impl DriverBase for SqliteDriver<linqr::SyncAdapter> {
 
     fn explain_request(&self, req: PhysicalRequest<'_>, description: String) -> Self::Explanation {
         let conn = self.lock_conn()?;
-        explain_on_conn(&conn, &req.template, &req.params, req.relations, description)
+        explain_on_conn(
+            &conn,
+            &req.template,
+            &req.params,
+            req.relations,
+            description,
+        )
     }
 
     fn explain_error(error: StorageError) -> Self::Explanation {
@@ -540,8 +563,7 @@ impl AsyncDriver<'static> for SqliteDriver {
             let (artifact, _) =
                 compile_cached_sqlite(&template).map_err(StorageError::unsupported)?;
             let count = exec_scalar_u64_on_conn(conn, &artifact, &relations, &params)?;
-            usize::try_from(count)
-                .map_err(|_| StorageError::engine("row count exceeds usize::MAX"))
+            usize::try_from(count).map_err(|_| StorageError::engine("row count exceeds usize::MAX"))
         })
     }
 
@@ -584,7 +606,6 @@ impl AsyncDriver<'static> for SqliteDriver {
     }
 }
 
-
 impl linqr_store::VerifySchema for SqliteDriver<linqr::SyncAdapter> {
     type Verification = Result<(), StorageError>;
 
@@ -607,7 +628,7 @@ fn verify_sqlite_on_conn(
     schema: &'static Schema,
     table: &str,
 ) -> Result<(), StorageError> {
-    use linqr_store::sql::{verify_sqlite_catalog, SqliteColumnInfo};
+    use linqr_store::sql::{SqliteColumnInfo, verify_sqlite_catalog};
     let quoted = quote_ident(table);
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_xinfo({quoted})"))
@@ -671,7 +692,13 @@ fn verify_sqlite_on_conn(
         )
         .ok();
 
-    verify_sqlite_catalog(table, schema, &columns, &unique_indexes, create_sql.as_deref())
+    verify_sqlite_catalog(
+        table,
+        schema,
+        &columns,
+        &unique_indexes,
+        create_sql.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -701,7 +728,7 @@ mod tests {
 
     #[tokio::test]
     async fn worker_decodes_from_native_cells() {
-        use linqr::{FromRow, DecodeError, entity::RowAccess};
+        use linqr::{DecodeError, FromRow, entity::RowAccess};
         struct Thread(thread::ThreadId);
         impl FromRow for Thread {
             const WIDTH: usize = 1;
@@ -716,12 +743,14 @@ mod tests {
         let db = crate::Sqlite::in_memory().unwrap();
         db.create_table::<Sample>().unwrap();
         db.insert_one(&Sample { id: 17 }).unwrap();
-        let (tpl, params) = linqr_store::lower_to_physical(
-            None, &Sample::plan(), linqr::Fetch::All,
-        ).unwrap();
-        let rows = db.driver().clone()
+        let (tpl, params) =
+            linqr_store::lower_to_physical(None, &Sample::plan(), linqr::Fetch::All).unwrap();
+        let rows = db
+            .driver()
+            .clone()
             .query_decoded_async::<Thread>(tpl, params, vec![table_name(Sample::schema())], false)
-            .await.unwrap();
+            .await
+            .unwrap();
         assert_ne!(rows[0].0, thread::current().id());
     }
 
@@ -748,12 +777,7 @@ mod tests {
         let monitor = || Monitor::new().on_start(|_| panic!("unpolled execution started"));
         drop(table.observe(monitor()).count().into_future());
         drop(table.measure().count());
-        drop(
-            table
-                .observe(monitor())
-                .seek_after(None, 0)
-                .into_future(),
-        );
+        drop(table.observe(monitor()).seek_after(None, 0).into_future());
         assert!(driver.inner.worker.lock().unwrap().is_none());
 
         let mut rows = table.order_by(|r| r.id).rows();
@@ -761,10 +785,12 @@ mod tests {
             {
                 let _busy = driver.lock_conn()?;
                 let mut waiting = std::pin::pin!(rows.next());
-                assert!(waiting
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending());
+                assert!(
+                    waiting
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
             }
             assert!(!rows.is_closed());
             assert_eq!(rows.position(), expected - 1);
@@ -783,16 +809,19 @@ mod tests {
         let events = Mutex::new(Vec::new());
         {
             let _busy = driver.lock_conn()?;
-            let mut opening = table.observe(
-                Monitor::new()
-                    .on_start(|_| events.lock().unwrap().push("start"))
-                    .on_cancel(|_| events.lock().unwrap().push("cancel")),
-            ).rows();
+            let mut opening = table
+                .observe(
+                    Monitor::new()
+                        .on_start(|_| events.lock().unwrap().push("start"))
+                        .on_cancel(|_| events.lock().unwrap().push("cancel")),
+                )
+                .rows();
             let mut wait = std::pin::pin!(opening.next());
-            assert!(wait
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending());
+            assert!(
+                wait.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
         }
         assert_eq!(*events.lock().unwrap(), ["start", "cancel"]);
         Ok(())
@@ -825,10 +854,11 @@ mod tests {
             // The remaining buffered rows can be read, but the next refill must wait.
             let _busy = driver.lock_conn()?;
             let mut page = std::pin::pin!(rows.pull(CURSOR_BUFFER_CAP));
-            assert!(page
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending());
+            assert!(
+                page.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
         }
         assert_eq!(rows.position(), 2);
         assert_eq!(rows.next().await?, Some(3));
@@ -838,7 +868,9 @@ mod tests {
         );
         assert!(matches!(
             rows.next().await,
-            Err(PageError::Source(StorageError::Eval(linqr::EvalError::DivisionByZero)))
+            Err(PageError::Source(StorageError::Eval(
+                linqr::EvalError::DivisionByZero
+            )))
         ));
         assert!(matches!(rows.next().await, Err(PageError::Closed)));
         assert!(rows.report().is_none());
@@ -856,12 +888,7 @@ mod tests {
         let driver = SqliteDriver::from_connection(Connection::open_in_memory()?)?;
         let table = driver.blocking().create_table::<Sample>()?;
         driver.insert(&(1..=64).map(|id| Sample { id }).collect::<Vec<_>>())?;
-        let reader = || {
-            table
-                .order_by(|r| r.id)
-                .select(|r| r.id)
-                .rows()
-        };
+        let reader = || table.order_by(|r| r.id).select(|r| r.id).rows();
         let mut first = reader();
         let mut second = reader();
         assert_eq!(first.next()?, Some(1));
@@ -885,15 +912,11 @@ mod tests {
 
     #[test]
     fn an_idle_reader_bounds_decoded_rows_and_keeps_one_worker() {
-        use linqr_store::{lower_to_physical, Fetch};
+        use linqr_store::{Fetch, lower_to_physical};
         let driver = SqliteDriver::from_connection(Connection::open_in_memory().unwrap()).unwrap();
         driver.create_table_named::<Sample>("samples").unwrap();
-        let (template, params) = lower_to_physical(
-            None,
-            &linqr::Plan::<Sample>::new(),
-            Fetch::All,
-        )
-        .unwrap();
+        let (template, params) =
+            lower_to_physical(None, &linqr::Plan::<Sample>::new(), Fetch::All).unwrap();
         let worker_id = || {
             driver
                 .submit(|_, reply| reply.complete(Ok(thread::current().id())))
@@ -940,10 +963,12 @@ mod tests {
             {
                 let _busy = driver.lock_conn().unwrap();
                 let mut pending = std::pin::pin!(AsyncCursor::next_item(&mut cursor));
-                assert!(pending
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending());
+                assert!(
+                    pending
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
             }
             assert_eq!(
                 SyncCursor::next_item(&mut cursor).unwrap(),

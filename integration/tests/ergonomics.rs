@@ -90,10 +90,7 @@ async fn std_string_len_vs_chars_count_fidelity_across_memory_and_sqlite() -> an
     let mem_4_chars: Vec<Product> = catalog
         .query(|p| p.name.chars().count() == 4usize)
         .collect::<Vec<_>>()?;
-    let sql_4_chars: Vec<Product> = db
-        .query(|p| p.name.chars().count() == 4usize)
-        .all()
-        .await?;
+    let sql_4_chars: Vec<Product> = db.query(|p| p.name.chars().count() == 4usize).all().await?;
     assert_eq!(mem_4_chars, sql_4_chars);
     assert_eq!(sql_4_chars.len(), 1);
     assert_eq!(sql_4_chars[0].name, "Café");
@@ -134,7 +131,11 @@ async fn destination_inference_into_iterator_and_tokio_spawn_send() -> anyhow::R
     }
     assert_eq!(catalog.query(|p| p.available).count()?, 2);
     assert!(catalog.query(|p| p.tier == Tier::Vip).exists()?);
-    let first: Option<Product> = db.query(|p| p.available).order_by(|p| p.price).first().await?;
+    let first: Option<Product> = db
+        .query(|p| p.available)
+        .order_by(|p| p.price)
+        .first()
+        .await?;
     assert_eq!(count, 2);
     assert!(exists);
     assert_eq!(first.unwrap().id, 1);

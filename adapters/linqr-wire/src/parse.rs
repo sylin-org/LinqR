@@ -23,13 +23,13 @@ fn parse_signed_int(field: &str, col: &ColumnDef, value: &Value) -> Result<Scala
         });
     };
 
-    if let ScalarDomain::Signed { min, max } = col.domain {
-        if signed < min || signed > max {
-            return Err(WireError::ValueOutOfRange {
-                field: field.to_owned(),
-                detail: format!("{signed} is outside [{min}, {max}]"),
-            });
-        }
+    if let ScalarDomain::Signed { min, max } = col.domain
+        && (signed < min || signed > max)
+    {
+        return Err(WireError::ValueOutOfRange {
+            field: field.to_owned(),
+            detail: format!("{signed} is outside [{min}, {max}]"),
+        });
     }
     Ok(Scalar::I64(signed))
 }
@@ -60,13 +60,13 @@ fn parse_unsigned_int(field: &str, col: &ColumnDef, value: &Value) -> Result<Sca
         });
     };
 
-    if let ScalarDomain::Unsigned { min, max } = col.domain {
-        if unsigned < min || unsigned > max {
-            return Err(WireError::ValueOutOfRange {
-                field: field.to_owned(),
-                detail: format!("{unsigned} is outside [{min}, {max}]"),
-            });
-        }
+    if let ScalarDomain::Unsigned { min, max } = col.domain
+        && (unsigned < min || unsigned > max)
+    {
+        return Err(WireError::ValueOutOfRange {
+            field: field.to_owned(),
+            detail: format!("{unsigned} is outside [{min}, {max}]"),
+        });
     }
     Ok(Scalar::U64(unsigned))
 }
@@ -127,24 +127,30 @@ fn parse_f64(field: &str, col: &ColumnDef, value: &Value) -> Result<Scalar, Wire
 }
 
 fn parse_hex(field: &str, hex: &str) -> Result<Vec<u8>, WireError> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err(WireError::TypeMismatch {
             field: field.to_owned(),
             expected: "even-length hex byte string".into(),
             detail: format!("got odd length {}", hex.len()),
         });
     }
-    hex.as_bytes().chunks_exact(2).enumerate().map(|(i, pair)| {
-        let digit = |b: u8| (b as char).to_digit(16);
-        match (digit(pair[0]), digit(pair[1])) {
-            (Some(hi), Some(lo)) => Ok((hi * 16 + lo) as u8),
-            _ => Err(WireError::TypeMismatch {
-                field: field.to_owned(),
-                expected: "hex byte string".into(),
-                detail: format!("invalid hex pair at byte {}", 2 * i),
-            }),
-        }
-    }).collect()
+    hex.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .enumerate()
+        .map(|(i, pair)| {
+            let digit = |b: u8| (b as char).to_digit(16);
+            match (digit(pair[0]), digit(pair[1])) {
+                (Some(hi), Some(lo)) => Ok((hi * 16 + lo) as u8),
+                _ => Err(WireError::TypeMismatch {
+                    field: field.to_owned(),
+                    expected: "hex byte string".into(),
+                    detail: format!("invalid hex pair at byte {}", 2 * i),
+                }),
+            }
+        })
+        .collect()
 }
 
 fn b64_std_val(b: u8) -> Option<u8> {
@@ -168,11 +174,11 @@ fn parse_base64(field: &str, input: &str) -> Result<Vec<u8>, WireError> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return Err(err("base64 length must be a multiple of 4"));
     }
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let is_last = (idx + 1) * 4 == bytes.len();
         let a = b64_std_val(chunk[0]).ok_or_else(|| err("invalid base64 character"))?;
         let b = b64_std_val(chunk[1]).ok_or_else(|| err("invalid base64 character"))?;
@@ -214,7 +220,12 @@ fn parse_bytes(field: &str, value: &Value) -> Result<Scalar, WireError> {
     // base64 spells different bytes in each, so base64 is read only when the prefix asks.
     let bytes = match s.strip_prefix("base64:") {
         Some(b64) => parse_base64(field, b64)?,
-        None => parse_hex(field, s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s))?,
+        None => parse_hex(
+            field,
+            s.strip_prefix("0x")
+                .or_else(|| s.strip_prefix("0X"))
+                .unwrap_or(s),
+        )?,
     };
     Ok(Scalar::Bytes(bytes))
 }
@@ -245,7 +256,10 @@ fn parse_iso_date_str(field: &str, s: &str) -> Result<Date, WireError> {
     let Some(year_len) = bytes.len().checked_sub(6).filter(|&len| len >= 4) else {
         return Err(syntax_err());
     };
-    if bytes[year_len] != b'-' || bytes[year_len + 3] != b'-' || !bytes[..year_len].iter().all(u8::is_ascii_digit) {
+    if bytes[year_len] != b'-'
+        || bytes[year_len + 3] != b'-'
+        || !bytes[..year_len].iter().all(u8::is_ascii_digit)
+    {
         return Err(syntax_err());
     }
     let month = parse_two_digits(&bytes[year_len + 1..year_len + 3]).ok_or_else(syntax_err)?;
@@ -317,11 +331,7 @@ fn parse_rfc3339_str(field: &str, s: &str) -> Result<Timestamp, WireError> {
                 });
             }
             let secs = i64::from(off_h) * 3600 + i64::from(off_m) * 60;
-            if *sign == b'-' {
-                -secs
-            } else {
-                secs
-            }
+            if *sign == b'-' { -secs } else { secs }
         }
         _ => return Err(syntax_err()),
     };
@@ -366,13 +376,13 @@ fn parse_timestamp(field: &str, col: &ColumnDef, value: &Value) -> Result<Scalar
             });
         }
     };
-    if let ScalarDomain::Timestamp { min, max } = col.domain {
-        if us < min || us > max {
-            return Err(WireError::ValueOutOfRange {
-                field: field.to_owned(),
-                detail: format!("{us} is outside [{min}, {max}]"),
-            });
-        }
+    if let ScalarDomain::Timestamp { min, max } = col.domain
+        && (us < min || us > max)
+    {
+        return Err(WireError::ValueOutOfRange {
+            field: field.to_owned(),
+            detail: format!("{us} is outside [{min}, {max}]"),
+        });
     }
     Ok(Scalar::Timestamp(us))
 }
@@ -441,7 +451,11 @@ fn parse_decimal(field: &str, value: &Value) -> Result<Scalar, WireError> {
     }
 }
 
-pub(crate) fn parse_non_null_scalar(field: &str, col: &ColumnDef, value: &Value) -> Result<Scalar, WireError> {
+pub(crate) fn parse_non_null_scalar(
+    field: &str,
+    col: &ColumnDef,
+    value: &Value,
+) -> Result<Scalar, WireError> {
     match col.ty {
         ColType::I64 => parse_signed_int(field, col, value),
         ColType::U64 => parse_unsigned_int(field, col, value),
@@ -465,7 +479,9 @@ pub(crate) fn parse_non_null_scalar(field: &str, col: &ColumnDef, value: &Value)
             if matches!(col.domain, ScalarDomain::Char) && s.chars().count() != 1 {
                 return Err(WireError::ValueOutOfRange {
                     field: field.to_owned(),
-                    detail: format!("char column requires a single Unicode scalar value, got `{s}`"),
+                    detail: format!(
+                        "char column requires a single Unicode scalar value, got `{s}`"
+                    ),
                 });
             }
             Ok(Scalar::Str(s.to_owned()))
@@ -480,13 +496,13 @@ pub(crate) fn parse_non_null_scalar(field: &str, col: &ColumnDef, value: &Value)
                 });
             };
             let days = parse_iso_date_str(field, s)?.days();
-            if let ScalarDomain::Date { min, max } = col.domain {
-                if days < min || days > max {
-                    return Err(WireError::ValueOutOfRange {
-                        field: field.to_owned(),
-                        detail: format!("date `{s}` is outside column domain"),
-                    });
-                }
+            if let ScalarDomain::Date { min, max } = col.domain
+                && (days < min || days > max)
+            {
+                return Err(WireError::ValueOutOfRange {
+                    field: field.to_owned(),
+                    detail: format!("date `{s}` is outside column domain"),
+                });
             }
             Ok(Scalar::Date(days))
         }
@@ -554,14 +570,13 @@ pub(crate) fn parse_non_null_scalar(field: &str, col: &ColumnDef, value: &Value)
                     detail: format!("got {value}"),
                 });
             };
-            let ord = variants
-                .iter()
-                .position(|v| *v == name)
-                .ok_or_else(|| WireError::TypeMismatch {
+            let ord = variants.iter().position(|v| *v == name).ok_or_else(|| {
+                WireError::TypeMismatch {
                     field: field.to_owned(),
                     expected: format!("enum variant ({})", variants.join(" | ")),
                     detail: format!("unknown variant `{name}`"),
-                })?;
+                }
+            })?;
             Ok(Scalar::Sym(SymVal {
                 ord: ord as u16,
                 variants,
@@ -574,4 +589,3 @@ pub(crate) fn parse_non_null_scalar(field: &str, col: &ColumnDef, value: &Value)
         }),
     }
 }
-

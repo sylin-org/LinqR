@@ -2,10 +2,11 @@ use crate::map_sqlx_error;
 use futures_core::Stream;
 use linqr::RunFacts;
 use linqr_store::{
-    decode_from_access, AsyncCursor, DecodeError, FromRow, RowAccess, Scalar, StorageError, ValueType,
+    AsyncCursor, DecodeError, FromRow, RowAccess, Scalar, StorageError, ValueType,
+    decode_from_access,
 };
-use std::future::poll_fn;
 use std::collections::VecDeque;
+use std::future::poll_fn;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use tokio::sync::{mpsc, oneshot};
@@ -17,16 +18,27 @@ pub(super) trait NativeRow {
     fn count_at(&self, idx: usize) -> Result<i64, StorageError>;
 
     fn scalars(&self, outputs: &[ValueType]) -> Result<Vec<Scalar>, StorageError> {
-        outputs.iter().enumerate().map(|(i, &ty)| self.cell(i, ty)).collect()
+        outputs
+            .iter()
+            .enumerate()
+            .map(|(i, &ty)| self.cell(i, ty))
+            .collect()
     }
 
     fn decode_into<Out: FromRow>(&self, outputs: &[ValueType]) -> Result<Out, StorageError>
     where
         Self: Sized,
     {
-        let mut access = Cells { row: self, outputs, col: 0, storage_err: None };
+        let mut access = Cells {
+            row: self,
+            outputs,
+            col: 0,
+            storage_err: None,
+        };
         decode_from_access::<Out, _>(&mut access).map_err(|err| {
-            access.storage_err.unwrap_or_else(|| StorageError::engine(err))
+            access
+                .storage_err
+                .unwrap_or_else(|| StorageError::engine(err))
         })
     }
 }
@@ -74,7 +86,8 @@ impl RowSink {
                 return Ok(());
             };
             let first = first.map_err(map_sqlx_error)?;
-            let total = u64::try_from(first.count_at(outputs.len())?).map_err(StorageError::engine)?;
+            let total =
+                u64::try_from(first.count_at(outputs.len())?).map_err(StorageError::engine)?;
             let decoded = first.scalars(outputs)?;
             if self.start.send(Some(total)).is_err() || self.rows.send(decoded).await.is_err() {
                 return Ok(());
@@ -83,7 +96,9 @@ impl RowSink {
             return Ok(());
         }
         while !self.rows.is_closed() {
-            let Some(row) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await else { break };
+            let Some(row) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await else {
+                break;
+            };
             let row = row.map_err(map_sqlx_error)?;
             if self.rows.send(row.scalars(outputs)?).await.is_err() {
                 break;
@@ -143,7 +158,10 @@ impl SqlxCursor {
         match started.await {
             Ok(total) => {
                 cursor.total = total;
-                Ok((total.map_or_else(RunFacts::unknown, RunFacts::output), cursor))
+                Ok((
+                    total.map_or_else(RunFacts::unknown, RunFacts::output),
+                    cursor,
+                ))
             }
             Err(_) => {
                 cursor.finish_worker().await?;
@@ -168,10 +186,15 @@ impl SqlxCursor {
     pub(super) fn buffered(rows: Vec<Vec<Scalar>>, counted: bool) -> (RunFacts, Self) {
         let total = counted.then_some(rows.len() as u64);
         let facts = total.map_or_else(RunFacts::unknown, RunFacts::output);
-        (facts, Self {
-            inner: CursorInner::Buffered { rows: VecDeque::from(rows) },
-            total,
-        })
+        (
+            facts,
+            Self {
+                inner: CursorInner::Buffered {
+                    rows: VecDeque::from(rows),
+                },
+                total,
+            },
+        )
     }
 
     async fn finish_worker(&mut self) -> Result<(), StorageError> {
@@ -198,7 +221,10 @@ impl AsyncCursor for SqlxCursor {
         self.total
     }
 
-    fn poll_next_item(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Self::Item>, Self::Error>> {
+    fn poll_next_item(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<Self::Item>, Self::Error>> {
         match &mut self.inner {
             CursorInner::Stream { rows, .. } => {
                 if let Some(row) = ready!(rows.poll_recv(cx)) {
@@ -231,9 +257,11 @@ mod tests {
         );
         {
             let mut next = cursor.next_item();
-            assert!(Pin::new(&mut next)
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending());
+            assert!(
+                Pin::new(&mut next)
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
         }
         release.send(()).unwrap();
         assert!(matches!(

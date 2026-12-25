@@ -1,5 +1,9 @@
 # ADR 0023: Unified column protocol and single-pass rule lowering
 
+> [Current API](../QUICKSHEET.md) · Use `T::value(|row| row.field)` to name a calculation. See [the query reference](../QUERY.md) for field types and capture limits.
+>
+> The decision below retains its original terminology.
+
 ## Status
 
 Accepted.

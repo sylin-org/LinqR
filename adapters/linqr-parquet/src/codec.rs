@@ -7,17 +7,17 @@ use arrow_array::builder::{
     UInt64Builder,
 };
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array,
-    FixedSizeBinaryArray, FixedSizeListArray, Float32Array, Float64Array, Int16Array, Int32Array,
-    Int64Array, Int8Array, LargeBinaryArray, LargeStringArray, RecordBatch, StringArray,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
+    FixedSizeListArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    LargeBinaryArray, LargeStringArray, RecordBatch, StringArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
+    UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit};
 use bytes::Bytes;
 use linqr::ir::{ColType, ColumnDef, FieldId};
 use linqr::{Decimal, DecodeError, Queryable};
-use linqr_store::{enum_value, FieldValue, Real, Scalar, Schema, StorageError};
+use linqr_store::{FieldValue, Real, Scalar, Schema, StorageError, enum_value};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
@@ -32,10 +32,10 @@ pub fn parquet_column_name(col: &ColumnDef) -> String {
     if let Some(name) = col.note("parquet", "column") {
         return name.to_owned();
     }
-    if col.path.len() == 1 {
-        if let Some(name) = col.note("relational", "column") {
-            return name.to_owned();
-        }
+    if col.path.len() == 1
+        && let Some(name) = col.note("relational", "column")
+    {
+        return name.to_owned();
     }
     col.path.join(".")
 }
@@ -59,9 +59,11 @@ pub fn arrow_type_for(ty: ColType) -> Result<DataType, StorageError> {
             Arc::new(ArrowField::new("item", DataType::Float32, false)),
             i32::from(dim),
         ),
-        other => return Err(StorageError::unsupported(ParquetRefusal::UnsupportedType(
-            format!("unsupported Arrow column type {other:?}"),
-        ))),
+        other => {
+            return Err(StorageError::unsupported(ParquetRefusal::UnsupportedType(
+                format!("unsupported Arrow column type {other:?}"),
+            )));
+        }
     })
 }
 
@@ -70,7 +72,13 @@ pub fn arrow_schema_for(schema: &'static Schema) -> Result<Arc<ArrowSchema>, Sto
     let fields: Vec<ArrowField> = schema
         .columns
         .iter()
-        .map(|col| Ok(ArrowField::new(parquet_column_name(col), arrow_type_for(col.ty)?, col.nullable)))
+        .map(|col| {
+            Ok(ArrowField::new(
+                parquet_column_name(col),
+                arrow_type_for(col.ty)?,
+                col.nullable,
+            ))
+        })
         .collect::<Result<_, StorageError>>()?;
     Ok(Arc::new(ArrowSchema::new(fields)))
 }
@@ -141,8 +149,9 @@ pub fn entities_to_record_batch<T: Queryable>(rows: &[T]) -> Result<RecordBatch,
                     match row.field_scalar(fid) {
                         Scalar::Null => b.append_null(),
                         Scalar::Decimal(d) => {
-                            b.append_value(d.to_ordered_bytes())
-                                .map_err(|e| StorageError::engine(ParquetRefusal::InvalidParquet(e.to_string())))?;
+                            b.append_value(d.to_ordered_bytes()).map_err(|e| {
+                                StorageError::engine(ParquetRefusal::InvalidParquet(e.to_string()))
+                            })?;
                         }
                         other => return Err(unexpected_scalar(col, &other)),
                     }
@@ -183,7 +192,8 @@ pub fn entities_to_record_batch<T: Queryable>(rows: &[T]) -> Result<RecordBatch,
                 Arc::new(b.finish())
             }
             ColType::Timestamp => {
-                let mut b = TimestampMicrosecondBuilder::with_capacity(num_rows).with_timezone("UTC");
+                let mut b =
+                    TimestampMicrosecondBuilder::with_capacity(num_rows).with_timezone("UTC");
                 for row in rows {
                     match row.field_scalar(fid) {
                         Scalar::Null => b.append_null(),
@@ -212,8 +222,9 @@ pub fn entities_to_record_batch<T: Queryable>(rows: &[T]) -> Result<RecordBatch,
                     match row.field_scalar(fid) {
                         Scalar::Null => b.append_null(),
                         Scalar::Uuid(u) => {
-                            b.append_value(u.to_be_bytes())
-                                .map_err(|e| StorageError::engine(ParquetRefusal::InvalidParquet(e.to_string())))?;
+                            b.append_value(u.to_be_bytes()).map_err(|e| {
+                                StorageError::engine(ParquetRefusal::InvalidParquet(e.to_string()))
+                            })?;
                         }
                         other => return Err(unexpected_scalar(col, &other)),
                     }
@@ -244,7 +255,9 @@ pub fn entities_to_record_batch<T: Queryable>(rows: &[T]) -> Result<RecordBatch,
                             }
                             for &c in v.iter() {
                                 if !c.is_finite() {
-                                    return Err(StorageError::value(ParquetRefusal::NonFiniteFloat));
+                                    return Err(StorageError::value(
+                                        ParquetRefusal::NonFiniteFloat,
+                                    ));
                                 }
                                 b.values().append_value(if c == 0.0 { 0.0 } else { c });
                             }
@@ -259,7 +272,7 @@ pub fn entities_to_record_batch<T: Queryable>(rows: &[T]) -> Result<RecordBatch,
             other => {
                 return Err(StorageError::unsupported(ParquetRefusal::UnsupportedType(
                     format!("{other:?}"),
-                )))
+                )));
             }
         };
         columns.push(arr);
@@ -429,9 +442,9 @@ pub(crate) fn decode_cell<'a>(
         }
         ColType::Text => {
             if let Some(a) = arr.as_any().downcast_ref::<StringArray>() {
-                return Ok(FieldValue::Text(a.value(i).into()))
+                return Ok(FieldValue::Text(a.value(i).into()));
             } else if let Some(a) = arr.as_any().downcast_ref::<LargeStringArray>() {
-                return Ok(FieldValue::Text(a.value(i).into()))
+                return Ok(FieldValue::Text(a.value(i).into()));
             } else {
                 return Err(type_mismatch_err(
                     col_def,
@@ -460,9 +473,9 @@ pub(crate) fn decode_cell<'a>(
         }
         ColType::Bytes => {
             if let Some(a) = arr.as_any().downcast_ref::<BinaryArray>() {
-                return Ok(FieldValue::Bytes(a.value(i).into()))
+                return Ok(FieldValue::Bytes(a.value(i).into()));
             } else if let Some(a) = arr.as_any().downcast_ref::<LargeBinaryArray>() {
-                return Ok(FieldValue::Bytes(a.value(i).into()))
+                return Ok(FieldValue::Bytes(a.value(i).into()));
             } else {
                 return Err(type_mismatch_err(
                     col_def,

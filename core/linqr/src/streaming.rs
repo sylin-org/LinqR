@@ -1,7 +1,7 @@
 //! Incremental evaluation of a plan over an ordered sequence of arriving rows.
 
 use crate::entity::{FromRow, Queryable};
-use crate::ir::{eval_expr, EvalError, LogicalPlan, LogicalStage, Plan, Scalar};
+use crate::ir::{EvalError, LogicalPlan, LogicalStage, Plan, Scalar, eval_expr};
 
 use crate::collections::prepared::ScanPosition;
 
@@ -27,10 +27,16 @@ impl<T: Queryable> StreamingStages<T> {
                 LogicalStage::Filter(_) | LogicalStage::Skip(_) | LogicalStage::Take(_) => {}
                 LogicalStage::Sort(_) => return Err(StreamBarrier::Sort),
                 LogicalStage::Group(spec) if spec.distinct => return Err(StreamBarrier::Distinct),
-                LogicalStage::Group(_) => return Err(StreamBarrier::Group),
+                LogicalStage::Group(_) | LogicalStage::GroupWindow(_) => {
+                    return Err(StreamBarrier::Group);
+                }
             }
         }
-        Ok(Self { position: ScanPosition::for_stream(&plan), plan, errored: false })
+        Ok(Self {
+            position: ScanPosition::for_stream(&plan),
+            plan,
+            errored: false,
+        })
     }
 
     pub fn is_done(&self) -> bool {
@@ -131,7 +137,10 @@ mod tests {
         let plan = Plan::<Item>::new().query(|i| i.id / i.denom > 0);
         let mut sel = StreamingSelection::new(plan).unwrap();
         assert!(!sel.is_done());
-        assert_eq!(sel.push(Item { id: 4, denom: 2 }).unwrap(), Some(Item { id: 4, denom: 2 }));
+        assert_eq!(
+            sel.push(Item { id: 4, denom: 2 }).unwrap(),
+            Some(Item { id: 4, denom: 2 })
+        );
         assert!(!sel.is_done());
         assert!(sel.push(Item { id: 4, denom: 0 }).is_err());
         assert!(sel.is_done());
@@ -176,9 +185,10 @@ mod tests {
 
         // Direct test of Group::build preserving the caller's arena across unwind.
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = crate::group::Group::<Item, i64>::build(&mut plan, |_g| -> crate::group::Count {
-                panic!("boom in group select");
-            });
+            let _ =
+                crate::group::Group::<Item, i64>::build(&mut plan, |_g| -> crate::group::Count {
+                    panic!("boom in group select");
+                });
         }));
         assert!(res.is_err());
         assert_eq!(plan.logical.arena().nodes.len(), before_nodes);

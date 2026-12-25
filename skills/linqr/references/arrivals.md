@@ -4,7 +4,7 @@ Use when an API cursor, event subscription, or sensor supplies a stream of new o
 
 ## Choosing a consumption pattern
 
-- Single handler: capture a rule before polling and run `Feed::new(incoming).matching(&rule).try_for_each(handler).await?`. The async handler receives an owned row and returns a `Result` whose error type converts from `FeedError`, completing before the next item is polled.
+- Single handler: capture a rule before polling and run `Feed::new(incoming).query(rule.test()).try_for_each(handler).await?`. The async handler receives an owned row and returns a `Result` whose error type converts from `FeedError`, completing before the next item is polled.
 - Multiple independent handlers: apply the shared condition once, register each branch with `Router`, route each item once, and run every matching handler (one item may trigger multiple handlers).
 - Running total: save `let total = rule.count();` and read `feed.running().ask(&total)` with `try_next().await?`. Remember that editing an earlier item cannot subtract from an arrival count.
 

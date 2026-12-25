@@ -6,9 +6,10 @@ Use when an application asks several questions over the same rows. Start with `l
 
 | If the caller changes... | Save | Bind |
 | --- | --- | --- |
-| The answer (count, list, audit) | `Ticket::rule(...)` | `source.matching(&rule)` |
+| The source of a saved rule | `let waiting = Ticket::rule(...);` | `waiting.on(source)` or `source.query(waiting.test())` after another stage |
 | The source of an ordered or projected list | `Ticket::rule(...)` followed by stages | `plan.on(source)` |
 | The source of a total or summary | A terminal on a detached rule or plan | `source.ask(&question)` |
+| A reusable value calculation | `let total = OrderItem::value(\|i\| i.price * i.qty);` | `items.select(&total)` or `items.sum(&total)` |
 
 For a one-off list, `tickets.query(|t| t.open).all()?` suffices. Save
 the definition when another caller needs it. A saved question holds
@@ -68,15 +69,15 @@ fn main() -> Result<(), linqr::EvalError> {
     // Apply the tenant scope before any caller stages.
     let tenant_rule = Ticket::rule(|t| t.tenant_id == 42);
     let tenant = tickets.under(&tenant_rule);
-    assert_eq!((&tenant).ask(&workload)?, (3, 24));
+    assert_eq!(tenant.ask(&workload)?, (3, 24));
 
-    let summaries = tenant.matching(&unassigned)
+    let summaries = tenant.query(unassigned.test())
         .order_by(|t| t.points.desc())
         .select(|t| Summary(t.id, t.points)).all()?;
     assert_eq!(summaries, vec![Summary { id: 3, points: 13 }, Summary { id: 1, points: 3 }]);
 
     // q! captures multi-branch expressions and struct literals in one AST pass.
-    let added = tenant.matching(&newly_included)
+    let added = tenant.query(newly_included.test())
         .select(q!(|t| Summary {
             id: t.id,
             points: if t.priority == Priority::Critical { t.points * 2 } else { t.points },
@@ -86,8 +87,8 @@ fn main() -> Result<(), linqr::EvalError> {
     assert!(tickets[0].non_negative());
     let policy = Ticket::policy();
     let points = policy.rule("POINTS").expect("declared above");
-    assert!(!tenant.matching(points.failing()).exists()?);
-    assert!((&tenant).audit(&policy)?.is_empty());
+    assert!(!tenant.query(points.failing().test()).exists()?);
+    assert!(tenant.audit(&policy)?.is_empty());
     Ok(())
 }
 ```
@@ -102,17 +103,25 @@ fn main() -> Result<(), linqr::EvalError> {
   constructor like `Summary(t.id, t.points)`. Inside `q!`, a struct literal
   also works.
 - A non-nullable `id` supplies the key for `find(key)`. Mark custom or
-  composite key fields with `#[linqr(key)]`. Enable `uuid`, `chrono`,
-  `time` or `rust_decimal` when using those column types.
+  composite key fields with `#[linqr(key)]`, and non-persisted runtime fields
+  with `#[linqr(skip)]` (optionally `#[linqr(skip, default = "expr")]`).
+  Enable `uuid`, `chrono`, `time`, `jiff` or `rust_decimal` when using those
+  column types.
 - Check stage order with a closed ticket at the front. `take(2).query(...)`
   can yield fewer than two open tickets. `query(...).take(2)` fills the page
   if enough qualify. Add an ID tiebreaker when ordering affects membership.
+  For per-group Top-K, use `group_by(..).top(n, key)` / `.bottom(n, key)` or
+  `group_by(..).order_by(..).skip(..).take(..)`.
 - Unprojected rows from a borrowed vector or slice are references. Use
-  `into_source()` for owned items. Borrow a scoped handle as `(&tenant)`
-  when running several queries.
+  `into_source()` for owned items. Reusable `scoped` / `under` handles
+  auto-borrow across repeated queries (`tenant.query(..)`, `tenant.ask(..)`),
+  and `under` accepts borrowed or owned rules and permits.
 - `first()` gives the first match if present. `exactly(1)` asks whether
-  exactly one row qualifies. `None == None` is true. Ordered comparisons
-  with either operand missing are false. Enum ordering follows declaration
-  order even when canonical symbols use `#[linqr(rename_all = "snake_case")]`.
+  exactly one row qualifies. `None == None` is true; ordered comparisons
+  with either operand missing are false. `Option` columns support
+  `is_some_and`, `is_none_or`, `unwrap_or`, `unwrap_or_default`, `map`, and
+  `and_then` (and `Option<NestedStruct>` supports `is_some_and`/`is_none_or`).
+  Enum ordering follows declaration order even when canonical symbols use
+  `#[linqr(rename_all = "snake_case")]`.
 
 For differences between filters and counterexamples, use [rule changes](rules.md).

@@ -26,34 +26,36 @@ where
                 let fetch_right = right_leaf.clone();
                 let fetch_on = on_res.clone();
                 let fetch_post = post_plan.clone();
-                let fetch: SyncLeafFn<'a> = Arc::new(move |caller_needed, caller_pushdown, budget| {
-                    let on_expr = match &fetch_on {
-                        Ok(expr) => expr,
-                        Err(err) => return Err(SeamError::Eval(err.clone())),
-                    };
-                    fetch_post.validate()?;
-                    let (left_needed, step) = JoinStep::semi(
-                        on_expr,
-                        fetch_left.width,
-                        fetch_right.width,
-                        caller_needed,
-                        &fetch_post,
-                        budget.clone(),
-                    );
-                    let left_pruned = (fetch_left.fetch)(&left_needed, caller_pushdown, budget)?;
-                    if left_pruned.is_empty() {
-                        return Ok(Vec::new());
-                    }
-                    let left_rows = expand_rows(left_pruned, &left_needed, fetch_left.width);
-                    let right_rows = step.fetch(&fetch_right, &left_rows)?;
-                    let filtered_left = step.retain(left_rows, &right_rows, presence)?;
-                    let (_, post_rows) =
-                        eval_scalar_stages(&fetch_post, filtered_left, Fetch::All)?;
-                    Ok(post_rows
-                        .into_iter()
-                        .map(|r| shrink_expanded_row(r, caller_needed))
-                        .collect())
-                });
+                let fetch: SyncLeafFn<'a> =
+                    Arc::new(move |caller_needed, caller_pushdown, budget| {
+                        let on_expr = match &fetch_on {
+                            Ok(expr) => expr,
+                            Err(err) => return Err(SeamError::Eval(err.clone())),
+                        };
+                        fetch_post.validate()?;
+                        let (left_needed, step) = JoinStep::semi(
+                            on_expr,
+                            fetch_left.width,
+                            fetch_right.width,
+                            caller_needed,
+                            &fetch_post,
+                            budget.clone(),
+                        );
+                        let left_pruned =
+                            (fetch_left.fetch)(&left_needed, caller_pushdown, budget)?;
+                        if left_pruned.is_empty() {
+                            return Ok(Vec::new());
+                        }
+                        let left_rows = expand_rows(left_pruned, &left_needed, fetch_left.width);
+                        let right_rows = step.fetch(&fetch_right, &left_rows)?;
+                        let filtered_left = step.retain(left_rows, &right_rows, presence)?;
+                        let (_, post_rows) =
+                            eval_scalar_stages(&fetch_post, filtered_left, Fetch::All)?;
+                        Ok(post_rows
+                            .into_iter()
+                            .map(|r| shrink_expanded_row(r, caller_needed))
+                            .collect())
+                    });
 
                 let stream_left = left_leaf;
                 let stream_right = right_leaf;
@@ -408,7 +410,9 @@ impl<'a, Shape: Queryable> Executor for JoinedSource<SeamSyncBackend<'a>, Shape>
         plan.validate()?;
         let needed = join_fields(self.tree(), plan, false);
         if let Some(mut selection) = bounded_count(plan) {
-            if selection.exhausted() { return Ok(0); }
+            if selection.exhausted() {
+                return Ok(0);
+            }
             let mut stream = open_tree_stream_sync(self.tree(), &needed)?;
             let mut count = 0;
             while !selection.exhausted() {

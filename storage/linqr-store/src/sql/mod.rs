@@ -58,9 +58,7 @@ fn sqlite_type_matches(col_ty: linqr::entity::ColType, decl_type: &str) -> bool 
         | linqr::entity::ColType::U64
         | linqr::entity::ColType::Bool
         | linqr::entity::ColType::Timestamp
-        | linqr::entity::ColType::Date => {
-            up.contains("INT") || up == "BOOL" || up == "BOOLEAN"
-        }
+        | linqr::entity::ColType::Date => up.contains("INT") || up == "BOOL" || up == "BOOLEAN",
         linqr::entity::ColType::Text | linqr::entity::ColType::Sym => {
             up.contains("CHAR") || up.contains("CLOB") || up.contains("TEXT")
         }
@@ -109,7 +107,9 @@ fn sqlite_collations(ddl: &str) -> std::collections::BTreeMap<String, String> {
             }
             '/' if chars.next_if_eq(&'*').is_some() => {
                 while let Some(ch) = chars.next() {
-                    if ch == '*' && chars.next_if_eq(&'/').is_some() { break; }
+                    if ch == '*' && chars.next_if_eq(&'/').is_some() {
+                        break;
+                    }
                 }
             }
             '(' => depth += 1,
@@ -121,17 +121,23 @@ fn sqlite_collations(ddl: &str) -> std::collections::BTreeMap<String, String> {
             '"' | '`' | '[' | '\'' => {
                 let end = if c == '[' { ']' } else { c };
                 while let Some(ch) = chars.next() {
-                    if ch == end && (end == ']' || chars.next_if_eq(&end).is_none()) { break; }
+                    if ch == end && (end == ']' || chars.next_if_eq(&end).is_none()) {
+                        break;
+                    }
                     token.push(ch);
                 }
             }
             _ if word(&c) => {
                 token.push(c);
-                while let Some(ch) = chars.next_if(word) { token.push(ch); }
+                while let Some(ch) = chars.next_if(word) {
+                    token.push(ch);
+                }
             }
             _ => continue,
         }
-        if depth != 1 || token.is_empty() { continue; }
+        if depth != 1 || token.is_empty() {
+            continue;
+        }
         token.make_ascii_uppercase();
         if let Some(column) = &name {
             if collate {
@@ -190,8 +196,10 @@ pub fn verify_sqlite_catalog(
                 actual_nullable: true,
             }));
         }
-        if matches!(col.ty, linqr::entity::ColType::Text | linqr::entity::ColType::Sym)
-            && let Some(actual) = collations.get(&expected_name.to_ascii_uppercase())
+        if matches!(
+            col.ty,
+            linqr::entity::ColType::Text | linqr::entity::ColType::Sym
+        ) && let Some(actual) = collations.get(&expected_name.to_ascii_uppercase())
             && actual != "BINARY"
         {
             return Err(StorageError::engine(SchemaDrift::CollationMismatch {
@@ -219,10 +227,7 @@ pub fn verify_sqlite_catalog(
 
         let pk_matches = pk_cols == expected_keys;
         let idx_matches = unique_indexes.iter().any(|idx_cols| {
-            let mut sorted: Vec<String> = idx_cols
-                .iter()
-                .map(|c| c.to_ascii_lowercase())
-                .collect();
+            let mut sorted: Vec<String> = idx_cols.iter().map(|c| c.to_ascii_lowercase()).collect();
             sorted.sort();
             sorted == expected_keys
         });

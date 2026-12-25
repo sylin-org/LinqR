@@ -1,7 +1,7 @@
 use super::{Change, ChangeKind, Entries, EntryKind, FileEntry};
 use futures_core::Stream;
-use linqr::ir::{Delta, Plan};
 use linqr::Rule;
+use linqr::ir::{Delta, Plan};
 use linqr_stream::{FeedError, RowStream};
 use notify::{EventKind, RecursiveMode, Watcher};
 use std::collections::BTreeMap;
@@ -9,11 +9,11 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, UNIX_EPOCH};
-use tokio::sync::mpsc::{channel, Receiver as Rows, Sender};
+use tokio::sync::mpsc::{Receiver as Rows, Sender, channel};
 
 pub(crate) fn error(kind: ErrorKind, msg: impl ToString) -> FeedError {
     FeedError::Input(kind, msg.to_string())
@@ -96,17 +96,21 @@ impl Entries {
             emit_self,
         }) = stack.pop()
         {
-            if let Some(dir_entry) = &entry {
-                if let Ok(ft) = dir_entry.file_type() {
-                    let kind = kind_from_file_type(ft);
-                    if kind != EntryKind::Directory
-                        && (!emit_self || self.kind.is_some_and(|wanted| wanted != kind))
-                    {
-                        continue;
-                    }
+            if let Some(dir_entry) = &entry
+                && let Ok(ft) = dir_entry.file_type()
+            {
+                let kind = kind_from_file_type(ft);
+                if kind != EntryKind::Directory
+                    && (!emit_self || self.kind.is_some_and(|wanted| wanted != kind))
+                {
+                    continue;
                 }
             }
-            let meta = match entry.as_ref().map(|e| e.metadata()).unwrap_or_else(|| path.symlink_metadata()) {
+            let meta = match entry
+                .as_ref()
+                .map(|e| e.metadata())
+                .unwrap_or_else(|| path.symlink_metadata())
+            {
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 res => res.map_err(|e| io_error(&path, e))?,
             };
@@ -313,7 +317,9 @@ impl Stream for DeltaStream {
     type Item = Result<Delta<FileEntry>, FeedError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let Some(input) = self.input.as_mut() else { return Poll::Ready(None) };
+        let Some(input) = self.input.as_mut() else {
+            return Poll::Ready(None);
+        };
         let next = std::task::ready!(input.as_mut().poll_row(cx));
         if let Some(left) = &mut self.remaining {
             *left -= 1;
@@ -402,12 +408,14 @@ fn selected_inventory(
     Ok(inventory)
 }
 
+type FileDeltaPair = (Vec<Delta<FileEntry>>, Vec<Delta<FileEntry>>);
+
 fn merge_delta(
     filter: &Rule<FileEntry>,
     remaining: &mut Inventory,
     mut old: Inventory,
     current: Inventory,
-) -> Result<(Vec<Delta<FileEntry>>, Vec<Delta<FileEntry>>), FeedError> {
+) -> Result<FileDeltaPair, FeedError> {
     let mut upserts = BTreeMap::new();
     for (key, file) in current {
         let prev = old.remove(&key);
@@ -563,10 +571,11 @@ fn ensure_hub(root: &Path) -> Result<(Arc<RootHub>, PathBuf), FeedError> {
         let callback = move |event: notify::Result<notify::Event>| {
             let mut targets = targets.lock().unwrap_or_else(|e| e.into_inner());
             targets.retain(|subscriber| {
-                if let Ok(event) = &event {
-                    if matches!(event.kind, EventKind::Access(_)) && !event.need_rescan() {
-                        return true;
-                    }
+                if let Ok(event) = &event
+                    && matches!(event.kind, EventKind::Access(_))
+                    && !event.need_rescan()
+                {
+                    return true;
                 }
                 match &subscriber.target {
                     SignalTarget::Thread {
@@ -718,7 +727,8 @@ fn watch_deltas<T: Send + 'static, M: linqr::ir::WholeRowMode + Send + 'static>(
         if tx.blocking_send(Message::Ready).is_err() {
             return Ok(());
         }
-        let send = |delta: Delta<FileEntry>| tx.blocking_send(Message::Row(map_delta(delta))).is_ok();
+        let send =
+            |delta: Delta<FileEntry>| tx.blocking_send(Message::Row(map_delta(delta))).is_ok();
         let mut previous = Inventory::new();
         let (_, added) = merge_delta(&filter, &mut previous, Inventory::new(), initial)?;
         for delta in added {
@@ -805,17 +815,26 @@ mod tests {
         let input = Input::new(Box::new(move |rows, _wake, signals| {
             rows.blocking_send(Message::Ready).unwrap();
             let entry = FileEntry {
-                path: "one".into(), name: "one".into(), extension: None,
-                kind: EntryKind::File, depth: 1, size: 0, modified_ns: None, readonly: false,
+                path: "one".into(),
+                name: "one".into(),
+                extension: None,
+                kind: EntryKind::File,
+                depth: 1,
+                size: 0,
+                modified_ns: None,
+                readonly: false,
             };
-            rows.blocking_send(Message::Row(Delta::Entered(entry))).unwrap();
+            rows.blocking_send(Message::Row(Delta::Entered(entry)))
+                .unwrap();
             let _ = signals.recv();
             let _ = done.send(());
             Ok(())
         }));
         let mut deltas = DeltaStream::new(input).take(1);
         assert!(matches!(deltas.next().await, Some(Ok(Delta::Entered(_)))));
-        stopped.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        stopped
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
         assert!(deltas.next().await.is_none());
     }
 

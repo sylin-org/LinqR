@@ -3,7 +3,7 @@
 
 use crate::tokenizer::Token;
 use crate::{
-    ClauseBag, ClauseKind, Clause, Codec, CodecError, ColumnEntry, DecodedQuery, EntityEntry,
+    Clause, ClauseBag, ClauseKind, Codec, CodecError, ColumnEntry, DecodedQuery, EntityEntry,
     NestedClause, RESERVED_KEYWORDS, Span, closest_match,
 };
 use linqr::entity::{ColType, ScalarDomain};
@@ -12,6 +12,7 @@ use linqr_wire::{
     WireTerminal,
 };
 use serde_json::{Number, Value};
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 pub(crate) fn parse_query(
@@ -84,7 +85,10 @@ impl<'a> Parser<'a> {
                     self.next();
                     let once = |seen| {
                         if seen {
-                            Err(CodecError::DuplicateClause { clause: clause.into(), span: tok.span })
+                            Err(CodecError::DuplicateClause {
+                                clause: clause.into(),
+                                span: tok.span,
+                            })
                         } else {
                             Ok(())
                         }
@@ -129,7 +133,11 @@ impl<'a> Parser<'a> {
                         }
                         "count" | "exists" => {
                             once(query.terminal.is_some())?;
-                            query.terminal = Some(if clause == "count" { WireTerminal::Count } else { WireTerminal::Exists });
+                            query.terminal = Some(if clause == "count" {
+                                WireTerminal::Count
+                            } else {
+                                WireTerminal::Exists
+                            });
                         }
                         _ => unreachable!(),
                     }
@@ -144,15 +152,9 @@ impl<'a> Parser<'a> {
                     let tok = self.next().unwrap();
                     if rhs.is_empty() && !rhs_quoted {
                         return Err(CodecError::Syntax {
-                            message: format!(
-                                "missing value for clause `{}` after `=`",
-                                spec.name
-                            ),
+                            message: format!("missing value for clause `{}` after `=`", spec.name),
                             span: tok.span,
-                            hint: spec
-                                .value_hint
-                                .as_ref()
-                                .map(|h| format!("expected <{h}>")),
+                            hint: spec.value_hint.as_ref().map(|h| format!("expected <{h}>")),
                         });
                     }
                     self.record_value_clause(spec, rhs, tok.span, &mut clauses)?;
@@ -192,7 +194,10 @@ impl<'a> Parser<'a> {
                         }
                         ClauseKind::KeyValue => {
                             return Err(CodecError::Syntax {
-                                message: format!("clause `{}` requires `key=value` syntax", spec.name),
+                                message: format!(
+                                    "clause `{}` requires `key=value` syntax",
+                                    spec.name
+                                ),
                                 span: kw.span,
                                 hint: Some(format!("write `{}=<value>`", spec.name)),
                             });
@@ -250,10 +255,7 @@ impl<'a> Parser<'a> {
         {
             found.clone()
         } else {
-            let suggestion = closest_match(
-                raw_val,
-                spec.allowed_values.iter().map(String::as_str),
-            );
+            let suggestion = closest_match(raw_val, spec.allowed_values.iter().map(String::as_str));
             return Err(CodecError::InvalidClauseValue {
                 clause: spec.name.clone(),
                 value: raw_val.to_owned(),
@@ -377,20 +379,33 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_select(&mut self, span: Span) -> Result<Vec<String>, CodecError> {
-        self.field_list("select", span, |f| f.project, |col, _, _| Ok(col.canonical.clone()))
+        self.field_list(
+            "select",
+            span,
+            |f| f.project,
+            |col, _, _| Ok(col.canonical.clone()),
+        )
     }
 
     fn parse_orderby(&mut self, span: Span) -> Result<Vec<WireSort>, CodecError> {
         let mut seen = HashSet::new();
-        self.field_list("orderby", span, |f| f.sort, |col, span, dir| {
-            if !seen.insert(col.canonical.as_str()) {
-                return Err(CodecError::DuplicateClause {
-                    clause: format!("orderby {}", col.canonical),
-                    span,
-                });
-            }
-            Ok(WireSort { field: col.canonical.clone(), dir })
-        })
+        self.field_list(
+            "orderby",
+            span,
+            |f| f.sort,
+            |col, span, dir| {
+                if !seen.insert(col.canonical.as_str()) {
+                    return Err(CodecError::DuplicateClause {
+                        clause: format!("orderby {}", col.canonical),
+                        span,
+                    });
+                }
+                Ok(WireSort {
+                    field: col.canonical.clone(),
+                    dir,
+                })
+            },
+        )
     }
 
     // The text tokenizer separates commas. CLI arguments may keep commas
@@ -398,7 +413,7 @@ impl<'a> Parser<'a> {
     // literal values and host arguments keep their original boundaries.
     fn field_list<R>(
         &mut self,
-        clause: &str,
+        clause: &'static str,
         span: Span,
         allows: fn(&linqr_wire::OfferedField) -> bool,
         mut item: impl FnMut(&'a ColumnEntry, Span, WireSortDir) -> Result<R, CodecError>,
@@ -420,7 +435,11 @@ impl<'a> Parser<'a> {
             }
             for piece in tok.text.split_inclusive(|c| !tok.quoted && c == ',') {
                 let separator = !tok.quoted && piece.ends_with(',');
-                let word = if separator { &piece[..piece.len() - 1] } else { piece };
+                let word = if separator {
+                    &piece[..piece.len() - 1]
+                } else {
+                    piece
+                };
                 let direction = if clause == "orderby" && pending.is_some() && !tok.quoted {
                     match word {
                         d if d.eq_ignore_ascii_case("asc") => Some(WireSortDir::Asc),
@@ -441,7 +460,7 @@ impl<'a> Parser<'a> {
                     });
                 }
                 if !word.is_empty() && direction.is_none() {
-                    let col = self.resolve_column(word, tok.span, allows)?;
+                    let col = self.resolve_column(word, tok.span, clause, allows)?;
                     if separator {
                         fields.push(item(col, tok.span, WireSortDir::Asc)?);
                     } else {
@@ -458,7 +477,10 @@ impl<'a> Parser<'a> {
             return Err(CodecError::Syntax {
                 message: format!("expected at least one field name after `{clause}`"),
                 span,
-                hint: Some(format!("valid fields: {}", self.entity.valid_field_names(allows).join(", "))),
+                hint: Some(format!(
+                    "valid fields: {}",
+                    self.entity.valid_field_names(allows).join(", ")
+                )),
             });
         }
         if comma {
@@ -585,7 +607,7 @@ impl<'a> Parser<'a> {
 
         // 1. Compact inline operator form (e.g. `status=up`, `working_set_mb>=500`, `name~chrome`).
         if let Some((field_raw, op, val_raw, val_quoted)) = split_inline_predicate(tok) {
-            let col = self.resolve_column(field_raw, tok.span, |f| f.filter)?;
+            let col = self.resolve_column(field_raw, tok.span, "where", |f| f.filter)?;
             let (raw_val, quoted, val_span) = if val_raw.is_empty() && !val_quoted {
                 // Allow `field= value` when operator is glued to field but space precedes value.
                 let Some(next_tok) = self.next() else {
@@ -608,7 +630,7 @@ impl<'a> Parser<'a> {
         }
 
         // 2. Spaced predicate form (`<field> <op> [<value>]`).
-        let col = self.resolve_column(&tok.text, tok.span, |f| f.filter)?;
+        let col = self.resolve_column(&tok.text, tok.span, "where", |f| f.filter)?;
         let Some(op_tok) = self.next() else {
             return Err(CodecError::Syntax {
                 message: format!("expected an operator after field `{}`", col.canonical),
@@ -656,9 +678,15 @@ impl<'a> Parser<'a> {
     fn parse_wire_op(&mut self, op_tok: &Token) -> Result<WireOp, CodecError> {
         if op_tok.quoted {
             return Err(CodecError::Syntax {
-                message: format!("unexpected quoted token `{}` where operator was expected", op_tok.text),
+                message: format!(
+                    "unexpected quoted token `{}` where operator was expected",
+                    op_tok.text
+                ),
                 span: op_tok.span,
-                hint: Some("use an unquoted operator such as `=`, `gt`, `contains`, `in`, or `is null`".into()),
+                hint: Some(
+                    "use an unquoted operator such as `=`, `gt`, `contains`, `in`, or `is null`"
+                        .into(),
+                ),
             });
         }
         let lower = op_tok.text.to_ascii_lowercase();
@@ -701,7 +729,10 @@ impl<'a> Parser<'a> {
                         WireOp::IsNotNull
                     } else {
                         return Err(CodecError::Syntax {
-                            message: format!("expected `null` after `is not`, found `{}`", null_tok.text),
+                            message: format!(
+                                "expected `null` after `is not`, found `{}`",
+                                null_tok.text
+                            ),
                             span: null_tok.span,
                             hint: Some("use `is not null`".into()),
                         });
@@ -881,9 +912,7 @@ impl<'a> Parser<'a> {
         self.in_values_total += 1;
         if self.in_values_total > MAX_IN_VALUES {
             return Err(CodecError::Complexity {
-                message: format!(
-                    "`in` lists exceed maximum total of {MAX_IN_VALUES} values"
-                ),
+                message: format!("`in` lists exceed maximum total of {MAX_IN_VALUES} values"),
             });
         }
         Ok(())
@@ -903,9 +932,24 @@ impl<'a> Parser<'a> {
             .is_some_and(|t| !t.quoted && t.text.eq_ignore_ascii_case(kw))
     }
 
-    fn resolve_column(&self, field: &str, span: Span, allows: fn(&linqr_wire::OfferedField) -> bool) -> Result<&'a ColumnEntry, CodecError> {
+    fn resolve_column(
+        &self,
+        field: &str,
+        span: Span,
+        clause: &'static str,
+        allows: fn(&linqr_wire::OfferedField) -> bool,
+    ) -> Result<&'a ColumnEntry, CodecError> {
         if let Some(col) = self.entity.lookup_column(field) {
-            return Ok(col);
+            if allows(&col.field) || !self.entity.delivery_supports_clause(clause) {
+                return Ok(col);
+            }
+            return Err(CodecError::DisallowedField {
+                entity: self.entity.name.clone(),
+                field: col.canonical.clone(),
+                clause,
+                valid_fields: self.entity.valid_field_names(allows),
+                span,
+            });
         }
         let valid_fields = self.entity.valid_field_names(allows);
         let suggestion = closest_match(field, valid_fields.iter().map(String::as_str));
@@ -920,11 +964,13 @@ impl<'a> Parser<'a> {
 
     fn unknown_top_level_token(&self, tok: &Token) -> CodecError {
         // Suggest against relational clause keywords + registered host clauses.
-        let candidates = RESERVED_KEYWORDS.iter().copied().filter(|kw| self.entity.offers(kw)).chain(
-            self.codec.clauses.iter().flat_map(|c| {
+        let candidates = RESERVED_KEYWORDS
+            .iter()
+            .copied()
+            .filter(|kw| self.entity.offers(kw))
+            .chain(self.codec.clauses.iter().flat_map(|c| {
                 std::iter::once(c.name.as_str()).chain(c.aliases.iter().map(String::as_str))
-            }),
-        );
+            }));
         let lookup_word = split_inline_kv(tok).map_or(tok.text.as_str(), |(lhs, _, _)| lhs);
         let suggestion = closest_match(lookup_word, candidates);
 
@@ -1143,23 +1189,21 @@ fn parse_literal(
             Ok(Value::from(v))
         }
         ColType::F64 => {
-            let f = raw
-                .parse::<f64>()
-                .ok()
-                .filter(|v| v.is_finite())
-                .ok_or_else(|| CodecError::InvalidLiteral {
+            let trimmed = raw.trim();
+            let normalized =
+                normalize_json_float(trimmed).ok_or_else(|| CodecError::InvalidLiteral {
                     field: col.canonical.clone(),
                     expected: "finite floating-point number".into(),
                     raw: raw.to_owned(),
                     span,
                 })?;
-            let normalized = if f == 0.0 { 0.0 } else { f };
-            let num = Number::from_f64(normalized).ok_or_else(|| CodecError::InvalidLiteral {
-                field: col.canonical.clone(),
-                expected: "finite floating-point number".into(),
-                raw: raw.to_owned(),
-                span,
-            })?;
+            let num: Number =
+                serde_json::from_str(&normalized).map_err(|_| CodecError::InvalidLiteral {
+                    field: col.canonical.clone(),
+                    expected: "finite floating-point number".into(),
+                    raw: raw.to_owned(),
+                    span,
+                })?;
             Ok(Value::Number(num))
         }
         ColType::Text => Ok(Value::String(raw.to_owned())),
@@ -1179,9 +1223,7 @@ fn parse_literal(
             })
         }
         ColType::Timestamp => {
-            if !quoted
-                && let Ok(ts) = raw.parse::<i64>()
-            {
+            if !quoted && let Ok(ts) = raw.parse::<i64>() {
                 return Ok(Value::from(ts));
             }
             Ok(Value::String(raw.to_owned()))
@@ -1191,4 +1233,60 @@ fn parse_literal(
         }
         _ => Ok(Value::String(raw.to_owned())),
     }
+}
+
+/// Normalize decimal/float syntax to strict JSON number syntax while preserving
+/// exact digit spelling for `serde_json/arbitrary_precision` validation.
+fn normalize_json_float(raw: &str) -> Option<Cow<'_, str>> {
+    if raw.is_empty() || !raw.is_ascii() {
+        return None;
+    }
+    let (neg, body) = if let Some(rest) = raw.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = raw.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, raw)
+    };
+    if body.is_empty() {
+        return None;
+    }
+    let needs_zero = body.starts_with('.');
+    let normalized: Cow<'_, str> = if needs_zero {
+        Cow::Owned(format!("{}0{body}", if neg { "-" } else { "" }))
+    } else if raw.starts_with('+') {
+        Cow::Borrowed(body)
+    } else {
+        Cow::Borrowed(raw)
+    };
+    let s = normalized
+        .as_ref()
+        .strip_prefix('-')
+        .unwrap_or(normalized.as_ref());
+    let (mantissa, exp) = match s.find(['e', 'E']) {
+        Some(idx) => (&s[..idx], Some(&s[idx + 1..])),
+        None => (s, None),
+    };
+    let (int_part, frac_part) = match mantissa.find('.') {
+        Some(idx) => (&mantissa[..idx], Some(&mantissa[idx + 1..])),
+        None => (mantissa, None),
+    };
+    if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if int_part.len() > 1 && int_part.starts_with('0') {
+        return None;
+    }
+    if let Some(frac) = frac_part
+        && (frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    if let Some(exp) = exp {
+        let digits = exp.strip_prefix(['+', '-']).unwrap_or(exp);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    Some(normalized)
 }

@@ -58,10 +58,10 @@ bridge can use `linqr` directly. The core is what the project is measured by.
    `IntoSelect`). Do not move the trait onto the argument: an untyped `|p|` then loses its
    parameter type and fails with `E0282`. Guard:
    `core/linqr/tests/ui/naive_arg_trait_loses_closure_inference.rs`.
-   Bind a saved rule with `source.matching(&rule)`. In a predicate position, `rule.test()`
-   lends the captured condition through the existing closure bound. Keep field
-   offsets and parameter rebinding in expression import. Avoid a second set of
-   overloads for named conditions.
+   Use `source.query(&ready)` for a condition named with `T::value`. Use
+   `rule.test()` for a frozen predicate under the same closure bound. Share its
+   plan at the source. Let expression import handle field offsets and parameter
+   rebinding in a larger expression.
 
 3. **`PhysicalTemplate` holds no runtime value** (`linqr-store`). It carries the schema,
    expression nodes, parameter kinds, blocks and demand. Parameter values travel beside it as
@@ -112,11 +112,13 @@ bridge can use `linqr` directly. The core is what the project is measured by.
   and failure. Keep any `CARGO_TARGET_DIR` override inside the ignored `target/`.
   Run Python helpers with `-B`. See
   [build artifacts](CONTRIBUTING.md#build-artifacts).
-- **Break and rebuild throughout [LinqR:Prelude](VISION.md#prelude).** Until `1.0.0`,
-  give backward compatibility no weight in public or internal changes. Remove obsolete
-  APIs, duplicate representations and compatibility shims. Update all affected tiers, examples,
-  tests and documentation in the same change. Communicate breaking changes to
-  downstream users with a before/after example and any change in meaning.
+- **Keep the [public API](docs/QUICKSHEET.md) steady.** During
+  [LinqR:Prelude](VISION.md#prelude), use the current syntax as the baseline.
+  Prefer internal simplification. Change a public call when a concrete use case
+  exposes a problem with meaning, correctness or cost. Remove the old path and
+  any duplicate representations. Update affected tiers, examples, tests and
+  documentation together. Record the before and after in the roadmap, including
+  any change in meaning. Avoid compatibility aliases.
 - **Start with the business requirement.** The simplest expression of that
   requirement should be the most natural way to write it in LinqR. Each new
   concept must earn its place through a new requirement. Write the everyday
@@ -202,8 +204,9 @@ cargo audit --file examples/tickets/Cargo.lock
 cargo audit --file examples/eligibility/Cargo.lock
 cargo audit --file examples/review_queue/Cargo.lock
 cargo audit --file examples/artifact_watch/Cargo.lock
+cargo audit --file examples/disk_monitor/Cargo.lock
 
-for example in tickets eligibility review_queue artifact_watch; do
+for example in tickets eligibility review_queue artifact_watch disk_monitor; do
     manifest="examples/$example/Cargo.toml"
     RUSTFLAGS=-Dwarnings cargo check --locked --manifest-path "$manifest" --all-targets
     cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D clippy::suspicious
@@ -216,6 +219,7 @@ cargo run --locked --manifest-path examples/tickets/Cargo.toml --example rule_ch
 cargo run --locked --manifest-path examples/review_queue/Cargo.toml
 cargo run --locked --manifest-path examples/review_queue/Cargo.toml --example follow
 cargo test --locked --manifest-path examples/artifact_watch/Cargo.toml
+cargo run --locked --manifest-path examples/disk_monitor/Cargo.toml
 cargo run --locked -p linqr-integration --example live_total
 cargo bench --locked -p linqr-integration --bench keyed_subscriptions -- --validate
 

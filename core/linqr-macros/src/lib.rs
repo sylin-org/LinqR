@@ -4,13 +4,13 @@
 
 use proc_macro::TokenStream;
 use proc_macro2::{Ident, Span, TokenStream as Ts, TokenTree};
-use quote::{format_ident, quote, quote_spanned, ToTokens};
+use quote::{ToTokens, format_ident, quote, quote_spanned};
 use std::cell::RefCell;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{
-    parse_macro_input, Arm, BinOp, Block, Error, Expr, ExprClosure, ExprMacro, ExprPath, Item,
-    ItemStruct, Member, Pat, Result, Stmt, Token, UnOp,
+    Arm, BinOp, Block, Error, Expr, ExprClosure, ExprMacro, ExprPath, Item, ItemStruct, Member,
+    Pat, Result, Stmt, Token, UnOp, parse_macro_input,
 };
 
 mod derive;
@@ -395,7 +395,10 @@ fn collect_pat_idents(pat: &Pat, out: &mut Vec<Ident>) {
         }
         Pat::Tuple(t) => t.elems.iter().for_each(|p| collect_pat_idents(p, out)),
         Pat::TupleStruct(ts) => ts.elems.iter().for_each(|p| collect_pat_idents(p, out)),
-        Pat::Struct(s) => s.fields.iter().for_each(|f| collect_pat_idents(&f.pat, out)),
+        Pat::Struct(s) => s
+            .fields
+            .iter()
+            .for_each(|f| collect_pat_idents(&f.pat, out)),
         Pat::Slice(s) => s.elems.iter().for_each(|p| collect_pat_idents(p, out)),
         Pat::Reference(r) => collect_pat_idents(&r.pat, out),
         Pat::Type(t) => collect_pat_idents(&t.pat, out),
@@ -430,13 +433,13 @@ impl<'ast, F: Fn(&Ident) -> bool> Visit<'ast> for MentionFinder<F> {
         if self.found {
             return;
         }
-        if node.qself.is_none() {
-            if let Some(ident) = node.path.get_ident() {
-                if !self.shadowed.contains(ident) && (self.matches)(ident) {
-                    self.found = true;
-                    return;
-                }
-            }
+        if node.qself.is_none()
+            && let Some(ident) = node.path.get_ident()
+            && !self.shadowed.contains(ident)
+            && (self.matches)(ident)
+        {
+            self.found = true;
+            return;
         }
         visit::visit_expr_path(self, node);
     }
@@ -445,11 +448,11 @@ impl<'ast, F: Fn(&Ident) -> bool> Visit<'ast> for MentionFinder<F> {
         if self.found {
             return;
         }
-        if node.mac.path.is_ident("matches") {
-            if let Ok((value, _)) = match_operands(node) {
-                self.visit_expr(&value);
-                return;
-            }
+        if node.mac.path.is_ident("matches")
+            && let Ok((value, _)) = match_operands(node)
+        {
+            self.visit_expr(&value);
+            return;
         }
         if self.tokens_mention(node.mac.tokens.clone()) {
             self.found = true;
@@ -589,28 +592,35 @@ impl Cx {
             Expr::Field(f) => {
                 let mut members: Vec<&Member> = Vec::new();
                 let mut cur: &Expr = e;
-                let root_binding = loop {
+                let root_id: Option<Ident> = loop {
                     match cur {
                         Expr::Field(ef) => {
                             members.push(&ef.member);
                             cur = &ef.base;
                         }
-                        Expr::Path(p) => break p.path.get_ident().and_then(|i| self.find_row(i)),
+                        Expr::Path(p) => {
+                            break p.path.get_ident().and_then(|i| {
+                                if let Some(binding) = self.find_row(i) {
+                                    Some(binding.fields.clone())
+                                } else if self.locals.borrow().contains(i) {
+                                    Some(i.clone())
+                                } else {
+                                    None
+                                }
+                            });
+                        }
                         _ => break None,
                     }
                 };
-                let Some(binding) = root_binding else {
+                let Some(row_id) = root_id else {
                     return self.unsupported(
                         e,
                         "field access on anything but the row (p.column, p.nested.column)",
                     );
                 };
-                let row_id = &binding.fields;
                 members.reverse();
                 if members.iter().all(|m| matches!(m, Member::Unnamed(_))) {
-                    return Ok(Tr::Row(
-                        quote! { #row_id #(.#members)* .expr(#arena_id) },
-                    ));
+                    return Ok(Tr::Row(quote! { #row_id #(.#members)* .expr(#arena_id) }));
                 }
                 if !members.iter().all(|m| matches!(m, Member::Named(_))) {
                     return self.unsupported(e, "mixed named and tuple field access");
@@ -721,9 +731,11 @@ impl Cx {
                     let q_method = format_ident!("__linqr_q_{}", m.method, span = m.method.span());
                     let args = m.args.iter();
                     let name = format_ident!("__h{}", self.helpers.borrow().len());
-                    self.helpers.borrow_mut().push(quote_spanned! { m.method.span()=>
-                        let #name = #px.#q_method(#(#args),*);
-                    });
+                    self.helpers
+                        .borrow_mut()
+                        .push(quote_spanned! { m.method.span()=>
+                            let #name = #px.#q_method(#(#args),*);
+                        });
                     return Ok(Tr::Row(quote! { #name.0 }));
                 }
                 if !self.mentions_row(&m.receiver) {
@@ -732,55 +744,90 @@ impl Cx {
                         "calling a method on a captured value with a column as argument",
                     );
                 }
-                if m.method == "is_some_and" && m.args.len() == 1 {
-                    if let Expr::Closure(cl) = &m.args[0] {
-                        if cl.inputs.len() != 1 {
-                            return self.unsupported(
-                                cl,
-                                "is_some_and requires a single-argument closure",
-                            );
-                        }
-                        let pat = &cl.inputs[0];
-                        let var = match pat {
-                            Pat::Ident(pi) if pi.by_ref.is_none() && pi.subpat.is_none() => {
-                                Some(pi.ident.clone())
-                            }
-                            Pat::Wild(_) => None,
-                            _ => {
-                                return self.unsupported(
-                                    pat,
-                                    "is_some_and closure parameter must be a simple identifier or `_`",
-                                );
-                            }
-                        };
-                        let recv = self.tr(&m.receiver)?;
-                        let (h, o) = (
-                            self.hoist(&recv, "__recv"),
-                            self.operand_named(&recv, "__recv"),
+                let method_name = m.method.to_string();
+                if matches!(
+                    method_name.as_str(),
+                    "is_some_and" | "is_none_or" | "map" | "and_then"
+                ) && m.args.len() == 1
+                    && let Expr::Closure(cl) = &m.args[0]
+                {
+                    if cl.inputs.len() != 1 {
+                        return self.unsupported(
+                            cl,
+                            &format!("{method_name} requires a single-argument closure"),
                         );
-                        let param_ident = var.clone().unwrap_or_else(|| id("__some"));
-                        if let Some(ref v) = var {
-                            self.locals.borrow_mut().push(v.clone());
-                            self.bound.borrow_mut().push(v.clone());
-                        }
-                        let body = self.tr(&cl.body);
-                        if var.is_some() {
-                            self.locals.borrow_mut().pop();
-                            self.bound.borrow_mut().pop();
-                        }
-                        let body = body?;
-                        let (hb, ob) = (
-                            self.hoist(&body, "__some_body"),
-                            self.operand_named(&body, "__some_body"),
-                        );
-                        return Ok(Tr::Row(quote_spanned! { m.method.span()=> {
-                            #h
-                            #o.is_some_and(#arena_id, |#arena_id, #param_ident| {
-                                #hb
-                                #ops_id::value::<bool>(#arena_id, #ob)
-                            })
-                        } }));
                     }
+                    let pat = &cl.inputs[0];
+                    let var = match pat {
+                        Pat::Ident(pi) if pi.by_ref.is_none() && pi.subpat.is_none() => {
+                            Some(pi.ident.clone())
+                        }
+                        Pat::Wild(_) => None,
+                        _ => {
+                            return self.unsupported(
+                                    pat,
+                                    &format!("{method_name} closure parameter must be a simple identifier or `_`"),
+                                );
+                        }
+                    };
+                    let recv = self.tr(&m.receiver)?;
+                    let (h, o) = (
+                        self.hoist(&recv, "__recv"),
+                        self.operand_named(&recv, "__recv"),
+                    );
+                    let param_ident = var.clone().unwrap_or_else(|| id("__some"));
+                    if let Some(ref v) = var {
+                        self.locals.borrow_mut().push(v.clone());
+                        self.bound.borrow_mut().push(v.clone());
+                    }
+                    let body = self.tr(&cl.body);
+                    if var.is_some() {
+                        self.locals.borrow_mut().pop();
+                        self.bound.borrow_mut().pop();
+                    }
+                    let body = body?;
+                    let (hb, ob) = (
+                        self.hoist(&body, "__some_body"),
+                        self.operand_named(&body, "__some_body"),
+                    );
+                    let method_ident = &m.method;
+                    let body_expr = if matches!(method_name.as_str(), "is_some_and" | "is_none_or")
+                    {
+                        quote! { #ops_id::value::<bool>(#arena_id, #ob) }
+                    } else {
+                        quote! { #ops_id::value(#arena_id, #ob) }
+                    };
+                    return Ok(Tr::Row(quote_spanned! { m.method.span()=> {
+                        #h
+                        #o.#method_ident(#arena_id, |#arena_id, #param_ident| {
+                            #hb
+                            #body_expr
+                        })
+                    } }));
+                }
+                if matches!(
+                    method_name.as_str(),
+                    "unwrap_or" | "between" | "l2_distance" | "cosine_distance" | "inner_product"
+                ) {
+                    let recv = self.tr(&m.receiver)?;
+                    let (h, o) = (
+                        self.hoist(&recv, "__recv"),
+                        self.operand_named(&recv, "__recv"),
+                    );
+                    let mut arg_hoists = Vec::with_capacity(m.args.len());
+                    let mut arg_ops = Vec::with_capacity(m.args.len());
+                    for (idx, arg) in m.args.iter().enumerate() {
+                        let translated = self.tr(arg)?;
+                        let name = format!("__arg{idx}");
+                        arg_hoists.push(self.hoist(&translated, &name));
+                        arg_ops.push(self.operand_named(&translated, &name));
+                    }
+                    let method = &m.method;
+                    return Ok(Tr::Row(quote_spanned! { m.method.span()=> {
+                        #h
+                        #(#arg_hoists)*
+                        #o.#method(#arena_id #(, #arg_ops)*)
+                    } }));
                 }
                 if let Some(bad) = m.args.iter().find(|a| self.mentions_row(a)) {
                     return self.unsupported(bad, "a column inside a method argument");
@@ -823,10 +870,16 @@ impl Cx {
                 });
                 let func = &c.func;
                 let name = format_ident!("__h{}", self.helpers.borrow().len());
-                self.helpers.borrow_mut().push(quote_spanned! { c.func.span()=>
-                    let #name: ::linqr::explicit::Pred = #func(#(#args),*);
-                });
-                Ok(Tr::Row(quote! { #name.0 }))
+                self.helpers
+                    .borrow_mut()
+                    .push(quote_spanned! { c.func.span()=>
+                        let #name = #func(#(#args),*);
+                    });
+                Ok(Tr::Row(quote! {{
+                    let predicate: ::linqr::explicit::Ex<bool> =
+                        ::linqr::explicit::QRoot::root(#name, #arena_id);
+                    predicate
+                }}))
             }
 
             Expr::Macro(m) if m.mac.path.is_ident("matches") => {
@@ -916,21 +969,17 @@ impl Cx {
                     };
                     let cond = match (pat_cond, guard) {
                         (Some(pc), Some(g)) => {
-                            let (hg, og) =
-                                (self.hoist(&g, "__gd"), self.operand_named(&g, "__gd"));
+                            let (hg, og) = (self.hoist(&g, "__gd"), self.operand_named(&g, "__gd"));
                             quote! { { let __pc = #pc; #hg #ops_id::and(#arena_id, __pc, #og) } }
                         }
                         (Some(pc), None) => pc,
                         (None, Some(g)) => {
-                            let (hg, og) =
-                                (self.hoist(&g, "__gd"), self.operand_named(&g, "__gd"));
+                            let (hg, og) = (self.hoist(&g, "__gd"), self.operand_named(&g, "__gd"));
                             quote! { { #hg #ops_id::value::<bool>(#arena_id, #og) } }
                         }
                         (None, None) => {
-                            return self.unsupported(
-                                pat,
-                                "a catch-all arm that is not the last arm",
-                            );
+                            return self
+                                .unsupported(pat, "a catch-all arm that is not the last arm");
                         }
                     };
                     let body = self.tr(&arm.body)?;
@@ -1013,8 +1062,10 @@ impl Cx {
         }
         for c in &cases {
             if !matches!(c, Pat::Path(_) | Pat::Lit(_) | Pat::Ident(_)) {
-                return self
-                    .unsupported(*c, "this pattern form (only unit variants, literals and `_`)");
+                return self.unsupported(
+                    *c,
+                    "this pattern form (only unit variants, literals and `_`)",
+                );
             }
         }
         let mut cases = cases.into_iter();

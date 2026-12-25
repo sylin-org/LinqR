@@ -6,7 +6,7 @@
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::spanned::Spanned;
-use syn::{parse_macro_input, Error, ItemStruct, LitStr, Result};
+use syn::{Error, ItemStruct, LitStr, Result, parse_macro_input};
 
 /// Overrides table and column names for SQL adapters (`#[relational(table = "people")]`,
 /// `#[relational(column = "full_name")]`). Place above `#[derive(Queryable)]`.
@@ -103,9 +103,9 @@ fn expand(
             a.parse_nested_meta(|m| {
                 if m.path.is_ident("column") {
                     if column.is_some() {
-                        return Err(m.error(format!(
-                            "duplicate `column` option in #[{attr_name}(..)]"
-                        )));
+                        return Err(
+                            m.error(format!("duplicate `column` option in #[{attr_name}(..)]"))
+                        );
                     }
                     column = Some(identifier(&m.value()?.parse::<LitStr>()?)?);
                     Ok(())

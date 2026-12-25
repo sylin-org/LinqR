@@ -81,8 +81,9 @@ cargo audit --file examples/tickets/Cargo.lock
 cargo audit --file examples/eligibility/Cargo.lock
 cargo audit --file examples/review_queue/Cargo.lock
 cargo audit --file examples/artifact_watch/Cargo.lock
+cargo audit --file examples/disk_monitor/Cargo.lock
 
-for example in tickets eligibility review_queue artifact_watch; do
+for example in tickets eligibility review_queue artifact_watch disk_monitor; do
     manifest="examples/$example/Cargo.toml"
     RUSTFLAGS=-Dwarnings cargo check --locked --manifest-path "$manifest" --all-targets
     cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D clippy::suspicious
@@ -95,6 +96,7 @@ cargo run --locked --manifest-path examples/tickets/Cargo.toml --example rule_ch
 cargo run --locked --manifest-path examples/review_queue/Cargo.toml
 cargo run --locked --manifest-path examples/review_queue/Cargo.toml --example follow
 cargo test --locked --manifest-path examples/artifact_watch/Cargo.toml
+cargo run --locked --manifest-path examples/disk_monitor/Cargo.toml
 cargo run --locked -p linqr-integration --example live_total
 cargo bench --locked -p linqr-integration --bench keyed_subscriptions -- --validate
 
@@ -186,9 +188,10 @@ Edit the agent skill in [skills/linqr](../skills/linqr). Copy `SKILL.md` and
 crate. Register new playbooks in [the doctest suite](tests/src/lib.rs).
 Run `cargo test --locked -p linqr-doc-tests --doc` to test just the playbooks.
 
-Run `cargo test --locked -p linqr-doc-tests` to run the published Rust examples
-in `README.md`, `docs/*.md`, and `docs/wiki/*.md`, verify printed figures and tables,
-and check quoted diagnostics in [Read a compiler error](DIAGNOSTICS.md). See
+`cargo test --locked -p linqr-doc-tests` checks the [disk monitor tour](wiki/From-five-numbers-to-a-live-monitor.md)
+against its [source](../examples/disk_monitor/src/main.rs). CI runs that program separately.
+The guide tests run the other Rust examples in `README.md`, `docs/*.md`, and `docs/wiki/*.md`,
+verify printed figures and tables, and check quoted diagnostics in [Read a compiler error](DIAGNOSTICS.md). See
 [CONTRIBUTING.md](../CONTRIBUTING.md#documentation-wiki-and-skill-sync) for wiki
 rendering, skill syncing, and release verification commands.
 

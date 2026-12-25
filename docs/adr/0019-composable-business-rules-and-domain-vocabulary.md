@@ -1,5 +1,9 @@
 # ADR 0019: Composable business-rule validation and domain vocabulary (`linqr-rules`)
 
+> [Current API](../QUICKSHEET.md) · Use `T::policy().must(code, message, &ready)?` or `.warn(code, message, &ready)?`. Select a rule with `policy.passing()` or `policy.failing()`. Call `policy.validate(value)?` to check one input.
+>
+> The decision below retains its original terminology.
+
 ## Status
 
 Accepted and implemented.

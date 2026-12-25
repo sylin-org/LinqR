@@ -1,7 +1,6 @@
 use linqr::entity::ColumnDef;
 use linqr::guard::{
-    guard, AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError,
-    Mask, Permit, Redact,
+    AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError, Mask, Permit, Redact, guard,
 };
 use linqr::policy::Policy;
 use linqr::prelude::*;
@@ -48,7 +47,9 @@ impl GuardContributor<Context> for Access {
 
 #[test]
 fn contributors_check_usage_and_share_one_presenter_with_rules() -> anyhow::Result<()> {
-    let policy = Policy::<Record>::new().must("prefix", "Known prefix", |row| row.phone.starts_with("5557773333"))?;
+    let policy = Policy::<Record>::new().must("prefix", "Known prefix", |row| {
+        row.phone.starts_with("5557773333")
+    })?;
     let row = Record {
         id: 9,
         phone: "5551236789".into(),
@@ -71,7 +72,11 @@ fn contributors_check_usage_and_share_one_presenter_with_rules() -> anyhow::Resu
         ColumnUsage::Sort
     );
     assert_eq!(
-        denied.on(&context).check(&Record::plan()).unwrap_err().usage,
+        denied
+            .on(&context)
+            .check(&Record::plan())
+            .unwrap_err()
+            .usage,
         ColumnUsage::Project
     );
     assert_eq!(context.audited.load(Ordering::Relaxed), 0);
@@ -93,16 +98,20 @@ fn contributors_check_usage_and_share_one_presenter_with_rules() -> anyhow::Resu
     }
     high.check(&filtered)?;
     assert_eq!(context.audited.load(Ordering::Relaxed), 1);
-    assert!(filtered
-        .describe_presented(&masked.on::<Record>(&context))
-        .contains("***-3333"));
+    assert!(
+        filtered
+            .describe_presented(&masked.on::<Record>(&context))
+            .contains("***-3333")
+    );
     let masked_report = policy.explain_with(&row, &masked.on::<Record>(&context));
     assert_eq!(masked_report[0].clauses[0].actual[0].1, "***-6789");
 
     let redacted = Guard::allow_unclassified().with(Access).with(Redact);
-    assert!(filtered
-        .describe_presented(&redacted.on::<Record>(&context))
-        .contains("[REDACTED]"));
+    assert!(
+        filtered
+            .describe_presented(&redacted.on::<Record>(&context))
+            .contains("[REDACTED]")
+    );
     let permitted = Guard::allow_unclassified().with(Access);
     assert!(
         policy.explain_with(&row, &permitted.on::<Record>(&context))[0].clauses[0].actual[0]
@@ -113,8 +122,8 @@ fn contributors_check_usage_and_share_one_presenter_with_rules() -> anyhow::Resu
 }
 
 #[tokio::test]
-async fn guarded_and_permitted_flows_allow_unreferenced_scalar_aggregates_and_enforce_row_access(
-) -> anyhow::Result<()> {
+async fn guarded_and_permitted_flows_allow_unreferenced_scalar_aggregates_and_enforce_row_access()
+-> anyhow::Result<()> {
     let rows = vec![
         Record {
             id: 1,
@@ -143,11 +152,12 @@ async fn guarded_and_permitted_flows_allow_unreferenced_scalar_aggregates_and_en
             .unwrap(),
         2
     );
-    assert!(rows
-        .under(&guard.on(&low_privilege))
-        .query(|r| r.id == 3)
-        .exists()
-        .unwrap());
+    assert!(
+        rows.under(&guard.on(&low_privilege))
+            .query(|r| r.id == 3)
+            .exists()
+            .unwrap()
+    );
     assert_eq!(
         rows.under(&guard.on(&low_privilege))
             .query(|r| r.id >= 2)
@@ -181,7 +191,12 @@ async fn guarded_and_permitted_flows_allow_unreferenced_scalar_aggregates_and_en
         },
     );
     assert_eq!(
-        table.under(&permit).query(|r| r.id >= 1).count().await.unwrap(),
+        table
+            .under(&permit)
+            .query(|r| r.id >= 1)
+            .count()
+            .await
+            .unwrap(),
         2
     );
     let ids: Vec<i64> = table
@@ -192,11 +207,7 @@ async fn guarded_and_permitted_flows_allow_unreferenced_scalar_aggregates_and_en
         .await
         .unwrap();
     assert_eq!(ids, vec![1, 2]);
-    let whole_err: Result<Vec<Record>, _> = table
-        .under(&permit)
-        .query(|r| r.id == 1)
-        .all()
-        .await;
+    let whole_err: Result<Vec<Record>, _> = table.under(&permit).query(|r| r.id == 1).all().await;
     assert!(matches!(whole_err, Err(GuardedError::Denied(_))));
     Ok(())
 }
@@ -218,7 +229,12 @@ impl GuardContributor<()> for NoFilterOnTheKey {
 // the cursor, and a filter the caller writes on the same key is still refused.
 #[tokio::test]
 async fn a_served_page_can_be_followed_on_a_key_that_refuses_a_filter() -> anyhow::Result<()> {
-    let rows: Vec<Record> = (1..=3).map(|id| Record { id, phone: format!("555000{id}") }).collect();
+    let rows: Vec<Record> = (1..=3)
+        .map(|id| Record {
+            id,
+            phone: format!("555000{id}"),
+        })
+        .collect();
     let guard = Guard::allow_unclassified().with(NoFilterOnTheKey);
     let (mut seen, mut cursor) = (Vec::new(), None);
     loop {
@@ -235,7 +251,11 @@ async fn a_served_page_can_be_followed_on_a_key_that_refuses_a_filter() -> anyho
     }
     assert_eq!(seen, [1, 2, 3]);
 
-    let first = rows.under(&guard.on(&())).order_by(|r| r.id).select(|r| r.id).seek_after(None, 1)?;
+    let first = rows
+        .under(&guard.on(&()))
+        .order_by(|r| r.id)
+        .select(|r| r.id)
+        .seek_after(None, 1)?;
     // This filter is the very comparison the cursor makes, and it is the caller's.
     let filtered = rows
         .under(&guard.on(&()))
@@ -276,15 +296,15 @@ async fn a_served_page_can_be_followed_on_a_key_that_refuses_a_filter() -> anyho
     let after_one = Record::rule(|r| r.id > 1);
     let projected = i64::rule(|id| *id > 1);
     assert!(matches!(
-        rows.under(&permit).matching(&after_one).count(),
+        rows.under(&permit).query(after_one.test()).count(),
         Err(GuardedError::Denied(ref d)) if d.field == "id" && d.usage == ColumnUsage::Filter
     ));
     assert!(matches!(
-        table.under(&permit).matching(&after_one).count().await,
+        table.under(&permit).query(after_one.test()).count().await,
         Err(GuardedError::Denied(ref d)) if d.field == "id" && d.usage == ColumnUsage::Filter
     ));
     assert!(matches!(
-        table.under(&permit).select(|r| r.id).take(0).matching(projected).count().await,
+        table.under(&permit).select(|r| r.id).take(0).query(projected.test()).count().await,
         Err(GuardedError::Denied(ref d)) if d.field == "id" && d.usage == ColumnUsage::Filter
     ));
     let filtered = table

@@ -53,8 +53,8 @@
 struct Readme;
 
 use garde::error::{Path, Report};
-use linqr::policy::{Policy, RuleSeverity, Violation};
 use linqr::Queryable;
+use linqr::policy::{Policy, RuleSeverity, Violation};
 use std::collections::BTreeSet;
 
 pub trait GardePolicyExt<T: Queryable> {

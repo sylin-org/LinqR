@@ -1,6 +1,6 @@
 //! Exhaustive short pipelines over rows that distinguish two checked failures.
 use super::observable::evaluated;
-use linqr::ir::{eval_unfused_rows, Plan};
+use linqr::ir::{Plan, eval_unfused_rows};
 use linqr::prelude::*;
 use linqr_jsondoc::JsonDoc;
 use linqr_sqlite::Sqlite;
@@ -47,7 +47,7 @@ const STAGES: &[Stage] = &[
     |p| p.order_by(|r| (r.a + 1) / r.b),
     |p| p.query(|r| (r.a + 1) / r.b > 0),
     |p| p.query(|r| r.id == 0),
-    |p| p.query(|r| r.id.is_in(&[])),
+    |p| p.query(|r| r.id.is_in([])),
     |p| p.take(2),
 ];
 
@@ -102,8 +102,7 @@ async fn short_stage_sequences_preserve_results_and_first_error() -> anyhow::Res
                 }
                 let expected = eval_unfused_rows(None, &plan, &rows)
                     .map(|items| items.into_iter().map(|r| r.id).collect::<Vec<_>>());
-                let exists =
-                    eval_unfused_rows(None, &plan.take(1), &rows).map(|r| !r.is_empty());
+                let exists = eval_unfused_rows(None, &plan.take(1), &rows).map(|r| !r.is_empty());
                 let p = plan.select(|r| r.id);
                 macro_rules! check {
                     ($terminal:ident, $expected:expr) => {{
@@ -124,16 +123,8 @@ async fn short_stage_sequences_preserve_results_and_first_error() -> anyhow::Res
                             want,
                             "async seam {p}"
                         );
-                        assert_eq!(
-                            evaluated(p.on(docs).$terminal()),
-                            want,
-                            "JsonDoc {p}"
-                        );
-                        assert_eq!(
-                            evaluated(p.on(sql).$terminal().await),
-                            want,
-                            "SQLite {p}"
-                        );
+                        assert_eq!(evaluated(p.on(docs).$terminal()), want, "JsonDoc {p}");
+                        assert_eq!(evaluated(p.on(sql).$terminal().await), want, "SQLite {p}");
                     }};
                 }
                 check!(count, expected.clone().map(|v| v.len()));
@@ -162,7 +153,8 @@ async fn short_stage_sequences_preserve_results_and_first_error() -> anyhow::Res
                     "sync seam cursor {p}"
                 );
                 assert_eq!(
-                    drain(p.on(locally((&rows, sql), 10).0).rows().pull(size).await).map_err(seam_eval),
+                    drain(p.on(locally((&rows, sql), 10).0).rows().pull(size).await)
+                        .map_err(seam_eval),
                     expected,
                     "async seam cursor {p}"
                 );
@@ -180,11 +172,7 @@ async fn short_stage_sequences_preserve_results_and_first_error() -> anyhow::Res
                     stream_result,
                     "Feed cursor {p}"
                 );
-                assert_eq!(
-                    p.on(feed()).all().await,
-                    stream_result,
-                    "Feed fetch {p}"
-                );
+                assert_eq!(p.on(feed()).all().await, stream_result, "Feed fetch {p}");
                 for k in [0, 1, 2, size] {
                     let prefix = eval_unfused_rows(None, &plan.take(k), &rows)
                         .map(|items| items.into_iter().map(|r| r.id).collect::<Vec<_>>());
@@ -202,12 +190,10 @@ async fn short_stage_sequences_preserve_results_and_first_error() -> anyhow::Res
                         "JsonDoc {p} at_least({k})"
                     );
                     assert_eq!(
-                        rows.under(&permit)
-                            .ask(&question)
-                            .map_err(|e| match e {
-                                linqr::guard::GuardedError::Source(e) => e,
-                                other => panic!("unexpected refusal {other:?}"),
-                            }),
+                        rows.under(&permit).ask(&question).map_err(|e| match e {
+                            linqr::guard::GuardedError::Source(e) => e,
+                            other => panic!("unexpected refusal {other:?}"),
+                        }),
                         want,
                         "guarded {p} at_least({k})"
                     );

@@ -2,7 +2,7 @@ use crate::codec::{exact_f64_key, exact_f64_value, exact_u64_key, payload_key};
 use linqr::entity::{ColType, ColumnDef, Schema};
 use linqr::ir::{ParamId, Real, Scalar};
 use linqr_store::vector::VectorFilter;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 /// Result of translating a [`VectorFilter`] into a Qdrant JSON filter object.
 pub(crate) struct CompiledQdrantFilter {
@@ -13,10 +13,10 @@ pub(crate) struct CompiledQdrantFilter {
 }
 
 fn wrap_as_filter(cond: Value) -> Value {
-    if let Value::Object(ref map) = cond {
-        if map.contains_key("must") || map.contains_key("should") || map.contains_key("must_not") {
-            return cond;
-        }
+    if let Value::Object(ref map) = cond
+        && (map.contains_key("must") || map.contains_key("should") || map.contains_key("must_not"))
+    {
+        return cond;
     }
     json!({ "must": [cond] })
 }
@@ -109,7 +109,11 @@ fn null_test(col: &ColumnDef, negated: bool) -> Value {
     } else {
         json!({ "is_null": { "key": payload_key(col) } })
     };
-    if negated { json!({ "must_not": [condition] }) } else { condition }
+    if negated {
+        json!({ "must_not": [condition] })
+    } else {
+        condition
+    }
 }
 
 fn translate_node(schema: &Schema, node: &VectorFilter, params: &[Scalar]) -> Option<Value> {

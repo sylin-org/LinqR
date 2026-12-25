@@ -1,10 +1,11 @@
 use linqr::guard::Permit;
 use linqr::prelude::*;
 use linqr_codec::{
-    Clause, ClauseKind, Codec, CodecBuildError, CodecError, HotCodecCache, RESERVED_KEYWORDS,
-    Span,
+    Clause, ClauseKind, Codec, CodecBuildError, CodecError, HotCodecCache, RESERVED_KEYWORDS, Span,
 };
-use linqr_wire::{AllOrError, Questions, WireFilter, WireLimits, WireOp, WireSort, WireSortDir, WireTerminal};
+use linqr_wire::{
+    AllOrError, Questions, WireFilter, WireLimits, WireOp, WireSort, WireSortDir, WireTerminal,
+};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -49,7 +50,11 @@ fn build_test_codec() -> Codec {
         .schema("frames", &["screen"], Frame::schema())
         .clause(Clause::flag("details").aliases(&["--details"]))
         .clause(Clause::flag("changes_only").aliases(&["--changes-only"]))
-        .clause(Clause::keyword("every").doc("Polling cadence").hint("duration"))
+        .clause(
+            Clause::keyword("every")
+                .doc("Polling cadence")
+                .hint("duration"),
+        )
         .clause(
             Clause::keyword("as")
                 .aliases(&["--format"])
@@ -57,7 +62,11 @@ fn build_test_codec() -> Codec {
                 .values(&["json", "table", "image/png", "multipart/x-mixed-replace"]),
         )
         .clause(Clause::key_value("width"))
-        .clause(Clause::key_value("compression").aliases(&["comp"]).values(&["auto", "none", "zstd"]))
+        .clause(
+            Clause::key_value("compression")
+                .aliases(&["comp"])
+                .values(&["auto", "none", "zstd"]),
+        )
         .clause(Clause::keyword("mode").values(&["color", "gray"]))
         .clause(Clause::key_value("tag").repeatable(true))
         .clause(Clause::nested("having"))
@@ -103,14 +112,20 @@ fn rejects_duplicate_clauses_aliases_and_entities_at_boot() {
         .clause(Clause::keyword("other").aliases(&["--D"]))
         .build()
         .unwrap_err();
-    assert!(matches!(dup_clause, CodecBuildError::DuplicateClause { .. }));
+    assert!(matches!(
+        dup_clause,
+        CodecBuildError::DuplicateClause { .. }
+    ));
 
     let dup_entity = Codec::builder()
         .schema("services", &["svc"], Service::schema())
         .schema("SVC", &[], Dependency::schema())
         .build()
         .unwrap_err();
-    assert!(matches!(dup_entity, CodecBuildError::DuplicateEntity { .. }));
+    assert!(matches!(
+        dup_entity,
+        CodecBuildError::DuplicateEntity { .. }
+    ));
 }
 
 // ============================================================================
@@ -225,14 +240,10 @@ fn parses_inline_operators_all_16_wire_ops_and_bare_in_lists() {
 #[test]
 fn parses_terminals_count_and_exists() {
     let codec = build_test_codec();
-    let c = codec
-        .decode("services where state=Running count")
-        .unwrap();
+    let c = codec.decode("services where state=Running count").unwrap();
     assert_eq!(c.query.terminal, Some(WireTerminal::Count));
 
-    let e = codec
-        .decode("services where state=Stopped exists")
-        .unwrap();
+    let e = codec.decode("services where state=Stopped exists").unwrap();
     assert_eq!(e.query.terminal, Some(WireTerminal::Exists));
 }
 
@@ -400,7 +411,9 @@ fn parses_all_four_host_clause_kinds_in_any_order() {
 
     // NestedQuery (`having`): both unparenthesized and parenthesized forms.
     let nested = codec
-        .decode("services where state=running having dependencies where target=RpcSs and required=true")
+        .decode(
+            "services where state=running having dependencies where target=RpcSs and required=true",
+        )
         .unwrap();
     let h = nested.clauses.nested("having").unwrap();
     assert_eq!(h.keyword, "having");
@@ -472,8 +485,13 @@ fn executes_decoded_wire_query_with_permit_enforcement() {
     assert!(codec.parse("services bogus").is_err());
     let parsed = codec.parse(r#"services where state=running and name starts_with "Rpc" orderby cpu_pct desc select id, name, state"#).unwrap();
     assert_eq!(parsed.query, decoded.query);
-    let question = permit.answers(WireLimits::default()).compile(&parsed.query).unwrap();
-    let linqr_wire::WireResponse::Rows(out) = (&rows).ask(&question).unwrap() else { panic!("rows") };
+    let question = permit
+        .answers(WireLimits::default())
+        .compile(&parsed.query)
+        .unwrap();
+    let linqr_wire::WireResponse::Rows(out) = (&rows).ask(&question).unwrap() else {
+        panic!("rows")
+    };
 
     assert_eq!(
         out,
@@ -520,13 +538,19 @@ fn bidirectional_encode_decode_round_trips_identically() {
             .unwrap_or_else(|e| {
                 panic!("round-trip clause decode failed for `{encoded_clauses}`: {e}");
             });
-        assert_eq!(second, first, "clause round-trip mismatch for `{raw}` -> `{encoded_clauses}`");
+        assert_eq!(
+            second, first,
+            "clause round-trip mismatch for `{raw}` -> `{encoded_clauses}`"
+        );
 
         let encoded_full = codec.encode(&first);
         let third = codec.decode(&encoded_full).unwrap_or_else(|e| {
             panic!("round-trip full decode failed for `{encoded_full}`: {e}");
         });
-        assert_eq!(third, first, "full round-trip mismatch for `{raw}` -> `{encoded_full}`");
+        assert_eq!(
+            third, first,
+            "full round-trip mismatch for `{raw}` -> `{encoded_full}`"
+        );
     }
 }
 
@@ -646,13 +670,22 @@ fn describe_exports_complete_serializable_manifest() {
     let parsed: linqr_codec::CodecDescriptor = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed, desc);
 
-    let rebuilt = parsed.clauses.into_iter()
-        .fold(Codec::builder().schema("frames", &[], Frame::schema()), |b, c| b.clause(c))
-        .build().unwrap();
+    let rebuilt = parsed
+        .clauses
+        .into_iter()
+        .fold(
+            Codec::builder().schema("frames", &[], Frame::schema()),
+            |b, c| b.clause(c),
+        )
+        .build()
+        .unwrap();
     assert_eq!(rebuilt.describe().clauses, desc.clauses);
     let command = "frames --format json mode=gray tag=a tag=b width=256";
     let decoded = rebuilt.decode(command).unwrap();
-    assert_eq!(rebuilt.encode(&decoded), codec.encode(&codec.decode(command).unwrap()));
+    assert_eq!(
+        rebuilt.encode(&decoded),
+        codec.encode(&codec.decode(command).unwrap())
+    );
     assert!(rebuilt.decode("frames --format invalid").is_err());
     assert!(rebuilt.decode("frames width 256").is_err());
 }
@@ -672,10 +705,12 @@ fn m0_decoded_queries_preserve_all_clauses_and_reject_unhandled_host_clauses() {
         decoded.clauses.reject_unhandled(&["every"]),
         Err("details".to_owned())
     );
-    assert!(decoded
-        .clauses
-        .reject_unhandled(&["every", "details"])
-        .is_ok());
+    assert!(
+        decoded
+            .clauses
+            .reject_unhandled(&["every", "details"])
+            .is_ok()
+    );
 
     // Text commands with `skip` or `count` refuse keyed snapshot delivery cleanly instead of
     // silently returning rows.
@@ -683,7 +718,9 @@ fn m0_decoded_queries_preserve_all_clauses_and_reject_unhandled_host_clauses() {
         .decode("services where state=running skip 1 select id")
         .unwrap();
     assert!(matches!(
-        Permit::<Service>::unrestricted().answers(AllOrError { max_rows: 32 }).compile(&with_skip.query),
+        Permit::<Service>::unrestricted()
+            .answers(AllOrError { max_rows: 32 })
+            .compile(&with_skip.query),
         Err(WireError::UnsupportedOperation {
             operation: "skip",
             delivery: WireDelivery::KeyedSnapshot,
@@ -691,11 +728,11 @@ fn m0_decoded_queries_preserve_all_clauses_and_reject_unhandled_host_clauses() {
         })
     ));
 
-    let with_count = codec
-        .decode("services where state=running count")
-        .unwrap();
+    let with_count = codec.decode("services where state=running count").unwrap();
     assert!(matches!(
-        Permit::<Service>::unrestricted().answers(AllOrError { max_rows: 32 }).compile(&with_count.query),
+        Permit::<Service>::unrestricted()
+            .answers(AllOrError { max_rows: 32 })
+            .compile(&with_count.query),
         Err(WireError::UnsupportedOperation {
             operation: "terminal",
             delivery: WireDelivery::KeyedSnapshot,
@@ -715,21 +752,28 @@ fn m0_decoded_queries_preserve_all_clauses_and_reject_unhandled_host_clauses() {
 #[test]
 fn text_and_argv_share_field_lists_without_splitting_literal_commas() {
     let codec = build_test_codec();
-    let expected = codec.parse(
-        "svc where name = 'a,b' orderby name desc, id asc select id, name"
-    ).unwrap();
+    let expected = codec
+        .parse("svc where name = 'a,b' orderby name desc, id asc select id, name")
+        .unwrap();
     for tail in [
         vec!["name", "desc,", "id", "asc", "select", "id,", "name"],
         vec!["name", "desc,id", "asc", "select", "id", ",name"],
         vec!["name", "desc", ",", "id", "asc", "select", "id,name"],
     ] {
-        let args = ["svc", "where", "name", "=", "a,b", "orderby"].into_iter()
-            .chain(tail).map(String::from).collect::<Vec<_>>();
+        let args = ["svc", "where", "name", "=", "a,b", "orderby"]
+            .into_iter()
+            .chain(tail)
+            .map(String::from)
+            .collect::<Vec<_>>();
         assert_eq!(codec.parse_tokens(&args).unwrap(), expected);
     }
     for clause in ["select", "orderby"] {
         for arg in [",id", "id,", "id,,name", ""] {
-            assert!(codec.parse_tokens(&["svc", clause, arg].map(String::from)).is_err());
+            assert!(
+                codec
+                    .parse_tokens(&["svc", clause, arg].map(String::from))
+                    .is_err()
+            );
         }
     }
 }
@@ -739,7 +783,12 @@ fn restricted_fields_are_absent_from_discovery_lookup_hints_and_suggestions() {
     use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor};
     struct Private;
     impl GuardContributor<()> for Private {
-        fn check_column(&self, col: &linqr::entity::ColumnDef, _: ColumnUsage, _: &()) -> AccessDecision {
+        fn check_column(
+            &self,
+            col: &linqr::entity::ColumnDef,
+            _: ColumnUsage,
+            _: &(),
+        ) -> AccessDecision {
             if col.path == ["owner_tenant"] {
                 AccessDecision::Deny("private".into())
             } else {
@@ -749,13 +798,30 @@ fn restricted_fields_are_absent_from_discovery_lookup_hints_and_suggestions() {
     }
     let permit = Permit::<Service>::from_guard(Guard::allow_unclassified().with(Private), ());
     let answers = permit.answers(WireLimits::default());
-    let codec = Codec::builder().questions("services", &["svc"], &answers).build().unwrap();
+    let codec = Codec::builder()
+        .questions("services", &["svc"], &answers)
+        .build()
+        .unwrap();
     assert!(codec.schema("services").is_none());
     assert!(codec.proto_schema("svc", None).is_none());
-    assert!(codec.describe().entities[0].columns.iter().all(|c| c.name != "owner_tenant"));
-    for query in ["select owner_tenant", "where OWNER_TENANT = 1", "order_by owner_tenan"] {
+    assert!(
+        codec.describe().entities[0]
+            .columns
+            .iter()
+            .all(|c| c.name != "owner_tenant")
+    );
+    for query in [
+        "select owner_tenant",
+        "where OWNER_TENANT = 1",
+        "order_by owner_tenan",
+    ] {
         let err = codec.decode_for("svc", query).unwrap_err();
-        let CodecError::UnknownField { valid_fields, suggestion, .. } = err else {
+        let CodecError::UnknownField {
+            valid_fields,
+            suggestion,
+            ..
+        } = err
+        else {
             panic!("{err}");
         };
         assert!(valid_fields.iter().any(|v| v == "name"));
@@ -763,13 +829,23 @@ fn restricted_fields_are_absent_from_discovery_lookup_hints_and_suggestions() {
         assert_ne!(suggestion.as_deref(), Some("owner_tenant"));
     }
     for cmd in ["svc select", "svc order_by", "svc select owner_tenan"] {
-        assert!(!codec.parse(cmd).unwrap_err().to_string().contains("owner_tenant"));
+        assert!(
+            !codec
+                .parse(cmd)
+                .unwrap_err()
+                .to_string()
+                .contains("owner_tenant")
+        );
     }
 }
 
 #[test]
 fn relational_parsing_checks_host_clauses_in_text_and_tokens() {
-    let codec = Codec::builder().schema("svc", &[], Service::schema()).clause(Clause::flag("details")).build().unwrap();
+    let codec = Codec::builder()
+        .schema("svc", &[], Service::schema())
+        .clause(Clause::flag("details"))
+        .build()
+        .unwrap();
     let argv = ["svc", "select", "id", "details"].map(String::from);
     assert!(codec.parse_for("svc", "select id").is_ok());
     assert!(codec.parse_for("svc", "details").is_err());
@@ -785,20 +861,125 @@ fn relational_parsing_checks_host_clauses_in_text_and_tokens() {
 
 #[test]
 fn rejected_host_clauses_do_not_evict_or_count_as_relational_hits() {
-    let codec = Codec::builder().schema("svc", &[], Service::schema()).clause(Clause::flag("details")).build().unwrap();
+    let codec = Codec::builder()
+        .schema("svc", &[], Service::schema())
+        .clause(Clause::flag("details"))
+        .build()
+        .unwrap();
     let hot = HotCodecCache::new(codec, 1);
     let valid = hot.parse_command_hot("svc select id", 1).unwrap();
-    for result in [hot.parse_hot("svc", "details", 1), hot.parse_command_hot("svc details", 1)] {
+    for result in [
+        hot.parse_hot("svc", "details", 1),
+        hot.parse_command_hot("svc details", 1),
+    ] {
         assert!(matches!(result, Err(CodecError::UnhandledClause { .. })));
     }
     let stats = hot.stats();
-    assert_eq!((stats.entries, stats.evictions, stats.hits, stats.misses), (1, 0, 0, 3));
-    assert!(Arc::ptr_eq(&valid, &hot.parse_command_hot("svc select id", 1).unwrap()));
+    assert_eq!(
+        (stats.entries, stats.evictions, stats.hits, stats.misses),
+        (1, 0, 0, 3)
+    );
+    assert!(Arc::ptr_eq(
+        &valid,
+        &hot.parse_command_hot("svc select id", 1).unwrap()
+    ));
 
     hot.decode_hot("svc", "details", 1).unwrap();
-    assert!(matches!(hot.parse_hot("svc", "details", 1), Err(CodecError::UnhandledClause { .. })));
+    assert!(matches!(
+        hot.parse_hot("svc", "details", 1),
+        Err(CodecError::UnhandledClause { .. })
+    ));
     hot.decode_command_hot("svc details", 1).unwrap();
-    assert!(matches!(hot.parse_command_hot("svc details", 1), Err(CodecError::UnhandledClause { .. })));
+    assert!(matches!(
+        hot.parse_command_hot("svc details", 1),
+        Err(CodecError::UnhandledClause { .. })
+    ));
     let stats = hot.stats();
-    assert_eq!((stats.entries, stats.evictions, stats.hits, stats.misses), (1, 2, 1, 5));
+    assert_eq!(
+        (stats.entries, stats.evictions, stats.hits, stats.misses),
+        (1, 2, 1, 5)
+    );
+}
+
+#[test]
+fn disallowed_column_position_fails_before_parsing_operands_and_hides_unknown_fields() {
+    use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor};
+    use linqr::ir::ColumnDef;
+
+    struct PositionPolicy;
+    impl GuardContributor<()> for PositionPolicy {
+        fn check_column(&self, col: &ColumnDef, usage: ColumnUsage, _: &()) -> AccessDecision {
+            match (col.path.as_slice(), usage) {
+                (["owner_tenant"], _) => AccessDecision::Deny("hidden".into()),
+                (["state"], ColumnUsage::Project) => AccessDecision::Permit,
+                (["state"], _) => AccessDecision::Deny("project only".into()),
+                (["memory_mb"], ColumnUsage::Filter) => AccessDecision::Permit,
+                (["memory_mb"], _) => AccessDecision::Deny("filter only".into()),
+                _ => AccessDecision::Permit,
+            }
+        }
+    }
+
+    let permit = Permit::<Service>::from_guard(Guard::new().with(PositionPolicy), ());
+    let answers = permit.answers(WireLimits::default());
+    let console = linqr_codec::Console::new("svc", &answers).unwrap();
+    let parse_err = |input: &str| match console.parse(input) {
+        Err(err) => err,
+        Ok(_) => panic!("expected error for {input:?}"),
+    };
+
+    // Truly hidden field still reports UnknownField.
+    let err = parse_err("svc where owner_tenant = 1");
+    assert!(
+        matches!(err, CodecError::UnknownField { .. }),
+        "got {err:?}"
+    );
+
+    // Project-only enum column used in `where` with bogus value reports DisallowedField (not InvalidLiteral).
+    let err = parse_err("svc where state = bogus_variant");
+    assert!(
+        matches!(err, CodecError::DisallowedField { clause: "where", ref field, .. } if field == "state"),
+        "got {err:?}"
+    );
+    assert!(!err.to_string().contains("Running"));
+
+    // Filter-only column used in `select` / `orderby` reports DisallowedField.
+    let err = parse_err("svc select memory_mb");
+    assert!(
+        matches!(err, CodecError::DisallowedField { clause: "select", ref field, .. } if field == "memory_mb"),
+        "got {err:?}"
+    );
+    let err = parse_err("svc orderby memory_mb");
+    assert!(
+        matches!(err, CodecError::DisallowedField { clause: "orderby", ref field, .. } if field == "memory_mb"),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn console_preserves_exact_float_precision_matching_json() {
+    #[derive(Queryable)]
+    struct Measurement {
+        wide: f64,
+        narrow: f32,
+    }
+    let permit = Permit::<Measurement>::unrestricted();
+    let answers = permit.answers(WireLimits::default());
+    let console = linqr_codec::Console::new("m", &answers).unwrap();
+
+    for ok in ["0", "-0.0", ".5", "-.5", "9007199254740992"] {
+        assert!(
+            console.parse(&format!("m where wide = {ok}")).is_ok(),
+            "should accept {ok}"
+        );
+    }
+    for bad in ["9007199254740993", "1e-400"] {
+        let console_err = console.parse(&format!("m where wide = {bad}"));
+        let json_err = answers.json(json!({"filter": {"field": "wide", "op": "eq", "value": serde_json::from_str::<serde_json::Number>(bad).unwrap()}}));
+        assert!(console_err.is_err(), "console should reject {bad}");
+        assert!(json_err.is_err(), "json should reject {bad}");
+    }
+    // f32 precision bound (2^24 + 1 cannot be represented exactly as f32).
+    assert!(console.parse("m where narrow = 16777216").is_ok());
+    assert!(console.parse("m where narrow = 16777217").is_err());
 }

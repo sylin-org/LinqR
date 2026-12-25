@@ -1,9 +1,6 @@
 use super::*;
 
-pub(crate) fn decimal<D: ConformanceTarget>(
-    driver: &D,
-    outcomes: &mut Vec<TckOutcome>,
-) {
+pub(crate) fn decimal<D: ConformanceTarget>(driver: &D, outcomes: &mut Vec<TckOutcome>) {
     // 26. DecimalColumnAndArith: exact `Decimal` storage, round-trip, trailing-zero equivalence,
     //     numeric-vs-lexical ordering, nullable 2VL equality, checked `+`/`-`/`*` arithmetic &
     //     overflow, whole-query `sum`/`min`/`max`/`avg`, and `group_by` on a `Decimal` key.
@@ -113,7 +110,9 @@ pub(crate) fn decimal<D: ConformanceTarget>(
                 .order_by(|l| l.id),
         );
         let arith_proj = LedgerLine::plan()
-            .query(q!(|l| l.qty * l.unit_price - l.rebate.unwrap_or(Decimal::ZERO) >= d_10))
+            .query(q!(|l| l.qty * l.unit_price
+                - l.rebate.unwrap_or(Decimal::ZERO)
+                >= d_10))
             .order_by(|l| l.id)
             .select(|l| {
                 (
@@ -135,7 +134,10 @@ pub(crate) fn decimal<D: ConformanceTarget>(
         let arith_proj_q = LedgerLine::plan()
             .query(|l| l.id <= 9)
             .order_by(|l| l.id)
-            .select(q!(|l| (l.id, l.unit_price * l.qty + l.rebate.unwrap_or(Decimal::ZERO))));
+            .select(q!(|l| (
+                l.id,
+                l.unit_price * l.qty + l.rebate.unwrap_or(Decimal::ZERO)
+            )));
         check_projected(
             driver,
             outcomes,
@@ -202,12 +204,22 @@ pub(crate) fn decimal<D: ConformanceTarget>(
         };
         let product = LedgerLine::plan().select(q!(|l| l.unit_price * l.qty));
         check_projected(
-            driver, outcomes, &[precise_product], "decimal_product_normalizes_exactly",
-            CapabilityTag::DecimalColumnAndArith, &product, OrderState::UnorderedBag,
+            driver,
+            outcomes,
+            &[precise_product],
+            "decimal_product_normalizes_exactly",
+            CapabilityTag::DecimalColumnAndArith,
+            &product,
+            OrderState::UnorderedBag,
         );
         check_projected_error(
-            driver, outcomes, &[rounded_product], "decimal_product_detects_rounded_digits",
-            CapabilityTag::DecimalColumnAndArith, &product, EvalError::ArithmeticOverflow,
+            driver,
+            outcomes,
+            &[rounded_product],
+            "decimal_product_detects_rounded_digits",
+            CapabilityTag::DecimalColumnAndArith,
+            &product,
+            EvalError::ArithmeticOverflow,
         );
 
         let sum_ovf_lines = vec![
@@ -272,10 +284,14 @@ pub(crate) fn decimal<D: ConformanceTarget>(
             .query(|l| l.id == 2 || l.id == 4 || l.id == 7 || l.id == 9)
             .order_by(|l| l.id)
             .select(|l| (l.unit_price, l.rebate));
-        let summary = dyadic_sel.aggregate(|g| (
-            g.count(), g.0.sum(), (g.0.min(), g.0.max(), g.0.avg()),
-            (g.1.min(), g.1.max()),
-        ));
+        let summary = dyadic_sel.aggregate(|g| {
+            (
+                g.count(),
+                g.0.sum(),
+                (g.0.min(), g.0.max(), g.0.avg()),
+                (g.1.min(), g.1.max()),
+            )
+        });
         let expected_dec_agg = eval_unfused_aggregate(None, summary.plan(), &dec_lines)
             .expect("reference Decimal aggregate succeeded");
         let (dec_agg_tpl, dec_agg_params) =
@@ -303,9 +319,7 @@ pub(crate) fn decimal<D: ConformanceTarget>(
         let empty_dec_sel = LedgerLine::plan()
             .query(|l| l.id > 9_999)
             .select(|l| l.unit_price);
-        let empty = empty_dec_sel.aggregate(|g| (
-            g.count(), g.sum(), g.min(), g.max(), g.avg(),
-        ));
+        let empty = empty_dec_sel.aggregate(|g| (g.count(), g.sum(), g.min(), g.max(), g.avg()));
         let expected_empty_dec = eval_unfused_aggregate(None, empty.plan(), &dec_lines).unwrap();
         let (empty_dec_tpl, empty_dec_params) =
             lower_to_physical(None, empty.plan(), Fetch::All).unwrap();
@@ -383,24 +397,57 @@ pub(crate) fn decimal<D: ConformanceTarget>(
         let safe = LedgerLine::plan().query(|l| l.id < 4).order_by(|l| l.id);
         let plan = safe.select(|l| (l.id, l.unit_price / l.qty));
         check_projected(
-            driver, outcomes, &rows, "decimal_division_projects_exact_values", capability,
-            &plan, OrderState::TotalOrder,
+            driver,
+            outcomes,
+            &rows,
+            "decimal_division_projects_exact_values",
+            capability,
+            &plan,
+            OrderState::TotalOrder,
         );
         let zero = Decimal::ZERO;
         check_rows(
-            driver, outcomes, &rows[..3], "decimal_division_filters_exact_values", capability,
-            LedgerLine::plan().query(q!(|l| l.unit_price / l.qty > zero)).order_by(|l| l.id),
+            driver,
+            outcomes,
+            &rows[..3],
+            "decimal_division_filters_exact_values",
+            capability,
+            LedgerLine::plan()
+                .query(q!(|l| l.unit_price / l.qty > zero))
+                .order_by(|l| l.id),
         );
 
         let plan = LedgerLine::plan().select(q!(|l| l.unit_price / l.qty));
         for (row, expected, case_name) in [
-            (line(1, "0", "0"), EvalError::DivisionByZero, "decimal_division_zero"),
-            (line(1, "1", "3"), EvalError::InexactDivision, "decimal_division_repeats"),
-            (line(1, "1e-28", "2"), EvalError::InexactDivision, "decimal_division_exceeds_scale"),
-            (line(1, "79228162514264337593543950335", "2"), EvalError::ArithmeticOverflow, "decimal_division_overflows_coefficient"),
+            (
+                line(1, "0", "0"),
+                EvalError::DivisionByZero,
+                "decimal_division_zero",
+            ),
+            (
+                line(1, "1", "3"),
+                EvalError::InexactDivision,
+                "decimal_division_repeats",
+            ),
+            (
+                line(1, "1e-28", "2"),
+                EvalError::InexactDivision,
+                "decimal_division_exceeds_scale",
+            ),
+            (
+                line(1, "79228162514264337593543950335", "2"),
+                EvalError::ArithmeticOverflow,
+                "decimal_division_overflows_coefficient",
+            ),
         ] {
             check_projected_error(
-                driver, outcomes, &[row], case_name, capability, &plan, expected,
+                driver,
+                outcomes,
+                &[row],
+                case_name,
+                capability,
+                &plan,
+                expected,
             );
         }
     }

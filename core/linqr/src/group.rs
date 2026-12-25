@@ -11,20 +11,21 @@
 //!   `HashMap<K, Vec<_>>`, `BTreeMap<K, Vec<_>>`, `Vec<(K, Vec<_>)>`, iteration, or projections
 //!   containing `g.rows()`) borrow or move the group members directly.
 
-use crate::capture::{BuilderId, Val, LeafTerm, capture_values};
+use crate::capture::{BuilderId, LeafTerm, Val, capture_values};
 use crate::collections::{
-    prepared::{prepare, ColumnVisitor, Selection},
-    visit_selected, MemSource, ProjectedMembers,
+    MemSource, ProjectedMembers,
+    prepared::{ColumnVisitor, Selection, prepare},
+    visit_selected,
 };
 use crate::entity::{ColumnType, FromRow, Queryable};
-use crate::join::QueryInput;
-use crate::question::{Question, Measures};
 use crate::ir::{
-    eval_expr, eval_group_row, AggregateAcc, AggregateOp, CaptureError, EvalError,
-    ExprId, ExprNode, GroupSlot, GroupSpec, LogicalPlan, LogicalStage,
-    Mean, OrderState, Plan, PlanArena, Projected, Scalar, ValueKind, WholeRowMode,
+    AggregateAcc, AggregateOp, CaptureError, EvalError, ExprId, ExprNode, GroupSlot, GroupSpec,
+    GroupWindowSpec, LogicalPlan, LogicalStage, Mean, OrderState, Plan, PlanArena, Projected,
+    Scalar, SortDir, SortSpec, ValueKind, WholeRow, WholeRowMode, eval_expr, eval_group_row,
 };
+use crate::join::QueryInput;
 use crate::query::{Collect, IntoSelect, LinqSource, MeasureExpr, Query};
+use crate::question::{Measures, Question};
 use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -35,6 +36,10 @@ use std::ops::Deref;
 // ============================================================================
 
 /// A group key: one column value, or a tuple of up to eight.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be used as a `.group_by(...)` key",
+    note = "group keys must be a single non-vector, non-float column or a tuple of up to eight columns"
+)]
 pub trait GroupKey: FromRow {
     /// The key as the engine compares it.
     fn key_scalars(&self, out: &mut Vec<Scalar>);
@@ -102,6 +107,134 @@ impl<T: Queryable, K> PlanGrouped<T, K> {
         let shape = Group::build(&mut self.plan, f);
         append_group_stage::<T, Sh::Out>(self.plan, self.key, shape)
     }
+
+    /// Orders rows inside each partition before slicing per group with `.skip(..)` / `.take(..)`.
+    pub fn order_by<O, F>(self, f: F) -> PlanGroupWindow<T, K>
+    where
+        O: crate::query::IntoOrder<T>,
+        F: Fn(&T::Proxy) -> O,
+    {
+        PlanGroupWindow {
+            plan: self.plan,
+            key: self.key,
+            order: Vec::new(),
+            skip: 0,
+            _key: PhantomData,
+        }
+        .order_by(f)
+    }
+
+    /// Skips the first `n` rows inside each partition.
+    pub fn skip(self, n: usize) -> PlanGroupWindow<T, K> {
+        PlanGroupWindow {
+            plan: self.plan,
+            key: self.key,
+            order: Vec::new(),
+            skip: n,
+            _key: PhantomData,
+        }
+    }
+
+    /// Keeps up to `n` rows inside each partition, returning an ordinary [`Plan<T>`].
+    pub fn take(self, n: usize) -> Plan<T> {
+        PlanGroupWindow::<T, K> {
+            plan: self.plan,
+            key: self.key,
+            order: Vec::new(),
+            skip: 0,
+            _key: PhantomData,
+        }
+        .take(n)
+    }
+
+    /// Keeps the highest `n` rows per partition ordered descending by `f`.
+    pub fn top<O, F>(self, n: usize, f: F) -> Plan<T>
+    where
+        O: crate::query::IntoOrder<T>,
+        F: Fn(&T::Proxy) -> O,
+    {
+        let mut window = self.order_by(f);
+        for spec in &mut window.order {
+            spec.dir = match spec.dir {
+                SortDir::Asc => SortDir::Desc,
+                SortDir::Desc => SortDir::Asc,
+            };
+        }
+        window.take(n)
+    }
+
+    /// Keeps the lowest `n` rows per partition ordered ascending by `f`.
+    pub fn bottom<O, F>(self, n: usize, f: F) -> Plan<T>
+    where
+        O: crate::query::IntoOrder<T>,
+        F: Fn(&T::Proxy) -> O,
+    {
+        self.order_by(f).take(n)
+    }
+}
+
+/// A detached per-group window builder (`group_by(..).order_by(..).skip(..).take(..)`).
+pub struct PlanGroupWindow<T: Queryable, K> {
+    plan: Plan<T>,
+    key: Vec<ExprId>,
+    order: Vec<SortSpec>,
+    skip: usize,
+    _key: PhantomData<fn() -> K>,
+}
+
+impl<T: Queryable, K> PlanGroupWindow<T, K> {
+    /// Refines the within-partition sort stably (later `.order_by` becomes primary, matching `Plan::order_by`).
+    pub fn order_by<O, F>(mut self, f: F) -> Self
+    where
+        O: crate::query::IntoOrder<T>,
+        F: Fn(&T::Proxy) -> O,
+    {
+        let mut next = O::lower(&mut self.plan.logical.data_mut().arena, f);
+        next.extend(self.order);
+        self.order = next;
+        self
+    }
+
+    /// Skips an additional `n` rows within each partition.
+    pub fn skip(mut self, n: usize) -> Self {
+        self.skip = self.skip.saturating_add(n);
+        self
+    }
+
+    /// Keeps up to `n` rows per partition after any `skip`, returning an ordinary [`Plan<T>`].
+    pub fn take(self, n: usize) -> Plan<T> {
+        self.finish(Some(n))
+    }
+
+    /// Finalizes an unbounded per-group window (such as `.skip(1)` without a `.take(..)`).
+    pub fn into_plan(self) -> Plan<T> {
+        self.finish(None)
+    }
+
+    fn finish(mut self, take: Option<usize>) -> Plan<T> {
+        if self.plan.capture_error().is_none() {
+            let data = self.plan.logical.data_mut();
+            let invalid_key = self
+                .key
+                .iter()
+                .any(|&k| matches!(data.arena.ty(k).kind, ValueKind::Vector(_)));
+            let invalid_order = self
+                .order
+                .iter()
+                .any(|s| matches!(data.arena.ty(s.expr).kind, ValueKind::Vector(_)));
+            if invalid_key || invalid_order {
+                data.arena.refuse(CaptureError::InvalidOperands);
+            } else {
+                data.stages.push(LogicalStage::GroupWindow(GroupWindowSpec {
+                    keys: self.key,
+                    order: self.order,
+                    skip: self.skip,
+                    take,
+                }));
+            }
+        }
+        self.plan
+    }
 }
 
 /// A projected detached [`Plan<T, O, Projected>`] partitioned by a key `K`, awaiting `.select(|g| ..)`.
@@ -140,7 +273,9 @@ fn append_group_stage<T: Queryable, Out: FromRow>(
     keys: Vec<ExprId>,
     shape: Result<impl PortableGroupShape, CaptureError>,
 ) -> Plan<T, Out, Projected> {
-    let Ok(shape) = shape else { return Plan::from_logical(plan.logical) };
+    let Ok(shape) = shape else {
+        return Plan::from_logical(plan.logical);
+    };
     let mut slots = Vec::with_capacity(Out::WIDTH);
     shape.push_slots(&mut |slot| slots.push(slot));
     debug_assert_eq!(slots.len(), Out::WIDTH);
@@ -149,9 +284,14 @@ fn append_group_stage<T: Queryable, Out: FromRow>(
 }
 
 pub(crate) fn append_slots<T: Queryable>(
-    plan: &mut LogicalPlan<T>, keys: Vec<ExprId>, slots: Vec<GroupSlot>, distinct: bool,
+    plan: &mut LogicalPlan<T>,
+    keys: Vec<ExprId>,
+    slots: Vec<GroupSlot>,
+    distinct: bool,
 ) {
-    if plan.capture_error().is_some() { return; }
+    if plan.capture_error().is_some() {
+        return;
+    }
     let data = plan.data_mut();
     let generation = data
         .stages
@@ -177,6 +317,101 @@ pub(crate) fn append_slots<T: Queryable>(
         distinct,
     }));
     data.projections = projections;
+}
+
+/// A bound per-group window builder (`source.group_by(..).order_by(..).skip(..).take(..)`).
+pub struct GroupWindow<S: LinqSource, K, I = S> {
+    source: I,
+    inner: PlanGroupWindow<S::Entity, K>,
+}
+
+impl<S: LinqSource, K, I: QueryInput<S>> GroupWindow<S, K, I> {
+    /// Refines the within-partition sort stably (later `.order_by` becomes primary).
+    pub fn order_by<O, F>(mut self, f: F) -> Self
+    where
+        O: crate::query::IntoOrder<S::Entity>,
+        F: Fn(&<S::Entity as Queryable>::Proxy) -> O,
+    {
+        self.inner = self.inner.order_by(f);
+        self
+    }
+
+    /// Skips an additional `n` rows within each partition.
+    pub fn skip(mut self, n: usize) -> Self {
+        self.inner = self.inner.skip(n);
+        self
+    }
+
+    /// Keeps up to `n` rows per partition, returning an ordinary [`Query`].
+    pub fn take(self, n: usize) -> Query<S, S::Entity, WholeRow, I> {
+        Query::from_input(self.source, self.inner.take(n))
+    }
+
+    /// Finalizes an unbounded per-group window, returning an ordinary [`Query`].
+    pub fn into_query(self) -> Query<S, S::Entity, WholeRow, I> {
+        Query::from_input(self.source, self.inner.into_plan())
+    }
+}
+
+impl<S: LinqSource, K, I: QueryInput<S>> Grouped<S, K, I> {
+    fn into_detached(self) -> (I, PlanGrouped<S::Entity, K>) {
+        (
+            self.source,
+            PlanGrouped {
+                plan: self.plan,
+                key: self.key,
+                _key: PhantomData,
+            },
+        )
+    }
+
+    /// Orders rows inside each partition before slicing per group with `.skip(..)` / `.take(..)`.
+    pub fn order_by<O, F>(self, f: F) -> GroupWindow<S, K, I>
+    where
+        O: crate::query::IntoOrder<S::Entity>,
+        F: Fn(&<S::Entity as Queryable>::Proxy) -> O,
+    {
+        let (source, detached) = self.into_detached();
+        GroupWindow {
+            source,
+            inner: detached.order_by(f),
+        }
+    }
+
+    /// Skips the first `n` rows inside each partition.
+    pub fn skip(self, n: usize) -> GroupWindow<S, K, I> {
+        let (source, detached) = self.into_detached();
+        GroupWindow {
+            source,
+            inner: detached.skip(n),
+        }
+    }
+
+    /// Keeps up to `n` rows inside each partition, returning an ordinary [`Query`].
+    pub fn take(self, n: usize) -> Query<S, S::Entity, WholeRow, I> {
+        let (source, detached) = self.into_detached();
+        Query::from_input(source, detached.take(n))
+    }
+
+    /// Keeps the highest `n` rows per partition ordered descending by `f`.
+    pub fn top<O, F>(self, n: usize, f: F) -> Query<S, S::Entity, WholeRow, I>
+    where
+        O: crate::query::IntoOrder<S::Entity>,
+        F: Fn(&<S::Entity as Queryable>::Proxy) -> O,
+    {
+        let (source, detached) = self.into_detached();
+        Query::from_input(source, detached.top(n, f))
+    }
+
+    /// Keeps the lowest `n` rows per partition ordered ascending by `f`.
+    pub fn bottom<O, F>(self, n: usize, f: F) -> Query<S, S::Entity, WholeRow, I>
+    where
+        O: crate::query::IntoOrder<S::Entity>,
+        F: Fn(&<S::Entity as Queryable>::Proxy) -> O,
+    {
+        let (source, detached) = self.into_detached();
+        Query::from_input(source, detached.bottom(n, f))
+    }
 }
 
 /// A query whose rows are partitioned by a key. Built by `group_by`; consumed by `.select(..)`
@@ -368,14 +603,24 @@ pub trait SlotKind {
 #[doc(hidden)]
 pub trait BuildGroupSelect<S: LinqSource, K, Sh, I: QueryInput<S>> {
     type Selected;
-    fn build(source: I, plan: Plan<S::Entity>, key: Vec<ExprId>, shape: Result<Sh, CaptureError>) -> Self::Selected;
+    fn build(
+        source: I,
+        plan: Plan<S::Entity>,
+        key: Vec<ExprId>,
+        shape: Result<Sh, CaptureError>,
+    ) -> Self::Selected;
 }
 
 impl<S: LinqSource, K, Sh: PortableGroupShape, I: QueryInput<S>> BuildGroupSelect<S, K, Sh, I>
     for PortableKind
 {
     type Selected = Query<S, Sh::Out, Projected, I>;
-    fn build(source: I, plan: Plan<S::Entity>, key: Vec<ExprId>, shape: Result<Sh, CaptureError>) -> Self::Selected {
+    fn build(
+        source: I,
+        plan: Plan<S::Entity>,
+        key: Vec<ExprId>,
+        shape: Result<Sh, CaptureError>,
+    ) -> Self::Selected {
         let grouped_plan = append_group_stage::<S::Entity, Sh::Out>(plan, key, shape);
         Query::from_input(source, grouped_plan)
     }
@@ -385,7 +630,12 @@ impl<S: MemSource, K, Sh: GroupShape<S::Entity, S::Item>, I: QueryInput<S>>
     BuildGroupSelect<S, K, Sh, I> for RowsKind
 {
     type Selected = Aggregated<S, Sh>;
-    fn build(source: I, plan: Plan<S::Entity>, key: Vec<ExprId>, shape: Result<Sh, CaptureError>) -> Self::Selected {
+    fn build(
+        source: I,
+        plan: Plan<S::Entity>,
+        key: Vec<ExprId>,
+        shape: Result<Sh, CaptureError>,
+    ) -> Self::Selected {
         Aggregated {
             source: source.resolve(),
             plan,
@@ -486,15 +736,14 @@ fn value<T: Queryable>(arena: &PlanArena, e: ExprId, row: &T) -> Result<Scalar, 
     eval_expr(&arena.nodes, &arena.params, e, row)
 }
 
-
-mod shapes;
-mod eval;
 mod destinations;
+mod eval;
+mod shapes;
 
-pub use shapes::{
-    Avg, Count, Extreme, Group, GroupShape, Key, Measure, PortableGroupShape, Rows, Sum,
-    SumTotal, Summable,
-};
-pub use eval::{MeasureFold, TotalOf};
-pub(crate) use eval::eval_mem_aggregate;
 pub use destinations::Groups;
+pub(crate) use eval::eval_mem_aggregate;
+pub use eval::{MeasureFold, TotalOf};
+pub use shapes::{
+    Avg, Count, Extreme, Group, GroupShape, Key, Measure, PortableGroupShape, Rows, Sum, SumTotal,
+    Summable,
+};

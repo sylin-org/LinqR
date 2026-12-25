@@ -3,13 +3,13 @@
 use crate::plan::{
     GroupSegment, PhysicalJoinKind, PhysicalJoinSpec, PhysicalOrdering, PhysicalSemiJoin,
     PhysicalSubquery, PhysicalTemplate, PhysicalWindow, ProjectionShape, QueryBlock, RelationSlot,
-    TerminalDemand, ValueType, TRIM_WHITESPACE,
+    TRIM_WHITESPACE, TerminalDemand, ValueType,
 };
 use crate::sql::{column_name, sqlite_udf, table_name};
 use linqr::entity::{ColType, Schema};
 use linqr::ir::{
-    expression_is_fallible, AggregateOp, ArithOp, CmpOp, ExprId, ExprNode, FieldId, GroupSlot,
-    ParamId, SortDir, TypedNode, ValueKind,
+    AggregateOp, ArithOp, CmpOp, ExprId, ExprNode, FieldId, GroupSlot, ParamId, SortDir, TypedNode,
+    ValueKind, expression_is_fallible,
 };
 use std::fmt::Write as _;
 
@@ -134,10 +134,13 @@ impl ChunkList {
     ) -> Result<(), crate::StorageError> {
         if let Some(names) = tables {
             for chunk in &self.0 {
-                if let SqlChunk::Table { slot, .. } = chunk {
-                    if usize::from(slot.0) >= names.len() {
-                        return Err(crate::StorageError::value(format!("missing table for relation {}", slot.0)));
-                    }
+                if let SqlChunk::Table { slot, .. } = chunk
+                    && usize::from(slot.0) >= names.len()
+                {
+                    return Err(crate::StorageError::value(format!(
+                        "missing table for relation {}",
+                        slot.0
+                    )));
                 }
             }
         }
@@ -146,7 +149,8 @@ impl ChunkList {
                 SqlChunk::Raw(raw) => emit(SqlPart::Sql(raw)),
                 SqlChunk::Bind(slot) => emit(SqlPart::Bind(*slot)),
                 SqlChunk::Table { slot, default_name } => {
-                    let name = tables.map_or(default_name.as_str(), |t| t[usize::from(slot.0)].as_ref());
+                    let name =
+                        tables.map_or(default_name.as_str(), |t| t[usize::from(slot.0)].as_ref());
                     emit(SqlPart::Sql(&quote_ident(name)));
                 }
             }
@@ -170,17 +174,22 @@ impl ChunkList {
 
     /// Render with the quoted schema names.
     pub fn render(&self, style: PlaceholderStyle) -> String {
-        self.render_bound::<String>(style, None).expect("schema names need no slot mapping")
+        self.render_bound::<String>(style, None)
+            .expect("schema names need no slot mapping")
     }
 
     pub fn render_with_tables<S: AsRef<str>>(
-        &self, style: PlaceholderStyle, tables: &[S],
+        &self,
+        style: PlaceholderStyle,
+        tables: &[S],
     ) -> Result<String, crate::StorageError> {
         self.render_bound(style, Some(tables))
     }
 
     fn render_bound<S: AsRef<str>>(
-        &self, style: PlaceholderStyle, tables: Option<&[S]>,
+        &self,
+        style: PlaceholderStyle,
+        tables: Option<&[S]>,
     ) -> Result<String, crate::StorageError> {
         let mut sql = String::new();
         let prefix = match style {
@@ -270,19 +279,19 @@ mod query;
 use aggregate::*;
 use expr::*;
 use predicate::{emit_in_set, emit_predicate, render_predicate};
-use query::{render_block_subquery, render_block_where, BlockPlacement};
+use query::{BlockPlacement, render_block_subquery, render_block_where};
 
 pub use dialect::{DialectCapabilities, RelationalDialect};
+pub use params::*;
 pub use predicate::compile_relational_where;
 pub use query::compile_relational;
-pub use params::*;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::plan::lower_to_physical;
-    use linqr::prelude::*;
     use linqr::Fetch;
+    use linqr::prelude::*;
 
     #[derive(Queryable, Clone, Debug)]
     struct Item {
@@ -299,7 +308,10 @@ mod tests {
             .query(|r| r.tag.unwrap_or(fallback.clone()).ends_with(suffix.as_str()));
         let (tpl_ew, _) = lower_to_physical(None, &plan_ew, Fetch::All).unwrap();
 
-        for dialect in [RelationalDialect::SqliteChecked, RelationalDialect::Postgres] {
+        for dialect in [
+            RelationalDialect::SqliteChecked,
+            RelationalDialect::Postgres,
+        ] {
             let compiled = compile_relational(&tpl_ew, dialect, false).unwrap();
             // Slot 0 is `fallback` inside COALESCE(tag, ?1); it must be emitted once.
             let slot0_count = compiled
@@ -308,15 +320,22 @@ mod tests {
                 .iter()
                 .filter(|c| **c == SqlChunk::Bind(0))
                 .count();
-            assert_eq!(slot0_count, 1, "ends_with duplicated lhs bind in {dialect:?}");
+            assert_eq!(
+                slot0_count, 1,
+                "ends_with duplicated lhs bind in {dialect:?}"
+            );
         }
 
         let targets = [Some("a".to_string()), None];
-        let plan_in = Plan::<Item>::new()
-            .query(q!(|r| (if r.id > 0 { r.tag } else { r.alt }).is_in(targets.as_slice())));
+        let plan_in = Plan::<Item>::new().query(q!(
+            |r| (if r.id > 0 { r.tag } else { r.alt }).is_in(targets.as_slice())
+        ));
         let (tpl_in, _) = lower_to_physical(None, &plan_in, Fetch::All).unwrap();
 
-        for dialect in [RelationalDialect::SqliteChecked, RelationalDialect::Postgres] {
+        for dialect in [
+            RelationalDialect::SqliteChecked,
+            RelationalDialect::Postgres,
+        ] {
             let compiled = compile_relational(&tpl_in, dialect, false).unwrap();
             let sql = compiled.render_sql(dialect.placeholder_style());
             // Slot 0 is `0i64` inside `r.id > ?1`; complex nullable operand is bound once via `_e._v`.
@@ -326,7 +345,10 @@ mod tests {
                 .iter()
                 .filter(|c| **c == SqlChunk::Bind(0))
                 .count();
-            assert_eq!(slot0_count, 1, "nullable is_in duplicated operand bind in {dialect:?}: {sql}");
+            assert_eq!(
+                slot0_count, 1,
+                "nullable is_in duplicated operand bind in {dialect:?}: {sql}"
+            );
         }
     }
 
@@ -349,7 +371,10 @@ mod tests {
             .unwrap()
             .render_sql(PlaceholderStyle::DollarNumbered);
         assert!(l2_sql.contains("<->"), "expected <-> in {l2_sql}");
-        assert!(l2_sql.contains("::vector"), "expected ::vector cast in {l2_sql}");
+        assert!(
+            l2_sql.contains("::vector"),
+            "expected ::vector cast in {l2_sql}"
+        );
 
         let ip_plan = Doc::plan()
             .order_by(|d| d.embedding.inner_product(&target).desc())
@@ -370,7 +395,8 @@ mod tests {
             .unwrap()
             .render_sql(PlaceholderStyle::DollarNumbered);
         assert!(
-            cos_sql.contains("<=>") && cos_sql.contains("LN(CASE WHEN v IS NOT NULL THEN -1.0::double precision"),
+            cos_sql.contains("<=>")
+                && cos_sql.contains("LN(CASE WHEN v IS NOT NULL THEN -1.0::double precision"),
             "expected guarded <=> in {cos_sql}"
         );
     }

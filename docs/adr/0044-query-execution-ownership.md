@@ -1,5 +1,9 @@
 # ADR 0044 — What a saved question owns
 
+> [Current API](../QUICKSHEET.md) · Ask a saved question with `tickets.ask(&count)?` or `table.ask(&count).await?`. [ADR 0046](0046-question-binding-run.md) describes which state belongs to the run.
+>
+> The decision below retains its original terminology.
+
 Accepted
 
 ## Context

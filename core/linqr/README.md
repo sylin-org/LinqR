@@ -1,7 +1,7 @@
 # linqr
 
 How many open tickets need an owner? A dashboard wants the count.
-The support team wants the IDs. In LinqR both answers come from one Rust rule.
+The support team wants the IDs. Both answers use the same condition.
 
 ```sh
 cargo add linqr
@@ -27,8 +27,8 @@ fn main() -> Result<(), linqr::EvalError> {
     ];
 
     let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
-    assert_eq!(tickets.matching(&waiting).count()?, 2);
-    assert_eq!(tickets.matching(&waiting).select(|t| t.id).all()?, [41, 43]);
+    assert_eq!(waiting.on(&tickets).count()?, 2);
+    assert_eq!(waiting.on(&tickets).select(|t| t.id).all()?, [41, 43]);
 
     let workload = waiting.aggregate(|t| (t.count(), t.points.sum()));
     let large = Ticket::rule(|t| t.points >= 8);
@@ -42,7 +42,7 @@ fn main() -> Result<(), linqr::EvalError> {
 The same `workload` question counts and sums both waiting tickets first,
 then just the one worth at least eight points.
 
-[Run the example](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Run-the-example.md) · [Take the tour](https://github.com/sylin-org/LinqR/wiki) · [Operator quicksheet](https://github.com/sylin-org/LinqR/blob/main/docs/QUICKSHEET.md)
+[Run the example](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Run-the-example.md) · [From five numbers to a live monitor](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/From-five-numbers-to-a-live-monitor.md) · [Ticket tour](https://github.com/sylin-org/LinqR/wiki) · [Operator quicksheet](https://github.com/sylin-org/LinqR/blob/main/docs/QUICKSHEET.md)
 
 ## What if Jo takes ticket 41?
 

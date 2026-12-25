@@ -1,5 +1,9 @@
 # ADR 0027: Ring-shaped storage topologies, core stream joins, and business-rule primitives
 
+> [Current API](../QUICKSHEET.md) · Use `query.all()?` for a list, `query.exactly(1)?` to check the count, and `query.rows()` for a cursor. Async sources take `.await?` on the answer.
+>
+> The decision below retains its original terminology.
+
 ## Status
 
 Accepted.

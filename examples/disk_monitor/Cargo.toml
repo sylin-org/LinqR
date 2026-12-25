@@ -1,0 +1,21 @@
+[package]
+name = "disk_monitor"
+edition = "2024"
+version = "0.1.0"
+rust-version = "1.91"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]
+linqr = { path = "../../core/linqr", features = ["full"] }
+linqr-sqlite = { path = "../../adapters/linqr-sqlite" }
+linqr-stream = { path = "../../adapters/linqr-stream" }
+linqr-fs = { path = "../../adapters/linqr-fs" }
+linqr-codec = { path = "../../adapters/linqr-codec" }
+linqr-wire = { path = "../../adapters/linqr-wire" }
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+futures-util = "0.3"
+tempfile = "3"
+anyhow = "1"

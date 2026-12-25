@@ -1,5 +1,9 @@
 # ADR 0043 — Minimalist DDD Topology, Unified Execution, and Verifiable Query Plane
 
+> [Current API](../QUICKSHEET.md) · A synchronous count reads `tickets.count()?`. An async count reads `table.count().await?`. Use `T::rule` for conditions and `Delta::matching` for changes.
+>
+> The decision below retains its original terminology.
+
 Accepted
 
 ## Context

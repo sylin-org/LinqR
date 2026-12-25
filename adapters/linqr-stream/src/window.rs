@@ -127,7 +127,7 @@ impl std::error::Error for TimeWindowError {
 }
 
 fn validate_window_micros(window: Duration) -> Result<i64, TimeWindowError> {
-    if window.is_zero() || window.subsec_nanos() % 1_000 != 0 {
+    if window.is_zero() || !window.subsec_nanos().is_multiple_of(1_000) {
         return Err(TimeWindowError::InvalidWindow(window));
     }
     let micros =
@@ -171,7 +171,7 @@ where
     ///     TimedInput::tick(t(70)), // 10s <= 70s - 60s, expires without an arrival
     /// ];
     /// let counts = Feed::replay(inputs)
-    ///     .window(Duration::from_secs(60), 16).matching(&filter).count()
+    ///     .window(Duration::from_secs(60), 16).query(filter.test()).count()
     ///     .await?;
     /// assert_eq!(
     ///     counts,
@@ -342,23 +342,23 @@ where
                     return Poll::Ready(None);
                 }
                 Ok(Some(TimedInput::Arrival { at, row })) => {
-                    if let Some(completed_tick) = this.last_tick {
-                        if at <= completed_tick {
-                            this.close_state();
-                            return Poll::Ready(Some(Err(TimeWindowError::LateArrival {
-                                completed_tick,
-                                arrival: at,
-                            })));
-                        }
+                    if let Some(completed_tick) = this.last_tick
+                        && at <= completed_tick
+                    {
+                        this.close_state();
+                        return Poll::Ready(Some(Err(TimeWindowError::LateArrival {
+                            completed_tick,
+                            arrival: at,
+                        })));
                     }
-                    if let Some(previous) = this.last_arrival {
-                        if at < previous {
-                            this.close_state();
-                            return Poll::Ready(Some(Err(TimeWindowError::ClockRegression {
-                                previous,
-                                observed: at,
-                            })));
-                        }
+                    if let Some(previous) = this.last_arrival
+                        && at < previous
+                    {
+                        this.close_state();
+                        return Poll::Ready(Some(Err(TimeWindowError::ClockRegression {
+                            previous,
+                            observed: at,
+                        })));
                     }
                     this.last_arrival = Some(at);
                     this.unclosed_arrivals = true;
@@ -395,14 +395,14 @@ where
                         (None, Some(b)) => Some(b),
                         (None, None) => None,
                     };
-                    if let Some(previous) = high_water {
-                        if at < previous {
-                            this.close_state();
-                            return Poll::Ready(Some(Err(TimeWindowError::ClockRegression {
-                                previous,
-                                observed: at,
-                            })));
-                        }
+                    if let Some(previous) = high_water
+                        && at < previous
+                    {
+                        this.close_state();
+                        return Poll::Ready(Some(Err(TimeWindowError::ClockRegression {
+                            previous,
+                            observed: at,
+                        })));
                     }
                     this.last_tick = Some(at);
                     this.unclosed_arrivals = false;

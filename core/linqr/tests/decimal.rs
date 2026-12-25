@@ -91,12 +91,28 @@ fn decimal_division_is_exact_at_every_scale() {
     let scaled_max = Decimal::try_new(Decimal::MAX_MANTISSA, 28).unwrap();
     let smallest = Decimal::new(1, 28);
     for (left, right, expected) in [
-        (Decimal::new(21, 0), Decimal::new(14, 0), Decimal::new(15, 1)),
-        (Decimal::new(-7, 2), Decimal::new(8, 1), Decimal::new(-875, 4)),
-        (Decimal::new(-7, 2), Decimal::new(-8, 1), Decimal::new(875, 4)),
+        (
+            Decimal::new(21, 0),
+            Decimal::new(14, 0),
+            Decimal::new(15, 1),
+        ),
+        (
+            Decimal::new(-7, 2),
+            Decimal::new(8, 1),
+            Decimal::new(-875, 4),
+        ),
+        (
+            Decimal::new(-7, 2),
+            Decimal::new(-8, 1),
+            Decimal::new(875, 4),
+        ),
         (Decimal::new(2, 28), Decimal::new(2, 0), smallest),
         (smallest, smallest, Decimal::ONE),
-        (max, scaled_max, "10000000000000000000000000000".parse().unwrap()),
+        (
+            max,
+            scaled_max,
+            "10000000000000000000000000000".parse().unwrap(),
+        ),
         (-max, -Decimal::ONE, max),
         (Decimal::ZERO, smallest, Decimal::ZERO),
     ] {
@@ -122,15 +138,30 @@ fn decimal_division_frontends_agree_on_values_and_errors() {
     let two = Decimal::new(2, 0);
     let max = Decimal::try_new(Decimal::MAX_MANTISSA, 0).unwrap();
     for (numerator, denominator, expected) in [
-        (Decimal::new(21, 0), Decimal::new(14, 0), Ok(Decimal::new(15, 1))),
+        (
+            Decimal::new(21, 0),
+            Decimal::new(14, 0),
+            Ok(Decimal::new(15, 1)),
+        ),
         (Decimal::ZERO, Decimal::ZERO, Err(EvalError::DivisionByZero)),
-        (Decimal::ONE, Decimal::new(3, 0), Err(EvalError::InexactDivision)),
+        (
+            Decimal::ONE,
+            Decimal::new(3, 0),
+            Err(EvalError::InexactDivision),
+        ),
         (Decimal::new(1, 28), two, Err(EvalError::InexactDivision)),
-        (max - Decimal::ONE, Decimal::new(3, 0), Err(EvalError::InexactDivision)),
+        (
+            max - Decimal::ONE,
+            Decimal::new(3, 0),
+            Err(EvalError::InexactDivision),
+        ),
         (max, two, Err(EvalError::ArithmeticOverflow)),
         (max, Decimal::new(1, 1), Err(EvalError::ArithmeticOverflow)),
     ] {
-        let ratios = vec![DecimalRatio { numerator, denominator }];
+        let ratios = vec![DecimalRatio {
+            numerator,
+            denominator,
+        }];
         assert_eq!(ratios.sum(|r| r.numerator / r.denominator), expected);
         assert_eq!(ratios.sum(q!(|r| r.numerator / r.denominator)), expected);
         assert_eq!(ratios.sum(|r| numerator / r.denominator), expected);
@@ -143,8 +174,14 @@ fn decimal_division_frontends_agree_on_values_and_errors() {
 #[test]
 fn checked_integer_division_is_evaluated_even_at_a_trivial_comparison_bound() {
     let inputs = vec![(1_i64, 0_i64)];
-    assert_eq!(inputs.query(|p| p.0 / p.1 > i64::MAX).count(), Err(EvalError::DivisionByZero));
-    assert_eq!(inputs.query(q!(|p| 1 / p.1 <= i64::MAX)).count(), Err(EvalError::DivisionByZero));
+    assert_eq!(
+        inputs.query(|p| p.0 / p.1 > i64::MAX).count(),
+        Err(EvalError::DivisionByZero)
+    );
+    assert_eq!(
+        inputs.query(q!(|p| 1 / p.1 <= i64::MAX)).count(),
+        Err(EvalError::DivisionByZero)
+    );
 }
 
 #[test]
@@ -225,14 +262,18 @@ fn joined_streams_feed_group_by_aggregate_distinct_watch_paging_and_zero_copy_pa
 
     // 1. `.contains(..)` in both frontends + `.distinct()`:
     let vip_count_c = entries.query(|e| e.memo.contains("[VIP]")).count().unwrap();
-    let vip_count_q = entries.query(q!(|e| e.memo.contains("[VIP]"))).count().unwrap();
+    let vip_count_q = entries
+        .query(q!(|e| e.memo.contains("[VIP]")))
+        .count()
+        .unwrap();
     assert_eq!((vip_count_c, vip_count_q), (3, 3));
 
     let distinct_regions: Vec<String> = accounts
         .select(|a| a.region)
         .distinct()
         .order_by(|r| *r)
-        .all().unwrap();
+        .all()
+        .unwrap();
     assert_eq!(distinct_regions, vec!["EU".to_owned(), "NA".to_owned()]);
 
     // 2. Zero-copy `.pairs()` on non-Clone entities with sealed `Scoped` handles:
@@ -242,7 +283,8 @@ fn joined_streams_feed_group_by_aggregate_distinct_watch_paging_and_zero_copy_pa
         .clone()
         .join(t10_entries.clone().on(|a, e| a.id == e.account_id))
         .query(|_, e| e.memo.contains("[VIP]"))
-        .pairs().unwrap();
+        .pairs()
+        .unwrap();
     assert_eq!(zero_copy_pairs.len(), 2);
     assert!(std::ptr::eq(zero_copy_pairs[0].0, &accounts[0]));
     assert!(std::ptr::eq(zero_copy_pairs[0].1, &entries[0]));
@@ -252,7 +294,12 @@ fn joined_streams_feed_group_by_aggregate_distinct_watch_paging_and_zero_copy_pa
     let rollups: Vec<RegionRollup> = t10_accounts
         .clone()
         .join(t10_entries.clone().on(|a, e| a.id == e.account_id))
-        .select(|a, e| (a.region, e.unit_price * e.quantity - e.fee.unwrap_or(Decimal::ZERO)))
+        .select(|a, e| {
+            (
+                a.region,
+                e.unit_price * e.quantity - e.fee.unwrap_or(Decimal::ZERO),
+            )
+        })
         .group_by(|r| r.0)
         .select(|g| RegionRollupProj {
             region: g.key(),
@@ -260,7 +307,8 @@ fn joined_streams_feed_group_by_aggregate_distinct_watch_paging_and_zero_copy_pa
             net_total: g.1.sum(),
         })
         .order_by(|r| r.region)
-        .all().unwrap();
+        .all()
+        .unwrap();
 
     assert_eq!(
         rollups,
@@ -300,7 +348,8 @@ fn joined_streams_feed_group_by_aggregate_distinct_watch_paging_and_zero_copy_pa
         .select(|a, e| (a.region, e.unit_price * e.quantity))
         .group_by(|r| r.0)
         .select(|g| (g.key(), g.1.sum()))
-        .collect().unwrap();
+        .collect()
+        .unwrap();
     assert_eq!(
         map,
         BTreeMap::from([

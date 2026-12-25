@@ -123,7 +123,10 @@ impl<K, V> KeyedChange<K, V> {
                         Delta::Entered((k, v)) => {
                             state.insert(k.clone(), v.clone());
                         }
-                        Delta::Modified { before: (old, _), after: (k, v) } => {
+                        Delta::Modified {
+                            before: (old, _),
+                            after: (k, v),
+                        } => {
                             if old != k {
                                 state.remove(old);
                             }
@@ -260,7 +263,9 @@ fn reconcile<K: Ord + Clone, V: PartialEq + Clone>(
         while let Some((k, v)) = old.next_if(|(k, _)| *k < key) {
             exits.push(Delta::Exited((k.clone(), v.clone())));
         }
-        let previous = old.next_if(|(k, _)| *k == key).map(|(_, v)| Cow::Borrowed(v));
+        let previous = old
+            .next_if(|(k, _)| *k == key)
+            .map(|(_, v)| Cow::Borrowed(v));
         if let Some(change) = upsert(key, previous, value) {
             changes.push(change);
             upserts.push(i);
@@ -311,9 +316,14 @@ impl<K, V> From<Delta<(K, V)>> for KeyedEdit<K, V> {
         match change {
             Delta::Entered((key, value)) => Self::Entered(key, value),
             Delta::Exited((key, _)) => Self::Exited(key),
-            Delta::Modified { before: (before_key, _), after: (after_key, after_value) } => {
-                Self::Modified { before_key, after_key, after_value }
-            }
+            Delta::Modified {
+                before: (before_key, _),
+                after: (after_key, after_value),
+            } => Self::Modified {
+                before_key,
+                after_key,
+                after_value,
+            },
         }
     }
 }
@@ -441,7 +451,8 @@ where
 
     /// Accept a consecutive log revision known to contain no visible edits.
     pub fn unchanged(&mut self, revision: u64) -> Result<(), KeyedError> {
-        self.advance(revision, std::iter::empty::<KeyedEdit<K, V>>()).map(|_| ())
+        self.advance(revision, std::iter::empty::<KeyedEdit<K, V>>())
+            .map(|_| ())
     }
 
     /// Applies one atomic, ordered CDC batch at `revision`.
@@ -463,7 +474,10 @@ where
         let (Some(prev_rev), Some(state)) = (self.last_revision(), &mut self.state) else {
             let expected = self.watermark.map_or(0, |rev| rev.saturating_add(1));
             self.clear();
-            return Err(KeyedError::HistoryLost { expected, observed: revision });
+            return Err(KeyedError::HistoryLost {
+                expected,
+                observed: revision,
+            });
         };
         if revision <= prev_rev {
             self.clear();
@@ -624,6 +638,7 @@ fn validate_keyed_plan<T: Queryable>(plan: &linqr::ir::LogicalPlan<T>) -> Result
             LogicalStage::Skip(_) => return Err("skip"),
             LogicalStage::Take(_) => return Err("take"),
             LogicalStage::Group(_) => return Err("group_by"),
+            LogicalStage::GroupWindow(_) => return Err("group_window"),
         }
     }
     Ok(())
@@ -633,6 +648,7 @@ fn validate_keyed_plan<T: Queryable>(plan: &linqr::ir::LogicalPlan<T>) -> Result
 /// A projection can supply a stable key from its visible fields.
 pub trait Track<Out, Row, E>: Sized {
     /// Use the declared key. Refuse incomplete plans before acquiring the baseline.
+    #[allow(clippy::type_complexity)]
     fn changes(
         self,
         capacity: usize,
@@ -652,6 +668,7 @@ pub trait Track<Out, Row, E>: Sized {
     }
 
     /// Identify each row by a stable key in the visible projection.
+    #[allow(clippy::type_complexity)]
     fn changes_by<K: Ord + Clone>(
         self,
         capacity: usize,

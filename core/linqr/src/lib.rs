@@ -73,9 +73,9 @@ pub mod explicit;
 pub mod expression;
 mod ext_types;
 mod flat;
+pub mod group;
 #[cfg(feature = "guard")]
 pub mod guard;
-pub mod group;
 pub mod inspect;
 pub mod ir;
 pub mod join;
@@ -109,12 +109,10 @@ pub mod prelude {
     pub use crate::guard::{Guard, Permit};
     pub use crate::inspect::ExplainSource;
     pub use crate::ir::{
-        CaptureError, Delta, EvalError, Rule, OrderState, Plan, Predicate, Projected, Scalar,
+        CaptureError, Delta, EvalError, OrderState, Plan, Predicate, Projected, Rule, Scalar,
         ScalarRow, SortDir, WholeRow,
     };
-    pub use crate::join::{
-        AskInputs, IndexRelationships, Join, LeftJoin, On, Rel, With,
-    };
+    pub use crate::join::{AskInputs, IndexRelationships, Join, LeftJoin, On, Rel, With};
     pub use crate::monitor::{Monitor, Observe, Progress, RunFacts, RunReport};
     #[cfg(feature = "policy")]
     pub use crate::policy::{Policy, PolicyExt, Rejected, RuleSeverity, Violation};
@@ -124,37 +122,38 @@ pub mod prelude {
     pub use crate::router::{Router, SubId};
     pub use crate::rows::{AsyncForEach, ForEach, PageError, Pages, Rows, RowsExt};
     pub use crate::scoped::{ScopeExt, Scoped, Under};
-    pub use crate::seam::{locally, SeamError};
+    pub use crate::seam::{SeamError, locally};
     pub use crate::seek::{Cursor, SeekError, SeekPage};
     pub use crate::value::{Date, Decimal, Timestamp, Uuid, Vector};
     #[cfg(feature = "verify")]
     pub use crate::verify::{Proof, Satisfiability};
-    pub use linqr_macros::{q, Projection, Queryable};
     #[cfg(feature = "guard")]
     pub use linqr_macros::guard;
     #[cfg(feature = "policy")]
     pub use linqr_macros::rules;
+    pub use linqr_macros::{Projection, Queryable, q};
 }
 
 pub use describe::ScalarPresenter;
 pub use entity::{
     ColumnType, DecodeError, EncodeError, FromRow, HasKey, ProxyOf, Queryable, QueryableEnum,
 };
-pub use exec::{
-    AsyncAdapter, ExecAsync, ExecSync, InMemory, SyncAdapter,
-};
+pub use exec::{AsyncAdapter, ExecAsync, ExecSync, InMemory, SyncAdapter};
 pub use ir::{
-    AggregateOp, CaptureError, Delta, EvalError, Rule, GroupSlot, GroupSpec, Plan, Predicate,
-    Projected, ScalarRow, SortDir, VectorData, VectorMetric, WholeRow,
+    AggregateOp, CaptureError, Delta, EvalError, GroupSlot, GroupSpec, Plan, Predicate, Projected,
+    Rule, ScalarRow, SortDir, VectorData, VectorMetric, WholeRow,
 };
 pub use join::{Join, LeftJoin, On, Rel, With};
-pub use linqr_macros::{q, Projection, Queryable};
 #[cfg(feature = "guard")]
 pub use linqr_macros::guard;
 #[cfg(feature = "policy")]
 pub use linqr_macros::rules;
+pub use linqr_macros::{Projection, Queryable, q};
 pub use monitor::{Monitor, Observe, Progress, RunFacts, RunReport};
-pub use query::{AsyncExecutor, BoxFuture, Collect, Executor, Fetch, FirstRow, LinqSource, PlanAlgebraError, Query};
+pub use query::{
+    AsyncExecutor, BoxFuture, Collect, Executor, Fetch, FirstRow, LinqSource, PlanAlgebraError,
+    Query,
+};
 pub use question::{Cardinality, Question};
 pub use rows::{
     AsyncCursor, AsyncForEach, ForEach, PageError, Pages, ReadyCursor, RowSource, Rows, RowsExt,

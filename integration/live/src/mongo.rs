@@ -7,10 +7,10 @@ pub const URI_ENV: &str = "LINQR_TEST_MONGODB_URI";
 pub const LOCAL_URI: &str = "mongodb://127.0.0.1:27017";
 
 pub fn discover_uri() -> Option<String> {
-    if let Ok(uri) = std::env::var(URI_ENV) {
-        if !uri.trim().is_empty() {
-            return Some(uri);
-        }
+    if let Ok(uri) = std::env::var(URI_ENV)
+        && !uri.trim().is_empty()
+    {
+        return Some(uri);
     }
     let local = SocketAddr::from(([127, 0, 0, 1], 27017));
     TcpStream::connect_timeout(&local, Duration::from_millis(150))

@@ -14,8 +14,8 @@ pub use crate::cache::{ArtifactCache, ArtifactCacheStats, PlanCompiler};
 pub use crate::plan::{PhysicalTemplate, RelationSlot};
 
 use crate::plan::{
-    visit_infallible_prefix, CmpOp, ColType, ExprId, ExprNode, FieldComparison, FieldId,
-    ParamId, Scalar, Schema, TypedNode,
+    CmpOp, ColType, ExprId, ExprNode, FieldComparison, FieldId, ParamId, Scalar, Schema, TypedNode,
+    visit_infallible_prefix,
 };
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -117,12 +117,7 @@ pub trait RowGroupStats {
 impl RowGroupFilter {
     /// Returns `true` if the block/row group **may** contain at least one matching row, or
     /// `false` when statistics mathematically prove that **zero** rows in the block can match.
-    pub fn may_match(
-        &self,
-        schema: &Schema,
-        params: &[Scalar],
-        stats: &dyn RowGroupStats,
-    ) -> bool {
+    pub fn may_match(&self, schema: &Schema, params: &[Scalar], stats: &dyn RowGroupStats) -> bool {
         if stats.row_count() == 0 {
             return false;
         }
@@ -150,12 +145,24 @@ impl RowGroupFilter {
                 field,
                 param,
                 nullable_eq,
-            } => eval_eq(schema, *field, &params[param.0 as usize], *nullable_eq, stats),
+            } => eval_eq(
+                schema,
+                *field,
+                &params[param.0 as usize],
+                *nullable_eq,
+                stats,
+            ),
             RowGroupFilter::Ne {
                 field,
                 param,
                 nullable_ne,
-            } => eval_ne(schema, *field, &params[param.0 as usize], *nullable_ne, stats),
+            } => eval_ne(
+                schema,
+                *field,
+                &params[param.0 as usize],
+                *nullable_ne,
+                stats,
+            ),
             RowGroupFilter::Cmp { field, op, param } => {
                 eval_cmp(schema, *field, *op, &params[param.0 as usize], stats)
             }
@@ -196,7 +203,12 @@ fn finite_bounds(ty: ColType, cs: &ColumnStats) -> Option<(Scalar, Scalar)> {
     let min = cs.min.as_ref()?;
     let max = cs.max.as_ref()?;
     // Truncated strings and byte arrays are prefixes, not safe upper bounds.
-    if !cs.exact_bounds && matches!(ty, ColType::F64 | ColType::Text | ColType::Bytes | ColType::Sym) {
+    if !cs.exact_bounds
+        && matches!(
+            ty,
+            ColType::F64 | ColType::Text | ColType::Bytes | ColType::Sym
+        )
+    {
         return None;
     }
     let min = normalized_bound(ty, min)?.into_owned();
@@ -321,7 +333,9 @@ fn eval_cmp(
         CmpOp::Gt => max > *target,
         CmpOp::Ge => max >= *target,
         CmpOp::Eq => target.as_ref() >= &min && target.as_ref() <= &max,
-        CmpOp::Ne => !cs.exact_bounds || cs.null_count != Some(0) || !(min == max && *target == min),
+        CmpOp::Ne => {
+            !cs.exact_bounds || cs.null_count != Some(0) || !(min == max && *target == min)
+        }
     }
 }
 
@@ -431,8 +445,12 @@ fn extract_infallible(
             _ => None,
         },
         _ => {
-            let FieldComparison { field, op, param, null_safe } =
-                crate::plan::filter_comparison(node, nodes, negated)?;
+            let FieldComparison {
+                field,
+                op,
+                param,
+                null_safe,
+            } = crate::plan::filter_comparison(node, nodes, negated)?;
             match op {
                 CmpOp::Eq => Some(Filter::Eq {
                     field,
@@ -455,7 +473,7 @@ fn extract_infallible(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::{lower_to_physical, Fetch};
+    use crate::plan::{Fetch, lower_to_physical};
     use linqr::prelude::*;
     use linqr_fixture::{Product, Tier};
     use std::collections::HashMap;
@@ -477,20 +495,34 @@ mod tests {
     #[test]
     fn truncated_prefixes_cannot_exclude_longer_values() {
         #[derive(Queryable)]
-        struct Entry { name: String, raw: Vec<u8> }
+        struct Entry {
+            name: String,
+            raw: Vec<u8>,
+        }
         for (field, prefix, value) in [
-            (Entry::F_NAME, Scalar::Str("a".into()), Scalar::Str("abc".into())),
-            (Entry::F_RAW, Scalar::Bytes(vec![1]), Scalar::Bytes(vec![1, 2])),
+            (
+                Entry::F_NAME,
+                Scalar::Str("a".into()),
+                Scalar::Str("abc".into()),
+            ),
+            (
+                Entry::F_RAW,
+                Scalar::Bytes(vec![1]),
+                Scalar::Bytes(vec![1, 2]),
+            ),
         ] {
             let stats = FakeStats {
                 rows: 1,
-                cols: HashMap::from([(field.0 as usize, ColumnStats {
-                    row_count: 1,
-                    null_count: Some(0),
-                    min: Some(prefix.clone()),
-                    max: Some(prefix),
-                    exact_bounds: false,
-                })]),
+                cols: HashMap::from([(
+                    field.0 as usize,
+                    ColumnStats {
+                        row_count: 1,
+                        null_count: Some(0),
+                        min: Some(prefix.clone()),
+                        max: Some(prefix),
+                        exact_bounds: false,
+                    },
+                )]),
             };
             assert!(eval_eq(Entry::schema(), field, &value, false, &stats));
             assert!(eval_cmp(Entry::schema(), field, CmpOp::Ge, &value, &stats));
@@ -507,9 +539,7 @@ mod tests {
 
     #[test]
     fn column_demand_prunes_unreferenced_columns_for_projections_and_counts() {
-        let plan = Product::plan()
-            .query(|p| p.price > 500)
-            .select(|p| p.id);
+        let plan = Product::plan().query(|p| p.price > 500).select(|p| p.id);
         let (tpl, _) = lower_to_physical(None, &plan, Fetch::All).unwrap();
         let cp = plan_columnar(&tpl);
         assert_eq!(cp.relations.len(), 1);
@@ -530,15 +560,13 @@ mod tests {
     #[test]
     fn row_group_pruning_preserves_fallible_predicates_and_enum_ordinal_semantics() {
         // Fallible conjunct first: MUST NOT prune.
-        let fallible_first = Product::plan()
-            .query(|p| (p.price / 2) > 10 && p.id == 5);
+        let fallible_first = Product::plan().query(|p| (p.price / 2) > 10 && p.id == 5);
         let (tpl, _) = lower_to_physical(None, &fallible_first, Fetch::All).unwrap();
         let cp = plan_columnar(&tpl);
         assert!(cp.relations[0].access.is_none());
 
         // Infallible conjunct first, fallible second: safe to prune on leading infallible conjunct!
-        let guard_first = Product::plan()
-            .query(|p| p.id == 5 && (p.price / 2) > 10);
+        let guard_first = Product::plan().query(|p| p.id == 5 && (p.price / 2) > 10);
         let (tpl, params) = lower_to_physical(None, &guard_first, Fetch::All).unwrap();
         let cp = plan_columnar(&tpl);
         let filter = cp.relations[0].access.as_ref().expect("prunable prefix");
@@ -634,6 +662,7 @@ mod tests {
     #[test]
     fn nullable_negated_comparison_and_two_valued_nulls_are_sound() {
         // `!(discount < 10)` on nullable column is true for NULL rows -> must not prune an all-null block.
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
         let plan = Product::plan().query(|p| !(p.discount < Some(10)));
         let (tpl, params) = lower_to_physical(None, &plan, Fetch::All).unwrap();
         let cp = plan_columnar(&tpl);

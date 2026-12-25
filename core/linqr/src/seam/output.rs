@@ -76,7 +76,9 @@ pub(super) fn count_joined<T: Queryable>(
 }
 
 pub(super) fn checked_count<T: Queryable>(
-    plan: &LogicalPlan<T>, generation: Option<u16>, selected: &[Vec<Scalar>],
+    plan: &LogicalPlan<T>,
+    generation: Option<u16>,
+    selected: &[Vec<Scalar>],
 ) -> Result<usize, SeamError> {
     let checks: Vec<_> = plan.projection_checks().collect();
     if !checks.is_empty() {
@@ -115,7 +117,10 @@ pub(super) fn streaming<T: Queryable>(plan: &LogicalPlan<T>) -> Option<RowSelect
         .then(|| RowSelection::for_stages(plan.stages()))
 }
 
-pub(super) fn bounded_fetch<T: Queryable>(plan: &LogicalPlan<T>, fetch: Fetch) -> Option<LogicalPlan<T>> {
+pub(super) fn bounded_fetch<T: Queryable>(
+    plan: &LogicalPlan<T>,
+    fetch: Fetch,
+) -> Option<LogicalPlan<T>> {
     if plan.stages().iter().any(LogicalStage::is_barrier) {
         return None;
     }
@@ -125,7 +130,10 @@ pub(super) fn bounded_fetch<T: Queryable>(plan: &LogicalPlan<T>, fetch: Fetch) -
             crate::collections::limit_to_first(&mut effective);
             Some(effective)
         }
-        Fetch::All => plan.stages().iter().any(|s| matches!(s, LogicalStage::Take(_)))
+        Fetch::All => plan
+            .stages()
+            .iter()
+            .any(|s| matches!(s, LogicalStage::Take(_)))
             .then(|| plan.clone()),
     }
 }

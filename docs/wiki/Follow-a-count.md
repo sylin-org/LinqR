@@ -14,7 +14,7 @@ let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
 let reviews = waiting.count();
 ```
 
-`count()` borrows `waiting`. You can still use `tickets.matching(&waiting)` to list the matches. Neither line reads any data.
+`count()` borrows `waiting`. You can still use `tickets.query(waiting.test())` to list the matches. Neither line reads any data.
 
 ## Querying a vector and a table
 
@@ -35,7 +35,7 @@ Read matches one at a time with `rows()`. Order by ID to get ticket 41 before 43
 
 <!-- example: wiki_cursor -->
 ```rust
-let mut rows = table.matching(&waiting).order_by(|t| t.id).rows();
+let mut rows = table.query(waiting.test()).order_by(|t| t.id).rows();
 while let Some(ticket) = rows.next().await? {
     println!("Waiting: {}", ticket.id);
 }
@@ -84,7 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     db.insert(&tickets)?;
     let stored = table.ask(&reviews).await?;
 
-    let mut rows = table.matching(&waiting).order_by(|t| t.id).rows();
+    let mut rows = table.query(waiting.test()).order_by(|t| t.id).rows();
     while let Some(ticket) = rows.next().await? {
         println!("Waiting: {}", ticket.id);
     }
@@ -166,7 +166,7 @@ let proposed = Ticket::rule(|t| t.open && t.points >= 8);
 ```rust
 let urgent = &waiting & &proposed;
 
-let alerts = Feed::new(incoming).matching(&urgent).select(|t| (t.id, t.points));
+let alerts = Feed::new(incoming).query(urgent.test()).select(|t| (t.id, t.points));
 ```
 
 Supply a handler for each match. This one prints the ticket ID and estimate.

@@ -1,5 +1,9 @@
 # 0036. Single-source query semantics
 
+> [Current API](../QUICKSHEET.md) · Use `T::rule(|row| row.open)` or `T::rule(q!(|row| row.open))`. See [the two frontends](../QUERY.md#differences-between-the-frontends).
+>
+> The decision below retains its original terminology.
+
 **Status** Accepted
 
 ## Context

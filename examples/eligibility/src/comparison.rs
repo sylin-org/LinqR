@@ -1,6 +1,6 @@
 //! Disposable test data, independent expectations and the SQL comparison.
 //! This module is test instrumentation. Production only needs the policy and its consumers.
-use super::{backfill, Invoice};
+use super::{Invoice, backfill};
 use linqr::policy::Triage;
 use sqlx::PgConnection;
 use std::time::{Duration, Instant};
@@ -48,17 +48,21 @@ pub fn verify(rows: &[Invoice], minimum: i64, intake: &Triage<'_, Invoice>) -> V
             rejected.push(row.id);
         }
     }
-    assert!(intake
-        .accepted
-        .iter()
-        .map(|i| i.id)
-        .eq(accepted.iter().copied()));
+    assert!(
+        intake
+            .accepted
+            .iter()
+            .map(|i| i.id)
+            .eq(accepted.iter().copied())
+    );
     assert!(intake.rejected.iter().map(|(_, i)| i.id).eq(rejected));
     assert_eq!(intake.violations.len(), intake.rejected.len());
-    assert!(intake
-        .violations
-        .iter()
-        .all(|v| v.code == "rebate" && v.error.is_none()));
+    assert!(
+        intake
+            .violations
+            .iter()
+            .all(|v| v.code == "rebate" && v.error.is_none())
+    );
     accepted
 }
 
@@ -113,6 +117,8 @@ pub async fn measure(
         times.sort_unstable();
         times[94]
     });
-    println!("One statement per backfill, 100 warm executions each, p95 LinqR {generated:?}, SQL {manual:?}");
+    println!(
+        "One statement per backfill, 100 warm executions each, p95 LinqR {generated:?}, SQL {manual:?}"
+    );
     Ok(())
 }

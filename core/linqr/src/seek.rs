@@ -76,7 +76,9 @@ impl Cursor {
         }
         let count = usize::from(bytes[2]);
         if count > MAX_CURSOR_KEYS {
-            return Err(format!("cursor sort key count {count} exceeds {MAX_CURSOR_KEYS}"));
+            return Err(format!(
+                "cursor sort key count {count} exceeds {MAX_CURSOR_KEYS}"
+            ));
         }
         let mut pos = 3usize;
         let mut out = Vec::with_capacity(count);
@@ -88,7 +90,6 @@ impl Cursor {
         }
         Ok(out)
     }
-
 }
 
 impl fmt::Display for Cursor {
@@ -186,7 +187,8 @@ fn base64url_decode(input: &str) -> Result<Vec<u8>, String> {
     match rem {
         2 => {
             let a = b64url_val(bytes[i]).ok_or_else(|| "invalid base64url character".to_owned())?;
-            let b = b64url_val(bytes[i + 1]).ok_or_else(|| "invalid base64url character".to_owned())?;
+            let b =
+                b64url_val(bytes[i + 1]).ok_or_else(|| "invalid base64url character".to_owned())?;
             if b & 0x0f != 0 {
                 return Err("non-canonical trailing bits in cursor".into());
             }
@@ -194,8 +196,10 @@ fn base64url_decode(input: &str) -> Result<Vec<u8>, String> {
         }
         3 => {
             let a = b64url_val(bytes[i]).ok_or_else(|| "invalid base64url character".to_owned())?;
-            let b = b64url_val(bytes[i + 1]).ok_or_else(|| "invalid base64url character".to_owned())?;
-            let c = b64url_val(bytes[i + 2]).ok_or_else(|| "invalid base64url character".to_owned())?;
+            let b =
+                b64url_val(bytes[i + 1]).ok_or_else(|| "invalid base64url character".to_owned())?;
+            let c =
+                b64url_val(bytes[i + 2]).ok_or_else(|| "invalid base64url character".to_owned())?;
             if c & 0x03 != 0 {
                 return Err("non-canonical trailing bits in cursor".into());
             }
@@ -209,7 +213,10 @@ fn base64url_decode(input: &str) -> Result<Vec<u8>, String> {
 
 fn encode_len_bytes(buf: &mut Vec<u8>, bytes: &[u8], what: &str) -> Result<(), String> {
     if bytes.len() > MAX_CURSOR_FIELD_LEN {
-        return Err(format!("{what} length {} exceeds {MAX_CURSOR_FIELD_LEN}", bytes.len()));
+        return Err(format!(
+            "{what} length {} exceeds {MAX_CURSOR_FIELD_LEN}",
+            bytes.len()
+        ));
     }
     buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
     buf.extend_from_slice(bytes);
@@ -273,7 +280,10 @@ fn encode_scalar(buf: &mut Vec<u8>, scalar: &Scalar) -> Result<(), String> {
             buf.extend_from_slice(&d.to_ordered_bytes());
         }
         Scalar::Vector(_) | Scalar::List(_) | Scalar::Invalid(_) => {
-            return Err(format!("unsupported scalar kind {:?} in cursor", scalar.kind()));
+            return Err(format!(
+                "unsupported scalar kind {:?} in cursor",
+                scalar.kind()
+            ));
         }
     }
     Ok(())
@@ -293,7 +303,9 @@ fn read_u32_len_bytes<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a [u8], 
     let raw = take_bytes(bytes, pos, 4)?;
     let len = u32::from_be_bytes(raw.try_into().unwrap()) as usize;
     if len > MAX_CURSOR_FIELD_LEN {
-        return Err(format!("cursor field length {len} exceeds {MAX_CURSOR_FIELD_LEN}"));
+        return Err(format!(
+            "cursor field length {len} exceeds {MAX_CURSOR_FIELD_LEN}"
+        ));
     }
     take_bytes(bytes, pos, len)
 }
@@ -311,15 +323,20 @@ fn decode_token(bytes: &[u8], pos: &mut usize) -> Result<DecodedToken, String> {
         }
         TAG_I64 => {
             let raw = take_bytes(bytes, pos, 8)?;
-            Ok(DecodedToken::Scalar(Scalar::I64(i64::from_be_bytes(raw.try_into().unwrap()))))
+            Ok(DecodedToken::Scalar(Scalar::I64(i64::from_be_bytes(
+                raw.try_into().unwrap(),
+            ))))
         }
         TAG_U64 => {
             let raw = take_bytes(bytes, pos, 8)?;
-            Ok(DecodedToken::Scalar(Scalar::U64(u64::from_be_bytes(raw.try_into().unwrap()))))
+            Ok(DecodedToken::Scalar(Scalar::U64(u64::from_be_bytes(
+                raw.try_into().unwrap(),
+            ))))
         }
         TAG_STR => {
             let slice = read_u32_len_bytes(bytes, pos)?;
-            let s = std::str::from_utf8(slice).map_err(|_| "invalid UTF-8 in cursor string".to_owned())?;
+            let s = std::str::from_utf8(slice)
+                .map_err(|_| "invalid UTF-8 in cursor string".to_owned())?;
             Ok(DecodedToken::Scalar(Scalar::Str(s.to_owned())))
         }
         TAG_SYM => {
@@ -600,7 +617,11 @@ impl SeekLayout {
     }
 }
 
-fn validate_cursor_token(token: DecodedToken, ty: ValueType, idx: usize) -> Result<Scalar, SeekError> {
+fn validate_cursor_token(
+    token: DecodedToken,
+    ty: ValueType,
+    idx: usize,
+) -> Result<Scalar, SeekError> {
     match token {
         DecodedToken::Scalar(Scalar::Null) => {
             if ty.nullable || ty.kind == ValueKind::Null {
@@ -704,7 +725,11 @@ impl<T: Queryable, Out: FromRow, M> Plan<T, Out, M> {
         limit: usize,
     ) -> Result<PreparedSeek<T, Out>, SeekError> {
         let (exec_plan, layout) = self.prepare_page(cursor, limit);
-        Ok(PreparedSeek { exec_plan, layout: layout?, _out: PhantomData })
+        Ok(PreparedSeek {
+            exec_plan,
+            layout: layout?,
+            _out: PhantomData,
+        })
     }
 }
 
@@ -741,11 +766,11 @@ impl<T: Queryable> LogicalPlan<T> {
         // `Sort(effective_keys)` subsumes them while preserving earlier checked barriers.
         let mut sort_start = stages.len();
         while sort_start > 0 {
-            if let LogicalStage::Sort(keys) = &stages[sort_start - 1] {
-                if keys.iter().all(|k| !src_arena.is_fallible(k.expr)) {
-                    sort_start -= 1;
-                    continue;
-                }
+            if let LogicalStage::Sort(keys) = &stages[sort_start - 1]
+                && keys.iter().all(|k| !src_arena.is_fallible(k.expr))
+            {
+                sort_start -= 1;
+                continue;
             }
             break;
         }
@@ -756,7 +781,8 @@ impl<T: Queryable> LogicalPlan<T> {
 
         // 1. Prefix stages before the stripped trailing infallible `Sort`(s).
         for stage in &stages[..sort_start] {
-            data.stages.push(stage.import_into(&mut data.arena, src_arena));
+            data.stages
+                .push(stage.import_into(&mut data.arena, src_arena));
         }
 
         // 2. Authoritative inherited sort keys from `LogicalPlan::effective_order`.
@@ -813,7 +839,8 @@ impl<T: Queryable> LogicalPlan<T> {
                 .collect()
         };
         let out_width = projections.len();
-        data.cursor_keys.extend(effective_keys.iter().map(|k| k.expr));
+        data.cursor_keys
+            .extend(effective_keys.iter().map(|k| k.expr));
         projections.extend_from_slice(&data.cursor_keys);
         data.projections = projections;
 

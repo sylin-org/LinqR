@@ -30,10 +30,16 @@ impl WireFormat {
     /// Write one complete, already presented answer per record. A page keeps
     /// its cursor even when empty. Schema-driven rows and multipart streams
     /// require a schema or a boundary and cannot encode an arbitrary answer.
-    pub fn write(self, answer: &linqr_wire::WireResponse, mut sink: impl std::io::Write) -> std::io::Result<()> {
+    pub fn write(
+        self,
+        answer: &linqr_wire::WireResponse,
+        mut sink: impl std::io::Write,
+    ) -> std::io::Result<()> {
         match self {
             Self::Json | Self::Ndjson | Self::Sse => {
-                if self == Self::Sse { sink.write_all(b"data: ")?; }
+                if self == Self::Sse {
+                    sink.write_all(b"data: ")?;
+                }
                 serde_json::to_writer(&mut sink, answer)?;
                 match self {
                     Self::Ndjson => sink.write_all(b"\n"),
@@ -41,9 +47,15 @@ impl WireFormat {
                     _ => Ok(()),
                 }
             }
-            Self::Cbor | Self::CborSeq => sink.write_all(&cbor::encode_cbor_value(&serde_json::to_value(answer)?)),
-            Self::Protobuf | Self::ProtoSchema | Self::MultipartMixedReplace =>
-                Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "format requires a row schema or multipart boundary")),
+            Self::Cbor | Self::CborSeq => {
+                sink.write_all(&cbor::encode_cbor_value(&serde_json::to_value(answer)?))
+            }
+            Self::Protobuf | Self::ProtoSchema | Self::MultipartMixedReplace => {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "format requires a row schema or multipart boundary",
+                ))
+            }
         }
     }
 
@@ -309,7 +321,11 @@ pub mod cbor {
         Ok(b)
     }
 
-    fn read_slice<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], CodecError> {
+    fn read_slice<'a>(
+        bytes: &'a [u8],
+        pos: &mut usize,
+        len: usize,
+    ) -> Result<&'a [u8], CodecError> {
         let end = pos
             .checked_add(len)
             .ok_or_else(|| cbor_err(*pos, "CBOR length overflow"))?;
@@ -338,12 +354,19 @@ pub mod cbor {
                     b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
                 ]))
             }
-            other => Err(cbor_err(*pos, format!("invalid CBOR additional info {other}"))),
+            other => Err(cbor_err(
+                *pos,
+                format!("invalid CBOR additional info {other}"),
+            )),
         }
     }
 
     fn decode_f16(bits: u16) -> f64 {
-        let sign = if (bits & 0x8000) != 0 { -1.0_f64 } else { 1.0_f64 };
+        let sign = if (bits & 0x8000) != 0 {
+            -1.0_f64
+        } else {
+            1.0_f64
+        };
         let exp = (bits >> 10) & 0x1F;
         let mant = bits & 0x03FF;
         if exp == 0 {
@@ -376,7 +399,10 @@ pub mod cbor {
                 let n = read_arg(bytes, pos, ai)?;
                 let signed = -1_i128 - i128::from(n);
                 let val = i64::try_from(signed).map_err(|_| {
-                    cbor_err(start, format!("CBOR negative integer {signed} overflows i64"))
+                    cbor_err(
+                        start,
+                        format!("CBOR negative integer {signed} overflows i64"),
+                    )
                 })?;
                 Ok(CborItem::Negative(val))
             }
@@ -482,7 +508,9 @@ pub mod cbor {
                 22 | 23 => Ok(CborItem::Null),
                 25 => {
                     let b = read_slice(bytes, pos, 2)?;
-                    Ok(CborItem::Float(decode_f16(u16::from_be_bytes([b[0], b[1]]))))
+                    Ok(CborItem::Float(decode_f16(u16::from_be_bytes([
+                        b[0], b[1],
+                    ]))))
                 }
                 26 => {
                     let b = read_slice(bytes, pos, 4)?;
@@ -494,7 +522,10 @@ pub mod cbor {
                     let f = f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
                     Ok(CborItem::Float(f))
                 }
-                other => Err(cbor_err(start, format!("unsupported CBOR simple value {other}"))),
+                other => Err(cbor_err(
+                    start,
+                    format!("unsupported CBOR simple value {other}"),
+                )),
             },
             _ => unreachable!(),
         }
@@ -508,13 +539,16 @@ pub mod cbor {
             CborItem::Negative(i) => Ok(Value::from(i)),
             CborItem::Float(f) => {
                 let num = Number::from_f64(f).ok_or_else(|| {
-                    cbor_err(0, format!("non-finite CBOR float {f} cannot convert to JSON"))
+                    cbor_err(
+                        0,
+                        format!("non-finite CBOR float {f} cannot convert to JSON"),
+                    )
                 })?;
                 Ok(Value::Number(num))
             }
-            CborItem::Bytes(bytes) => Ok(Value::Array(
-                bytes.into_iter().map(Value::from).collect(),
-            )),
+            CborItem::Bytes(bytes) => {
+                Ok(Value::Array(bytes.into_iter().map(Value::from).collect()))
+            }
             CborItem::Text(s) => Ok(Value::String(s)),
             CborItem::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
@@ -842,9 +876,7 @@ pub mod protobuf {
                 .strip_prefix("0x")
                 .or_else(|| s.strip_prefix("0X"))
                 .unwrap_or(s);
-            if hex.len().is_multiple_of(2)
-                && hex.bytes().all(|b| b.is_ascii_hexdigit())
-            {
+            if hex.len().is_multiple_of(2) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                 let mut out = Vec::with_capacity(hex.len() / 2);
                 for &[hi_b, lo_b] in hex.as_bytes().as_chunks::<2>().0 {
                     let hi = (hi_b as char).to_digit(16).unwrap_or(0);

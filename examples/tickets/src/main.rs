@@ -31,9 +31,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ];
     let open = Ticket::rule(|t| t.open);
     let urgent = open.and(|t| t.points >= 8);
-    assert_eq!(tickets.matching(&urgent).count()?, 1);
+    assert_eq!(tickets.query(urgent.test()).count()?, 1);
 
-    let search = open.and(|t| t.title.contains_at_least(["Fix", "login"], 2))
+    let search = open
+        .and(|t| t.title.contains_at_least(["Fix", "login"], 2))
         .order_by(|t| (t.points.desc(), t.id))
         .take(20);
     let workload = search.sum(|t| t.points);
@@ -69,7 +70,8 @@ async fn inspect(
     println!("{}", ranked.explain().await?);
     assert_eq!(db.ask(workload).await?, expected);
     let mut delivered = Vec::new();
-    let ids = search.on(&db)
+    let ids = search
+        .on(&db)
         .select(|t| t.id)
         .observe(
             Monitor::new()
@@ -79,7 +81,8 @@ async fn inspect(
                 }),
         )
         .all()
-        .await?.0;
+        .await?
+        .0;
     assert_eq!(ids, [1]);
     assert_eq!(ids, delivered);
     Ok(())

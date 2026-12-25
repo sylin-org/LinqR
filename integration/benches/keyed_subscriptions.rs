@@ -39,11 +39,8 @@ use linqr::ir::{Delta, Scalar};
 use linqr::prelude::*;
 use linqr::router::{Router, SubId};
 use linqr_sqlite::Sqlite;
-use linqr_stream::{
-    CompleteSnapshot, KeyedEdit, KeyedView, KeyedChange, Changes,
-    KeyedError,
-};
-use linqr_wire::{AllOrError, Questions, KeyedRow, KeyedSelection, WireQuery};
+use linqr_stream::{Changes, CompleteSnapshot, KeyedChange, KeyedEdit, KeyedError, KeyedView};
+use linqr_wire::{AllOrError, KeyedRow, KeyedSelection, Questions, WireQuery};
 use serde_json::{Value, json};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -907,9 +904,7 @@ fn run_typed_full_refresh_once(
                     let g = current_ref.lock().unwrap();
                     (g.0, Arc::clone(&g.1))
                 };
-                let rows: Vec<TypedValue> = plan.on(sample.as_slice())
-                    .take(max_rows + 1)
-                    .all()?;
+                let rows: Vec<TypedValue> = plan.on(sample.as_slice()).take(max_rows + 1).all()?;
                 let pairs = rows.into_iter().map(|r| (r.0, r)).collect();
                 Ok::<_, EvalError>(CompleteSnapshot::with_revision(pairs, rev))
             }
@@ -1070,7 +1065,9 @@ fn run_sqlite_full_refresh_once(
         let wq = make_wire_query(i, GrantMode::Identical);
         let permit = make_permit(i, GrantMode::Identical);
         let compiled: Arc<KeyedSelection<Ticket>> = Arc::new(
-            permit.answers(AllOrError { max_rows }).compile(&wq)
+            permit
+                .answers(AllOrError { max_rows })
+                .compile(&wq)
                 .expect("compile keyed selection"),
         );
         preparations += 1;
@@ -1252,10 +1249,8 @@ impl Acquisition {
 type WireMap = BTreeMap<Vec<Scalar>, Value>;
 type WireOp = KeyedEdit<Vec<Scalar>, Value>;
 type WireSource = Arc<Mutex<(u64, Arc<Vec<Ticket>>)>>;
-type WireUpdate = Result<
-    KeyedChange<Vec<Scalar>, Value>,
-    KeyedError<linqr_wire::WireExecError<EvalError>>,
->;
+type WireUpdate =
+    Result<KeyedChange<Vec<Scalar>, Value>, KeyedError<linqr_wire::WireExecError<EvalError>>>;
 
 fn wire_watch(
     rx: SignalReceiver,
@@ -1356,7 +1351,9 @@ fn run_wire_refresh_once(
         let wq = make_wire_query(i, grant_mode);
         let permit = make_permit(i, grant_mode);
         let compiled: Arc<KeyedSelection<Ticket>> = Arc::new(
-            permit.answers(AllOrError { max_rows }).compile(&wq)
+            permit
+                .answers(AllOrError { max_rows })
+                .compile(&wq)
                 .expect("compile keyed selection"),
         );
         preparations += 1;
@@ -1540,7 +1537,9 @@ fn run_sqlite_shared_sample_once(
         let wq = make_wire_query(i, GrantMode::Identical);
         let permit = make_permit(i, GrantMode::Identical);
         let compiled: Arc<KeyedSelection<Ticket>> = Arc::new(
-            permit.answers(AllOrError { max_rows }).compile(&wq)
+            permit
+                .answers(AllOrError { max_rows })
+                .compile(&wq)
                 .expect("compile keyed selection"),
         );
         preparations += 1;
@@ -1565,10 +1564,18 @@ fn run_sqlite_shared_sample_once(
                         table.query(|t| t.tenant == 0).all()
                     })
                     .map_err(linqr_wire::WireExecError::Source)?;
-                let keyed_rows = sample.as_slice().ask(compiled.as_ref()).map_err(|err| match err {
-                    linqr_wire::WireExecError::Wire(w) => linqr_wire::WireExecError::Wire(w),
-                    linqr_wire::WireExecError::Source(e) => panic!("eval error over sampled rows: {e}"),
-                })?;
+                let keyed_rows =
+                    sample
+                        .as_slice()
+                        .ask(compiled.as_ref())
+                        .map_err(|err| match err {
+                            linqr_wire::WireExecError::Wire(w) => {
+                                linqr_wire::WireExecError::Wire(w)
+                            }
+                            linqr_wire::WireExecError::Source(e) => {
+                                panic!("eval error over sampled rows: {e}")
+                            }
+                        })?;
                 Ok::<_, linqr_wire::WireExecError<linqr_store::StorageError>>(
                     CompleteSnapshot::with_revision(keyed_rows, r),
                 )
@@ -1709,7 +1716,13 @@ fn run_typed_cdc_once(
     let visible = |t: &Ticket| (t.id, (t.id, t.points, t.category));
     run_cdc_once(
         SubscriptionCase {
-            workload, rows, subs, warmup, refreshes, density, grant_mode: GrantMode::Identical,
+            workload,
+            rows,
+            subs,
+            warmup,
+            refreshes,
+            density,
+            grant_mode: GrantMode::Identical,
         },
         "typed-cdc",
         measure_memory,
@@ -1719,10 +1732,12 @@ fn run_typed_cdc_once(
         },
         |(), row| visible(row),
         |(), before, after| Delta::between(before.map(visible), after.map(visible)),
-        |_, rows| rows.iter()
-            .filter(|t| t.tenant == 0 && t.open && t.points >= 8)
-            .map(visible)
-            .collect(),
+        |_, rows| {
+            rows.iter()
+                .filter(|t| t.tenant == 0 && t.open && t.points >= 8)
+                .map(visible)
+                .collect()
+        },
     )
 }
 
@@ -1743,11 +1758,13 @@ fn wire_op(
     }
     // Only the infallible Ticket fixture can take this shortcut. Its log
     // supplies the old key and the selection requires every key unveiled.
-    let old_key = before.map(|row| Ticket::schema()
-        .key
-        .iter()
-        .map(|&id| row.field_scalar(id).checked().unwrap())
-        .collect());
+    let old_key = before.map(|row| {
+        Ticket::schema()
+            .key
+            .iter()
+            .map(|&id| row.field_scalar(id).checked().unwrap())
+            .collect()
+    });
     let new = after.and_then(|row| selection.present(row).unwrap());
     Some(match (old_key, new) {
         (Some(key), None) => KeyedEdit::Exited(key),
@@ -1761,7 +1778,11 @@ fn wire_op(
     })
 }
 
-fn run_wire_cdc_once(case: SubscriptionCase, image: BeforeImage, measure_memory: bool) -> RunMetrics {
+fn run_wire_cdc_once(
+    case: SubscriptionCase,
+    image: BeforeImage,
+    measure_memory: bool,
+) -> RunMetrics {
     let label = match image {
         BeforeImage::Full => "wire-cdc",
         BeforeImage::KeyOnly => "wire-cdc-key",
@@ -1769,7 +1790,12 @@ fn run_wire_cdc_once(case: SubscriptionCase, image: BeforeImage, measure_memory:
     let compile = |i| {
         let permit = make_permit(i, case.grant_mode);
         let request = make_wire_query(i, case.grant_mode);
-        permit.answers(AllOrError { max_rows: case.rows }).compile(&request).unwrap()
+        permit
+            .answers(AllOrError {
+                max_rows: case.rows,
+            })
+            .compile(&request)
+            .unwrap()
     };
     run_cdc_once(
         case,
@@ -1878,7 +1904,10 @@ where
         }
         let mut tick_changes = Vec::with_capacity(subs);
         for (idx, state) in cdc_states.iter_mut().enumerate() {
-            if let Some(change) = state.advance(step as u64, per_sub_ops[idx].drain(..)).unwrap() {
+            if let Some(change) = state
+                .advance(step as u64, per_sub_ops[idx].drain(..))
+                .unwrap()
+            {
                 change.apply(&mut materialized[idx]);
                 tick_changes.push((idx, change));
             }
@@ -1921,7 +1950,12 @@ where
 
     update_latencies.sort();
     RunMetrics {
-        scenario: format!("{}/{label}/{}/{}", workload.label(), density.label(), grant_mode.label()),
+        scenario: format!(
+            "{}/{label}/{}/{}",
+            workload.label(),
+            density.label(),
+            grant_mode.label()
+        ),
         rows,
         subs,
         samples: refreshes,
@@ -1967,7 +2001,9 @@ fn run_slow_reader_once(
         let wq = make_wire_query(i, GrantMode::Identical);
         let permit = make_permit(i, GrantMode::Identical);
         let compiled: Arc<KeyedSelection<Ticket>> = Arc::new(
-            permit.answers(AllOrError { max_rows }).compile(&wq)
+            permit
+                .answers(AllOrError { max_rows })
+                .compile(&wq)
                 .expect("compile keyed selection"),
         );
         preparations += 1;
@@ -1988,9 +2024,9 @@ fn run_slow_reader_once(
                         (g.0, Arc::clone(&g.1))
                     };
                     let keyed_rows: Vec<KeyedRow> = sample.as_slice().ask(compiled.as_ref())?;
-                    Ok::<_, linqr_wire::WireExecError<EvalError>>(
-                        CompleteSnapshot::with_revision(keyed_rows, rev),
-                    )
+                    Ok::<_, linqr_wire::WireExecError<EvalError>>(CompleteSnapshot::with_revision(
+                        keyed_rows, rev,
+                    ))
                 }),
             }
         });
@@ -2094,12 +2130,12 @@ fn run_slow_reader_once(
 
     let expected_wq = make_wire_query(0, GrantMode::Identical);
     let expected_permit = make_permit(0, GrantMode::Identical);
-    let expected_sel = expected_permit.answers(AllOrError { max_rows }).compile(&expected_wq)
+    let expected_sel = expected_permit
+        .answers(AllOrError { max_rows })
+        .compile(&expected_wq)
         .unwrap();
     let expected_rows = driver.rows().ask(&expected_sel).unwrap();
-    let expected_map: BTreeMap<_, _> = expected_rows
-        .into_iter()
-        .collect();
+    let expected_map: BTreeMap<_, _> = expected_rows.into_iter().collect();
     assert_eq!(
         states[0], expected_map,
         "slow reader must converge to exact final snapshot"
@@ -2327,8 +2363,7 @@ fn run_steady_validation() {
         let mut router = Router::<Ticket>::new();
         let mut sub_index: BTreeMap<SubId, usize> = BTreeMap::new();
         let mut selections: Vec<Arc<KeyedSelection<Ticket>>> = Vec::with_capacity(profiles.len());
-        let mut cdc_states: Vec<KeyedView<Vec<Scalar>, Value>> =
-            Vec::with_capacity(profiles.len());
+        let mut cdc_states: Vec<KeyedView<Vec<Scalar>, Value>> = Vec::with_capacity(profiles.len());
         let mut cdc_maps: Vec<WireMap> = Vec::with_capacity(profiles.len());
 
         let mut watches = Vec::new();
@@ -2339,7 +2374,12 @@ fn run_steady_validation() {
         for (i, &prof) in profiles.iter().enumerate() {
             let wq = make_wire_query_for(prof.min_points, prof.select_assignee);
             let permit = make_permit_for(prof.tenant, prof.veil_assignee);
-            let sel = Arc::new(permit.answers(AllOrError { max_rows: rows }).compile(&wq).unwrap());
+            let sel = Arc::new(
+                permit
+                    .answers(AllOrError { max_rows: rows })
+                    .compile(&wq)
+                    .unwrap(),
+            );
             let sid = sel.subscribe(&mut router).unwrap();
             sub_index.insert(sid, i);
             selections.push(Arc::clone(&sel));
@@ -2378,8 +2418,8 @@ fn run_steady_validation() {
                 assert_eq!(*map, oracle_maps[i]);
             }
 
-            let fresh: Vec<(Vec<Scalar>, Value)> = driver.rows().ask(selections[i].as_ref())
-                .unwrap();
+            let fresh: Vec<(Vec<Scalar>, Value)> =
+                driver.rows().ask(selections[i].as_ref()).unwrap();
             let base = cdc_states[i]
                 .reset(CompleteSnapshot::with_revision(fresh, 0))
                 .unwrap();
@@ -2426,7 +2466,12 @@ fn run_steady_validation() {
                 for (sid, before, after) in router.route_pair(Some(old), Some(new)).unwrap() {
                     let idx = sub_index[&sid];
                     let selection = &selections[idx];
-                    per_sub_ops[idx].extend(wire_op(selection, before, after, BeforeImage::KeyOnly));
+                    per_sub_ops[idx].extend(wire_op(
+                        selection,
+                        before,
+                        after,
+                        BeforeImage::KeyOnly,
+                    ));
                     full_ops[idx].extend(wire_op(selection, before, after, BeforeImage::Full));
                 }
             }
@@ -2470,7 +2515,9 @@ fn run_steady_validation() {
                     panic!("expected CDC Batch variant");
                 };
                 assert_eq!(c_deltas, &expected_deltas);
-                let full = full_states[i].advance(step as u64, full_ops[i].drain(..)).unwrap();
+                let full = full_states[i]
+                    .advance(step as u64, full_ops[i].drain(..))
+                    .unwrap();
                 assert_eq!(full.as_ref(), Some(&cdc_change));
                 cdc_change.apply(&mut cdc_maps[i]);
                 assert_eq!(cdc_maps[i], next_oracle);
@@ -2497,7 +2544,9 @@ fn run_steady_validation() {
 
                 // Cross-check against fresh authorized KeyedSelection query on final tick (and every 1k tick).
                 if rows == 1_000 || step == ticks {
-                    let fresh: BTreeMap<_, _> = driver.rows().ask(selections[i].as_ref())
+                    let fresh: BTreeMap<_, _> = driver
+                        .rows()
+                        .ask(selections[i].as_ref())
                         .unwrap()
                         .into_iter()
                         .collect();

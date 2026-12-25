@@ -48,9 +48,10 @@ matches the task. CI runs the examples against `linqr 0.2.0`.
 - Check the resolved version and features with `cargo tree -p linqr`.
   Keep all LinqR dependencies on one source and release or Git revision.
   Use `cargo doc --no-deps` for the local API.
-- Reusing the condition? Save `let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());`
-  and use `tickets.matching(&waiting)`. To repeat the whole count across
-  sources, save `let count = waiting.count();`.
+- Reusing a condition? Name it once with `let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());`
+  and bind it with `waiting.on(&tickets)` or pass `waiting.test()` to
+  `tickets.query(...)`, `tickets.every(...)`, or `Policy::must`.
+  To repeat a count across sources, save `let count = waiting.count();`.
 - Use `tickets.ask(&count)?` on a collection or `table.ask(&count).await?`
   on an async table. For several measures, use
   `waiting.aggregate(|t| (t.count(), t.points.sum()))`. Count rows and

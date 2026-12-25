@@ -11,8 +11,8 @@ struct Readme;
 pub mod codec;
 
 pub use linqr_store::columnar::{
-    columnar_cache_stats, compile_cached_columnar, dataset_name, ColumnStats, ColumnarCompiler,
-    ColumnarPlan, RelationColumnPlan, RowGroupFilter, RowGroupStats,
+    ColumnStats, ColumnarCompiler, ColumnarPlan, RelationColumnPlan, RowGroupFilter, RowGroupStats,
+    columnar_cache_stats, compile_cached_columnar, dataset_name,
 };
 pub use linqr_store::{
     Dataset, Db, DriverBase, ExecutionPlan, PhysicalRequest, PlanStep, StepKind, StorageError,
@@ -21,16 +21,14 @@ pub use linqr_store::{
 
 use arrow_array::RecordBatch;
 use bytes::Bytes;
-use codec::{
-    batches_to_parquet_bytes, entities_to_record_batch, parquet_column_name,
-};
+use codec::{batches_to_parquet_bytes, entities_to_record_batch, parquet_column_name};
 
 use linqr::{Decimal, Queryable};
 use linqr_store::{
     ColType, EvalError, FieldId, FieldValue, InputDriver, InputRow, InputRows, Real, Scalar, Schema,
 };
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
 use parquet::arrow::ProjectionMask;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
 use parquet::basic::SortOrder;
 use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::statistics::Statistics;
@@ -116,7 +114,10 @@ pub struct ParquetDriver {
 impl std::fmt::Debug for ParquetDriver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ParquetDriver")
-            .field("datasets", &self.state.try_lock().ok().map(|state| state.datasets.len()))
+            .field(
+                "datasets",
+                &self.state.try_lock().ok().map(|state| state.datasets.len()),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -281,8 +282,8 @@ impl ParquetDriver {
             batches.push(batch);
             let bytes = batches_to_parquet_bytes(arrow_schema, &batches, row_group_size)?;
             let io = |e: std::io::Error| StorageError::engine(ParquetRefusal::Io(e.to_string()));
-            let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(&dir))
-                .map_err(io)?;
+            let mut tmp =
+                tempfile::NamedTempFile::new_in(path.parent().unwrap_or(&dir)).map_err(io)?;
             std::io::Write::write_all(&mut tmp, &bytes).map_err(io)?;
             tmp.persist(&path).map_err(|e| io(e.error))?;
             let mut guard = self.lock();
@@ -447,7 +448,9 @@ fn batch_rows(batch: RecordBatch, rel: Arc<RelationColumnPlan>) -> Result<Rows, 
             Ok(arr.clone())
         })
         .collect::<Result<Vec<_>, StorageError>>()?;
-    Ok(Box::new(Arc::new(InputBatch { plan: rel, columns }).rows(n)))
+    Ok(Box::new(
+        Arc::new(InputBatch { plan: rel, columns }).rows(n),
+    ))
 }
 
 struct InputBatch {
@@ -504,10 +507,11 @@ fn map_schema_leaves(schema: &Schema, parquet_schema: &SchemaDescriptor) -> Vec<
         .iter()
         .map(|col| {
             let name = parquet_column_name(col);
-            by_name
-                .get(&name)
-                .copied()
-                .or_else(|| matches!(col.ty, ColType::Vector(_)).then(|| by_root.get(&name).copied()).flatten())
+            by_name.get(&name).copied().or_else(|| {
+                matches!(col.ty, ColType::Vector(_))
+                    .then(|| by_root.get(&name).copied())
+                    .flatten()
+            })
         })
         .collect()
 }
@@ -583,9 +587,11 @@ fn extract_typed_bounds(
             } else {
                 // Signed order only matches unsigned order when both bounds are non-negative.
                 match (s.min_opt().copied(), s.max_opt().copied()) {
-                    (Some(lo), Some(hi)) if lo >= 0 && hi >= 0 => {
-                        (Some(Scalar::U64(lo as u64)), Some(Scalar::U64(hi as u64)), exact_both)
-                    }
+                    (Some(lo), Some(hi)) if lo >= 0 && hi >= 0 => (
+                        Some(Scalar::U64(lo as u64)),
+                        Some(Scalar::U64(hi as u64)),
+                        exact_both,
+                    ),
                     _ => (None, None, false),
                 }
             }
@@ -614,19 +620,20 @@ fn extract_typed_bounds(
             ),
             _ => (None, None, false),
         },
-        (ColType::F64, Statistics::Float(s)) => match (s.min_opt().copied(), s.max_opt().copied())
-        {
-            (Some(lo), Some(hi)) if lo.is_finite() && hi.is_finite() => {
-                let lo = f64::from(lo);
-                let hi = f64::from(hi);
-                (
-                    Some(Scalar::F64(Real(if lo == 0.0 { 0.0 } else { lo }))),
-                    Some(Scalar::F64(Real(if hi == 0.0 { 0.0 } else { hi }))),
-                    exact_both,
-                )
+        (ColType::F64, Statistics::Float(s)) => {
+            match (s.min_opt().copied(), s.max_opt().copied()) {
+                (Some(lo), Some(hi)) if lo.is_finite() && hi.is_finite() => {
+                    let lo = f64::from(lo);
+                    let hi = f64::from(hi);
+                    (
+                        Some(Scalar::F64(Real(if lo == 0.0 { 0.0 } else { lo }))),
+                        Some(Scalar::F64(Real(if hi == 0.0 { 0.0 } else { hi }))),
+                        exact_both,
+                    )
+                }
+                _ => (None, None, false),
             }
-            _ => (None, None, false),
-        },
+        }
         (ColType::Decimal, Statistics::FixedLenByteArray(s)) => {
             let min = s
                 .min_bytes_opt()

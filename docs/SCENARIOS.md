@@ -1,6 +1,6 @@
 # LinqR by example
 
-[Run the ticket tour](wiki/Home.md) · [Look up an operator](QUICKSHEET.md) · [Predict the observatory's answers](#can-you-predict-the-observatorys-answers)
+[From five numbers to a live monitor](wiki/From-five-numbers-to-a-live-monitor.md) · [Run the ticket tour](wiki/Home.md) · [Look up an operator](QUICKSHEET.md) · [Predict the observatory's answers](#can-you-predict-the-observatorys-answers)
 
 ## Rules, Questions and Answers
 
@@ -90,8 +90,8 @@ Tickets 3 and 4 tie at eight points. Ascending ID breaks the tie, giving `[3, 4]
 ```rust
 let open = Ticket::rule(|t| t.open);
 let priority_backlog = open.and(|t| t.points >= 8);
-let here = tickets.matching(&priority_backlog).count()?;
-let elsewhere = other_queue.matching(&priority_backlog).exists()?;
+let here = tickets.query(priority_backlog.test()).count()?;
+let elsewhere = other_queue.query(priority_backlog.test()).exists()?;
 ```
 
 Two tickets qualify here. None qualify in the other queue. Which one
@@ -99,7 +99,7 @@ should we tackle first? Pick the largest estimate, then the lowest ID.
 
 <!-- example: next_id -->
 ```rust
-let next_id = tickets.matching(&priority_backlog)
+let next_id = tickets.query(priority_backlog.test())
     .order_by(|t| (t.points.desc(), t.id))
     .select(|t| t.id).first()?;
 ```
@@ -329,7 +329,7 @@ let rules = Ticket::policy()
 
 let triage = rules.triage(&tickets)?;
 let audit = db.audit(&rules).await?;
-let archived = db.matching(rules.failing()).all().await?;
+let archived = db.query(rules.failing().test()).all().await?;
 ```
 
 ## 13. Check a plan before sending it to a provider
@@ -383,11 +383,11 @@ use linqr_fs::prelude::*;
 
 let by_path = fs.files(root).query(|f| f.path.matches("**/*.rs"));
 let by_file = fs.files(root).query(|f| f.matches("**/*.rs"));
-let rust = fs.files(root).matching("**/*.rs");
+let rust = FileEntry::value(|f| f.matches("**/*.rs"));
 
 let bytes = by_path.sum(|f| f.size)?;
 let count = by_file.count()?;
-let mut changes = rust.changes().rows();
+let mut changes = fs.files(root).query(&rust).changes().rows();
 let next = changes.pull(1).await?;
 ```
 
@@ -397,10 +397,10 @@ Use the same pattern to total the bytes and print the first ten changes to nonem
 ```rust
 use linqr_fs::prelude::*;
 
-let rust = "**/*.rs";
-let bytes = fs.files(root).matching(rust).sum(|f| f.size)?;
+let rust = FileEntry::value(|f| f.matches("**/*.rs"));
+let bytes = fs.files(root).query(&rust).sum(|f| f.size)?;
 
-fs.files(root).matching(rust)
+fs.files(root).query(&rust)
     .query(|f| f.size > 0)
     .changes()
     .take(10)
@@ -432,7 +432,7 @@ let (rows, _) = ranked
 <!-- example: rate -->
 ```rust
 let rate = Invoice::rule(|i| i.quantity > 0 && i.total / i.quantity > 0);
-let rejected_ids = invoices.matching(rate.failing()).select(|i| i.id).all()?;
+let rejected_ids = invoices.query(rate.failing().test()).select(|i| i.id).all()?;
 let rules = Invoice::policy().must("rate", "Unit price must be positive", rate.test())?;
 let violations = db.audit(&rules).await?;
 ```
@@ -464,8 +464,8 @@ while let Some(n) = answers.try_next().await? {
 ```rust
 let lines = Rel::<Order, OrderItem>::new(|o, i| o.id == i.order_id);
 let value = OrderItem::value(|i| i.item_value * i.item_count);
-let shipped = OrderItem::rule(|i| i.shipped);
-let large = orders.with(lines.on(items.matching(&shipped)).sum(value).above(30));
+let shipped = OrderItem::value(|i| i.shipped);
+let large = orders.with(lines.on(items.query(&shipped)).sum(value).above(30));
 let ready = orders.with(lines.on(&items).every(|i| i.ready));
 let packed = orders.with(lines.on(&items)).with(lines.on(&items).every(|i| i.ready));
 ```

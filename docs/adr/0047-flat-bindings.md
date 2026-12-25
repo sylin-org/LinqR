@@ -1,5 +1,9 @@
 # ADR 0047 — One checked binding per source
 
+> [Current API](../QUICKSHEET.md) · Use `source.ask(&question)?` for a synchronous answer and `source.ask(&question).await?` for an asynchronous one. See the [console example](../wiki/Build-a-query-language.md) for wire requests.
+>
+> The decision below retains its original terminology.
+
 Accepted. Refines [ADR 0046](0046-question-binding-run.md).
 
 ## Context

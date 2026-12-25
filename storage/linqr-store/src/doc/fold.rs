@@ -2,12 +2,12 @@
 //! pipeline stages for `linqr-store`'s document compiler.
 
 use super::{
-    arr, d, lit_bool, lit_f64, lit_i32, lit_i64, lit_str, null, present, Cx, DocDialect,
-    DocShapeRefusal, DocVal, FoldCaptures,
+    Cx, DocDialect, DocShapeRefusal, DocVal, FoldCaptures, arr, d, lit_bool, lit_f64, lit_i32,
+    lit_i64, lit_str, null, present,
 };
 use crate::plan::{
-    expression_is_fallible, AggregateOp, ArithOp, ExprId, ExprNode, GroupSlot, GroupSpec,
-    PhysicalOrdering, PhysicalWindow, ProjectionShape, QueryBlock, SortSpec, ValueKind, ValueType,
+    AggregateOp, ArithOp, ExprId, ExprNode, GroupSlot, GroupSpec, PhysicalOrdering, PhysicalWindow,
+    ProjectionShape, QueryBlock, SortSpec, ValueKind, ValueType, expression_is_fallible,
 };
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -194,7 +194,14 @@ fn decimal_scale(x: DocVal) -> DocVal {
         d([("next", op("$add", previous.clone(), lit_str("$$this")))]),
         cond(op("$eq", truncated, fraction.clone()), previous, next),
     );
-    let find = d([("$reduce", d([("input", steps), ("initialValue", lit_i32(0)), ("in", advance)]))]);
+    let find = d([(
+        "$reduce",
+        d([
+            ("input", steps),
+            ("initialValue", lit_i32(0)),
+            ("in", advance),
+        ]),
+    )]);
     let integer = d([("$trunc", x.clone())]);
     with_vars(
         d([("fraction", op("$subtract", x, integer))]),
@@ -251,7 +258,10 @@ fn exact_decimal128_product(l: DocVal, r: DocVal, product: DocVal) -> DocVal {
             ("l_factor", pow10_decimal(decimal_scale(l.clone()))),
             ("r_factor", pow10_decimal(decimal_scale(r.clone()))),
         ]),
-        with_vars(d([("lm", scale(l, l_factor)), ("rm", scale(r, r_factor))]), compare),
+        with_vars(
+            d([("lm", scale(l, l_factor)), ("rm", scale(r, r_factor))]),
+            compare,
+        ),
     )
 }
 
@@ -325,10 +335,7 @@ fn check_decimal_domain(exact_guard: DocVal) -> DocVal {
                             "in",
                             d([(
                                 "$let",
-                                d([
-                                    ("vars", d([("dec_p", exact_p)])),
-                                    ("in", trunc_matches),
-                                ]),
+                                d([("vars", d([("dec_p", exact_p)])), ("in", trunc_matches)]),
                             )]),
                         ),
                     ]),
@@ -434,7 +441,11 @@ fn finite(x: DocVal, tag: &str) -> DocVal {
 fn numeric(x: DocVal, ty: ValueType, allow_u64_decimal: bool) -> DocVal {
     let v = lit_str("$$v");
     let bson_type = d([("$type", v.clone())]);
-    let integral = op("$in", bson_type.clone(), arr([lit_str("int"), lit_str("long")]));
+    let integral = op(
+        "$in",
+        bson_type.clone(),
+        arr([lit_str("int"), lit_str("long")]),
+    );
     let (valid, value) = match ty.kind {
         ValueKind::F64 => (
             op("$eq", bson_type.clone(), lit_str("double")),
@@ -455,10 +466,7 @@ fn numeric(x: DocVal, ty: ValueType, allow_u64_decimal: bool) -> DocVal {
                 to_decimal(v.clone()),
             )
         }
-        ValueKind::Decimal => (
-            op("$eq", bson_type.clone(), lit_str("decimal")),
-            v.clone(),
-        ),
+        ValueKind::Decimal => (op("$eq", bson_type.clone(), lit_str("decimal")), v.clone()),
         _ => (integral, to_decimal(v.clone())),
     };
     let invalid = fail(INVALID_COLUMN_TAG);
@@ -481,9 +489,14 @@ fn numeric(x: DocVal, ty: ValueType, allow_u64_decimal: bool) -> DocVal {
 }
 
 fn reduce(initial: DocVal, step: DocVal) -> DocVal {
-    d([("$reduce", d([
-        ("input", lit_str("$__items")), ("initialValue", initial), ("in", step),
-    ]))])
+    d([(
+        "$reduce",
+        d([
+            ("input", lit_str("$__items")),
+            ("initialValue", initial),
+            ("in", step),
+        ]),
+    )])
 }
 
 /// Associative Decimal128 accumulation for `I64`/`U64` (checked at completion via `finish_sum`),
@@ -492,9 +505,14 @@ fn sum_step(element: DocVal, total: ValueKind) -> (DocVal, DocVal) {
     let current = lit_str("$$value");
     let elem = lit_str("$$element");
     let (zero, add) = match total {
-        ValueKind::F64 => (lit_f64(0.0), finite(op("$add", current.clone(), elem), OVERFLOW_TAG)),
+        ValueKind::F64 => (
+            lit_f64(0.0),
+            finite(op("$add", current.clone(), elem), OVERFLOW_TAG),
+        ),
         ValueKind::Decimal => (decimal_lit("0"), checked_decimal_add(current.clone(), elem)),
-        ValueKind::I64 | ValueKind::U64 | _ => (decimal_lit("0"), op("$add", current.clone(), elem)),
+        ValueKind::I64 | ValueKind::U64 | _ => {
+            (decimal_lit("0"), op("$add", current.clone(), elem))
+        }
     };
     let step = d([(
         "$let",
@@ -529,15 +547,22 @@ fn mean_step(element: DocVal) -> (DocVal, DocVal) {
     let mean = lit_str("$$value.m");
     let count = op("$add", lit_str("$$value.c"), lit_i64(1));
     let n = d([("$toDouble", count.clone())]);
-    let delta = op("$subtract",
+    let delta = op(
+        "$subtract",
         op("$divide", elem.clone(), n.clone()),
         op("$divide", mean.clone(), n),
     );
     // Once the sum overflows, null propagates through subsequent additions.
     let sum = op("$add", lit_str("$$value.s"), elem.clone());
     let wide = lit_str("$$sum");
-    let finite_sum = with_vars(d([("sum", sum)]),
-        cond(between(wide.clone(), lit_f64(-f64::MAX), lit_f64(f64::MAX)), wide, null()));
+    let finite_sum = with_vars(
+        d([("sum", sum)]),
+        cond(
+            between(wide.clone(), lit_f64(-f64::MAX), lit_f64(f64::MAX)),
+            wide,
+            null(),
+        ),
+    );
     let next = d([
         ("c", count),
         ("s", finite_sum),
@@ -552,8 +577,15 @@ fn mean_step(element: DocVal) -> (DocVal, DocVal) {
 }
 
 fn average(sum: DocVal, count: DocVal) -> DocVal {
-    cond(op("$eq", count.clone(), lit_i64(0)), null(),
-        op("$divide", d([("$toDouble", sum)]), d([("$toDouble", count)])))
+    cond(
+        op("$eq", count.clone(), lit_i64(0)),
+        null(),
+        op(
+            "$divide",
+            d([("$toDouble", sum)]),
+            d([("$toDouble", count)]),
+        ),
+    )
 }
 
 fn finish_mean(reduced: DocVal) -> DocVal {
@@ -564,7 +596,10 @@ fn finish_mean(reduced: DocVal) -> DocVal {
         op("$divide", total, d([("$toDouble", count.clone())])),
         lit_str("$$st.m"),
     );
-    with_vars(d([("st", reduced)]), cond(op("$eq", count, lit_i64(0)), null(), answer))
+    with_vars(
+        d([("st", reduced)]),
+        cond(op("$eq", count, lit_i64(0)), null(), answer),
+    )
 }
 
 impl Cx<'_> {
@@ -609,30 +644,46 @@ impl Cx<'_> {
     ) -> Result<(), DocShapeRefusal> {
         // A checked filter and a checked measure must advance together. Leave
         // sorts, joins and the safe prefix on the ordinary streaming path.
-        let start = blocks.iter().rposition(|b| !b.semi_joins.is_empty()
-            || b.checked_order() || matches!(b.ordering, PhysicalOrdering::By(_)))
+        let start = blocks
+            .iter()
+            .rposition(|b| {
+                !b.semi_joins.is_empty()
+                    || b.group_window.is_some()
+                    || b.checked_order()
+                    || matches!(b.ordering, PhysicalOrdering::By(_))
+            })
             .map_or(0, |i| i + 1);
-        let checked = !checks.is_empty() || ops.iter().any(|op| op.checks_accumulator()
-            || op.expr().is_some_and(|e| expression_is_fallible(self.nodes, e)));
-        if checked {
-            if let Some(i) = blocks[start..].iter().position(|b| b.checked_filter(self.nodes)) {
-                let (prefix, tail) = blocks.split_at(start + i);
-                let order = self.compile_block_slice(prefix, out)?;
-                // The fold reads every row that reaches it into one group. Rows that its
-                // first filter refuses before anything can raise, such as rows outside a
-                // mandatory scope, are matched away ahead of the sort and the group.
-                if let Some(safe) = tail[0].filter.and_then(|f| self.safe_prefix(f)) {
-                    out.push(d([("$match", safe)]));
-                }
-                if order.is_empty() {
-                    out.push(d([("$sort", d([("_id", lit_i32(1))]))]));
-                }
-                return self.compile_ordered_fold(ops, checks, tail, out);
+        let checked = !checks.is_empty()
+            || ops.iter().any(|op| {
+                op.checks_accumulator()
+                    || op
+                        .expr()
+                        .is_some_and(|e| expression_is_fallible(self.nodes, e))
+            });
+        if checked
+            && let Some(i) = blocks[start..]
+                .iter()
+                .position(|b| b.checked_filter(self.nodes))
+        {
+            let (prefix, tail) = blocks.split_at(start + i);
+            let order = self.compile_block_slice(prefix, out)?;
+            // The fold reads every row that reaches it into one group. Rows that its
+            // first filter refuses before anything can raise, such as rows outside a
+            // mandatory scope, are matched away ahead of the sort and the group.
+            if let Some(safe) = tail[0].filter.and_then(|f| self.safe_prefix(f)) {
+                out.push(d([("$match", safe)]));
             }
+            if order.is_empty() {
+                out.push(d([("$sort", d([("_id", lit_i32(1))]))]));
+            }
+            return self.compile_ordered_fold(ops, checks, tail, out);
         }
         let order = self.compile_block_slice(blocks, out)?;
         if !checks.is_empty() {
-            out.push(d([("$match", d([("$expr", self.check_outputs(checks, lit_bool(true)))]))]));
+            out.push(d([(
+                "$match",
+                d([("$expr", self.check_outputs(checks, lit_bool(true)))]),
+            )]));
         }
         let slots: Vec<GroupSlot> = ops.iter().copied().map(GroupSlot::Aggregate).collect();
         let out_names: Vec<String> = (0..ops.len()).map(|i| format!("c{i}")).collect();
@@ -642,10 +693,18 @@ impl Cx<'_> {
     // Preserve row order when a predicate and a measure can both fail.
     // A counter advances only for rows that reached that window. Once any
     // limit is full, no later row can enter even the first predicate.
-    fn compile_ordered_fold(&self, ops: &[AggregateOp], checks: &[ExprId], blocks: &[QueryBlock], out: &mut Vec<DocVal>)
-        -> Result<(), DocShapeRefusal> {
+    fn compile_ordered_fold(
+        &self,
+        ops: &[AggregateOp],
+        checks: &[ExprId],
+        blocks: &[QueryBlock],
+        out: &mut Vec<DocVal>,
+    ) -> Result<(), DocShapeRefusal> {
         let captures = RefCell::new(FoldCaptures::default());
-        let row = Cx { fold: Some(&captures), ..*self };
+        let row = Cx {
+            fold: Some(&captures),
+            ..*self
+        };
         let mut initial: Vec<(Cow<'static, str>, DocVal)> = Vec::new();
         let mut next: Vec<(Cow<'static, str>, DocVal)> = Vec::new();
         let mut result: Vec<(Cow<'static, str>, DocVal)> = vec![(Cow::Borrowed("_id"), lit_i32(0))];
@@ -659,7 +718,10 @@ impl Cx<'_> {
             }
             let (skip, take) = match b.window {
                 PhysicalWindow::Unbounded => continue,
-                PhysicalWindow::Empty => { keep = lit_bool(false); break; }
+                PhysicalWindow::Empty => {
+                    keep = lit_bool(false);
+                    break;
+                }
                 PhysicalWindow::Take(n) => (None, Some(n)),
                 PhysicalWindow::Offset { skip, take } => (Some(skip), take),
             };
@@ -667,14 +729,23 @@ impl Cx<'_> {
             let seen = lit_str(format!("$$value.{name}"));
             let advanced = lit_str(format!("$${name}"));
             initial.push((Cow::Owned(name.clone()), lit_i64(0)));
-            guards.push((Cow::Owned(name.clone()), cond(keep, op("$add", seen.clone(), lit_i64(1)), seen.clone())));
+            guards.push((
+                Cow::Owned(name.clone()),
+                cond(keep, op("$add", seen.clone(), lit_i64(1)), seen.clone()),
+            ));
             next.push((Cow::Owned(name), advanced.clone()));
             keep = op("$gt", advanced, seen.clone());
             let consumed = if let Some(n) = skip {
                 let passed = op("$subtract", seen, DocVal::Param(n));
-                keep = cond(keep, op("$gte", passed.clone(), lit_i64(0)), lit_bool(false));
+                keep = cond(
+                    keep,
+                    op("$gte", passed.clone(), lit_i64(0)),
+                    lit_bool(false),
+                );
                 passed
-            } else { seen };
+            } else {
+                seen
+            };
             if let Some(n) = take {
                 full.push(op("$gte", consumed, DocVal::Param(n)));
             }
@@ -685,7 +756,11 @@ impl Cx<'_> {
             let old = lit_str(format!("$$value.{name}"));
             let answer = lit_str(format!("$__fold.{name}"));
             let (zero, step, final_value) = match measure {
-                AggregateOp::Count => (lit_i64(0), op("$add", lit_str("$$value"), lit_i64(1)), answer),
+                AggregateOp::Count => (
+                    lit_i64(0),
+                    op("$add", lit_str("$$value"), lit_i64(1)),
+                    answer,
+                ),
                 AggregateOp::Sum { expr, total } => {
                     let (init, step) = sum_step(row.numeric(expr), total);
                     (init, step, finish_sum(answer, total))
@@ -700,30 +775,63 @@ impl Cx<'_> {
                         ("s", op("$add", lit_str("$$value.s"), lit_str("$$v"))),
                         ("c", op("$add", lit_str("$$value.c"), lit_i64(1))),
                     ]);
-                    let step = with_vars(d([("v", row.numeric(expr))]),
-                        cond(present(lit_str("$$v")), advance, lit_str("$$value")));
-                    (init, step, average(lit_str(format!("$__fold.{name}.s")), lit_str(format!("$__fold.{name}.c"))))
+                    let step = with_vars(
+                        d([("v", row.numeric(expr))]),
+                        cond(present(lit_str("$$v")), advance, lit_str("$$value")),
+                    );
+                    (
+                        init,
+                        step,
+                        average(
+                            lit_str(format!("$__fold.{name}.s")),
+                            lit_str(format!("$__fold.{name}.c")),
+                        ),
+                    )
                 }
                 AggregateOp::Min { expr } | AggregateOp::Max { expr } => {
                     if row.ty(expr).kind == ValueKind::Bytes {
                         self.record_bytes_order("min or max over a byte string");
                     }
-                    let cmp = if matches!(measure, AggregateOp::Max { .. }) { "$gt" } else { "$lt" };
+                    let cmp = if matches!(measure, AggregateOp::Max { .. }) {
+                        "$gt"
+                    } else {
+                        "$lt"
+                    };
                     let candidate = lit_str("$$v");
                     let prev = lit_str("$$value");
-                    let better = cond(present(prev.clone()), op(cmp, candidate.clone(), prev.clone()), lit_bool(true));
-                    let step = with_vars(d([("v", row.ranked(expr))]), cond(present(candidate.clone()),
-                        cond(better, candidate, prev.clone()), prev));
+                    let better = cond(
+                        present(prev.clone()),
+                        op(cmp, candidate.clone(), prev.clone()),
+                        lit_bool(true),
+                    );
+                    let step = with_vars(
+                        d([("v", row.ranked(expr))]),
+                        cond(
+                            present(candidate.clone()),
+                            cond(better, candidate, prev.clone()),
+                            prev,
+                        ),
+                    );
                     let val = if let Some(meta) = row.ty(expr).enum_meta() {
-                        let names = DocVal::Arr(meta.variants.iter().map(|v| lit_str(*v)).collect());
-                        cond(present(answer.clone()), d([("$arrayElemAt", arr([names, answer]))]), null())
-                    } else { answer };
+                        let names =
+                            DocVal::Arr(meta.variants.iter().map(|v| lit_str(*v)).collect());
+                        cond(
+                            present(answer.clone()),
+                            d([("$arrayElemAt", arr([names, answer]))]),
+                            null(),
+                        )
+                    } else {
+                        answer
+                    };
                     (null(), step, val)
                 }
             };
             initial.push((Cow::Owned(name.clone()), zero));
             let update = with_vars(d([("value", old.clone())]), step);
-            next.push((Cow::Owned(name.clone()), cond(lit_str("$$keep"), update, old)));
+            next.push((
+                Cow::Owned(name.clone()),
+                cond(lit_str("$$keep"), update, old),
+            ));
             result.push((Cow::Owned(name), final_value));
         }
 
@@ -736,7 +844,13 @@ impl Cx<'_> {
         }
         let items = self.capture_items(captures.into_inner());
         out.push(d([("$group", d([("_id", null()), ("__items", items)]))]));
-        out.push(d([("$project", d([("_id", lit_i32(0)), ("__fold", reduce(DocVal::Doc(initial), step))]))]));
+        out.push(d([(
+            "$project",
+            d([
+                ("_id", lit_i32(0)),
+                ("__fold", reduce(DocVal::Doc(initial), step)),
+            ]),
+        )]));
         out.push(d([("$project", DocVal::Doc(result))]));
         Ok(())
     }
@@ -746,7 +860,9 @@ impl Cx<'_> {
         // Unsigned group totals and U64 arithmetic stay Decimal128 until final decoding.
         let allow_u64_decimal =
             self.ty(expr).kind == ValueKind::U64 && !matches!(self.node(expr), ExprNode::Field(_));
-        if self.ty(expr).kind == ValueKind::U64 && matches!(self.node(expr), ExprNode::GroupSlot { .. }) {
+        if self.ty(expr).kind == ValueKind::U64
+            && matches!(self.node(expr), ExprNode::GroupSlot { .. })
+        {
             to_decimal(value)
         } else {
             numeric(value, self.ty(expr), allow_u64_decimal)
@@ -778,10 +894,15 @@ impl Cx<'_> {
                         if (input.kind != total && input.kind != ValueKind::Null)
                             || !matches!(
                                 total,
-                                ValueKind::I64 | ValueKind::U64 | ValueKind::F64 | ValueKind::Decimal
+                                ValueKind::I64
+                                    | ValueKind::U64
+                                    | ValueKind::F64
+                                    | ValueKind::Decimal
                             )
                         {
-                            return Err(DocShapeRefusal::Operator("sum of a non-numeric expression"));
+                            return Err(DocShapeRefusal::Operator(
+                                "sum of a non-numeric expression",
+                            ));
                         }
                         if expression_is_fallible(self.nodes, expr)
                             || matches!(total, ValueKind::F64 | ValueKind::Decimal)
@@ -799,7 +920,9 @@ impl Cx<'_> {
                                 | ValueKind::Decimal
                                 | ValueKind::Null
                         ) {
-                            return Err(DocShapeRefusal::Operator("avg of a non-numeric expression"));
+                            return Err(DocShapeRefusal::Operator(
+                                "avg of a non-numeric expression",
+                            ));
                         }
                         if input.kind == ValueKind::F64 {
                             needs_push_reduce = true;
@@ -830,12 +953,14 @@ impl Cx<'_> {
             nodes: self.nodes,
             strip_left_prefix: self.strip_left_prefix,
             fold: Some(&captures),
+            semi_join_left: None,
             bytes_order_op: self.bytes_order_op,
             syn: self.syn,
             dialect: self.dialect,
         };
 
-        let mut group_doc: Vec<(Cow<'static, str>, DocVal)> = vec![(Cow::Borrowed("_id"), group_id)];
+        let mut group_doc: Vec<(Cow<'static, str>, DocVal)> =
+            vec![(Cow::Borrowed("_id"), group_id)];
         let mut post_project: Vec<(Cow<'static, str>, DocVal)> = vec![(
             Cow::Borrowed("_id"),
             if keep_id { lit_i32(1) } else { lit_i32(0) },
@@ -855,7 +980,8 @@ impl Cx<'_> {
                     let mop = if is_max { "$max" } else { "$min" };
                     let acc = format!("__a{i}");
                     if let Some(meta) = self.ty(expr).enum_meta() {
-                        let names = DocVal::Arr(meta.variants.iter().map(|v| lit_str(*v)).collect());
+                        let names =
+                            DocVal::Arr(meta.variants.iter().map(|v| lit_str(*v)).collect());
                         let e = self.agg(expr);
                         let ranked = cond(
                             present(e.clone()),
@@ -885,7 +1011,8 @@ impl Cx<'_> {
                         // Infallible `I64` and `U64` use associative Decimal128 `$sum` and check
                         // `[i64::MIN, i64::MAX]` / `[0, u64::MAX]` at completion.
                         let n_acc = format!("__n{i}");
-                        group_doc.push((Cow::Owned(n_acc.clone()), d([("$sum", self.numeric(expr))])));
+                        group_doc
+                            .push((Cow::Owned(n_acc.clone()), d([("$sum", self.numeric(expr))])));
                         finish_sum(lit_str(format!("${n_acc}")), total)
                     }
                 }
@@ -899,7 +1026,8 @@ impl Cx<'_> {
                         let s_acc = format!("__as{i}");
                         let c_acc = format!("__ac{i}");
                         let validated = self.numeric(expr);
-                        group_doc.push((Cow::Owned(s_acc.clone()), d([("$sum", validated.clone())])));
+                        group_doc
+                            .push((Cow::Owned(s_acc.clone()), d([("$sum", validated.clone())])));
                         group_doc.push((
                             Cow::Owned(c_acc.clone()),
                             d([("$sum", cond(present(validated), lit_i64(1), lit_i64(0)))]),
@@ -912,7 +1040,10 @@ impl Cx<'_> {
         }
 
         if needs_push_reduce {
-            group_doc.push((Cow::Borrowed("__items"), self.capture_items(captures.into_inner())));
+            group_doc.push((
+                Cow::Borrowed("__items"),
+                self.capture_items(captures.into_inner()),
+            ));
         }
 
         out.push(d([("$group", DocVal::Doc(group_doc))]));
@@ -920,7 +1051,7 @@ impl Cx<'_> {
         Ok(())
     }
 
-    fn group_key_expr(&self, id: ExprId) -> DocVal {
+    pub(super) fn group_key_expr(&self, id: ExprId) -> DocVal {
         let base = self.null_or(id);
         if self.ty(id).kind == ValueKind::F64 {
             // Normalize `-0.0` to `0.0` so both collapse into one float key.
@@ -940,7 +1071,10 @@ impl Cx<'_> {
         ];
         envelope.extend(keys);
         out.push(d([("$replaceWith", DocVal::Doc(envelope))]));
-        let window = d([("documents", arr([lit_str("unbounded"), lit_str("unbounded")]))]);
+        let window = d([(
+            "documents",
+            arr([lit_str("unbounded"), lit_str("unbounded")]),
+        )]);
         let total = d([("$count", d([])), ("window", window)]);
         out.push(d([(
             "$setWindowFields",
@@ -962,7 +1096,12 @@ impl Cx<'_> {
                     let g = last_seg.generation;
                     let width = last_seg.slots.len();
                     let doc_fields: Vec<(Cow<'static, str>, DocVal)> = (0..width)
-                        .map(|i| (Cow::Owned(format!("c{i}")), lit_str(format!("${}g{g}_{i}", self.syn))))
+                        .map(|i| {
+                            (
+                                Cow::Owned(format!("c{i}")),
+                                lit_str(format!("${}g{g}_{i}", self.syn)),
+                            )
+                        })
                         .collect();
                     (DocVal::Doc(doc_fields), Some(width))
                 } else {
@@ -975,7 +1114,10 @@ impl Cx<'_> {
                     )
                 }
             }
-            ProjectionShape::Exprs(es) => (DocVal::Doc(self.projected_fields(es).collect()), Some(es.len())),
+            ProjectionShape::Exprs(es) => (
+                DocVal::Doc(self.projected_fields(es).collect()),
+                Some(es.len()),
+            ),
         };
         self.counted_rows(row, order, out);
         out.push(d([(

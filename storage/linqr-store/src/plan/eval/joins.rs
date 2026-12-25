@@ -44,7 +44,33 @@ impl<'a, T: InputRow<E>, E: From<EvalError>, I: Iterator<Item = Result<T, E>>> I
         .visit(self.take(slot).map(|r| r.map(Row::single)), false, visit)
     }
 
-    fn keys(&self, sj: &PhysicalSemiJoin) -> Result<KeySet, E> {
+    fn keys(&self, sj: &PhysicalSemiJoin) -> Result<SemiJoinMembers, E> {
+        if let Some(res) = &sj.residual {
+            let width = sj.right.schema.columns.len();
+            let mut needed = vec![false; width];
+            for (_, right_slot) in sj.key_slots() {
+                needed[right_slot] = true;
+            }
+            let mut rlive = vec![false; res.nodes.len()];
+            rlive[usize::from(res.root.0)] = true;
+            for (f, _, used) in input_fields(&res.nodes, rlive) {
+                if used && f.0 >= res.left_width {
+                    needed[usize::from(f.0 - res.left_width)] = true;
+                }
+            }
+            let mut rows = Vec::new();
+            self.visit(&sj.right, sj.relation_slot, |row| {
+                let mut cells = vec![Scalar::Null; width];
+                for (i, &need) in needed.iter().enumerate() {
+                    if need {
+                        cells[i] = row.read(FieldId(i as u16))?.checked()?.into_owned();
+                    }
+                }
+                rows.push(cells);
+                Ok(())
+            })?;
+            return Ok(SemiJoinMembers::Rows(rows));
+        }
         let mut keys = HashSet::new();
         self.visit(&sj.right, sj.relation_slot, |row| {
             let key = sj
@@ -56,7 +82,7 @@ impl<'a, T: InputRow<E>, E: From<EvalError>, I: Iterator<Item = Result<T, E>>> I
             }
             Ok(())
         })?;
-        Ok(keys)
+        Ok(SemiJoinMembers::Keys(keys))
     }
 
     pub(super) fn root<O>(
@@ -169,11 +195,7 @@ impl<T> Topology<'_, T> {
         }
     }
 
-    fn read<E>(
-        &self,
-        field: FieldId,
-        row: impl FnOnce(usize) -> usize,
-    ) -> Result<FieldValue<'_>, E>
+    fn read<E>(&self, field: FieldId, row: impl FnOnce(usize) -> usize) -> Result<FieldValue<'_>, E>
     where
         T: InputRow<E>,
     {

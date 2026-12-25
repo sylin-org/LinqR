@@ -125,6 +125,14 @@ impl PhysicalTemplate {
                     mark(key.expr);
                 }
             }
+            if let Some(gw) = &block.group_window {
+                for &k in &gw.keys {
+                    mark(k);
+                }
+                for s in &gw.order {
+                    mark(s.expr);
+                }
+            }
             for sj in &block.semi_joins {
                 for &(left, right) in &sj.key_pairs {
                     let (slot, col) = resolve(left);
@@ -132,6 +140,22 @@ impl PhysicalTemplate {
                     // A grouped right key refers to a result slot. Its fold supplies the inputs.
                     if sj.right.groups.is_empty() {
                         inputs[usize::from(sj.relation_slot.0)].demand(usize::from(right.0));
+                    }
+                }
+                if let Some(res) = &sj.residual {
+                    let mut rlive = vec![false; res.nodes.len()];
+                    rlive[usize::from(res.root.0)] = true;
+                    for (f, _, used) in input_fields(&res.nodes, rlive) {
+                        if !used {
+                            continue;
+                        }
+                        if f.0 < res.left_width {
+                            let (slot, col) = resolve(f);
+                            inputs[usize::from(slot.0)].demand(col);
+                        } else if sj.right.groups.is_empty() {
+                            inputs[usize::from(sj.relation_slot.0)]
+                                .demand(usize::from(f.0 - res.left_width));
+                        }
                     }
                 }
             }

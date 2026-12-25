@@ -35,7 +35,10 @@ pub trait Questions {
         Self: std::borrow::Borrow<Permit<'static, Self::Entity>>,
         Requests<Self::Entity, L>: Questions<Entity = Self::Entity>,
     {
-        Requests { permit: self.borrow().clone(), limit }
+        Requests {
+            permit: self.borrow().clone(),
+            limit,
+        }
     }
 
     /// Fields usable in at least one supported position. Compilation checks
@@ -46,7 +49,10 @@ pub trait Questions {
     fn compile(&self, request: &WireQuery) -> Result<Self::Question, WireError>;
 
     /// Check JSON text or a decoded JSON value under the same permit.
-    fn json(&self, input: impl TryInto<WireQuery, Error = WireError>) -> Result<Self::Question, WireError> {
+    fn json(
+        &self,
+        input: impl TryInto<WireQuery, Error = WireError>,
+    ) -> Result<Self::Question, WireError> {
         self.compile(&input.try_into()?)
     }
 
@@ -100,7 +106,10 @@ impl<T: Queryable> Questions for Permit<'static, T> {
     fn compile(&self, query: &WireQuery) -> Result<AuthorizedRule<T>, WireError> {
         validate(query, Self::DELIVERY)?;
         let filter = compile_user_filter(query, &mut DemandRecorder::new(self.columns()))?;
-        Ok(AuthorizedRule { permit: self.clone(), filter })
+        Ok(AuthorizedRule {
+            permit: self.clone(),
+            filter,
+        })
     }
 }
 
@@ -114,7 +123,10 @@ impl WireQuery {
     /// Compile a trusted predicate. For untrusted input use [`Questions::compile`].
     pub fn compile<T: Queryable>(&self) -> Result<Rule<T>, WireError> {
         validate(self, WireDelivery::Rule)?;
-        compile_user_filter(self, &mut DemandRecorder::new(Permit::<T>::unrestricted().columns()))
+        compile_user_filter(
+            self,
+            &mut DemandRecorder::new(Permit::<T>::unrestricted().columns()),
+        )
     }
 }
 
@@ -144,26 +156,50 @@ impl Projection {
             let (ids, columns) = resolve_projection(T::schema(), fields, rec, false)?;
             (ids, columns, Vec::new())
         };
-        Ok(Self { ids, columns, keys, implicit: fields.is_none(), nested: false })
+        Ok(Self {
+            ids,
+            columns,
+            keys,
+            implicit: fields.is_none(),
+            nested: false,
+        })
     }
 
     fn narrow<T: Queryable>(&self, columns: &Columns<'_, T>) -> Result<Option<Self>, WireError> {
-        if !self.implicit || self.columns.iter().all(|c| columns.allows(c, ColumnUsage::Project)) {
+        if !self.implicit
+            || self
+                .columns
+                .iter()
+                .all(|c| columns.allows(c, ColumnUsage::Project))
+        {
             return Ok(None);
         }
         let mut fields = Self::resolve::<T>(
-            None::<&[&str]>, &mut DemandRecorder::new(columns), !self.keys.is_empty(),
+            None::<&[&str]>,
+            &mut DemandRecorder::new(columns),
+            !self.keys.is_empty(),
         )?;
         fields.nested = self.nested;
         Ok(Some(fields))
     }
 
-    fn project<T: Queryable>(&self, plan: Plan<T>) -> Result<Plan<T, ScalarRow, Projected>, WireError> {
-        plan.select_fields(&self.ids).map_err(|_| WireError::EmptyProjection)
+    fn project<T: Queryable>(
+        &self,
+        plan: Plan<T>,
+    ) -> Result<Plan<T, ScalarRow, Projected>, WireError> {
+        plan.select_fields(&self.ids)
+            .map_err(|_| WireError::EmptyProjection)
     }
 
-    fn snapshot<T: Queryable>(&self, filter: &Rule<T>, limit: AllOrError) -> Result<Question<T, RowOp>, WireError> {
-        Ok(self.project(filter.clone().into())?.take(limit.max_rows.saturating_add(1)).all())
+    fn snapshot<T: Queryable>(
+        &self,
+        filter: &Rule<T>,
+        limit: AllOrError,
+    ) -> Result<Question<T, RowOp>, WireError> {
+        Ok(self
+            .project(filter.clone().into())?
+            .take(limit.max_rows.saturating_add(1))
+            .all())
     }
 
     fn keyed(&self, row: &ScalarRow, veil: &dyn ScalarPresenter) -> KeyedRow {
@@ -179,7 +215,9 @@ fn encode<T: Queryable>(
     rows: &[ScalarRow],
 ) -> Vec<Value> {
     let veil = presenter.projected();
-    rows.iter().map(|row| present_row(columns, row, &veil, nested)).collect()
+    rows.iter()
+        .map(|row| present_row(columns, row, &veil, nested))
+        .collect()
 }
 
 /// One question with a runtime answer shape.
@@ -197,7 +235,11 @@ struct RowInput<T: Queryable> {
 
 impl<T: Queryable> RowInput<T> {
     fn project(&self, fields: &Projection) -> Result<Question<T, RowOp>, WireError> {
-        Ok(fields.project(self.base.clone())?.skip(self.skip).take(self.take).all())
+        Ok(fields
+            .project(self.base.clone())?
+            .skip(self.skip)
+            .take(self.take)
+            .all())
     }
 }
 
@@ -207,7 +249,13 @@ enum Intent<T: Queryable> {
     Summary(Question<T, Measures<ScalarRow>>, Vec<String>),
     Groups(Question<T, RowOp>, Vec<String>),
     Rows(Question<T, RowOp>, Projection, Option<RowInput<T>>),
-    Page(Question<T, PageOp>, Projection, Option<Plan<T>>, Option<Cursor>, usize),
+    Page(
+        Question<T, PageOp>,
+        Projection,
+        Option<Plan<T>>,
+        Option<Cursor>,
+        usize,
+    ),
 }
 
 impl<T: Queryable> Questions for Requests<T, WireLimits> {
@@ -220,7 +268,14 @@ impl<T: Queryable> Questions for Requests<T, WireLimits> {
     }
 
     fn describe_tool_with(&self, name: &str, description: &str) -> Value {
-        schema::describe_answers(T::NAME, self.fields(), name, description, self.permit.columns(), self.limit.max_take)
+        schema::describe_answers(
+            T::schema(),
+            self.fields(),
+            name,
+            description,
+            self.permit.columns(),
+            self.limit.max_take,
+        )
     }
 
     /// Preserve the complete request, including terminal and page metadata.
@@ -248,42 +303,104 @@ impl<T: Queryable> Questions for Requests<T, WireLimits> {
         } else if let Some(summary) = &request.aggregate {
             let (names, aggs) = resolve_wire_aggs(schema, summary, &mut rec)?;
             Intent::Summary(
-                plan.aggregate_fields(&aggs).map_err(|e| WireError::QueryComplexity(e.to_string()))?,
+                plan.aggregate_fields(&aggs)
+                    .map_err(|e| WireError::QueryComplexity(e.to_string()))?,
                 names,
             )
         } else if request.distinct {
-            let (ids, columns, order, take) = resolve_distinct_specs(schema, request, &mut rec, self.limit)?;
+            let (ids, columns, order, take) =
+                resolve_distinct_specs(schema, request, &mut rec, self.limit)?;
             let rows = plan
                 .group_by_fields(&ids, &[], &order)
                 .map_err(|e| WireError::QueryComplexity(e.to_string()))?
                 .skip(request.skip)
                 .take(take);
             // Changing a distinct tuple would change membership. Keep its full demands.
-            Intent::Rows(rows.all(), Projection { ids, columns, keys: Vec::new(), implicit: false, nested: false }, None)
+            Intent::Rows(
+                rows.all(),
+                Projection {
+                    ids,
+                    columns,
+                    keys: Vec::new(),
+                    implicit: false,
+                    nested: false,
+                },
+                None,
+            )
         } else {
             let order = resolve_sort_specs(schema, &request.order_by, &mut rec)?;
-            let plan = if order.is_empty() { plan } else { plan.order_by(|_| Q(order.as_slice())) };
+            let plan = if order.is_empty() {
+                plan
+            } else {
+                plan.order_by(|_| Q(order.as_slice()))
+            };
             let fields = Projection::resolve::<T>(request.select.as_deref(), &mut rec, false)?;
             let take = resolve_take(request.take, self.limit)?;
             if request.page || request.cursor.is_some() {
                 if request.order_by.is_empty() {
-                    return Err(map_seek_error::<std::convert::Infallible>(SeekError::RequiresOrderBy));
+                    return Err(map_seek_error::<std::convert::Infallible>(
+                        SeekError::RequiresOrderBy,
+                    ));
                 }
                 if take == 0 {
-                    return Err(map_seek_error::<std::convert::Infallible>(SeekError::ZeroLimit));
+                    return Err(map_seek_error::<std::convert::Infallible>(
+                        SeekError::ZeroLimit,
+                    ));
+                }
+                let mut covers_key = false;
+                let mut seen = Vec::with_capacity(order.len());
+                for &(fid, _) in &order {
+                    seen.push(fid);
+                    rec.require(WireColumnDemand {
+                        col: schema.col(fid),
+                        usages: CURSOR_ONLY_USAGES,
+                        veil_refusal: None,
+                    })?;
+                    if !schema.key.is_empty() && schema.key.iter().all(|pk| seen.contains(pk)) {
+                        covers_key = true;
+                        break;
+                    }
+                }
+                if !covers_key {
+                    for &fid in schema.key {
+                        if !seen.contains(&fid) {
+                            rec.require(WireColumnDemand {
+                                col: schema.col(fid),
+                                usages: CURSOR_ONLY_USAGES,
+                                veil_refusal: None,
+                            })?;
+                        }
+                    }
                 }
                 let projected = fields.project(plan.clone())?;
-                let cursor = request.cursor.as_deref().map(|s| Cursor::from_str(s).expect("infallible"));
+                let cursor = request
+                    .cursor
+                    .as_deref()
+                    .map(|s| Cursor::from_str(s).expect("infallible"));
                 let question = projected.seek_after(cursor.as_ref(), take);
-                Intent::Page(question, fields, request.select.is_none().then_some(plan), cursor, take)
+                Intent::Page(
+                    question,
+                    fields,
+                    request.select.is_none().then_some(plan),
+                    cursor,
+                    take,
+                )
             } else {
-                let input = RowInput { base: plan, skip: request.skip, take };
+                let input = RowInput {
+                    base: plan,
+                    skip: request.skip,
+                    take,
+                };
                 let question = input.project(&fields)?;
                 let base = fields.implicit.then_some(input);
                 Intent::Rows(question, fields, base)
             }
         };
-        Ok(PreparedAnswer { permit: self.permit.clone(), demands: rec.finish(), intent })
+        Ok(PreparedAnswer {
+            permit: self.permit.clone(),
+            demands: rec.finish(),
+            intent,
+        })
     }
 }
 
@@ -309,12 +426,18 @@ impl<T: Queryable> PreparedAnswer<T> {
         check_wire_demands(&self.demands, access)?;
         Ok(match &self.intent {
             Intent::Rows(_, fields, Some(base)) => {
-                let Some(fields) = fields.narrow(access)? else { return Ok(None) };
+                let Some(fields) = fields.narrow(access)? else {
+                    return Ok(None);
+                };
                 Some(Intent::Rows(base.project(&fields)?, fields, None))
             }
             Intent::Page(_, fields, Some(base), cursor, take) => {
-                let Some(fields) = fields.narrow(access)? else { return Ok(None) };
-                let page = fields.project(base.clone())?.seek_after(cursor.as_ref(), *take);
+                let Some(fields) = fields.narrow(access)? else {
+                    return Ok(None);
+                };
+                let page = fields
+                    .project(base.clone())?
+                    .seek_after(cursor.as_ref(), *take);
                 Some(Intent::Page(page, fields, None, cursor.clone(), *take))
             }
             _ => None,
@@ -344,7 +467,14 @@ impl<T: Queryable> Questions for Requests<T, AllOrError> {
     }
 
     fn describe_tool_with(&self, name: &str, description: &str) -> Value {
-        schema::describe_filter(T::NAME, T::schema(), name, description, self.fields(), Some(self.limit))
+        schema::describe_filter(
+            T::NAME,
+            T::schema(),
+            name,
+            description,
+            self.fields(),
+            Some(self.limit),
+        )
     }
 
     fn compile(&self, request: &WireQuery) -> Result<KeyedSelection<T>, WireError> {
@@ -354,7 +484,10 @@ impl<T: Queryable> Questions for Requests<T, AllOrError> {
         let fields = Projection::resolve::<T>(request.select.as_deref(), &mut rec, true)?;
         let question = fields.snapshot(&filter, self.limit)?;
         Ok(KeyedSelection {
-            rule: AuthorizedRule { permit: self.permit.clone(), filter },
+            rule: AuthorizedRule {
+                permit: self.permit.clone(),
+                filter,
+            },
             demands: rec.finish(),
             fields,
             question,
@@ -393,13 +526,18 @@ impl<T: Queryable> KeyedSelection<T> {
 
     /// Register interest only. A routing hit never authorizes a row.
     #[cfg(feature = "router")]
-    pub fn subscribe(&self, router: &mut linqr::router::Router<T>) -> Result<linqr::router::SubId, WireError> {
+    pub fn subscribe(
+        &self,
+        router: &mut linqr::router::Router<T>,
+    ) -> Result<linqr::router::SubId, WireError> {
         let permit = &self.rule.permit;
         check_wire_demands(&self.demands, permit.columns())?;
-        router.subscribe_permitted(permit, &self.rule.filter).map_err(|err| match err {
-            GuardedError::Denied(denied) => WireError::AccessDenied(denied),
-            GuardedError::Source(eval) => WireError::QueryComplexity(eval.to_string()),
-        })
+        router
+            .subscribe_permitted(permit, &self.rule.filter)
+            .map_err(|err| match err {
+                GuardedError::Denied(denied) => WireError::AccessDenied(denied),
+                GuardedError::Source(eval) => WireError::QueryComplexity(eval.to_string()),
+            })
     }
 
     pub fn columns(&self) -> &[&'static ColumnDef] {
@@ -414,7 +552,8 @@ impl<T: Queryable> KeyedSelection<T> {
         if !self.rule.matches(row).map_err(failure)? {
             return Ok(None);
         }
-        let values = fields.ids
+        let values = fields
+            .ids
             .iter()
             .map(|&id| row.field_scalar(id).checked())
             .collect::<Result<Vec<_>, _>>()
@@ -477,11 +616,21 @@ macro_rules! dispatch {
             Intent::Groups(q, names) => Reply::Groups(q.clone().$exec(source, ()), names.clone()),
             Intent::Rows(q, fields, _) => {
                 let cols = source.columns().clone();
-                Reply::Rows(q.clone().$exec(source, ()), fields.columns.clone(), cols, fields.nested)
+                Reply::Rows(
+                    q.clone().$exec(source, ()),
+                    fields.columns.clone(),
+                    cols,
+                    fields.nested,
+                )
             }
             Intent::Page(q, fields, ..) => {
                 let cols = source.columns().clone();
-                Reply::Page(q.clone().$exec(source, ()), fields.columns.clone(), cols, fields.nested)
+                Reply::Page(
+                    q.clone().$exec(source, ()),
+                    fields.columns.clone(),
+                    cols,
+                    fields.nested,
+                )
             }
         })
     }};
@@ -518,7 +667,10 @@ impl<T: Queryable, E: fmt::Display> Complete<'_, T, E> {
             }
             Reply::Rows(r, cols, presenter, nested) => {
                 let (rows, report) = r.map_err(failure)?;
-                (WireResponse::Rows(encode(&cols, &presenter, nested, &rows)), report)
+                (
+                    WireResponse::Rows(encode(&cols, &presenter, nested, &rows)),
+                    report,
+                )
             }
             Reply::Page(r, cols, presenter, nested) => {
                 let (page, report) = r.map_err(page_error)?;
@@ -538,7 +690,8 @@ impl<T: Queryable, E: fmt::Display> Complete<'_, T, E> {
 #[doc(hidden)]
 pub struct Pending<F>(Result<F, WireError>);
 
-impl<'g, T: Queryable, C, X, A, R, P, E: fmt::Display> Future for Pending<Reply<'g, T, C, X, A, R, P>>
+impl<'g, T: Queryable, C, X, A, R, P, E: fmt::Display> Future
+    for Pending<Reply<'g, T, C, X, A, R, P>>
 where
     C: Future<Output = Raw<usize, E>> + Unpin,
     X: Future<Output = Raw<bool, E>> + Unpin,
@@ -553,12 +706,18 @@ where
             Reply::Exists(f) => Reply::Exists(ready!(Pin::new(f).poll(cx))),
             Reply::Summary(f, n) => Reply::Summary(ready!(Pin::new(f).poll(cx)), std::mem::take(n)),
             Reply::Groups(f, n) => Reply::Groups(ready!(Pin::new(f).poll(cx)), std::mem::take(n)),
-            Reply::Rows(f, cols, p, n) => {
-                Reply::Rows(ready!(Pin::new(f).poll(cx)), std::mem::take(cols), p.clone(), *n)
-            }
-            Reply::Page(f, cols, p, n) => {
-                Reply::Page(ready!(Pin::new(f).poll(cx)), std::mem::take(cols), p.clone(), *n)
-            }
+            Reply::Rows(f, cols, p, n) => Reply::Rows(
+                ready!(Pin::new(f).poll(cx)),
+                std::mem::take(cols),
+                p.clone(),
+                *n,
+            ),
+            Reply::Page(f, cols, p, n) => Reply::Page(
+                ready!(Pin::new(f).poll(cx)),
+                std::mem::take(cols),
+                p.clone(),
+                *n,
+            ),
         };
         Poll::Ready(reply.finish())
     }
@@ -566,17 +725,22 @@ where
 
 type Deferred<'g, T, B, K> = <Question<T, K> as ExecAsync<OwnedRestricted<'g, B>>>::Fut;
 
-impl<'g, T: Queryable, S, B, E: fmt::Display> ExecSync<S>
-    for &'g PreparedAnswer<T>
+impl<'g, T: Queryable, S, B, E: fmt::Display> ExecSync<S> for &'g PreparedAnswer<T>
 where
     S: Under<&'g Permit<'g, T>, Output = Restricted<'g, B>> + 'g,
     B: NarrowScope<Entity = T> + 'g,
-    Question<T, RowCount>: ExecSync<OwnedRestricted<'g, B>, Output = usize, Error = GuardedError<E>>,
+    Question<T, RowCount>:
+        ExecSync<OwnedRestricted<'g, B>, Output = usize, Error = GuardedError<E>>,
     Question<T, Exists>: ExecSync<OwnedRestricted<'g, B>, Output = bool, Error = GuardedError<E>>,
-    Question<T, Measures<ScalarRow>>: ExecSync<OwnedRestricted<'g, B>, Output = ScalarRow, Error = GuardedError<E>>,
-    Question<T, RowOp>: ExecSync<OwnedRestricted<'g, B>, Output = Vec<ScalarRow>, Error = GuardedError<E>>,
-    Question<T, PageOp>:
-        ExecSync<OwnedRestricted<'g, B>, Output = SeekPage<ScalarRow>, Error = GuardedError<SeekError<E>>>,
+    Question<T, Measures<ScalarRow>>:
+        ExecSync<OwnedRestricted<'g, B>, Output = ScalarRow, Error = GuardedError<E>>,
+    Question<T, RowOp>:
+        ExecSync<OwnedRestricted<'g, B>, Output = Vec<ScalarRow>, Error = GuardedError<E>>,
+    Question<T, PageOp>: ExecSync<
+            OwnedRestricted<'g, B>,
+            Output = SeekPage<ScalarRow>,
+            Error = GuardedError<SeekError<E>>,
+        >,
 {
     type Item = ();
     type Output = WireResponse;
@@ -588,17 +752,22 @@ where
     }
 }
 
-impl<'g, T: Queryable, S, B, E: fmt::Display> ExecAsync<S>
-    for &'g PreparedAnswer<T>
+impl<'g, T: Queryable, S, B, E: fmt::Display> ExecAsync<S> for &'g PreparedAnswer<T>
 where
     S: Under<&'g Permit<'g, T>, Output = Restricted<'g, B>> + 'g,
     B: NarrowScope<Entity = T> + 'g,
-    Question<T, RowCount>: ExecAsync<OwnedRestricted<'g, B>, Output = usize, Error = GuardedError<E>>,
+    Question<T, RowCount>:
+        ExecAsync<OwnedRestricted<'g, B>, Output = usize, Error = GuardedError<E>>,
     Question<T, Exists>: ExecAsync<OwnedRestricted<'g, B>, Output = bool, Error = GuardedError<E>>,
-    Question<T, Measures<ScalarRow>>: ExecAsync<OwnedRestricted<'g, B>, Output = ScalarRow, Error = GuardedError<E>>,
-    Question<T, RowOp>: ExecAsync<OwnedRestricted<'g, B>, Output = Vec<ScalarRow>, Error = GuardedError<E>>,
-    Question<T, PageOp>:
-        ExecAsync<OwnedRestricted<'g, B>, Output = SeekPage<ScalarRow>, Error = GuardedError<SeekError<E>>>,
+    Question<T, Measures<ScalarRow>>:
+        ExecAsync<OwnedRestricted<'g, B>, Output = ScalarRow, Error = GuardedError<E>>,
+    Question<T, RowOp>:
+        ExecAsync<OwnedRestricted<'g, B>, Output = Vec<ScalarRow>, Error = GuardedError<E>>,
+    Question<T, PageOp>: ExecAsync<
+            OwnedRestricted<'g, B>,
+            Output = SeekPage<ScalarRow>,
+            Error = GuardedError<SeekError<E>>,
+        >,
 {
     type Item = ();
     type Output = WireResponse;
@@ -631,11 +800,31 @@ pub struct Fields<'g, S: NarrowScope> {
     fields: Projection,
 }
 
-impl<'g, S: NarrowScope + 'g> SelectFields<'g, S> for Restricted<'g, S> {
+impl<'g, S: linqr::scoped::OneShotSource + 'g> SelectFields<'g, S> for Restricted<'g, S> {
     fn select_fields(self, paths: &[impl AsRef<str>]) -> Result<Fields<'g, S>, WireError> {
-        let fields =
-            Projection::resolve::<S::Entity>(Some(paths), &mut DemandRecorder::new(self.columns()), false)?;
-        Ok(Fields { source: self.into_owned(), fields })
+        let fields = Projection::resolve::<<S as NarrowScope>::Entity>(
+            Some(paths),
+            &mut DemandRecorder::new(self.columns()),
+            false,
+        )?;
+        Ok(Fields {
+            source: self.into_owned(),
+            fields,
+        })
+    }
+}
+
+impl<'g, S: linqr::scoped::ReusableScope + 'g> SelectFields<'g, S> for &Restricted<'g, S> {
+    fn select_fields(self, paths: &[impl AsRef<str>]) -> Result<Fields<'g, S>, WireError> {
+        let fields = Projection::resolve::<S::Entity>(
+            Some(paths),
+            &mut DemandRecorder::new(self.columns()),
+            false,
+        )?;
+        Ok(Fields {
+            source: self.clone().into_owned(),
+            fields,
+        })
     }
 }
 
@@ -670,19 +859,35 @@ impl<T: Queryable, E> ProjectedRows<'_, T, Raw<Vec<ScalarRow>, E>, AllOrError> {
             return Err(WireError::SnapshotCapacityExceeded { max_rows }.into());
         }
         let veil = self.presenter.projected();
-        Ok((rows.iter().map(|row| self.fields.keyed(row, &veil)).collect(), report))
+        Ok((
+            rows.iter()
+                .map(|row| self.fields.keyed(row, &veil))
+                .collect(),
+            report,
+        ))
     }
 }
 
 impl<T: Queryable, E> ProjectedRows<'_, T, Raw<Vec<ScalarRow>, E>, ()> {
     fn finish(self) -> Delivered<Vec<Value>, E> {
         let (rows, report) = self.rows.map_err(failure)?;
-        Ok((encode(&self.fields.columns, &self.presenter, self.fields.nested, &rows), report))
+        Ok((
+            encode(
+                &self.fields.columns,
+                &self.presenter,
+                self.fields.nested,
+                &rows,
+            ),
+            report,
+        ))
     }
 }
 
 impl<T: Queryable> KeyedSelection<T> {
-    fn read(&self, access: &Columns<'_, T>) -> Result<(Question<T, RowOp>, Projection, AllOrError), WireError> {
+    fn read(
+        &self,
+        access: &Columns<'_, T>,
+    ) -> Result<(Question<T, RowOp>, Projection, AllOrError), WireError> {
         let Some(fields) = self.narrow(access)? else {
             return Ok((self.question.clone(), self.fields.clone(), self.limit));
         };
@@ -767,13 +972,27 @@ row_read!(
     Projection,
     (),
     Value,
-    |fields, source| { (source, (fields.project(Plan::<T>::new())?.all(), fields, ())) }
+    |fields, source| {
+        (
+            source,
+            (fields.project(Plan::<T>::new())?.all(), fields, ()),
+        )
+    }
 );
 
 #[test]
 fn implicit_projection_keeps_an_unwindowed_input_for_narrowing() {
-    let request = WireQuery { skip: Some(1), take: Some(2), ..WireQuery::default() };
-    let prepared = Permit::<u64>::unrestricted().answers(WireLimits::default()).compile(&request).unwrap();
-    let Intent::Rows(_, _, Some(input)) = prepared.intent else { panic!("missing row input") };
+    let request = WireQuery {
+        skip: Some(1),
+        take: Some(2),
+        ..WireQuery::default()
+    };
+    let prepared = Permit::<u64>::unrestricted()
+        .answers(WireLimits::default())
+        .compile(&request)
+        .unwrap();
+    let Intent::Rows(_, _, Some(input)) = prepared.intent else {
+        panic!("missing row input")
+    };
     assert!(input.base.stages().is_empty());
 }

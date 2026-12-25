@@ -18,13 +18,14 @@ help: the following other types implement trait `QueryableEnum`
    = note: required for `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, Val<linqr_fixture::Tier>, Val<bool>, Val<i64>)` to implement `SelectShape`
    = note: this error originates in the derive macro `Queryable` (in Nightly builds, run with -Z macro-backtrace for more info)
 
-error[E0277]: the trait bound `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, Val<linqr_fixture::Tier>, Val<bool>, Val<i64>): ColumnType` is not satisfied
+error[E0277]: `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, Val<linqr_fixture::Tier>, Val<bool>, Val<i64>)` is not a LinqR column type
   --> tests/ui/projection_wrong_shape.rs:17:10
    |
 17 |         .select(|p| (p.id, p.tenant_id, p.price, p.price, p.available, p.featured, p.tier, p.adult_only, p.price))
    |          ^^^^^^ unsatisfied trait bound
    |
    = help: the trait `ColumnType` is not implemented for `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, Val<linqr_fixture::Tier>, Val<bool>, Val<i64>)`
+   = note: use a supported primitive, `Option<T>`, `Decimal`, `Date`, `Timestamp`, `Uuid`, `Vector<N>`, `#[derive(Queryable)]` enum/struct, enable an external type feature (`uuid`, `chrono`, `time`, `jiff`, `rust_decimal`), or annotate non-column fields with `#[linqr(skip)]`
    = help: the following other types implement trait `ColumnType`:
              Option<T>
              Priority

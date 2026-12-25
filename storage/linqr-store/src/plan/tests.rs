@@ -1,7 +1,7 @@
 use super::*;
+use linqr::Decimal;
 use linqr::exec::SyncAdapter;
 use linqr::prelude::*;
-use linqr::Decimal;
 use linqr_fixture::{LedgerLine, LedgerOrder, Product, Tier};
 
 #[test]
@@ -52,7 +52,7 @@ fn planners_stop_at_the_same_checked_conjunct_even_inside_a_nested_and() {
             Err(EvalError::DivisionByZero)
         };
         assert_eq!(filter.matches(&row), expected);
-        assert_eq!(vec![row.clone()].matching(&filter).exists(), expected);
+        assert_eq!(vec![row.clone()].query(filter.test()).exists(), expected);
         let mut router = Router::new();
         router.subscribe(filter.clone()).unwrap();
         assert_eq!(router.route(&row).map(|ids| !ids.is_empty()), expected);
@@ -95,8 +95,16 @@ struct CheckedLine {
 }
 
 const CHECKED_LINES: [CheckedLine; 2] = [
-    CheckedLine { id: 1, amount: i64::MAX, units: 1 },
-    CheckedLine { id: 2, amount: 7, units: 0 },
+    CheckedLine {
+        id: 1,
+        amount: i64::MAX,
+        units: 1,
+    },
+    CheckedLine {
+        id: 2,
+        amount: 7,
+        units: 0,
+    },
 ];
 
 #[test]
@@ -164,7 +172,10 @@ fn checked_group_filter_finishes_before_the_group_projection() {
     let expected = eval_unfused_projected(None, &plan, &rows);
     assert_eq!(expected, Err(EvalError::DivisionByZero));
     assert_eq!(eval_fused_projected(&tpl, &params, &rows), expected);
-    assert_eq!(eval_fused_multi_projected(&tpl, &params, &[relation_rows(&rows)]), expected);
+    assert_eq!(
+        eval_fused_multi_projected(&tpl, &params, &[relation_rows(&rows)]),
+        expected
+    );
 }
 
 #[cfg(any(feature = "kv", feature = "columnar", feature = "vector"))]
@@ -214,7 +225,9 @@ fn lower_to_physical_prunes_dead_unwindowed_sort_for_count_and_exists() {
         .order_by(|p| (p.price, p.name));
 
     for limit in [None, Some(1)] {
-        let (tpl, _) = lower_to_physical::<Product>(None, &(*sorted).clone().counting(limit), Fetch::All).unwrap();
+        let (tpl, _) =
+            lower_to_physical::<Product>(None, &(*sorted).clone().counting(limit), Fetch::All)
+                .unwrap();
         assert_eq!(tpl.blocks.len(), 1);
         assert_eq!(tpl.blocks[0].ordering, PhysicalOrdering::Unordered);
         #[cfg(any(feature = "kv", feature = "columnar", feature = "vector"))]
@@ -222,13 +235,11 @@ fn lower_to_physical_prunes_dead_unwindowed_sort_for_count_and_exists() {
     }
 
     // Rows demand preserves the sort:
-    let (rows_tpl, _) = lower_to_physical::<Product>(
-        None,
-        &sorted,
-        Fetch::All,
-    )
-    .unwrap();
-    assert!(matches!(rows_tpl.blocks[0].ordering, PhysicalOrdering::By(_)));
+    let (rows_tpl, _) = lower_to_physical::<Product>(None, &sorted, Fetch::All).unwrap();
+    assert!(matches!(
+        rows_tpl.blocks[0].ordering,
+        PhysicalOrdering::By(_)
+    ));
 
     // Windowed sort before count is preserved because `Take(2)` depends on the sort order
     // when followed by another filter:
@@ -239,7 +250,10 @@ fn lower_to_physical_prunes_dead_unwindowed_sort_for_count_and_exists() {
     let (win_tpl, _) =
         lower_to_physical::<Product>(None, windowed.count().plan(), Fetch::All).unwrap();
     assert_eq!(win_tpl.blocks.len(), 2);
-    assert!(matches!(win_tpl.blocks[0].ordering, PhysicalOrdering::By(_)));
+    assert!(matches!(
+        win_tpl.blocks[0].ordering,
+        PhysicalOrdering::By(_)
+    ));
     assert_eq!(win_tpl.blocks[1].ordering, PhysicalOrdering::Unordered);
 
     // Potentially erroring sort (`10 / price`) is never optimized away:
@@ -248,10 +262,12 @@ fn lower_to_physical_prunes_dead_unwindowed_sort_for_count_and_exists() {
         .query(q!(|p| p.price != 0));
     let (err_tpl, _) =
         lower_to_physical::<Product>(None, fallible_sort.count().plan(), Fetch::All).unwrap();
-    assert!(err_tpl
-        .blocks
-        .iter()
-        .any(|b| matches!(b.ordering, PhysicalOrdering::By(_))));
+    assert!(
+        err_tpl
+            .blocks
+            .iter()
+            .any(|b| matches!(b.ordering, PhysicalOrdering::By(_)))
+    );
 }
 
 #[test]
@@ -301,17 +317,12 @@ fn lower_to_physical_splits_group_segments_and_matches_unfused_oracle() {
     let scope = Product::plan().query(|p| p.tenant_id == 7);
     let grouped = Product::plan()
         .query(|p| p.available)
-        .group_by(|p| p.category.clone())
+        .group_by(|p| p.category)
         .select(|g| (g.key(), g.count(), g.price.sum(), g.price.avg()))
         .query(|r| r.1 >= 1)
-        .order_by(|r| (r.0.clone(), r.2));
+        .order_by(|r| (r.0, r.2));
 
-    let (tpl, params) = lower_to_physical(
-        Some(&scope),
-        &grouped,
-        Fetch::All,
-    )
-    .unwrap();
+    let (tpl, params) = lower_to_physical(Some(&scope), &grouped, Fetch::All).unwrap();
     assert_eq!(tpl.groups.len(), 1);
     assert_eq!(tpl.blocks.len(), 1);
     // Post-group `r.0` covers the unique group key, so trailing tie-breaker `r.2` is normalized away!
@@ -561,17 +572,8 @@ fn joined_summary_consumes_whole_and_partial_runs() {
         .skip(copies - 2)
         .take((N - 2) * copies + 3)
         .into_parts();
-    let summary = plan.aggregate(|g| {
-        (
-            g.count(),
-            g.sum(),
-            g.avg(),
-            g.min(),
-            g.max(),
-        )
-    });
-    let (tpl, params, _) =
-        lower_join_to_physical(src.tree(), summary.plan(), Fetch::All).unwrap();
+    let summary = plan.aggregate(|g| (g.count(), g.sum(), g.avg(), g.min(), g.max()));
+    let (tpl, params, _) = lower_join_to_physical(src.tree(), summary.plan(), Fetch::All).unwrap();
     let u = |i: usize| Scalar::U64(i as u64);
     let inputs = (0..4)
         .map(|_| (0..N).map(|i| vec![u(i), u(7)]).collect())
@@ -620,8 +622,7 @@ fn joined_folds_keep_row_checks_and_windows_in_order() {
     // Only the checked projection uses B. Checking just the first B would miss the failure.
     let (src, plan) = join().select(|a, b| (a.id, a.id / b.id)).into_parts();
     let summary = plan.sum(|r| r.0);
-    let (tpl, params, _) =
-        lower_join_to_physical(src.tree(), summary.plan(), Fetch::All).unwrap();
+    let (tpl, params, _) = lower_join_to_physical(src.tree(), summary.plan(), Fetch::All).unwrap();
     assert!(matches!(
         eval_fused_multi_aggregate(&tpl, &params, &inputs),
         Err(StorageError::Eval(EvalError::DivisionByZero))
@@ -631,8 +632,7 @@ fn joined_folds_keep_row_checks_and_windows_in_order() {
         .select(|a, _| a.id)
         .into_parts();
     let summary = plan.sum(|r| *r);
-    let (tpl, params, _) =
-        lower_join_to_physical(src.tree(), summary.plan(), Fetch::All).unwrap();
+    let (tpl, params, _) = lower_join_to_physical(src.tree(), summary.plan(), Fetch::All).unwrap();
     assert_eq!(
         eval_fused_multi_aggregate(&tpl, &params, &inputs).unwrap(),
         [u(6)]
@@ -643,8 +643,7 @@ fn joined_folds_keep_row_checks_and_windows_in_order() {
         .select(|g| (g.key(), g.count()))
         .into_parts();
     let summary = plan.aggregate(|g| (g.count(), g.1.sum()));
-    let (tpl, params, _) =
-        lower_join_to_physical(src.tree(), summary.plan(), Fetch::All).unwrap();
+    let (tpl, params, _) = lower_join_to_physical(src.tree(), summary.plan(), Fetch::All).unwrap();
     assert_eq!(
         eval_fused_multi_aggregate(&tpl, &params, &inputs).unwrap(),
         [u(1), u(2)]
@@ -728,10 +727,7 @@ fn joined_windows_stop_at_checks_and_resume_in_order() {
         let (tpl, params, _) = lower_join_to_physical(src.tree(), p, Fetch::All).unwrap();
         eval_fused_multi_count(&tpl, &params, &inputs)
     };
-    assert_eq!(
-        count(plan.count().plan()),
-        Err(EvalError::DivisionByZero)
-    );
+    assert_eq!(count(plan.count().plan()), Err(EvalError::DivisionByZero));
     assert_eq!(count(plan.skip(1).count().plan()), Ok(2));
 
     // One checked operand per run of three matches. A bounded question
@@ -796,10 +792,8 @@ fn branching_join_matches_nested_loops_on_every_input_subset() {
         lower_join_to_physical(src.tree(), plan.count().plan(), Fetch::All).unwrap();
     let page_plan = plan.skip(2).take(3);
     let (page, pp, _) = lower_join_to_physical(src.tree(), &page_plan, Fetch::All).unwrap();
-    let summary = page_plan
-        .aggregate(|g| (g.count(), (g.0 + g.1).sum(), g.2.avg()));
-    let (measures, mp, _) =
-        lower_join_to_physical(src.tree(), summary.plan(), Fetch::All).unwrap();
+    let summary = page_plan.aggregate(|g| (g.count(), (g.0 + g.1).sum(), g.2.avg()));
+    let (measures, mp, _) = lower_join_to_physical(src.tree(), summary.plan(), Fetch::All).unwrap();
     let grouped = page_plan
         .group_by(|r| r.2)
         .select(|g| (g.key(), g.count(), g.1.sum()));
@@ -836,12 +830,7 @@ fn branching_join_matches_nested_loops_on_every_input_subset() {
                 }
                 for c in matches.into_iter().filter(|c| *c != u(6)) {
                     for d in dd.iter().filter(|d| d[1] == b[0]) {
-                        expected.push(vec![
-                            a[0].clone(),
-                            b[0].clone(),
-                            c.clone(),
-                            d[0].clone(),
-                        ]);
+                        expected.push(vec![a[0].clone(), b[0].clone(), c.clone(), d[0].clone()]);
                     }
                 }
             }
@@ -964,9 +953,7 @@ fn repeated_correlations_preserve_missing_rows_and_counts() {
         .left_join(products("b").on(|a, b| a.id == b.tenant_id))
         .query(|a, b| a.id > 0 && b.id != Some(10))
         .join(products("c").on(|a, _, c| a.id == c.tenant_id))
-        .join(products("d").on(|a, _, c, d| {
-            a.id == d.tenant_id && c.id == d.id
-        }))
+        .join(products("d").on(|a, _, c, d| a.id == d.tenant_id && c.id == d.id))
         .select(|a, b, c, d| (a.id, b.id, c.id, d.id))
         .into_parts();
     let u = Scalar::U64;
@@ -984,12 +971,10 @@ fn repeated_correlations_preserve_missing_rows_and_counts() {
         [vec![u(2), u(20), u(7), u(7)], missing.clone(), missing]
     );
     let count = plan.skip(1).count();
-    let (tpl, params, _) =
-        lower_join_to_physical(src.tree(), count.plan(), Fetch::All).unwrap();
+    let (tpl, params, _) = lower_join_to_physical(src.tree(), count.plan(), Fetch::All).unwrap();
     assert_eq!(eval_fused_multi_count(&tpl, &params, &inputs), Ok(2));
     let summary = plan.aggregate(|g| (g.count(), g.1.sum(), g.2.sum()));
-    let (tpl, params, _) =
-        lower_join_to_physical(src.tree(), summary.plan(), Fetch::All).unwrap();
+    let (tpl, params, _) = lower_join_to_physical(src.tree(), summary.plan(), Fetch::All).unwrap();
     assert_eq!(
         eval_fused_multi_aggregate(&tpl, &params, &inputs).unwrap(),
         [u(3), u(20), u(23)]
@@ -1102,9 +1087,12 @@ fn wrapped_and_plain_leaves_lower_identically() {
     for equality in [true, false] {
         let q = products("left")
             .query(|p| p.tenant_id == 7)
-            .join(linqr::Rel::<Product, Product>::new(move |a, b| {
-                if equality { a.id == b.id } else { a.id > b.id }
-            }).on(products("right")))
+            .join(
+                linqr::Rel::<Product, Product>::new(move |a, b| {
+                    if equality { a.id == b.id } else { a.id > b.id }
+                })
+                .on(products("right")),
+            )
             .select(|a, b| (a.id, b.name));
         let (src, plan) = q.into_parts();
         let wrapped = lower_join_to_physical(src.tree(), &plan, Fetch::All);
@@ -1188,8 +1176,7 @@ fn nested_slots_do_not_shift_joined_fields_or_mix_filter_scopes() {
         .left_join(tail.on(|_, b, c| b.id == c.id))
         .select(|a, b, c| (a.name, b.tier, c.category));
     let (src, plan) = q.into_parts();
-    let (mut tpl, params, names) =
-        lower_join_to_physical(src.tree(), &plan, Fetch::All).unwrap();
+    let (mut tpl, params, names) = lower_join_to_physical(src.tree(), &plan, Fetch::All).unwrap();
     assert_eq!(
         names,
         ["base", "gate", "blocked", "middle", "tail", "extra"]
@@ -1352,9 +1339,11 @@ fn nested_enum_parameters_use_their_own_arena_and_global_slots() {
             .any(|p| matches!(p, Scalar::List(xs) if xs.iter().all(|item|
         matches!(item, Scalar::Sym(s) if s.variants == variants))))
     );
-    assert!(aligned.iter().any(
-        |p| matches!(p, Scalar::Sym(s) if s.variants == <Tier as QueryableEnum>::VARIANTS)
-    ));
+    assert!(
+        aligned.iter().any(
+            |p| matches!(p, Scalar::Sym(s) if s.variants == <Tier as QueryableEnum>::VARIANTS)
+        )
+    );
 }
 
 #[test]
@@ -1477,10 +1466,10 @@ fn multi_relation_join_and_semi_join_templates_are_value_free_and_match_memory_o
                         .query(move |l| l.line_no >= min_line)
                         .on(|o, l| o.id == l.order_id),
                 )
-                .select(|o, l| (o.region.clone(), l.unit_price * l.qty))
-                .group_by(|r| r.0.clone())
+                .select(|o, l| (o.region, l.unit_price * l.qty))
+                .group_by(|r| r.0)
                 .select(|g| (g.key(), g.count(), g.1.sum()))
-                .order_by(|r| r.0.clone());
+                .order_by(|r| r.0);
             let (src, plan) = q.into_parts();
             lower_join_to_physical(src.tree(), &plan, Fetch::All).unwrap()
         };
@@ -1503,10 +1492,10 @@ fn multi_relation_join_and_semi_join_templates_are_value_free_and_match_memory_o
                 .query(|l| l.line_no >= 1)
                 .on(|o, l| o.id == l.order_id),
         )
-        .select(|o, l| (o.region.clone(), l.unit_price * l.qty))
-        .group_by(|r| r.0.clone())
+        .select(|o, l| (o.region, l.unit_price * l.qty))
+        .group_by(|r| r.0)
         .select(|g| (g.key(), g.count(), g.1.sum()))
-        .order_by(|r| r.0.clone())
+        .order_by(|r| r.0)
         .all()
         .unwrap();
 
@@ -1539,12 +1528,8 @@ fn multi_relation_join_and_semi_join_templates_are_value_free_and_match_memory_o
         .without(lines_tbl.on(|o, l| o.id == l.order_id))
         .order_by(|o| o.id);
     let (rel_src, rel_plan) = without_q.into_parts();
-    let (semi_tpl, semi_params, semi_rels) = lower_relation_to_physical(
-        &rel_src.0,
-        &rel_plan,
-        Fetch::All,
-    )
-    .unwrap();
+    let (semi_tpl, semi_params, semi_rels) =
+        lower_relation_to_physical(&rel_src.0, &rel_plan, Fetch::All).unwrap();
     assert_eq!(semi_rels, vec!["orders", "lines"]);
     let semi_rows = eval_fused_multi_projected(
         &semi_tpl,
@@ -1655,7 +1640,10 @@ fn composite_key_left_join_lowers_and_matches_memory_oracle() {
                 row.truncate(width);
             }
         }
-        assert_eq!(eval_fused_multi_projected(&tpl, &params, &shortened).unwrap(), fused_rows);
+        assert_eq!(
+            eval_fused_multi_projected(&tpl, &params, &shortened).unwrap(),
+            fused_rows
+        );
     }
     let fused_decoded: Vec<(u64, Option<u64>)> = fused_rows
         .into_iter()
@@ -1663,10 +1651,7 @@ fn composite_key_left_join_lowers_and_matches_memory_oracle() {
         .collect();
 
     assert_eq!(fused_decoded, mem_expected);
-    assert_eq!(
-        fused_decoded,
-        vec![(1, Some(10)), (2, None), (3, None)]
-    );
+    assert_eq!(fused_decoded, vec![(1, Some(10)), (2, None), (3, None)]);
 }
 
 #[test]

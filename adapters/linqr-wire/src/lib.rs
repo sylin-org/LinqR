@@ -59,22 +59,20 @@ struct Readme;
 use linqr::entity::{ColType, ColumnDef, Queryable, ScalarDomain, Schema, SymVal};
 use linqr::exec::{AllOp, ExecAsync, ExecSync, SeekOp};
 use linqr::explicit::Q;
-use linqr::guard::{
-    ColumnUsage, Columns, Denied, GuardedError, OwnedRestricted, Permit,
-};
-use linqr::scoped::NarrowScope;
-use linqr::{RunReport, Under};
+use linqr::guard::{ColumnUsage, Columns, Denied, GuardedError, OwnedRestricted, Permit};
 use linqr::ir::{
-    CmpOp, ExprNode, FieldAggregate, FieldId, Rule, Plan, PredicateBuilder, PredicateExpr,
-    Projected, Real, Scalar, ScalarRow, SortDir,
+    CmpOp, ExprNode, FieldAggregate, FieldId, Plan, PredicateBuilder, PredicateExpr, Projected,
+    Real, Rule, Scalar, ScalarRow, SortDir,
 };
 use linqr::question::{Exists, Measures, Question, RowCount};
+use linqr::scoped::NarrowScope;
 use linqr::seek::{Cursor, SeekError, SeekPage};
 use linqr::value::{Date, Decimal, Timestamp, Uuid};
 use linqr::{PlanAlgebraError, ScalarPresenter};
+use linqr::{RunReport, Under};
 use serde::de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::fmt::{self, Write as _};
 use std::str::FromStr;
 
@@ -167,10 +165,7 @@ pub enum WireError {
         delivery: WireDelivery,
     },
     /// A required identity key column was missing, undeclared, or veiled for keyed delivery.
-    MissingKeyColumn {
-        field: String,
-        reason: &'static str,
-    },
+    MissingKeyColumn { field: String, reason: &'static str },
     /// A completeness-checked snapshot exceeded the authorized `max_rows` capacity budget.
     SnapshotCapacityExceeded { max_rows: usize },
     /// The compiled filter exceeded the engine's expression or parameter complexity bounds.
@@ -195,7 +190,12 @@ impl fmt::Display for WireError {
                 Shown(detail)
             ),
             Self::ValueOutOfRange { field, detail } => {
-                write!(f, "value out of range for `{}`: {}", Shown(field), Shown(detail))
+                write!(
+                    f,
+                    "value out of range for `{}`: {}",
+                    Shown(field),
+                    Shown(detail)
+                )
             }
             Self::TakeExceedsLimit { requested, max } => {
                 write!(f, "requested take {requested} exceeds max_take {max}")
@@ -218,7 +218,10 @@ impl fmt::Display for WireError {
             Self::UnsupportedOperation {
                 operation,
                 delivery,
-            } => write!(f, "operation `{operation}` is not supported for {delivery} delivery"),
+            } => write!(
+                f,
+                "operation `{operation}` is not supported for {delivery} delivery"
+            ),
             Self::MissingKeyColumn { field, reason } => {
                 write!(f, "key column `{}` unavailable: {reason}", Shown(field))
             }
@@ -494,7 +497,10 @@ struct FiltersBelow {
 impl<'de> DeserializeSeed<'de> for FiltersBelow {
     type Value = Vec<WireFilter>;
 
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Vec<WireFilter>, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Vec<WireFilter>, D::Error> {
         deserializer.deserialize_seq(self)
     }
 }
@@ -508,7 +514,9 @@ impl<'de> Visitor<'de> for FiltersBelow {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<WireFilter>, A::Error> {
         let mut filters = Vec::new();
-        while let Some(filter) = seq.next_element_seed(FilterAt { depth: self.depth + 1 })? {
+        while let Some(filter) = seq.next_element_seed(FilterAt {
+            depth: self.depth + 1,
+        })? {
             filters.push(filter);
         }
         Ok(filters)
@@ -541,7 +549,11 @@ impl<'de> Visitor<'de> for FilterAt {
         }
         let (mut and, mut or, mut not) = (None, None, None);
         let (mut field, mut op, mut value) = (None::<String>, None::<WireOp>, None::<Value>);
-        fn once<T, E: serde::de::Error>(slot: &mut Option<T>, key: &'static str, value: T) -> Result<(), E> {
+        fn once<T, E: serde::de::Error>(
+            slot: &mut Option<T>,
+            key: &'static str,
+            value: T,
+        ) -> Result<(), E> {
             match slot.replace(value) {
                 Some(_) => Err(E::duplicate_field(key)),
                 None => Ok(()),
@@ -549,10 +561,20 @@ impl<'de> Visitor<'de> for FilterAt {
         }
         while let Some(key) = map.next_key()? {
             match key {
-                FilterKey::And => once(&mut and, "and", map.next_value_seed(FiltersBelow { depth: self.depth })?)?,
-                FilterKey::Or => once(&mut or, "or", map.next_value_seed(FiltersBelow { depth: self.depth })?)?,
+                FilterKey::And => once(
+                    &mut and,
+                    "and",
+                    map.next_value_seed(FiltersBelow { depth: self.depth })?,
+                )?,
+                FilterKey::Or => once(
+                    &mut or,
+                    "or",
+                    map.next_value_seed(FiltersBelow { depth: self.depth })?,
+                )?,
                 FilterKey::Not => {
-                    let inner = map.next_value_seed(FilterAt { depth: self.depth + 1 })?;
+                    let inner = map.next_value_seed(FilterAt {
+                        depth: self.depth + 1,
+                    })?;
                     once(&mut not, "not", Box::new(inner))?;
                 }
                 FilterKey::Field => once(&mut field, "field", map.next_value()?)?,
@@ -623,16 +645,17 @@ impl WireOp {
     }
 }
 
-
-
-mod schema;
-mod present;
-mod parse;
 mod compile;
 mod exec;
+mod parse;
+mod present;
+mod schema;
 
-pub use schema::OfferedField;
-use present::{present_row, scalar_to_json};
-pub use exec::{AuthorizedRule, Fields, KeyedRow, KeyedSelection, PreparedAnswer, Questions, Requests, SelectFields};
 use compile::ColumnAccess;
+pub use exec::{
+    AuthorizedRule, Fields, KeyedRow, KeyedSelection, PreparedAnswer, Questions, Requests,
+    SelectFields,
+};
+use present::{present_row, scalar_to_json};
+pub use schema::OfferedField;
 use schema::field_name;

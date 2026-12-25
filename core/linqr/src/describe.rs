@@ -73,7 +73,8 @@ impl<T: Queryable> LogicalPlan<T> {
 
     /// Describes one expression from this plan using the supplied presenter.
     pub fn describe_expression(&self, id: ExprId, presenter: &impl ScalarPresenter) -> String {
-        self.arena().describe_expression(self.schema(), id, presenter)
+        self.arena()
+            .describe_expression(self.schema(), id, presenter)
     }
 
     fn format_expr(
@@ -130,6 +131,31 @@ impl<T: Queryable> LogicalPlan<T> {
                 }
                 LogicalStage::Take(count) => {
                     write!(result, " | take {count}").unwrap();
+                }
+                LogicalStage::GroupWindow(spec) => {
+                    result.push_str(" | group_window [");
+                    for (index, key) in spec.keys.iter().enumerate() {
+                        if index > 0 {
+                            result.push_str(", ");
+                        }
+                        result.push_str(&expr(*key));
+                    }
+                    result.push(']');
+                    if !spec.order.is_empty() {
+                        result.push_str(" order ");
+                        for (index, key) in spec.order.iter().enumerate() {
+                            if index > 0 {
+                                result.push_str(", ");
+                            }
+                            write!(result, "{} {:?}", expr(key.expr), key.dir).unwrap();
+                        }
+                    }
+                    if spec.skip > 0 {
+                        write!(result, " skip {}", spec.skip).unwrap();
+                    }
+                    if let Some(take) = spec.take {
+                        write!(result, " take {take}").unwrap();
+                    }
                 }
                 LogicalStage::Group(spec) => {
                     if spec.distinct {
@@ -203,9 +229,9 @@ fn format_expression(
     let write_expr = |out: &mut String, id| format_expression(out, arena, id, field, parameter);
     match arena.node(id) {
         ExprNode::Field(id) => out.push_str(&field(*id)),
-        ExprNode::GroupSlot { generation, slot, .. } => {
-            write!(out, "$g{generation}_{slot}").unwrap()
-        }
+        ExprNode::GroupSlot {
+            generation, slot, ..
+        } => write!(out, "$g{generation}_{slot}").unwrap(),
         ExprNode::Param(id) => out.push_str(&parameter(*id)),
         ExprNode::ConstBool(value) => write!(out, "{value}").unwrap(),
         ExprNode::InSet(id, param) => {
@@ -226,7 +252,9 @@ fn format_expression(
             out.push_str("matches(");
             write_expr(out, *id);
             write!(out, ", {}", parameter(*param)).unwrap();
-            if let Some(sep) = separator { write!(out, ", {sep:?}").unwrap(); }
+            if let Some(sep) = separator {
+                write!(out, ", {sep:?}").unwrap();
+            }
             out.push(')');
         }
         ExprNode::Contains(id, param) => {

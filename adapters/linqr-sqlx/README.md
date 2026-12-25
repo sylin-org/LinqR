@@ -33,7 +33,7 @@ async fn waiting(pool: &PgPool) -> Result<(usize, Vec<i64>), Box<dyn std::error:
     // Ask the pool through LinqR.
     let db = Postgres::pool(pool);
     let tickets = db.table_named::<Ticket>("tickets");
-    let count = tickets.matching(&unassigned).count().await?;
+    let count = tickets.query(unassigned.test()).count().await?;
 
     // Or add the same rule to a statement of your own.
     let mut query = QueryBuilder::<sqlx::Postgres>::new("SELECT id FROM tickets WHERE ");

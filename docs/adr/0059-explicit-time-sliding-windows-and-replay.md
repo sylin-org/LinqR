@@ -22,7 +22,7 @@ against both `Feed::replay` and fresh bounded collection queries.
 
 ### 2. Half-open window `(t - window, t]` on `Feed::window`
 
-- `feed.window(duration, capacity).matching(&filter).count()` returns a pull-based
+- `feed.window(duration, capacity).query(filter.test()).count()` returns a pull-based
   `SlidingWindowCount<S, T>` (`Stream<Item = Result<WindowCount, TimeWindowError>>`, `IntoFuture`,
   `.take(n)`) sharing `Feed`'s `RowStream::poll_open` lifecycle and `PollBudgetGuard` fairness.
 - Both live streams (`Feed::new`) and deterministic replays (`Feed::replay`) execute through the

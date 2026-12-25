@@ -4,16 +4,15 @@
 //! Without a reachable server, normal `cargo test` skips cleanly; run with
 //! `--include-ignored` to enforce live certification.
 
-
-use linqr::prelude::*;
 use linqr::Vector;
+use linqr::prelude::*;
 use linqr_conformance::fixture::EmbeddingDoc;
 use linqr_conformance::*;
 use linqr_sqlx::{Db, Postgres, PostgresDriver, StorageError};
-use linqr_store::sql::IndexDialect;
 use linqr_store::SchemaDrift;
-use sqlx::postgres::PgPoolOptions;
+use linqr_store::sql::IndexDialect;
 use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -120,7 +119,8 @@ impl AsyncStoreFixture for PgVectorFixture<'_> {
                 .map_err(StorageError::engine)?;
             name
         } else {
-            let created = next_table_name(&format!("tck_{slot}_{}", T::schema().entity.to_lowercase()));
+            let created =
+                next_table_name(&format!("tck_{slot}_{}", T::schema().entity.to_lowercase()));
             self.rt
                 .block_on(self.db.create_temp_table_named::<T>(&created))?;
             self.tables.borrow_mut().insert(key, created.clone());

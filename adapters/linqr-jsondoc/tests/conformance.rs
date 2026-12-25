@@ -2,10 +2,10 @@
 //! and exercises `JsonDoc::new()`, `Db` / `Collection`, `Rows`, `Monitor`,
 //! `Permit`, `join` / `left_join` / semi-joins, `seek_after`, and the expression operators.
 
+use linqr::Decimal;
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError};
 use linqr::ir::{ColumnDef, EvalError};
 use linqr::prelude::*;
-use linqr::Decimal;
 use linqr_conformance::fixture::{LedgerLine, LedgerOrder, Tier};
 use linqr_conformance::*;
 use linqr_jsondoc::*;
@@ -19,10 +19,17 @@ impl StoreFixture for JsonDocTarget {
     const NAME: &'static str = "linqr-jsondoc";
 
     fn seed<T: TckEntity>(
-        &self, slot: usize, rows: &[T],
-    ) -> Result<linqr_store::Dataset<'_, impl SyncDriver<
-        Explanation = Result<linqr_store::ExecutionPlan, StorageError>,
-    >, T>, StorageError> {
+        &self,
+        slot: usize,
+        rows: &[T],
+    ) -> Result<
+        linqr_store::Dataset<
+            '_,
+            impl SyncDriver<Explanation = Result<linqr_store::ExecutionPlan, StorageError>>,
+            T,
+        >,
+        StorageError,
+    > {
         let name = format!("r{slot}");
         self.0.replace_named(&name, rows)?;
         Ok(self.0.dataset_named(name))
@@ -74,9 +81,18 @@ fn an_integer_in_a_float_field_is_read_exactly_or_refused() {
     // 2^53 and 2^63 are floats. Their odd neighbours and `u64::MAX` are not.
     for (stored, exact) in [
         (serde_json::json!({ "ratio": 3 }), Some(3.0)),
-        (serde_json::json!({ "ratio": 9_007_199_254_740_992_i64 }), Some(9_007_199_254_740_992.0)),
-        (serde_json::json!({ "ratio": 9_223_372_036_854_775_808_u64 }), Some(9_223_372_036_854_775_808.0)),
-        (serde_json::json!({ "ratio": 9_007_199_254_740_993_i64 }), None),
+        (
+            serde_json::json!({ "ratio": 9_007_199_254_740_992_i64 }),
+            Some(9_007_199_254_740_992.0),
+        ),
+        (
+            serde_json::json!({ "ratio": 9_223_372_036_854_775_808_u64 }),
+            Some(9_223_372_036_854_775_808.0),
+        ),
+        (
+            serde_json::json!({ "ratio": 9_007_199_254_740_993_i64 }),
+            None,
+        ),
         (serde_json::json!({ "ratio": i64::MAX }), None),
         (serde_json::json!({ "ratio": u64::MAX }), None),
     ] {
@@ -119,8 +135,8 @@ impl GuardContributor<bool> for DenySecret {
 }
 
 #[test]
-fn jsondoc_db_collection_exec_rows_monitor_row_scope_and_seek(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn jsondoc_db_collection_exec_rows_monitor_row_scope_and_seek()
+-> Result<(), Box<dyn std::error::Error>> {
     let items = vec![
         Item {
             id: 1,
@@ -201,12 +217,16 @@ fn jsondoc_db_collection_exec_rows_monitor_row_scope_and_seek(
     // `.under(&permit)` enforces column denial and pushes row scope.
     let guard = Guard::allow_unclassified().with(DenySecret);
     let permit = Permit::new(Item::rule(|i| i.tenant_id == 7), guard, false);
-    assert!(matches!(col.under(&permit).all(), Err(GuardedError::Denied(_))));
+    assert!(matches!(
+        col.under(&permit).all(),
+        Err(GuardedError::Denied(_))
+    ));
     let permitted: Vec<(u64, String)> = col
         .under(&permit)
         .query(|i| i.id >= 2)
         .order_by(|i| i.id)
-        .select(|i| (i.id, i.label)).all()
+        .select(|i| (i.id, i.label))
+        .all()
         .unwrap();
     assert_eq!(
         permitted,
@@ -222,17 +242,26 @@ fn jsondoc_db_collection_exec_rows_monitor_row_scope_and_seek(
         .order_by(|i| i.points.desc())
         .seek_after(None, 2)
         .unwrap();
-    assert_eq!(page1.items.iter().map(|i| i.id).collect::<Vec<_>>(), vec![1, 3]);
+    assert_eq!(
+        page1.items.iter().map(|i| i.id).collect::<Vec<_>>(),
+        vec![1, 3]
+    );
     let page2: SeekPage<Item> = col
         .query(|i| i.tenant_id == 7)
         .order_by(|i| i.points.desc())
         .seek_after(page1.next_cursor.as_ref(), 2)
         .unwrap();
-    assert_eq!(page2.items.iter().map(|i| i.id).collect::<Vec<_>>(), vec![2]);
+    assert_eq!(
+        page2.items.iter().map(|i| i.id).collect::<Vec<_>>(),
+        vec![2]
+    );
     assert!(page2.next_cursor.is_none());
 
     // `.explain()` returns `ExecutionPlan` with rendered JSON pipeline steps.
-    let plan = col.query(|i| i.tenant_id == 7).order_by(|i| i.id).explain()?;
+    let plan = col
+        .query(|i| i.tenant_id == 7)
+        .order_by(|i| i.id)
+        .explain()?;
     assert_eq!(plan.engine, "jsondoc");
     assert!(plan.sorts());
 
@@ -323,7 +352,10 @@ fn jsondoc_supports_the_expression_operators() -> Result<(), StorageError> {
         .select(|i| 10.0f64 / i.rate)
         .all()
         .unwrap_err();
-    assert!(matches!(div_zero_err, StorageError::Eval(EvalError::DivisionByZero)));
+    assert!(matches!(
+        div_zero_err,
+        StorageError::Eval(EvalError::DivisionByZero)
+    ));
 
     let u64_overflow = col
         .query(|i| i.id == 4)
@@ -346,8 +378,8 @@ fn jsondoc_supports_the_expression_operators() -> Result<(), StorageError> {
 }
 
 #[test]
-fn jsondoc_supports_composite_inner_left_semi_joins_and_refuses_cross_database_joins(
-) -> Result<(), StorageError> {
+fn jsondoc_supports_composite_inner_left_semi_joins_and_refuses_cross_database_joins()
+-> Result<(), StorageError> {
     let dec = |s: &str| s.parse::<Decimal>().unwrap();
     let orders_seed = vec![
         LedgerOrder {
@@ -437,32 +469,27 @@ fn jsondoc_supports_composite_inner_left_semi_joins_and_refuses_cross_database_j
         .sum(|_, l| l.unit_price * l.qty)?;
     assert_eq!(sum, dec("450"));
 
-    assert_eq!(
-        tenant
-            .join(lines.on(|o, l| o.id == l.order_id))
-            .count()?,
-        2
-    );
-    assert!(
-        tenant
-            .join(lines.on(|o, l| o.id == l.order_id))
-            .exists()?
-    );
+    assert_eq!(tenant.join(lines.on(|o, l| o.id == l.order_id)).count()?, 2);
+    assert!(tenant.join(lines.on(|o, l| o.id == l.order_id)).exists()?);
 
     let rollup: Vec<(String, u64, Decimal)> = tenant
         .join(lines.on(|o, l| o.id == l.order_id))
-        .select(|o, l| (o.region.clone(), l.unit_price * l.qty))
-        .group_by(|r| r.0.clone())
+        .select(|o, l| (o.region, l.unit_price * l.qty))
+        .group_by(|r| r.0)
         .select(|g| (g.key(), g.count(), g.1.sum()))
-        .order_by(|g| g.0.clone())
+        .order_by(|g| g.0)
         .all()?;
     assert_eq!(rollup, vec![("NA".to_owned(), 2, dec("450"))]);
 
     // Filtered right branch + `.left_join(..)`
     let left_rows: Vec<(u64, Option<String>)> = tenant
-        .left_join(lines.query(|l| l.line_no >= 1).on(|o, l| o.id == l.order_id))
+        .left_join(
+            lines
+                .query(|l| l.line_no >= 1)
+                .on(|o, l| o.id == l.order_id),
+        )
         .select(|o, l| (o.id, l.sku))
-        .order_by(|r| (r.0, r.1.clone()))
+        .order_by(|r| (r.0, r.1))
         .all()?;
     assert_eq!(
         left_rows,

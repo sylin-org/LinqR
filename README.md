@@ -15,13 +15,15 @@ let now = tickets.query(|t| t.open && t.assignee.is_none()).count()?;
 // result: 2
 ```
 
-[Run the example](docs/wiki/Run-the-example.md) · [Try SQLite](docs/wiki/Follow-a-count.md) · [Find a recipe](docs/SCENARIOS.md) · [Coming from .NET?](docs/LINQ-COMPARISON.md)
+[From five numbers to a live monitor](docs/wiki/From-five-numbers-to-a-live-monitor.md) · [Run the ticket example](docs/wiki/Run-the-example.md) · [Try SQLite](docs/wiki/Follow-a-count.md) · [Find a recipe](docs/SCENARIOS.md) · [Coming from .NET?](docs/LINQ-COMPARISON.md)
 
 ## Which tickets are they?
 
 ```sh
 cargo add linqr
 ```
+
+To run against this checkout, [use local paths](docs/COMPATIBILITY.md#using-this-checkout) for all LinqR crates.
 
 Derive `Queryable` on your Rust type. The examples use four tickets in a `Vec<Ticket>`.
 
@@ -40,14 +42,16 @@ struct Ticket { id: i64, open: bool, assignee: Option<String>, points: i64 }
 | 43 | Yes | None | 13 |
 | 44 | No | None | 21 |
 
-Give the condition a name when the queue and dashboard both need it.
+Give the rule a name when the queue and dashboard both need it.
 
 <!-- example: readme_queue -->
 ```rust
 let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
-let queue = tickets.matching(&waiting).select(|t| t.id).all()?;
+let queue = waiting.on(&tickets).select(|t| t.id).all()?;
 // result: [41, 43]
 ```
+
+Use `waiting.matches(&ticket)?` to check one ticket or `tickets.every(waiting.test())?` to check them all.
 
 How much work is waiting? Save the count and total points as one question.
 Ask it across the full queue and again for tickets worth at least eight points.
@@ -96,12 +100,12 @@ Go back to the original four tickets. What if the team reviewed every open ticke
 <!-- example: readme_proposed -->
 ```rust
 let proposed = Ticket::rule(|t| t.open && t.points >= 8);
-let total = tickets.matching(&proposed).count()?;
+let total = tickets.ask(&proposed.count())?;
 // result: 2
 
-let joins = tickets.matching(proposed.except(&waiting)).select(|t| t.id).all()?;
+let joins = tickets.query(proposed.except(&waiting).test()).select(|t| t.id).all()?;
 // result: [42]
-let leaves = tickets.matching(waiting.except(&proposed)).select(|t| t.id).all()?;
+let leaves = tickets.query(waiting.except(&proposed).test()).select(|t| t.id).all()?;
 // result: [41]
 ```
 
@@ -191,6 +195,6 @@ Your application owns writes, migrations, pools and transactions. LinqR binds ca
 
 Providers refuse unsupported operations. [Inspect the plan](docs/wiki/Inspect-a-query.md) to see where work runs.
 
-[Tour](docs/wiki/Home.md) · [Quicksheet](docs/QUICKSHEET.md) · [Query semantics](docs/QUERY.md) · [API](https://docs.rs/linqr) · [Verification and benchmarks](docs/VERIFICATION.md)
+[Ticket tour](docs/wiki/Home.md) · [Quicksheet](docs/QUICKSHEET.md) · [Query semantics](docs/QUERY.md) · [API](https://docs.rs/linqr) · [Verification and benchmarks](docs/VERIFICATION.md)
 
 [Architecture](docs/ARCHITECTURE.md) · [Roadmap](docs/ROADMAP.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [AI disclosure](AI-DECLARATION.md) · [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)

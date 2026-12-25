@@ -1,9 +1,7 @@
 use linqr::prelude::*;
-use linqr_live::mongo::{database, discover_uri, Scratch};
-use linqr_mongodb::{
-    Mongo, MongoCompiler,
-};
-use linqr_store::{lower_to_physical, Fetch, PlanCompiler, StorageError};
+use linqr_live::mongo::{Scratch, database, discover_uri};
+use linqr_mongodb::{Mongo, MongoCompiler};
+use linqr_store::{Fetch, PlanCompiler, StorageError, lower_to_physical};
 
 #[derive(Queryable)]
 struct Reading {
@@ -22,7 +20,8 @@ fn selected() -> Plan<Reading> {
 #[test]
 fn pipeline_limits_final_qualified_rows_before_counting() -> Result<(), StorageError> {
     let scope = Reading::plan().query(|r| r.tenant == 1u64);
-    let (template, params) = lower_to_physical(Some(&scope), selected().at_least(2).plan(), Fetch::All).unwrap();
+    let (template, params) =
+        lower_to_physical(Some(&scope), selected().at_least(2).plan(), Fetch::All).unwrap();
     let pipeline = MongoCompiler::compile(&template).unwrap().bind(&params)?;
     assert_eq!(pipeline.first().unwrap().keys().next().unwrap(), "$match");
     let original_window = pipeline
@@ -54,11 +53,31 @@ async fn live_bounded_count_applies_to_the_final_scoped_selection() -> Result<()
         return Ok(());
     };
     let rows = [
-        Reading { id: 1, tenant: 2, active: true },
-        Reading { id: 2, tenant: 1, active: false },
-        Reading { id: 3, tenant: 1, active: true },
-        Reading { id: 4, tenant: 1, active: true },
-        Reading { id: 5, tenant: 1, active: true },
+        Reading {
+            id: 1,
+            tenant: 2,
+            active: true,
+        },
+        Reading {
+            id: 2,
+            tenant: 1,
+            active: false,
+        },
+        Reading {
+            id: 3,
+            tenant: 1,
+            active: true,
+        },
+        Reading {
+            id: 4,
+            tenant: 1,
+            active: true,
+        },
+        Reading {
+            id: 5,
+            tenant: 1,
+            active: true,
+        },
     ];
     let scratch = Scratch::seeded(sync_db, &rows)?;
     let sync_tenant_owned = (&scratch.0).scoped(|r| r.tenant == 1u64);
@@ -66,7 +85,13 @@ async fn live_bounded_count_applies_to_the_final_scoped_selection() -> Result<()
 
     let plan = selected();
     assert!(sync_tenant.query(|r| r.active).take(1).exactly(1)?);
-    assert!(!sync_tenant.order_by(|r| r.id).take(1).query(|r| r.active).exactly(1)?);
+    assert!(
+        !sync_tenant
+            .order_by(|r| r.id)
+            .take(1)
+            .query(|r| r.active)
+            .exactly(1)?
+    );
     assert!(plan.on(sync_tenant).at_least(2)?);
     assert!(plan.on(sync_tenant).at_least(0)?);
     assert!(!plan.on(sync_tenant).at_least(usize::MAX)?);
@@ -79,6 +104,12 @@ async fn live_bounded_count_applies_to_the_final_scoped_selection() -> Result<()
 
     assert!(async_tenant.query(|r| r.active).take(1).exactly(1).await?);
     assert!(plan.on(async_tenant).at_least(2).await?);
-    assert!(!plan.on(async_tenant).select(|r| r.active).exactly(1).await?);
+    assert!(
+        !plan
+            .on(async_tenant)
+            .select(|r| r.active)
+            .exactly(1)
+            .await?
+    );
     Ok(())
 }

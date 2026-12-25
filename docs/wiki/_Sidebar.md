@@ -1,5 +1,9 @@
 **[The LinqR tour](Home.md)**
 
+[From five numbers to a live monitor](From-five-numbers-to-a-live-monitor.md)
+
+**The ticket queue**
+
 1. [Run your first query](Run-the-example.md)
 2. [Build a queue](Build-a-queue.md)
 3. [Follow the count](Follow-a-count.md)

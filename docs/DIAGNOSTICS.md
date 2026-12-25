@@ -104,12 +104,12 @@ error[E0282]: type annotations needed
   |                 ^^^^^^^^^^^^^^^^^^^^^ cannot infer type
 ```
 
-Inside `.query(..)`, the row type comes from the source. For a reusable condition, `Product::rule` supplies it.
+Inside `.query(..)`, the row type comes from the source. For a reusable condition, `Product::value` supplies it.
 
 <!-- example: diagnostic_named -->
 ```rust
-let cheap = Product::rule(q!(|p| p.price < 300));
-let count = products.matching(&cheap).count()?;
+let cheap = Product::value(q!(|p| p.price < 300));
+let count = products.query(&cheap).count()?;
 ```
 
 ## A value has a different type from its column

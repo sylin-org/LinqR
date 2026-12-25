@@ -4,12 +4,12 @@
 
 use crate::sql::chunks::quote_ident;
 use crate::sql::{column_name, table_name};
+use linqr::Queryable;
 use linqr::entity::Schema;
 use linqr::ir::{
     CmpOp, ExprId, ExprNode, FieldId, LogicalPlan, LogicalStage, PlanArena, Scalar, SortDir,
     ValueKind,
 };
-use linqr::Queryable;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Target SQL dialect for DDL generation and dialect-specific features (such as `INCLUDE`).
@@ -131,12 +131,24 @@ impl IndexAdvisor {
                     }
                     seen_group = true;
                 }
+                LogicalStage::GroupWindow(spec) => {
+                    for &key_expr in &spec.keys {
+                        collector.visit_sort_expr(key_expr, SortDir::Asc);
+                    }
+                    for sort in &spec.order {
+                        collector.visit_sort_expr(sort.expr, sort.dir);
+                    }
+                    seen_group = true;
+                }
                 LogicalStage::Skip(_) | LogicalStage::Take(_) => {}
             }
         }
 
         if !seen_group {
-            for key in plan.effective_order(linqr::ir::OrderState::UnorderedBag).keys {
+            for key in plan
+                .effective_order(linqr::ir::OrderState::UnorderedBag)
+                .keys
+            {
                 collector.visit_sort_expr(key.expr, key.dir);
             }
             for &expr in plan.projections() {
@@ -224,7 +236,9 @@ impl IndexAdvisor {
 
             let mut kept: Vec<CandidateIndex> = Vec::new();
             for cand in group {
-                if let Some(superset) = kept.iter_mut().find(|k| is_prefix(&cand.columns, &k.columns))
+                if let Some(superset) = kept
+                    .iter_mut()
+                    .find(|k| is_prefix(&cand.columns, &k.columns))
                 {
                     merge_includes(self.dialect, superset, &cand.include);
                     if superset.from_join_key && !cand.from_join_key {
@@ -280,9 +294,7 @@ impl IndexAdvisor {
             let (suffix, opclass, label) = match metric {
                 linqr::VectorMetric::L2 => ("l2", "vector_l2_ops", "L2 distance"),
                 linqr::VectorMetric::Cosine => ("cosine", "vector_cosine_ops", "cosine distance"),
-                linqr::VectorMetric::InnerProduct => {
-                    ("ip", "vector_ip_ops", "inner product")
-                }
+                linqr::VectorMetric::InnerProduct => ("ip", "vector_ip_ops", "inner product"),
             };
             let index_name = format!("idx_{table}_{col}_hnsw_{suffix}");
             if used_names.insert((table.clone(), index_name.clone())) {
@@ -304,7 +316,11 @@ impl IndexAdvisor {
             }
         }
 
-        indexes.sort_by(|a, b| a.table.cmp(&b.table).then_with(|| a.index_name.cmp(&b.index_name)));
+        indexes.sort_by(|a, b| {
+            a.table
+                .cmp(&b.table)
+                .then_with(|| a.index_name.cmp(&b.index_name))
+        });
 
         let mut warnings = Vec::with_capacity(self.warnings.len());
         for w in self.warnings {
@@ -320,7 +336,8 @@ impl IndexAdvisor {
 impl IndexDialect {
     /// Suggest indexes for a workload. No connection is opened or DDL applied.
     pub fn advise_indexes<T: Queryable>(
-        self, workload: impl IntoIterator<Item = impl AsRef<LogicalPlan<T>>>,
+        self,
+        workload: impl IntoIterator<Item = impl AsRef<LogicalPlan<T>>>,
     ) -> AdviceReport {
         let mut advisor = IndexAdvisor::new(self);
         for input in workload {
@@ -451,7 +468,8 @@ impl<'a> PlanCollector<'a> {
                     && self.is_non_null_bool_field(fid)
                     && !op.is_ordered()
                 {
-                    self.bool_flags.push((fid, if op == CmpOp::Eq { b } else { !b }));
+                    self.bool_flags
+                        .push((fid, if op == CmpOp::Eq { b } else { !b }));
                 } else {
                     match op {
                         CmpOp::Eq => self.equality.push(fid),
@@ -521,7 +539,10 @@ impl<'a> PlanCollector<'a> {
                     self.warn_expr_filter(*inner);
                 }
             }
-            ExprNode::ConstBool(_) | ExprNode::Field(_) | ExprNode::Param(_) | ExprNode::GroupSlot { .. } => {}
+            ExprNode::ConstBool(_)
+            | ExprNode::Field(_)
+            | ExprNode::Param(_)
+            | ExprNode::GroupSlot { .. } => {}
             _ => self.warn_expr_filter(expr),
         }
     }
@@ -559,9 +580,10 @@ impl<'a> PlanCollector<'a> {
     fn into_candidate(mut self) -> Option<CandidateIndex> {
         let has_non_flag_keys =
             !self.equality.is_empty() || !self.sort.is_empty() || !self.range.is_empty();
-        let bool_conflicts_with_sort_or_range = self.bool_flags.iter().any(|(fid, _)| {
-            self.sort.iter().any(|(sf, _)| sf == fid) || self.range.contains(fid)
-        });
+        let bool_conflicts_with_sort_or_range = self
+            .bool_flags
+            .iter()
+            .any(|(fid, _)| self.sort.iter().any(|(sf, _)| sf == fid) || self.range.contains(fid));
 
         let partial_where = if has_non_flag_keys
             && !self.bool_flags.is_empty()
@@ -820,12 +842,17 @@ mod tests {
 
     #[test]
     fn later_sorts_are_primary_in_the_advised_index() {
-        let plan = Order::plan().order_by(|o| o.created_at).order_by(|o| o.total_cents.desc());
+        let plan = Order::plan()
+            .order_by(|o| o.created_at)
+            .order_by(|o| o.total_cents.desc());
         let report = IndexDialect::Postgres.advise_indexes([&plan]);
-        assert_eq!(report.indexes[0].columns, [
-            ("total_cents".to_owned(), SortDir::Desc),
-            ("created_at".to_owned(), SortDir::Asc),
-        ]);
+        assert_eq!(
+            report.indexes[0].columns,
+            [
+                ("total_cents".to_owned(), SortDir::Desc),
+                ("created_at".to_owned(), SortDir::Asc),
+            ]
+        );
     }
 
     #[test]
@@ -897,10 +924,13 @@ mod tests {
 
         let report = advisor.finish();
         assert_eq!(report.indexes.len(), 3);
-        assert!(report
-            .warnings
-            .iter()
-            .any(|w| w.kind == WarningKind::UnindexedJoinKey && w.message.contains("total_cents")));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.kind == WarningKind::UnindexedJoinKey
+                    && w.message.contains("total_cents"))
+        );
     }
 
     #[test]
@@ -930,14 +960,17 @@ mod tests {
             report.warnings
         );
         let ddls: Vec<&str> = report.indexes.iter().map(|i| i.ddl.as_str()).collect();
-        assert!(ddls
-            .iter()
-            .any(|d| d.contains("USING hnsw (\"embedding\" vector_l2_ops)")));
-        assert!(ddls
-            .iter()
-            .any(|d| d.contains("USING hnsw (\"embedding\" vector_cosine_ops)")));
-        assert!(ddls
-            .iter()
-            .any(|d| d.contains("USING hnsw (\"embedding\" vector_ip_ops)")));
+        assert!(
+            ddls.iter()
+                .any(|d| d.contains("USING hnsw (\"embedding\" vector_l2_ops)"))
+        );
+        assert!(
+            ddls.iter()
+                .any(|d| d.contains("USING hnsw (\"embedding\" vector_cosine_ops)"))
+        );
+        assert!(
+            ddls.iter()
+                .any(|d| d.contains("USING hnsw (\"embedding\" vector_ip_ops)"))
+        );
     }
 }

@@ -1,0 +1,53 @@
+error[E0277]: `&Plan<linqr_fixture::Product, linqr_fixture::Product, Predicate>` cannot be answered directly on `&Vec<linqr_fixture::Product>`
+ --> tests/ui/ask_rule_suggests_terminal.rs:7:18
+  |
+7 |     let _ = rows.ask(&cheap);
+  |                  ^^^ the trait `linqr::exec::Binding` is not implemented for `&Plan<linqr_fixture::Product, linqr_fixture::Product, Predicate>`
+  |
+  = note: finish a `Rule` or `Plan` with a terminal such as `.all()`, `.first()`, or `.count()` before calling `.ask(...)`, or bind it with `rule.on(source)`
+help: the following other types implement trait `linqr::exec::Binding`
+ --> src/exec.rs
+  |
+  | impl<T: Queryable, Op> Binding for Question<T, Op> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Question<T, Op>`
+...
+  | impl<T: Queryable, Op> Binding for &Question<T, Op> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&Question<T, Op>`
+  = note: required for `&Plan<linqr_fixture::Product, linqr_fixture::Product, Predicate>` to implement `ExecSync<&Vec<linqr_fixture::Product>>`
+  = note: required for `()` to implement `linqr::exec::Answer<&Vec<linqr_fixture::Product>, &Plan<linqr_fixture::Product, linqr_fixture::Product, Predicate>, linqr::InMemory>`
+
+error[E0277]: `&Plan<linqr_fixture::Product, linqr_fixture::Product, Predicate>` is not a saved question that can be passed to `.ask(...)`
+ --> tests/ui/ask_rule_suggests_terminal.rs:8:45
+  |
+8 |     let _ = rows.query(|p| p.available).ask(&cheap);
+  |                                         --- ^^^^^^ unsatisfied trait bound
+  |                                         |
+  |                                         required by a bound introduced by this call
+  |
+  = help: the trait `linqr::exec::AskTarget<&Vec<linqr_fixture::Product>, linqr_fixture::Product, WholeRow, ()>` is not implemented for `&Plan<linqr_fixture::Product, linqr_fixture::Product, Predicate>`
+  = note: finish a `Rule` or `Plan` with a terminal such as `.all()`, `.first()`, or `.count()`, or use `.query(rule.test())`
+help: the following other types implement trait `linqr::exec::AskTarget<S, O, M, D>`
+ --> src/guard/restricted.rs
+  |
+  | / impl<'q, S, B, M, D, T, K> crate::exec::AskTarget<S, T, M, D> for &Checked<'q, T, K>
+  | | where
+  | |     S: LinqSource<Entity = T> + Under<&'q Permit<'q, T>, Output = Restricted<'q, B>> + 'q,
+  | |     B: NarrowScope<Entity = T> + 'q,
+  | |     T: Queryable,
+  | |     K: crate::exec::After<M>,
+  | |     D: crate::exec::Answer<OwnedRestricted<'q, B>, Question<T, K::Decoder>>,
+  | |____________________________________________________________________________^ `&Checked<'q, T, K>` implements `linqr::exec::AskTarget<S, T, M, D>`
+  |
+ ::: src/exec/terminals.rs
+  |
+  | / impl<S: LinqSource, O: Queryable, M, D, K: After<M>> AskTarget<S, O, M, D> for &Question<O, K>
+  | | where
+  | |     D: Answer<S, Question<S::Entity, K::Decoder>>,
+  | |__________________________________________________^ `&Question<O, K>` implements `linqr::exec::AskTarget<S, O, M, D>`
+note: required by a bound in `exec::terminals::<impl Query<S, O, M, I, D>>::ask`
+ --> src/exec/terminals.rs
+  |
+  | impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>, D> Query<S, O, M, I, D> {
+  |     /// Compose the saved question with the current output before opening the source.
+  |     pub fn ask<Q: AskTarget<S, O, M, D>>(self, suffix: Q) -> Q::Output {
+  |                   ^^^^^^^^^^^^^^^^^^^^^ required by this bound in `exec::terminals::<impl Query<S, O, M, I, D>>::ask`

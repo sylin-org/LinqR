@@ -51,27 +51,22 @@ mod emit;
 mod lift;
 
 pub use cedar_policy;
-pub use emit::{when, CedarEmitRefusal};
-pub use lift::{authorized, CedarLiftRefusal};
+pub use emit::{CedarEmitRefusal, when};
+pub use lift::{CedarLiftRefusal, authorized};
 
 use linqr::ir::{CmpOp, ValueKind};
 
 fn supports_kind(kind: ValueKind) -> bool {
     matches!(
         kind,
-        ValueKind::Bool
-            | ValueKind::I64
-            | ValueKind::U64
-            | ValueKind::Str
-            | ValueKind::Enum(_)
+        ValueKind::Bool | ValueKind::I64 | ValueKind::U64 | ValueKind::Str | ValueKind::Enum(_)
     )
 }
 
 fn supports_kind_cmp(op: CmpOp, left: ValueKind, right: ValueKind) -> bool {
     supports_kind(left)
         && left == right
-        && (matches!(left, ValueKind::I64 | ValueKind::U64)
-            || matches!(op, CmpOp::Eq | CmpOp::Ne))
+        && (matches!(left, ValueKind::I64 | ValueKind::U64) || matches!(op, CmpOp::Eq | CmpOp::Ne))
 }
 
 #[cfg(test)]
@@ -79,7 +74,7 @@ mod tests {
     use super::*;
     use cedar_policy::{Authorizer, Context, Decision, Entities, EntityUid, PolicySet, Request};
     use linqr::prelude::*;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     #[derive(Queryable, Clone, Debug)]
     struct Item {
@@ -178,12 +173,11 @@ mod tests {
         ];
 
         for filter in &filters {
-            let expected: Vec<i64> = rows.matching(filter).select(|p| p.id).all().unwrap();
+            let expected: Vec<i64> = rows.query(filter.test()).select(|p| p.id).all().unwrap();
             let clause = when(filter).unwrap();
-            let cedar: PolicySet =
-                format!("permit (principal, action, resource) {clause};")
-                    .parse()
-                    .unwrap();
+            let cedar: PolicySet = format!("permit (principal, action, resource) {clause};")
+                .parse()
+                .unwrap();
             assert_eq!(allowed_ids(&cedar, &entities, &rows), expected);
 
             // Round-trip lift back to LinqR Rule<Item> and verify identical selection:
@@ -193,7 +187,7 @@ mod tests {
                 &Entities::empty(),
             );
             let lifted = authorized::<Item>(&partial).unwrap();
-            let actual: Vec<i64> = rows.matching(&lifted).select(|p| p.id).all().unwrap();
+            let actual: Vec<i64> = rows.query(lifted.test()).select(|p| p.id).all().unwrap();
             assert_eq!(actual, expected);
         }
 
@@ -209,7 +203,7 @@ mod tests {
             &Entities::empty(),
         );
         let lifted = authorized::<Item>(&partial).unwrap();
-        let actual: Vec<i64> = rows.matching(&lifted).select(|p| p.id).all().unwrap();
+        let actual: Vec<i64> = rows.query(lifted.test()).select(|p| p.id).all().unwrap();
         assert_eq!(actual, vec![1]);
 
         // Unsupported `like` patterns (suffix, prefix, multi-wildcard, exact) cleanly refuse to lift:
@@ -261,10 +255,9 @@ mod tests {
             Err(CedarEmitRefusal::UnsupportedAttribute("discount".into()))
         );
         assert_eq!(
-            when(&Item::rule(|p| p.price.is_in([
-                Decimal::new(10, 0),
-                Decimal::new(20, 0)
-            ]))),
+            when(&Item::rule(|p| p
+                .price
+                .is_in([Decimal::new(10, 0), Decimal::new(20, 0)]))),
             Err(CedarEmitRefusal::UnsupportedAttribute("price".into()))
         );
 
@@ -296,11 +289,8 @@ mod tests {
         let cedar: PolicySet = format!("permit (principal, action, resource) {clause};")
             .parse()
             .unwrap();
-        let partial = Authorizer::new().is_authorized_partial(
-            &partial_request(),
-            &cedar,
-            &Entities::empty(),
-        );
+        let partial =
+            Authorizer::new().is_authorized_partial(&partial_request(), &cedar, &Entities::empty());
         assert!(authorized::<Item>(&partial).is_ok());
     }
 
@@ -345,19 +335,12 @@ mod tests {
             r#"permit (principal, action, resource) when { resource has note && resource.note == "VIP" };"#
                 .parse()
                 .unwrap();
-        let partial = Authorizer::new().is_authorized_partial(
-            &partial_request(),
-            &cedar,
-            &Entities::empty(),
-        );
+        let partial =
+            Authorizer::new().is_authorized_partial(&partial_request(), &cedar, &Entities::empty());
 
         let row_only = authorized::<Item>(&partial).unwrap();
         assert_eq!(
-            (&rows)
-                .under(&row_only)
-                .select(|p| p.id)
-                .all()
-                .unwrap(),
+            (&rows).under(&row_only).select(|p| p.id).all().unwrap(),
             vec![1]
         );
 

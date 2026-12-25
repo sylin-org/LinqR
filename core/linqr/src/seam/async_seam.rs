@@ -13,9 +13,7 @@ struct SemiAsyncChunkStream<'a, T: Queryable> {
 }
 
 impl<'a, T: Queryable + 'a> AsyncChunkStream for SemiAsyncChunkStream<'a, T> {
-    fn next_chunk<'c>(
-        &'c mut self,
-    ) -> BoxFuture<'c, Result<Option<Vec<ScalarRow>>, SeamError>> {
+    fn next_chunk<'c>(&'c mut self) -> BoxFuture<'c, Result<Option<Vec<ScalarRow>>, SeamError>> {
         if self.selection.exhausted() {
             return Box::pin(ready(Ok(None)));
         }
@@ -71,41 +69,43 @@ where
                 let fetch_right = right_leaf.clone();
                 let fetch_on = on_res.clone();
                 let fetch_post = post_plan.clone();
-                let fetch: AsyncLeafFn<'a> = Arc::new(move |caller_needed, caller_pushdown, budget| {
-                    let left_leaf = fetch_left.clone();
-                    let right_leaf = fetch_right.clone();
-                    let on_res = fetch_on.clone();
-                    let post_plan = fetch_post.clone();
-                    Box::pin(async move {
-                        let on_expr = match &on_res {
-                            Ok(expr) => expr,
-                            Err(err) => return Err(SeamError::Eval(err.clone())),
-                        };
-                        post_plan.validate()?;
-                        let (left_needed, step) = JoinStep::semi(
-                            on_expr,
-                            left_leaf.width,
-                            right_leaf.width,
-                            &caller_needed,
-                            &post_plan,
-                            budget.clone(),
-                        );
-                        let left_pruned =
-                            (left_leaf.fetch)(left_needed.clone(), caller_pushdown, budget).await?;
-                        if left_pruned.is_empty() {
-                            return Ok(Vec::new());
-                        }
-                        let left_rows = expand_rows(left_pruned, &left_needed, left_leaf.width);
-                        let right_rows = step.fetch_async(&right_leaf, &left_rows).await?;
-                        let filtered_left = step.retain(left_rows, &right_rows, presence)?;
-                        let (_, post_rows) =
-                            eval_scalar_stages(&post_plan, filtered_left, Fetch::All)?;
-                        Ok(post_rows
-                            .into_iter()
-                            .map(|r| shrink_expanded_row(r, &caller_needed))
-                            .collect())
-                    })
-                });
+                let fetch: AsyncLeafFn<'a> =
+                    Arc::new(move |caller_needed, caller_pushdown, budget| {
+                        let left_leaf = fetch_left.clone();
+                        let right_leaf = fetch_right.clone();
+                        let on_res = fetch_on.clone();
+                        let post_plan = fetch_post.clone();
+                        Box::pin(async move {
+                            let on_expr = match &on_res {
+                                Ok(expr) => expr,
+                                Err(err) => return Err(SeamError::Eval(err.clone())),
+                            };
+                            post_plan.validate()?;
+                            let (left_needed, step) = JoinStep::semi(
+                                on_expr,
+                                left_leaf.width,
+                                right_leaf.width,
+                                &caller_needed,
+                                &post_plan,
+                                budget.clone(),
+                            );
+                            let left_pruned =
+                                (left_leaf.fetch)(left_needed.clone(), caller_pushdown, budget)
+                                    .await?;
+                            if left_pruned.is_empty() {
+                                return Ok(Vec::new());
+                            }
+                            let left_rows = expand_rows(left_pruned, &left_needed, left_leaf.width);
+                            let right_rows = step.fetch_async(&right_leaf, &left_rows).await?;
+                            let filtered_left = step.retain(left_rows, &right_rows, presence)?;
+                            let (_, post_rows) =
+                                eval_scalar_stages(&post_plan, filtered_left, Fetch::All)?;
+                            Ok(post_rows
+                                .into_iter()
+                                .map(|r| shrink_expanded_row(r, &caller_needed))
+                                .collect())
+                        })
+                    });
 
                 let stream_left = left_leaf;
                 let stream_right = right_leaf;
@@ -359,22 +359,25 @@ struct AsyncSeamStreamDriver<'a, Shape: Queryable, Out> {
     buffer: VecDeque<Out>,
 }
 
+type RefillFuture<'a, Shape, Out> = BoxFuture<
+    'a,
+    (
+        Box<AsyncSeamStreamDriver<'a, Shape, Out>>,
+        u64,
+        Result<Option<Out>, SeamError>,
+    ),
+>;
+
+type OpenSeamFuture<'a, Shape, Out> =
+    BoxFuture<'a, Result<(RunFacts, AsyncSeamCursor<'a, Shape, Out>), SeamError>>;
+
 enum AsyncSeamInner<'a, Shape: Queryable, Out> {
     Materialized {
         output_total: u64,
         items: VecDeque<Out>,
     },
     Idle(Box<AsyncSeamStreamDriver<'a, Shape, Out>>),
-    Refilling(
-        BoxFuture<
-            'a,
-            (
-                Box<AsyncSeamStreamDriver<'a, Shape, Out>>,
-                u64,
-                Result<Option<Out>, SeamError>,
-            ),
-        >,
-    ),
+    Refilling(RefillFuture<'a, Shape, Out>),
     Closed,
 }
 
@@ -384,7 +387,9 @@ pub struct AsyncSeamCursor<'a, Shape: Queryable, Out> {
     seen_delta: u64,
 }
 
-impl<'a, Shape: Queryable + 'a, Out: FromRow + Send + 'a> AsyncCursor for AsyncSeamCursor<'a, Shape, Out> {
+impl<'a, Shape: Queryable + 'a, Out: FromRow + Send + 'a> AsyncCursor
+    for AsyncSeamCursor<'a, Shape, Out>
+{
     type Item = Out;
     type Error = SeamError;
 
@@ -399,7 +404,10 @@ impl<'a, Shape: Queryable + 'a, Out: FromRow + Send + 'a> AsyncCursor for AsyncS
         std::mem::take(&mut self.seen_delta)
     }
 
-    fn poll_next_item(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Self::Item>, Self::Error>> {
+    fn poll_next_item(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<Self::Item>, Self::Error>> {
         let cursor = self;
         loop {
             match std::mem::replace(&mut cursor.inner, AsyncSeamInner::Closed) {
@@ -435,7 +443,9 @@ impl<'a, Shape: Queryable + 'a, Out: FromRow + Send + 'a> AsyncCursor for AsyncS
                                 Ok(Some(chunk)) => {
                                     seen += chunk.len() as u64;
                                     if let Err(err) = driver.selection.decode_chunk(
-                                        &driver.plan, chunk, &mut driver.buffer,
+                                        &driver.plan,
+                                        chunk,
+                                        &mut driver.buffer,
                                     ) {
                                         return (driver, seen, Err(err));
                                     }
@@ -475,7 +485,7 @@ impl<'a, Shape: Queryable + 'a, Out: FromRow + Send + 'a> AsyncCursor for AsyncS
 pub(super) fn open_async_seam_cursor<'b, 'a, Shape: Queryable + 'a, Out: FromRow + Send + 'a>(
     tree: JoinTree<SeamAsyncBackend<'b>>,
     plan: LogicalPlan<Shape>,
-) -> BoxFuture<'a, Result<(RunFacts, AsyncSeamCursor<'a, Shape, Out>), SeamError>>
+) -> OpenSeamFuture<'a, Shape, Out>
 where
     'b: 'a,
 {
@@ -542,7 +552,8 @@ impl<'a, Shape: Queryable> AsyncExecutor for JoinedSource<SeamAsyncBackend<'a>, 
     ) -> Self::FetchFuture<Out> {
         Box::pin(async move {
             if let Some(effective) = bounded_fetch(&plan, fetch) {
-                let (_, mut cursor) = open_async_seam_cursor::<Shape, Out>(self.into_tree(), effective).await?;
+                let (_, mut cursor) =
+                    open_async_seam_cursor::<Shape, Out>(self.into_tree(), effective).await?;
                 let mut out = Vec::new();
                 while let Some(item) = cursor.next_item().await? {
                     out.push(item);
@@ -560,11 +571,15 @@ impl<'a, Shape: Queryable> AsyncExecutor for JoinedSource<SeamAsyncBackend<'a>, 
             plan.validate()?;
             let needed = join_fields(self.tree(), &plan, false);
             if let Some(mut selection) = bounded_count(&plan) {
-                if selection.exhausted() { return Ok(0); }
+                if selection.exhausted() {
+                    return Ok(0);
+                }
                 let mut stream = open_tree_stream_async(self.into_tree(), &needed).await?;
                 let mut count = 0;
                 while !selection.exhausted() {
-                    let Some(chunk) = stream.next_expanded().await? else { break };
+                    let Some(chunk) = stream.next_expanded().await? else {
+                        break;
+                    };
                     let rows = selection.apply_joined(&plan, chunk)?;
                     count += checked_count(&plan, None, &rows)?;
                 }

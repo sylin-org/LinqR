@@ -42,20 +42,20 @@ pub use driver::{AsyncCollection, Mongo, MongoCursor, MongoDriver};
 #[cfg(feature = "sync")]
 pub use driver::{MongoSync, MongoSyncDriver, SyncCollection};
 pub use linqr_store::doc::{
-    collection_name, escape_regex_prefix, escape_regex_suffix, DocPipeline, DocShapeRefusal,
-    DocVal, SORT_FIELD_PREFIX,
+    DocPipeline, DocShapeRefusal, DocVal, SORT_FIELD_PREFIX, collection_name, escape_regex_prefix,
+    escape_regex_suffix,
 };
 pub use linqr_store::{Collection, Dataset, Db, ExecutionPlan, PlanStep, StepKind, StorageError};
 
 use linqr::{Decimal, Queryable};
 use linqr_store::doc::{
-    compile_filter_matcher_with_dialect, DocDialect, DocumentCompiler, INVALID_COLUMN_TAG,
-    NON_FINITE_TAG, OVERFLOW_TAG, ZERO_DIVISOR_TAG,
+    DocDialect, DocumentCompiler, INVALID_COLUMN_TAG, NON_FINITE_TAG, OVERFLOW_TAG,
+    ZERO_DIVISOR_TAG, compile_filter_matcher_with_dialect,
 };
 use linqr_store::{
-    enum_value, expression_is_fallible, lower_to_physical, ArtifactCache, ArtifactCacheStats,
-    EvalError, LogicalPlan, ParamId, PhysicalTemplate, PlanCompiler, Real, Scalar,
-    Schema, Fetch, ValueKind, ValueType,
+    ArtifactCache, ArtifactCacheStats, EvalError, Fetch, LogicalPlan, ParamId, PhysicalTemplate,
+    PlanCompiler, Real, Scalar, Schema, ValueKind, ValueType, enum_value, expression_is_fallible,
+    lower_to_physical,
 };
 use mongodb::bson::{self, Bson, Document};
 use mongodb::error::ErrorKind;
@@ -89,7 +89,10 @@ impl std::fmt::Display for MongoRefusal {
         match self {
             MongoRefusal::Operator(what) => write!(f, "this adapter does not translate `{what}`"),
             MongoRefusal::EmbeddedNul { param_index } => {
-                write!(f, "value {param_index} has a NUL character where the server takes a C string")
+                write!(
+                    f,
+                    "value {param_index} has a NUL character where the server takes a C string"
+                )
             }
             MongoRefusal::NonFiniteFloat => {
                 f.write_str("NaN and the infinities are not column values")
@@ -108,7 +111,10 @@ impl std::fmt::Display for MongoRefusal {
                 write!(f, "missing pipeline parameter {param_index}")
             }
             MongoRefusal::MissingRelation { slot } => {
-                write!(f, "missing foreign collection name for relation slot {slot}")
+                write!(
+                    f,
+                    "missing foreign collection name for relation slot {slot}"
+                )
             }
         }
     }
@@ -147,13 +153,13 @@ pub(crate) fn bind_scalar(s: &Scalar) -> Result<Bson, StorageError> {
             bytes: b.clone(),
         }),
         Scalar::F64(v) if !v.is_finite() => {
-            return Err(StorageError::value(MongoRefusal::NonFiniteFloat))
+            return Err(StorageError::value(MongoRefusal::NonFiniteFloat));
         }
         Scalar::F64(v) => Bson::Double(if v.0 == 0.0 { 0.0 } else { v.0 }),
         Scalar::Timestamp(micros) if micros % 1_000 != 0 => {
             return Err(StorageError::value(MongoRefusal::TimestampPrecision {
                 micros: *micros,
-            }))
+            }));
         }
         Scalar::Timestamp(micros) => Bson::DateTime(bson::DateTime::from_millis(micros / 1_000)),
         Scalar::Date(days) => {
@@ -399,19 +405,19 @@ pub(crate) fn engine(e: impl std::fmt::Display) -> StorageError {
 }
 
 pub(crate) fn mongo_error(error: mongodb::error::Error) -> StorageError {
-    if let ErrorKind::Command(command) = error.kind.as_ref() {
-        if command.code == 241 {
-            if command.message.contains(INVALID_COLUMN_TAG) {
-                return StorageError::engine("invalid stored column value in MongoDB document");
-            }
-            for (tag, cause) in [
-                (OVERFLOW_TAG, EvalError::ArithmeticOverflow),
-                (ZERO_DIVISOR_TAG, EvalError::DivisionByZero),
-                (NON_FINITE_TAG, EvalError::NonFiniteFloat),
-            ] {
-                if command.message.contains(tag) {
-                    return cause.into();
-                }
+    if let ErrorKind::Command(command) = error.kind.as_ref()
+        && command.code == 241
+    {
+        if command.message.contains(INVALID_COLUMN_TAG) {
+            return StorageError::engine("invalid stored column value in MongoDB document");
+        }
+        for (tag, cause) in [
+            (OVERFLOW_TAG, EvalError::ArithmeticOverflow),
+            (ZERO_DIVISOR_TAG, EvalError::DivisionByZero),
+            (NON_FINITE_TAG, EvalError::NonFiniteFloat),
+        ] {
+            if command.message.contains(tag) {
+                return cause.into();
             }
         }
     }
@@ -439,7 +445,7 @@ pub(crate) fn off_runtime_static<R: Send + 'static>(
     if tokio::runtime::Handle::try_current().is_err() {
         return f();
     }
-    use std::sync::{mpsc, OnceLock};
+    use std::sync::{OnceLock, mpsc};
     static WORKER: OnceLock<mpsc::Sender<Box<dyn FnOnce() + Send + 'static>>> = OnceLock::new();
     let tx = if let Some(tx) = WORKER.get() {
         tx
@@ -502,14 +508,14 @@ pub(crate) fn decode(ty: ValueType, v: Option<&Bson>) -> Result<Scalar, StorageE
             None => {
                 return Err(engine(format!(
                     "`{name}` is not a variant of the stored enum"
-                )))
+                )));
             }
         },
         (kind, raw) => {
             return Err(engine(format!(
                 "a stored {:?} is not a value of type {kind:?}",
                 raw.kind()
-            )))
+            )));
         }
     })
 }
@@ -603,7 +609,10 @@ pub(crate) fn decode_count_docs(docs: &[Document]) -> Result<usize, StorageError
 fn vector_binding_reports_the_mongo_refusal() {
     let value = Scalar::Vector(linqr::VectorData(vec![1.0].into()));
     let err = bind_scalar(&value).unwrap_err();
-    assert!(matches!(err.reason::<MongoRefusal>(), Some(MongoRefusal::Operator("vector column"))));
+    assert!(matches!(
+        err.reason::<MongoRefusal>(),
+        Some(MongoRefusal::Operator("vector column"))
+    ));
 }
 
 #[cfg(feature = "sync")]

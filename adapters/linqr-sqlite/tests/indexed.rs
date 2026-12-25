@@ -1,7 +1,7 @@
 //! Run with cargo test -p linqr-sqlite --test indexed -- --nocapture
 use linqr::prelude::*;
 use linqr_sqlite::compile_sqlite;
-use rusqlite::{params_from_iter, Connection, StatementStatus as Status};
+use rusqlite::{Connection, StatementStatus as Status, params_from_iter};
 
 #[derive(Queryable)]
 struct Ticket {
@@ -34,7 +34,9 @@ fn ranked_search_uses_composite_and_partial_keys() -> anyhow::Result<()> {
         db.execute_batch(&format!(
             "DROP INDEX IF EXISTS ranking; CREATE INDEX ranking ON tickets{key}; ANALYZE;"
         ))?;
-        let manual = format!("SELECT id,open,points,title FROM tickets WHERE {predicate} AND points>=?1 ORDER BY points DESC,id LIMIT ?2");
+        let manual = format!(
+            "SELECT id,open,points,title FROM tickets WHERE {predicate} AND points>=?1 ORDER BY points DESC,id LIMIT ?2"
+        );
         let mut sets = Vec::new();
         for (label, sql) in [("LinqR", generated.sql()), ("manual", &manual)] {
             let mut stmt = db.prepare(sql)?;

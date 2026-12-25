@@ -24,8 +24,8 @@ use linqr::guard::{ColumnUsage, Denied, Permit};
 use linqr::ir::Scalar;
 use linqr::prelude::*;
 use linqr_wire::{
-    Questions, WireError, WireExecError, WireFilter, WireLimits,
-    WireOp, WireQuery, WireResponse, WireSeekPage, MAX_FILTER_DEPTH, MAX_IN_VALUES,
+    MAX_FILTER_DEPTH, MAX_IN_VALUES, Questions, WireError, WireExecError, WireFilter, WireLimits,
+    WireOp, WireQuery, WireResponse, WireSeekPage,
 };
 use model::*;
 // A workspace build turns on the core feature whose prelude also names a `Policy`.
@@ -34,8 +34,8 @@ use proptest::prelude::*;
 use proptest::sample::Index;
 use proptest::test_runner::TestCaseError;
 use requests::*;
-use serde_json::{json, Value};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use serde_json::{Value, json};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 
 type Checked = Result<(), TestCaseError>;
@@ -67,11 +67,18 @@ fn calm<T>(what: &str, call: impl FnOnce() -> T) -> Result<T, TestCaseError> {
             .cloned()
             .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
             .unwrap_or_else(|| "a panic without a message".into());
-        let panicked = if message.starts_with(MESSAGE_IS_NOT_PLAIN) { "" } else { " panicked" };
+        let panicked = if message.starts_with(MESSAGE_IS_NOT_PLAIN) {
+            ""
+        } else {
+            " panicked"
+        };
         TestCaseError::fail(format!("{what}{panicked}: {message}"))
     })?;
     if started.elapsed() > TOO_LONG {
-        return Err(TestCaseError::fail(format!("{what} took {:?}", started.elapsed())));
+        return Err(TestCaseError::fail(format!(
+            "{what} took {:?}",
+            started.elapsed()
+        )));
     }
     Ok(result)
 }
@@ -95,7 +102,9 @@ fn is_plain(message: &str) -> bool {
     !message.chars().any(char::is_control) && message.chars().count() <= LONGEST_MESSAGE
 }
 
-fn settle<T, E: std::fmt::Debug + std::fmt::Display>(result: Result<T, WireExecError<E>>) -> Answer<T> {
+fn settle<T, E: std::fmt::Debug + std::fmt::Display>(
+    result: Result<T, WireExecError<E>>,
+) -> Answer<T> {
     if let Err(error) = &result {
         let message = error.to_string();
         assert!(is_plain(&message), "{MESSAGE_IS_NOT_PLAIN}: {message:?}");
@@ -137,26 +146,47 @@ fn items(answer: WireResponse) -> Vec<Value> {
 }
 
 fn page_data(answer: WireResponse) -> WireSeekPage {
-    let WireResponse::Page(page) = answer else { panic!("expected a page") };
+    let WireResponse::Page(page) = answer else {
+        panic!("expected a page")
+    };
     page
 }
 
 fn predicate(query: &WireQuery) -> WireQuery {
-    WireQuery { filter: query.filter.clone(), ..Default::default() }
+    WireQuery {
+        filter: query.filter.clone(),
+        ..Default::default()
+    }
 }
 
 impl<'a> Stage<'a> {
     fn new(rows: &'a Vec<Parcel>, policy: &'a Policy, limits: WireLimits) -> Self {
-        Stage { rows, policy, permit: policy.permit(), beside: policy.beside.as_ref().map(|other| other.permit()), limits }
+        Stage {
+            rows,
+            policy,
+            permit: policy.permit(),
+            beside: policy.beside.as_ref().map(|other| other.permit()),
+            limits,
+        }
     }
 
     fn over<'b>(&'b self, rows: &'b Vec<Parcel>) -> Stage<'b> {
-        Stage { rows, policy: self.policy, permit: self.permit.clone(), beside: self.beside.clone(), limits: self.limits }
+        Stage {
+            rows,
+            policy: self.policy,
+            permit: self.permit.clone(),
+            beside: self.beside.clone(),
+            limits: self.limits,
+        }
     }
 
     /// The ways this policy's permits can be attached.
     fn modes(&self) -> &'static [Mode] {
-        if self.beside.is_some() { &[Mode::Two] } else { &MODES }
+        if self.beside.is_some() {
+            &[Mode::Two]
+        } else {
+            &MODES
+        }
     }
 
     /// What the policy has to refuse for a request. Wherever its permits are attached, each
@@ -180,14 +210,20 @@ impl<'a> Stage<'a> {
             Mode::Source => Permit::unrestricted(),
             Mode::Argument | Mode::Both | Mode::Two => self.permit.clone(),
         };
-        settle(grant.answers(self.limits).compile(query).map_err(WireExecError::Wire).and_then(|q| {
-            let q = if nested { q.nested() } else { q };
-            match mode {
-                Mode::Argument => self.rows.ask(&q),
-                Mode::Source | Mode::Both => self.rows.under(&self.permit).ask(&q),
-                Mode::Two => self.rows.under(self.beside.as_ref().unwrap()).ask(&q),
-            }
-        }))
+        settle(
+            grant
+                .answers(self.limits)
+                .compile(query)
+                .map_err(WireExecError::Wire)
+                .and_then(|q| {
+                    let q = if nested { q.nested() } else { q };
+                    match mode {
+                        Mode::Argument => self.rows.ask(&q),
+                        Mode::Source | Mode::Both => self.rows.under(&self.permit).ask(&q),
+                        Mode::Two => self.rows.under(self.beside.as_ref().unwrap()).ask(&q),
+                    }
+                }),
+        )
     }
 
     fn rows(&self, query: &WireQuery, mode: Mode) -> Answer<Vec<Value>> {
@@ -199,7 +235,14 @@ impl<'a> Stage<'a> {
     }
 
     fn page(&self, query: &WireQuery, mode: Mode) -> Answer<WireSeekPage> {
-        self.answer(&WireQuery { page: true, ..query.clone() }, mode).map(page_data)
+        self.answer(
+            &WireQuery {
+                page: true,
+                ..query.clone()
+            },
+            mode,
+        )
+        .map(page_data)
     }
 
     fn answer(&self, query: &WireQuery, mode: Mode) -> Answer<WireResponse> {
@@ -221,7 +264,9 @@ fn arb_limits() -> impl Strategy<Value = WireLimits> {
 
 fn filter_depth(filter: &WireFilter) -> usize {
     match filter {
-        WireFilter::And { and: items } | WireFilter::Or { or: items } => 1 + items.iter().map(filter_depth).max().unwrap_or(0),
+        WireFilter::And { and: items } | WireFilter::Or { or: items } => {
+            1 + items.iter().map(filter_depth).max().unwrap_or(0)
+        }
         WireFilter::Not { not } => 1 + filter_depth(not),
         WireFilter::Predicate { .. } => 1,
     }
@@ -229,9 +274,15 @@ fn filter_depth(filter: &WireFilter) -> usize {
 
 fn listed_values(filter: &WireFilter) -> usize {
     match filter {
-        WireFilter::And { and: items } | WireFilter::Or { or: items } => items.iter().map(listed_values).sum(),
+        WireFilter::And { and: items } | WireFilter::Or { or: items } => {
+            items.iter().map(listed_values).sum()
+        }
         WireFilter::Not { not } => listed_values(not),
-        WireFilter::Predicate { op: WireOp::In, value: Some(Value::Array(list)), .. } => list.len(),
+        WireFilter::Predicate {
+            op: WireOp::In,
+            value: Some(Value::Array(list)),
+            ..
+        } => list.len(),
         WireFilter::Predicate { .. } => 0,
     }
 }
@@ -239,7 +290,9 @@ fn listed_values(filter: &WireFilter) -> usize {
 /// The fields a filter names, whether or not folding its constants would drop them.
 fn fields_named(filter: &WireFilter) -> Vec<&str> {
     match filter {
-        WireFilter::And { and: items } | WireFilter::Or { or: items } => items.iter().flat_map(fields_named).collect(),
+        WireFilter::And { and: items } | WireFilter::Or { or: items } => {
+            items.iter().flat_map(fields_named).collect()
+        }
         WireFilter::Not { not } => fields_named(not),
         WireFilter::Predicate { field, .. } => vec![field.as_str()],
     }
@@ -247,62 +300,123 @@ fn fields_named(filter: &WireFilter) -> Vec<&str> {
 
 /// The row limit a request runs under.
 fn row_limit(query: &WireQuery, limits: WireLimits) -> usize {
-    query.take.unwrap_or(limits.default_take).min(limits.max_take)
+    query
+        .take
+        .unwrap_or(limits.default_take)
+        .min(limits.max_take)
 }
 
 /// An answered request stayed inside its limits and its permit: the row limit, the filter
 /// depth, the list total and one sort per field hold; every field it filtered, sorted or
 /// returned is one the policy allows for that use; and every row is a row of the scope, with
 /// exactly the requested columns, veiled where the policy veils.
-fn inside_limits_and_permit(query: &WireQuery, stage: &Stage<'_>, out: &[Value], keyset: bool) -> Checked {
+fn inside_limits_and_permit(
+    query: &WireQuery,
+    stage: &Stage<'_>,
+    out: &[Value],
+    keyset: bool,
+) -> Checked {
     let (policy, limits) = (stage.policy, stage.limits);
-    prop_assert!(query.take.is_none_or(|take| take <= limits.max_take), "take {:?} passed {limits:?}", query.take);
-    prop_assert!(out.len() <= row_limit(query, limits), "{} rows under {limits:?} and take {:?}", out.len(), query.take);
+    prop_assert!(
+        query.take.is_none_or(|take| take <= limits.max_take),
+        "take {:?} passed {limits:?}",
+        query.take
+    );
+    prop_assert!(
+        out.len() <= row_limit(query, limits),
+        "{} rows under {limits:?} and take {:?}",
+        out.len(),
+        query.take
+    );
     if let Some(filter) = &query.filter {
-        prop_assert!(filter_depth(filter) <= MAX_FILTER_DEPTH, "a filter {} deep ran", filter_depth(filter));
-        prop_assert!(listed_values(filter) <= MAX_IN_VALUES, "lists of {} values ran", listed_values(filter));
+        prop_assert!(
+            filter_depth(filter) <= MAX_FILTER_DEPTH,
+            "a filter {} deep ran",
+            filter_depth(filter)
+        );
+        prop_assert!(
+            listed_values(filter) <= MAX_IN_VALUES,
+            "lists of {} values ran",
+            listed_values(filter)
+        );
         stage.may_filter(filter).map_err(TestCaseError::fail)?;
     }
     let mut order = Vec::new();
     for (i, key) in query.order_by.iter().enumerate() {
-        prop_assert!(query.order_by[..i].iter().all(|k| k.field != key.field), "`{}` sorted twice", key.field);
+        prop_assert!(
+            query.order_by[..i].iter().all(|k| k.field != key.field),
+            "`{}` sorted twice",
+            key.field
+        );
         let Some(col) = col_named(&key.field) else {
-            return Err(TestCaseError::fail(format!("sorted by `{}`, which is no field", key.field)));
+            return Err(TestCaseError::fail(format!(
+                "sorted by `{}`, which is no field",
+                key.field
+            )));
         };
-        prop_assert!(policy.allows(col, ColumnUsage::Sort), "sorted by `{}`", key.field);
+        prop_assert!(
+            policy.allows(col, ColumnUsage::Sort),
+            "sorted by `{}`",
+            key.field
+        );
         order.push((col, false, 0));
     }
     if keyset {
         prop_assert!(!order.is_empty(), "a page without an order");
         for (col, _) in page_keys(&order) {
             for usage in [ColumnUsage::Sort, ColumnUsage::Cursor, ColumnUsage::Project] {
-                prop_assert!(policy.allows(col, usage), "a page keyed by `{}` without {usage:?}", COLS[col].name);
+                prop_assert!(
+                    policy.allows(col, usage),
+                    "a page keyed by `{}` without {usage:?}",
+                    COLS[col].name
+                );
             }
         }
     }
     let mut columns: Vec<usize> = match &query.select {
         Some(names) => {
             let found: Vec<_> = names.iter().filter_map(|name| col_named(name)).collect();
-            prop_assert_eq!(found.len(), names.len(), "selected an unknown field among {:?}", names);
+            prop_assert_eq!(
+                found.len(),
+                names.len(),
+                "selected an unknown field among {:?}",
+                names
+            );
             found
         }
-        None => (0..COLS.len()).filter(|&c| policy.allows(c, ColumnUsage::Project)).collect(),
+        None => (0..COLS.len())
+            .filter(|&c| policy.allows(c, ColumnUsage::Project))
+            .collect(),
     };
     for &col in &columns {
-        prop_assert!(policy.allows(col, ColumnUsage::Project), "returned `{}`", COLS[col].name);
+        prop_assert!(
+            policy.allows(col, ColumnUsage::Project),
+            "returned `{}`",
+            COLS[col].name
+        );
     }
     columns.sort_unstable();
     let mut unused: Vec<&Parcel> = stage.rows.iter().filter(|row| policy.holds(row)).collect();
     for row in out {
-        let Some(object) = row.as_object() else { return Err(TestCaseError::fail(format!("a row is {row}"))) };
+        let Some(object) = row.as_object() else {
+            return Err(TestCaseError::fail(format!("a row is {row}")));
+        };
         let mut named: Vec<usize> = object.keys().filter_map(|name| col_named(name)).collect();
         named.sort_unstable();
-        prop_assert!(named == columns && object.len() == columns.len(), "a row holds {:?}", object.keys().collect::<Vec<_>>());
-        let source = unused
-            .iter()
-            .position(|parcel| columns.iter().all(|&c| object[COLS[c].name] == policy.presented(c, parcel)));
+        prop_assert!(
+            named == columns && object.len() == columns.len(),
+            "a row holds {:?}",
+            object.keys().collect::<Vec<_>>()
+        );
+        let source = unused.iter().position(|parcel| {
+            columns
+                .iter()
+                .all(|&c| object[COLS[c].name] == policy.presented(c, parcel))
+        });
         let Some(source) = source else {
-            return Err(TestCaseError::fail(format!("{row} is no row of the permitted set, or is shown unveiled")));
+            return Err(TestCaseError::fail(format!(
+                "{row} is no row of the permitted set, or is shown unveiled"
+            )));
         };
         unused.swap_remove(source);
     }
@@ -315,7 +429,15 @@ fn flat(row: &Value) -> Value {
         match value {
             Value::Object(entries) => {
                 for (name, inner) in entries {
-                    walk(&if path.is_empty() { name.clone() } else { format!("{path}.{name}") }, inner, out);
+                    walk(
+                        &if path.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{path}.{name}")
+                        },
+                        inner,
+                        out,
+                    );
                 }
             }
             leaf => drop(out.insert(path.to_owned(), leaf.clone())),
@@ -334,7 +456,12 @@ fn flat(row: &Value) -> Value {
 fn run_everywhere(query: &WireQuery, stage: &Stage<'_>, other: &[Parcel]) -> Checked {
     let changed = with_columns_from(stage.rows, other, &stage.policy.unobservable());
     let elsewhere = stage.over(&changed);
-    let visible: Vec<Parcel> = stage.rows.iter().filter(|row| stage.policy.holds(row)).cloned().collect();
+    let visible: Vec<Parcel> = stage
+        .rows
+        .iter()
+        .filter(|row| stage.policy.holds(row))
+        .cloned()
+        .collect();
     let mut unreadable = stage.rows.clone();
     for row in unreadable.iter_mut().filter(|row| !stage.policy.holds(row)) {
         (row.ratio, row.gain) = (f64::NAN, f32::INFINITY);
@@ -347,25 +474,70 @@ fn run_everywhere(query: &WireQuery, stage: &Stage<'_>, other: &[Parcel]) -> Che
         if let Ok(out) = &rows {
             inside_limits_and_permit(query, stage, out, keyset)?;
         }
-        prop_assert_eq!(&rows, &calm("rows", || elsewhere.rows(query, mode))?, "rows depend on {:?}, {:?}", stage.policy.unobservable(), mode);
+        prop_assert_eq!(
+            &rows,
+            &calm("rows", || elsewhere.rows(query, mode))?,
+            "rows depend on {:?}, {:?}",
+            stage.policy.unobservable(),
+            mode
+        );
         if hidden {
-            prop_assert_eq!(&rows, &calm("rows", || without.rows(query, mode))?, "rows depend on a row outside the scope, {:?}", mode);
-            prop_assert_eq!(&rows, &calm("rows", || poisoned.rows(query, mode))?, "rows read a row outside the scope, {:?}", mode);
+            prop_assert_eq!(
+                &rows,
+                &calm("rows", || without.rows(query, mode))?,
+                "rows depend on a row outside the scope, {:?}",
+                mode
+            );
+            prop_assert_eq!(
+                &rows,
+                &calm("rows", || poisoned.rows(query, mode))?,
+                "rows read a row outside the scope, {:?}",
+                mode
+            );
         }
 
         let nested = calm("nested", || stage.nested(query, mode))?;
-        prop_assert_eq!(&nested.map(|nested| nested.iter().map(flat).collect::<Vec<_>>()), &rows, "flat and nested rows, {:?}", mode);
+        prop_assert_eq!(
+            &nested.map(|nested| nested.iter().map(flat).collect::<Vec<_>>()),
+            &rows,
+            "flat and nested rows, {:?}",
+            mode
+        );
 
         let page = calm("page", || stage.page(query, mode))?;
         if let Ok(page) = &page {
-            prop_assert!(row_limit(query, stage.limits) >= 1 && query.skip.is_none(), "a page of {:?}", (query.take, query.skip));
-            prop_assert_eq!(page.has_more, page.next_cursor.is_some(), "a page {:?}", page);
+            prop_assert!(
+                row_limit(query, stage.limits) >= 1 && query.skip.is_none(),
+                "a page of {:?}",
+                (query.take, query.skip)
+            );
+            prop_assert_eq!(
+                page.has_more,
+                page.next_cursor.is_some(),
+                "a page {:?}",
+                page
+            );
             inside_limits_and_permit(query, stage, &page.items, true)?;
         }
-        prop_assert_eq!(&page, &calm("page", || elsewhere.page(query, mode))?, "a page depends on {:?}", stage.policy.unobservable());
+        prop_assert_eq!(
+            &page,
+            &calm("page", || elsewhere.page(query, mode))?,
+            "a page depends on {:?}",
+            stage.policy.unobservable()
+        );
         if hidden {
-            prop_assert_eq!(&page, &calm("page", || without.page(query, mode))?, "a page depends on a row outside the scope, {:?}", mode);
-            prop_assert_eq!(&page, &calm("page", || poisoned.page(query, mode))?, "a page reads a row outside the scope, {:?}", mode);
+            prop_assert_eq!(
+                &page,
+                &calm("page", || without.page(query, mode))?,
+                "a page depends on a row outside the scope, {:?}",
+                mode
+            );
+            prop_assert_eq!(
+                &page,
+                &calm("page", || poisoned.page(query, mode))?,
+                "a page reads a row outside the scope, {:?}",
+                mode
+            );
         }
     }
     Ok(())
@@ -374,11 +546,18 @@ fn run_everywhere(query: &WireQuery, stage: &Stage<'_>, other: &[Parcel]) -> Che
 /// An answer without the prose of its refusal, which quotes the operand as it was spelled.
 fn without_detail<T>(answer: Answer<T>) -> Answer<T> {
     answer.map_err(|refusal| match refusal {
-        Refusal::Wire(WireError::TypeMismatch { field, expected, .. }) => {
-            Refusal::Wire(WireError::TypeMismatch { field, expected, detail: String::new() })
-        }
+        Refusal::Wire(WireError::TypeMismatch {
+            field, expected, ..
+        }) => Refusal::Wire(WireError::TypeMismatch {
+            field,
+            expected,
+            detail: String::new(),
+        }),
         Refusal::Wire(WireError::ValueOutOfRange { field, .. }) => {
-            Refusal::Wire(WireError::ValueOutOfRange { field, detail: String::new() })
+            Refusal::Wire(WireError::ValueOutOfRange {
+                field,
+                detail: String::new(),
+            })
         }
         other => other,
     })
@@ -396,7 +575,9 @@ fn without_signed_zero(query: &WireQuery) -> WireQuery {
     }
     fn filter(f: &mut WireFilter) {
         match f {
-            WireFilter::And { and: items } | WireFilter::Or { or: items } => items.iter_mut().for_each(filter),
+            WireFilter::And { and: items } | WireFilter::Or { or: items } => {
+                items.iter_mut().for_each(filter)
+            }
             WireFilter::Not { not } => filter(not),
             WireFilter::Predicate { value: operand, .. } => operand.iter_mut().for_each(value),
         }
@@ -409,26 +590,59 @@ fn without_signed_zero(query: &WireQuery) -> WireQuery {
 /// Read a request from text and from the value that text parses to. The two readings are the
 /// same request: equal but for the sign of an integer zero, and answered alike. `text_refuses`
 /// says the JSON reader refuses this text and still reads its value.
-fn read(text: &str, text_refuses: bool, stage: &Stage<'_>) -> Result<[Option<WireQuery>; 2], TestCaseError> {
+fn read(
+    text: &str,
+    text_refuses: bool,
+    stage: &Stage<'_>,
+) -> Result<[Option<WireQuery>; 2], TestCaseError> {
     let from_text = calm("try_from(&str)", || WireQuery::try_from(text))?;
     let from_value = match serde_json::from_str::<Value>(text) {
         Ok(value) => Some(calm("try_from(Value)", || WireQuery::try_from(value))?),
         Err(_) => None,
     };
-    for error in [from_text.as_ref().err(), from_value.as_ref().and_then(|read| read.as_ref().err())].into_iter().flatten() {
-        prop_assert!(is_plain(&error.to_string()), "{}: {:?}", MESSAGE_IS_NOT_PLAIN, error.to_string());
+    for error in [
+        from_text.as_ref().err(),
+        from_value.as_ref().and_then(|read| read.as_ref().err()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        prop_assert!(
+            is_plain(&error.to_string()),
+            "{}: {:?}",
+            MESSAGE_IS_NOT_PLAIN,
+            error.to_string()
+        );
     }
     match (&from_text, &from_value) {
         (Ok(a), Some(Ok(b))) => {
-            prop_assert_eq!(without_signed_zero(a), without_signed_zero(b), "text and value read {} differently", text);
+            prop_assert_eq!(
+                without_signed_zero(a),
+                without_signed_zero(b),
+                "text and value read {} differently",
+                text
+            );
             for &mode in stage.modes() {
-                let (a, b) = (without_detail(stage.rows(a, mode)), without_detail(stage.rows(b, mode)));
-                prop_assert_eq!(a, b, "text and value answer {} differently, {:?}", text, mode);
+                let (a, b) = (
+                    without_detail(stage.rows(a, mode)),
+                    without_detail(stage.rows(b, mode)),
+                );
+                prop_assert_eq!(
+                    a,
+                    b,
+                    "text and value answer {} differently, {:?}",
+                    text,
+                    mode
+                );
             }
         }
         (Err(WireError::Json(_)), Some(Err(WireError::Json(_))) | None) => {}
         (Err(WireError::Json(_)), Some(Ok(_))) if text_refuses => {}
-        _ => return Err(TestCaseError::fail(format!("{text} read as {from_text:?} from text and as {from_value:?} from a value"))),
+        _ => {
+            return Err(TestCaseError::fail(format!(
+                "{text} read as {from_text:?} from text and as {from_value:?} from a value"
+            )));
+        }
     }
     Ok([from_text.ok(), from_value.and_then(Result::ok)])
 }
@@ -436,7 +650,10 @@ fn read(text: &str, text_refuses: bool, stage: &Stage<'_>) -> Result<[Option<Wir
 /// Read a document as text and as a value, then run whatever was read. The JSON reader itself
 /// refuses a text that writes a key twice, and a value of that text keeps the last.
 fn exercise(doc: &J, stage: &Stage<'_>, other: &[Parcel]) -> Checked {
-    for query in read(&doc.text(), doc.repeats_a_key(), stage)?.iter().flatten() {
+    for query in read(&doc.text(), doc.repeats_a_key(), stage)?
+        .iter()
+        .flatten()
+    {
         run_everywhere(query, stage, other)?;
     }
     Ok(())
@@ -444,18 +661,33 @@ fn exercise(doc: &J, stage: &Stage<'_>, other: &[Parcel]) -> Checked {
 
 /// A refusal is one the model expects: a column use the policy refuses, a `take` past the
 /// maximum, or no column left to return.
-fn refused_as_expected(refusal: &Refusal, refused: &Refusals, over: Option<(usize, usize)>) -> Checked {
+fn refused_as_expected(
+    refusal: &Refusal,
+    refused: &Refusals,
+    over: Option<(usize, usize)>,
+) -> Checked {
     match refusal {
         Refusal::Denied(denied) | Refusal::Wire(WireError::AccessDenied(denied)) => {
             let pair = (col_named(&denied.field).expect("a column"), denied.usage);
             prop_assert!(
                 refused.certain.contains(&pair),
-                "denied {:?} of `{}`, which the policy allows; it refuses {:?}", denied.usage, denied.field, refused
+                "denied {:?} of `{}`, which the policy allows; it refuses {:?}",
+                denied.usage,
+                denied.field,
+                refused
             );
         }
-        Refusal::Wire(WireError::TakeExceedsLimit { requested, max }) => prop_assert_eq!(Some((*requested, *max)), over),
-        Refusal::Wire(WireError::EmptyProjection) => prop_assert!(refused.empty_projection, "an empty projection"),
-        other => return Err(TestCaseError::fail(format!("refused with {other:?}; the model expects {refused:?}"))),
+        Refusal::Wire(WireError::TakeExceedsLimit { requested, max }) => {
+            prop_assert_eq!(Some((*requested, *max)), over)
+        }
+        Refusal::Wire(WireError::EmptyProjection) => {
+            prop_assert!(refused.empty_projection, "an empty projection")
+        }
+        other => {
+            return Err(TestCaseError::fail(format!(
+                "refused with {other:?}; the model expects {refused:?}"
+            )));
+        }
     }
     Ok(())
 }
@@ -568,7 +800,8 @@ fn is_run(page: &WireSeekPage, expected: &[Value], start: usize, limit: usize) -
 
 fn parsed(request: &MRequest, cursor: Option<&str>) -> Result<WireQuery, TestCaseError> {
     let text = request.json(cursor).text();
-    WireQuery::try_from(text.as_str()).map_err(|error| TestCaseError::fail(format!("{text} was not read: {error}")))
+    WireQuery::try_from(text.as_str())
+        .map_err(|error| TestCaseError::fail(format!("{text} was not read: {error}")))
 }
 
 /// A cursor a client could send back: key values of the right types that no row need hold, a
@@ -581,16 +814,21 @@ enum Forgery {
 }
 
 fn arb_paging() -> impl Strategy<Value = (WireLimits, MRequest, Forgery)> {
-    let limits = (0usize..6, 0usize..6).prop_map(|(default_take, max_take)| WireLimits { default_take, max_take });
-    limits.prop_flat_map(|limits| (Just(limits), arb_page_request(limits.max_take))).prop_flat_map(|(limits, request)| {
-        let position = || arb_position(&page_keys(&request.order));
-        let forgery = prop_oneof![
-            3 => position().prop_map(Forgery::Position),
-            4 => (position(), arb_bend()).prop_map(|(cells, bend)| Forgery::Bent(cells, bend)),
-            2 => arb_stray_cursor().prop_map(Forgery::Stray),
-        ];
-        (Just(limits), Just(request), forgery)
-    })
+    let limits = (0usize..6, 0usize..6).prop_map(|(default_take, max_take)| WireLimits {
+        default_take,
+        max_take,
+    });
+    limits
+        .prop_flat_map(|limits| (Just(limits), arb_page_request(limits.max_take)))
+        .prop_flat_map(|(limits, request)| {
+            let position = || arb_position(&page_keys(&request.order));
+            let forgery = prop_oneof![
+                3 => position().prop_map(Forgery::Position),
+                4 => (position(), arb_bend()).prop_map(|(cells, bend)| Forgery::Bent(cells, bend)),
+                2 => arb_stray_cursor().prop_map(Forgery::Stray),
+            ];
+            (Just(limits), Just(request), forgery)
+        })
 }
 
 proptest! {
@@ -686,7 +924,19 @@ proptest! {
 // ----------------------------------------------------------------------------
 
 const OPERATORS: [&str; 14] = [
-    "eq", "ne", "lt", "le", "gt", "ge", "in", "contains", "starts_with", "ends_with", "icontains", "ieq", "is_null",
+    "eq",
+    "ne",
+    "lt",
+    "le",
+    "gt",
+    "ge",
+    "in",
+    "contains",
+    "starts_with",
+    "ends_with",
+    "icontains",
+    "ieq",
+    "is_null",
     "is_not_null",
 ];
 
@@ -698,7 +948,10 @@ fn exact(text: &str) -> Option<(bool, String, i64)> {
         None => (false, text.strip_prefix('+').unwrap_or(text)),
     };
     let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
-        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok().filter(|e| e.abs() < 100_000)?),
+        Some((mantissa, exponent)) => (
+            mantissa,
+            exponent.parse::<i64>().ok().filter(|e| e.abs() < 100_000)?,
+        ),
         None => (unsigned, 0),
     };
     let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
@@ -708,7 +961,11 @@ fn exact(text: &str) -> Option<(bool, String, i64)> {
         return Some((false, String::new(), 0));
     }
     let dropped = digits.len() - digits.trim_end_matches('0').len();
-    Some((negative, significant.to_owned(), exponent - fraction.len() as i64 + dropped as i64))
+    Some((
+        negative,
+        significant.to_owned(),
+        exponent - fraction.len() as i64 + dropped as i64,
+    ))
 }
 
 /// Whether a bound parameter is a value the column can hold.
@@ -716,7 +973,9 @@ fn is_of(col: usize, scalar: &Scalar) -> bool {
     let Col { kind, nullable, .. } = COLS[col];
     match (kind, scalar) {
         (_, Scalar::Null) => nullable,
-        (_, Scalar::List(items)) => items.iter().all(|item| !matches!(item, Scalar::List(_) | Scalar::Null) && is_of(col, item)),
+        (_, Scalar::List(items)) => items
+            .iter()
+            .all(|item| !matches!(item, Scalar::List(_) | Scalar::Null) && is_of(col, item)),
         (Kind::U64, Scalar::U64(_)) | (Kind::I64, Scalar::I64(_)) => true,
         (Kind::U8, Scalar::I64(n)) => u8::try_from(*n).is_ok(),
         (Kind::I16, Scalar::I64(n)) => i16::try_from(*n).is_ok(),
@@ -726,7 +985,9 @@ fn is_of(col: usize, scalar: &Scalar) -> bool {
         (Kind::Bool, Scalar::Bool(_)) | (Kind::Text, Scalar::Str(_)) => true,
         (Kind::Char, Scalar::Str(text)) => text.chars().count() == 1,
         (Kind::Gem, Scalar::Sym(symbol)) => GEMS.contains(&symbol.name()),
-        (Kind::Bytes, Scalar::Bytes(_)) | (Kind::Date, Scalar::Date(_)) | (Kind::Time, Scalar::Timestamp(_)) => true,
+        (Kind::Bytes, Scalar::Bytes(_))
+        | (Kind::Date, Scalar::Date(_))
+        | (Kind::Time, Scalar::Timestamp(_)) => true,
         (Kind::Uuid, Scalar::Uuid(_)) | (Kind::Dec, Scalar::Decimal(_)) => true,
         _ => false,
     }
@@ -737,7 +998,10 @@ fn is_of(col: usize, scalar: &Scalar) -> bool {
 /// number must be that number and for a fraction must not be zero.
 fn bound_as_written(col: usize, text: &str, bound: &Scalar) -> Checked {
     let Some(written) = exact(text) else {
-        return Err(TestCaseError::fail(format!("`{}` took {text} as {bound:?}", COLS[col].name)));
+        return Err(TestCaseError::fail(format!(
+            "`{}` took {text} as {bound:?}",
+            COLS[col].name
+        )));
     };
     let same = match bound {
         Scalar::I64(n) => exact(&n.to_string()) == Some(written),
@@ -752,7 +1016,9 @@ fn bound_as_written(col: usize, text: &str, bound: &Scalar) -> Checked {
             };
             let (_, digits, exponent) = &written;
             let kept = if *exponent >= 0 {
-                digits.is_empty() && real.0 == 0.0 || format!("{:.0}", real.0.abs()) == format!("{digits}{}", "0".repeat(*exponent as usize))
+                digits.is_empty() && real.0 == 0.0
+                    || format!("{:.0}", real.0.abs())
+                        == format!("{digits}{}", "0".repeat(*exponent as usize))
             } else {
                 real.0 != 0.0
             };
@@ -774,15 +1040,26 @@ fn year_spelled(text: &str) -> Option<(i128, &str)> {
         _ => (1, text),
     };
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    let year: i128 = rest[..digits].parse().ok().filter(|year| digits >= 4 && *year <= 6_000_000)?;
+    let year: i128 = rest[..digits]
+        .parse()
+        .ok()
+        .filter(|year| digits >= 4 && *year <= 6_000_000)?;
     Some((sign * year, &rest[digits - 4..]))
 }
 
 /// The year, month and day a literal writes.
 fn day_spelled(text: &str) -> Option<(i64, u32, u32)> {
     let (year, rest) = year_spelled(text)?;
-    let field = |from: usize, to: usize| rest.get(from..to)?.parse::<u32>().ok().filter(|_| rest.is_char_boundary(from));
-    let marked = rest.len() == 10 && rest.as_bytes()[4] == b'-' && rest.as_bytes()[7] == b'-' && rest.bytes().skip(5).all(|b| b != b'+');
+    let field = |from: usize, to: usize| {
+        rest.get(from..to)?
+            .parse::<u32>()
+            .ok()
+            .filter(|_| rest.is_char_boundary(from))
+    };
+    let marked = rest.len() == 10
+        && rest.as_bytes()[4] == b'-'
+        && rest.as_bytes()[7] == b'-'
+        && rest.bytes().skip(5).all(|b| b != b'+');
     marked.then_some((year as i64, field(5, 7)?, field(8, 10)?))
 }
 
@@ -790,9 +1067,19 @@ fn day_spelled(text: &str) -> Option<(i64, u32, u32)> {
 /// no instant, names a time no clock shows, or holds more than microseconds.
 fn instant(text: &str) -> Option<i128> {
     let (year, text) = year_spelled(text)?;
-    let number = |text: &str| text.bytes().try_fold(0i128, |n, digit| digit.is_ascii_digit().then(|| n * 10 + i128::from(digit - b'0')));
+    let number = |text: &str| {
+        text.bytes().try_fold(0i128, |n, digit| {
+            digit
+                .is_ascii_digit()
+                .then(|| n * 10 + i128::from(digit - b'0'))
+        })
+    };
     let field = |from: usize, to: usize| number(text.get(from..to)?);
-    let mark = |at: usize, marks: &[u8]| text.as_bytes().get(at).is_some_and(|byte| marks.contains(byte));
+    let mark = |at: usize, marks: &[u8]| {
+        text.as_bytes()
+            .get(at)
+            .is_some_and(|byte| marks.contains(byte))
+    };
     if !(mark(4, b"-") && mark(7, b"-") && mark(10, b"Tt") && mark(13, b":") && mark(16, b":")) {
         return None;
     }
@@ -822,14 +1109,40 @@ fn instant(text: &str) -> Option<i128> {
         _ => return None,
     };
     let leap = |year: i128| year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let lengths = [31, if leap(year) { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    if !(1..=12).contains(&month) || day < 1 || day > lengths[month as usize - 1] || hour > 23 || minute > 59 || second > 59 {
+    let lengths = [
+        31,
+        if leap(year) { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if !(1..=12).contains(&month)
+        || day < 1
+        || day > lengths[month as usize - 1]
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
         return None;
     }
     let year_days = |year: i128| if leap(year) { 366 } else { 365 };
-    let since_1970: i128 = if year >= 1970 { (1970..year).map(year_days).sum() } else { -(year..1970).map(year_days).sum::<i128>() };
+    let since_1970: i128 = if year >= 1970 {
+        (1970..year).map(year_days).sum()
+    } else {
+        -(year..1970).map(year_days).sum::<i128>()
+    };
     let days = since_1970 + lengths[..month as usize - 1].iter().sum::<i128>() + day - 1;
-    Some((days * 86_400 + hour * 3_600 + minute * 60 + second - offset) * 1_000_000 + number(&padded[..6])?)
+    Some(
+        (days * 86_400 + hour * 3_600 + minute * 60 + second - offset) * 1_000_000
+            + number(&padded[..6])?,
+    )
 }
 
 /// An accepted literal is bound as the value it spells. A number is taken as a number and a
@@ -851,22 +1164,42 @@ fn bound_as_spelled(col: usize, written: &J, bound: &Scalar) -> Checked {
         (J::Str(text), Scalar::Decimal(decimal)) => {
             let numeral = text.trim();
             let digits = numeral.bytes().filter(u8::is_ascii_digit).count();
-            let plain = numeral.bytes().all(|byte| byte.is_ascii_digit() || b"+-.eE".contains(&byte));
-            digits > 0 && plain && exact(numeral).is_some_and(|written| Some(written) == exact(&decimal.to_string()))
+            let plain = numeral
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || b"+-.eE".contains(&byte));
+            digits > 0
+                && plain
+                && exact(numeral)
+                    .is_some_and(|written| Some(written) == exact(&decimal.to_string()))
         }
         // Bytes are hex, with or without `0x`. Padded base64 is read only after `base64:`.
         (J::Str(text), Scalar::Bytes(bytes)) => match text.strip_prefix("base64:") {
             Some(encoded) => encoded == base64(bytes, BASE64_STD, true),
-            None => text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text).to_lowercase() == hex_text(bytes),
+            None => {
+                text.strip_prefix("0x")
+                    .or_else(|| text.strip_prefix("0X"))
+                    .unwrap_or(text)
+                    .to_lowercase()
+                    == hex_text(bytes)
+            }
         },
         _ => false,
     };
-    prop_assert!(same, "`{}` took {:?} as {:?}", COLS[col].name, written, bound);
+    prop_assert!(
+        same,
+        "`{}` took {:?} as {:?}",
+        COLS[col].name,
+        written,
+        bound
+    );
     Ok(())
 }
 
 fn leaf(col: usize, op: &str, operand: Option<J>) -> J {
-    let mut entries = vec![("field".to_owned(), J::str(COLS[col].name)), ("op".to_owned(), J::str(op))];
+    let mut entries = vec![
+        ("field".to_owned(), J::str(COLS[col].name)),
+        ("op".to_owned(), J::str(op)),
+    ];
     entries.extend(operand.map(|value| ("value".to_owned(), value)));
     J::Obj(entries)
 }
@@ -1004,7 +1337,11 @@ fn words(value: &Value, out: &mut Vec<String>) {
 }
 
 fn names(list: &Value) -> Vec<&str> {
-    list.as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
 }
 
 /// A well-formed operand for one operator on a column of this kind.
@@ -1146,9 +1483,18 @@ const WRAPS: [(&str, Wrap); 4] = [
 /// A request whose filter is `levels` deep around one comparison, and whether the nesting
 /// negates that comparison.
 fn nested(levels: usize, wrap: Wrap) -> (Value, bool) {
-    let filter = (1..levels).fold(json!({ "field": "live", "op": "eq", "value": true }), |inner, level| wrap(level, inner));
-    let negations = serde_json::to_string(&filter).unwrap().matches("\"not\"").count();
-    (json!({ "filter": filter, "select": ["id"], "order_by": [{ "field": "id" }] }), negations % 2 == 1)
+    let filter = (1..levels).fold(
+        json!({ "field": "live", "op": "eq", "value": true }),
+        |inner, level| wrap(level, inner),
+    );
+    let negations = serde_json::to_string(&filter)
+        .unwrap()
+        .matches("\"not\"")
+        .count();
+    (
+        json!({ "filter": filter, "select": ["id"], "order_by": [{ "field": "id" }] }),
+        negations % 2 == 1,
+    )
 }
 
 fn three_parcels() -> Vec<Parcel> {
@@ -1171,13 +1517,18 @@ fn three_parcels() -> Vec<Parcel> {
         seen: None,
         uid: Uuid::from_u128(id.into()),
         price: Decimal::new(125, 2),
-        depot: Depot { region: "north".into(), bay: None },
+        depot: Depot {
+            region: "north".into(),
+            bay: None,
+        },
     };
     vec![parcel(1, true), parcel(2, false), parcel(3, true)]
 }
 
 fn ids(rows: &[Value]) -> Vec<u64> {
-    rows.iter().map(|row| row["id"].as_u64().expect("an id")).collect()
+    rows.iter()
+        .map(|row| row["id"].as_u64().expect("an id"))
+        .collect()
 }
 
 fn open_rows(query: &WireQuery, rows: &Vec<Parcel>, limits: WireLimits) -> Answer<Vec<Value>> {
@@ -1190,31 +1541,53 @@ fn a_filter_nests_sixty_four_levels_and_no_deeper() {
     for (name, wrap) in WRAPS {
         for levels in [1, 2, 3, 63, MAX_FILTER_DEPTH] {
             let (doc, negated) = nested(levels, wrap);
-            let query = WireQuery::try_from(doc).unwrap_or_else(|error| panic!("{levels} levels of `{name}`: {error}"));
+            let query = WireQuery::try_from(doc)
+                .unwrap_or_else(|error| panic!("{levels} levels of `{name}`: {error}"));
             assert_eq!(filter_depth(query.filter.as_ref().unwrap()), levels);
             let expected: Vec<u64> = if negated { vec![2] } else { vec![1, 3] };
-            assert_eq!(open_rows(&query, &rows, WireLimits::default()).map(|out| ids(&out)), Ok(expected.clone()), "{levels} levels of `{name}`");
-            let page = Stage::new(&rows, &Policy::open(), WireLimits::default()).page(&query, Mode::Argument).map(|page| ids(&page.items));
+            assert_eq!(
+                open_rows(&query, &rows, WireLimits::default()).map(|out| ids(&out)),
+                Ok(expected.clone()),
+                "{levels} levels of `{name}`"
+            );
+            let page = Stage::new(&rows, &Policy::open(), WireLimits::default())
+                .page(&query, Mode::Argument)
+                .map(|page| ids(&page.items));
             assert_eq!(page, Ok(expected), "a page of {levels} levels of `{name}`");
         }
         for levels in [MAX_FILTER_DEPTH + 1, MAX_FILTER_DEPTH + 2, 100] {
             let (doc, _) = nested(levels, wrap);
             let text = serde_json::to_string(&doc).unwrap();
             for read in [WireQuery::try_from(doc), WireQuery::try_from(text.as_str())] {
-                assert!(matches!(read, Err(WireError::Json(_))), "{levels} levels of `{name}` read as {read:?}");
+                assert!(
+                    matches!(read, Err(WireError::Json(_))),
+                    "{levels} levels of `{name}` read as {read:?}"
+                );
             }
         }
     }
     // As text, the levels that fit inside the JSON reader's own nesting limit read the same,
     // and a chain of `and` or `or` one level deeper is refused by that reader.
-    for (name, wrap, levels) in [("not", WRAPS[0].1, MAX_FILTER_DEPTH), ("mixed", WRAPS[3].1, MAX_FILTER_DEPTH), ("and", WRAPS[1].1, 63), ("or", WRAPS[2].1, 63)] {
+    for (name, wrap, levels) in [
+        ("not", WRAPS[0].1, MAX_FILTER_DEPTH),
+        ("mixed", WRAPS[3].1, MAX_FILTER_DEPTH),
+        ("and", WRAPS[1].1, 63),
+        ("or", WRAPS[2].1, 63),
+    ] {
         let (doc, _) = nested(levels, wrap);
         let text = serde_json::to_string(&doc).unwrap();
-        assert_eq!(WireQuery::try_from(text.as_str()), WireQuery::try_from(doc), "{levels} levels of `{name}`");
+        assert_eq!(
+            WireQuery::try_from(text.as_str()),
+            WireQuery::try_from(doc),
+            "{levels} levels of `{name}`"
+        );
     }
     for (name, wrap) in [("and", WRAPS[1].1), ("or", WRAPS[2].1)] {
         let text = serde_json::to_string(&nested(MAX_FILTER_DEPTH, wrap).0).unwrap();
-        assert!(matches!(WireQuery::try_from(text.as_str()), Err(WireError::Json(_))), "64 levels of `{name}` as text");
+        assert!(
+            matches!(WireQuery::try_from(text.as_str()), Err(WireError::Json(_))),
+            "64 levels of `{name}` as text"
+        );
     }
 }
 
@@ -1226,9 +1599,18 @@ fn a_filter_at_the_depth_limit_runs_on_a_one_megabyte_stack() {
             let (doc, negated) = nested(MAX_FILTER_DEPTH, wrap);
             let query = WireQuery::try_from(doc).unwrap();
             let expected: Vec<u64> = if negated { vec![2] } else { vec![1, 3] };
-            assert_eq!(open_rows(&query, &rows, WireLimits::default()).map(|out| ids(&out)), Ok(expected.clone()), "`{name}`");
-            let guarded = Stage::new(&rows, &Policy::open(), WireLimits::default()).page(&query, Mode::Both);
-            assert_eq!(guarded.map(|page| ids(&page.items)), Ok(expected), "`{name}`");
+            assert_eq!(
+                open_rows(&query, &rows, WireLimits::default()).map(|out| ids(&out)),
+                Ok(expected.clone()),
+                "`{name}`"
+            );
+            let guarded =
+                Stage::new(&rows, &Policy::open(), WireLimits::default()).page(&query, Mode::Both);
+            assert_eq!(
+                guarded.map(|page| ids(&page.items)),
+                Ok(expected),
+                "`{name}`"
+            );
         }
     });
     run.unwrap().join().expect("a filter 64 levels deep ran");
@@ -1241,48 +1623,128 @@ fn the_lists_of_a_filter_hold_1024_values_together() {
     let run = |filter: Value| {
         let doc = json!({ "filter": filter, "select": ["id"] });
         let text = serde_json::to_string(&doc).unwrap();
-        let (by_value, by_text) = (WireQuery::try_from(doc).unwrap(), WireQuery::try_from(text.as_str()).unwrap());
+        let (by_value, by_text) = (
+            WireQuery::try_from(doc).unwrap(),
+            WireQuery::try_from(text.as_str()).unwrap(),
+        );
         assert_eq!(by_value, by_text);
         open_rows(&by_value, &rows, WireLimits::default()).map(|out| ids(&out))
     };
-    let too_many = |field: &str| Err(Refusal::Wire(WireError::TooManyListValues { field: field.into(), max: MAX_IN_VALUES }));
+    let too_many = |field: &str| {
+        Err(Refusal::Wire(WireError::TooManyListValues {
+            field: field.into(),
+            max: MAX_IN_VALUES,
+        }))
+    };
 
     assert_eq!(run(list("id", MAX_IN_VALUES - 1)), Ok(vec![1, 2, 3]));
     assert_eq!(run(list("id", MAX_IN_VALUES)), Ok(vec![1, 2, 3]));
     assert_eq!(run(list("id", MAX_IN_VALUES + 1)), too_many("id"));
-    assert_eq!(run(json!({ "field": "id", "op": "in", "value": vec![1; MAX_IN_VALUES] })), Ok(vec![1]));
-    assert_eq!(run(json!({ "field": "id", "op": "in", "value": vec![1; MAX_IN_VALUES + 1] })), too_many("id"));
-    assert_eq!(run(json!({ "or": [list("id", 512), list("weight", 512)] })), Ok(vec![1, 2, 3]));
-    assert_eq!(run(json!({ "or": [list("id", 512), list("weight", 513)] })), too_many("weight"));
-    assert_eq!(run(json!({ "not": { "and": [list("slot", 1), { "not": list("id", MAX_IN_VALUES) }] } })), too_many("id"));
+    assert_eq!(
+        run(json!({ "field": "id", "op": "in", "value": vec![1; MAX_IN_VALUES] })),
+        Ok(vec![1])
+    );
+    assert_eq!(
+        run(json!({ "field": "id", "op": "in", "value": vec![1; MAX_IN_VALUES + 1] })),
+        too_many("id")
+    );
+    assert_eq!(
+        run(json!({ "or": [list("id", 512), list("weight", 512)] })),
+        Ok(vec![1, 2, 3])
+    );
+    assert_eq!(
+        run(json!({ "or": [list("id", 512), list("weight", 513)] })),
+        too_many("weight")
+    );
+    assert_eq!(
+        run(json!({ "not": { "and": [list("slot", 1), { "not": list("id", MAX_IN_VALUES) }] } })),
+        too_many("id")
+    );
     let spread = |lists: usize| json!({ "or": (0..lists).map(|_| json!({ "not": { "and": [list("tenant", 4)] } })).collect::<Vec<_>>() });
     assert_eq!(run(spread(MAX_IN_VALUES / 4)), Ok(vec![]));
     assert_eq!(run(spread(MAX_IN_VALUES / 4 + 1)), too_many("tenant"));
     // Other comparisons beside a full list are still accepted.
-    assert_eq!(run(json!({ "and": [list("id", MAX_IN_VALUES), { "field": "weight", "op": "eq", "value": 1 }, { "field": "slot", "op": "ne", "value": 7 }] })), Ok(vec![1, 2, 3]));
+    assert_eq!(
+        run(
+            json!({ "and": [list("id", MAX_IN_VALUES), { "field": "weight", "op": "eq", "value": 1 }, { "field": "slot", "op": "ne", "value": 7 }] })
+        ),
+        Ok(vec![1, 2, 3])
+    );
 }
 
 #[test]
 fn a_request_returns_no_more_rows_than_its_limits_allow() {
-    let rows: Vec<Parcel> = (0..10).flat_map(|_| three_parcels()).zip(0u64..).map(|(mut parcel, id)| {
-        parcel.id = id;
-        parcel
-    }).collect();
-    let run = |doc: Value, limits: WireLimits| open_rows(&WireQuery::try_from(doc).unwrap(), &rows, limits).map(|out| out.len());
-    let limits = WireLimits { default_take: 3, max_take: 5 };
-    let over = |requested: usize, max: usize| Err(Refusal::Wire(WireError::TakeExceedsLimit { requested, max }));
+    let rows: Vec<Parcel> = (0..10)
+        .flat_map(|_| three_parcels())
+        .zip(0u64..)
+        .map(|(mut parcel, id)| {
+            parcel.id = id;
+            parcel
+        })
+        .collect();
+    let run = |doc: Value, limits: WireLimits| {
+        open_rows(&WireQuery::try_from(doc).unwrap(), &rows, limits).map(|out| out.len())
+    };
+    let limits = WireLimits {
+        default_take: 3,
+        max_take: 5,
+    };
+    let over = |requested: usize, max: usize| {
+        Err(Refusal::Wire(WireError::TakeExceedsLimit {
+            requested,
+            max,
+        }))
+    };
     assert_eq!(run(json!({}), limits), Ok(3));
     assert_eq!(run(json!({ "take": 5 }), limits), Ok(5));
     assert_eq!(run(json!({ "take": 0 }), limits), Ok(0));
     assert_eq!(run(json!({ "take": 6 }), limits), over(6, 5));
-    assert_eq!(run(json!({ "take": usize::MAX }), limits), over(usize::MAX, 5));
+    assert_eq!(
+        run(json!({ "take": usize::MAX }), limits),
+        over(usize::MAX, 5)
+    );
     assert_eq!(run(json!({ "skip": usize::MAX, "take": 5 }), limits), Ok(0));
     assert_eq!(run(json!({ "skip": 28 }), limits), Ok(2));
     // A default above the maximum is the maximum.
-    assert_eq!(run(json!({}), WireLimits { default_take: 9, max_take: 5 }), Ok(5));
-    assert_eq!(run(json!({}), WireLimits { default_take: usize::MAX, max_take: 0 }), Ok(0));
-    assert_eq!(run(json!({ "take": 1 }), WireLimits { default_take: 9, max_take: 0 }), over(1, 0));
-    for count in ["18446744073709551616", "-1", "1.5", "\"1\"", "null", "[1]", "1e400"] {
+    assert_eq!(
+        run(
+            json!({}),
+            WireLimits {
+                default_take: 9,
+                max_take: 5
+            }
+        ),
+        Ok(5)
+    );
+    assert_eq!(
+        run(
+            json!({}),
+            WireLimits {
+                default_take: usize::MAX,
+                max_take: 0
+            }
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        run(
+            json!({ "take": 1 }),
+            WireLimits {
+                default_take: 9,
+                max_take: 0
+            }
+        ),
+        over(1, 0)
+    );
+    for count in [
+        "18446744073709551616",
+        "-1",
+        "1.5",
+        "\"1\"",
+        "null",
+        "[1]",
+        "1e400",
+    ] {
         for key in ["take", "skip"] {
             let text = format!(r#"{{"{key}":{count}}}"#);
             match WireQuery::try_from(text.as_str()) {
@@ -1297,9 +1759,21 @@ fn a_request_returns_no_more_rows_than_its_limits_allow() {
 #[test]
 fn a_field_sorts_once_and_is_selected_once() {
     let rows = three_parcels();
-    let keys = |names: &[&str]| names.iter().map(|name| json!({ "field": name })).collect::<Vec<_>>();
+    let keys = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| json!({ "field": name }))
+            .collect::<Vec<_>>()
+    };
     let all: Vec<&str> = COLS.iter().map(|col| col.name).collect();
-    let run = |doc: Value| open_rows(&WireQuery::try_from(doc).unwrap(), &rows, WireLimits::default()).map(|out| out.len());
+    let run = |doc: Value| {
+        open_rows(
+            &WireQuery::try_from(doc).unwrap(),
+            &rows,
+            WireLimits::default(),
+        )
+        .map(|out| out.len())
+    };
     assert_eq!(run(json!({ "order_by": keys(&all) })), Ok(3));
     assert_eq!(run(json!({ "select": all })), Ok(3));
     for (i, col) in COLS.iter().enumerate() {
@@ -1307,13 +1781,28 @@ fn a_field_sorts_once_and_is_selected_once() {
         twice.insert((i * 7) % all.len(), col.name);
         let mut order = keys(&twice);
         order[(i * 7) % all.len()]["dir"] = json!("desc");
-        assert_eq!(run(json!({ "order_by": order.clone() })), Err(Refusal::Wire(WireError::DuplicateSort(col.name.into()))));
+        assert_eq!(
+            run(json!({ "order_by": order.clone() })),
+            Err(Refusal::Wire(WireError::DuplicateSort(col.name.into())))
+        );
         let page = WireQuery::try_from(json!({ "order_by": order })).unwrap();
-        let page = Stage::new(&rows, &Policy::open(), WireLimits::default()).page(&page, Mode::Argument);
-        assert_eq!(page, Err(Refusal::Wire(WireError::DuplicateSort(col.name.into()))));
-        assert_eq!(run(json!({ "select": twice })), Err(Refusal::Wire(WireError::DuplicateProjection(col.name.into()))));
+        let page =
+            Stage::new(&rows, &Policy::open(), WireLimits::default()).page(&page, Mode::Argument);
+        assert_eq!(
+            page,
+            Err(Refusal::Wire(WireError::DuplicateSort(col.name.into())))
+        );
+        assert_eq!(
+            run(json!({ "select": twice })),
+            Err(Refusal::Wire(WireError::DuplicateProjection(
+                col.name.into()
+            )))
+        );
     }
-    assert_eq!(run(json!({ "select": [] })), Err(Refusal::Wire(WireError::EmptyProjection)));
+    assert_eq!(
+        run(json!({ "select": [] })),
+        Err(Refusal::Wire(WireError::EmptyProjection))
+    );
 }
 
 // ----------------------------------------------------------------------------
@@ -1335,15 +1824,37 @@ fn a_negative_zero_is_zero_on_every_numeric_column() {
     rows[0].seen = Some(Timestamp::from_micros(0));
     rows[0].price = Decimal::new(0, 0);
     rows[0].depot.bay = Some(0);
-    for field in ["id", "tenant", "weight", "slot", "ratio", "gain", "bonus", "seen", "price", "depot.bay"] {
+    for field in [
+        "id",
+        "tenant",
+        "weight",
+        "slot",
+        "ratio",
+        "gain",
+        "bonus",
+        "seen",
+        "price",
+        "depot.bay",
+    ] {
         for zero in ["-0", "0"] {
-            for op in [format!(r#""eq","value":{zero}"#), format!(r#""in","value":[{zero}]"#)] {
-                let text = format!(r#"{{"filter":{{"field":"{field}","op":{op}}},"select":["uid"]}}"#);
+            for op in [
+                format!(r#""eq","value":{zero}"#),
+                format!(r#""in","value":[{zero}]"#),
+            ] {
+                let text =
+                    format!(r#"{{"filter":{{"field":"{field}","op":{op}}},"select":["uid"]}}"#);
                 let by_text = WireQuery::try_from(text.as_str()).unwrap();
-                let by_value = WireQuery::try_from(serde_json::from_str::<Value>(&text).unwrap()).unwrap();
+                let by_value =
+                    WireQuery::try_from(serde_json::from_str::<Value>(&text).unwrap()).unwrap();
                 for query in [by_text, by_value] {
                     let found = open_rows(&query, &rows, WireLimits::default());
-                    assert_eq!(found, Ok(vec![json!({ "uid": "00000000-0000-0000-0000-000000000001" })]), "{text}");
+                    assert_eq!(
+                        found,
+                        Ok(vec![
+                            json!({ "uid": "00000000-0000-0000-0000-000000000001" })
+                        ]),
+                        "{text}"
+                    );
                 }
             }
         }
@@ -1356,16 +1867,43 @@ fn a_negative_zero_is_zero_on_every_numeric_column() {
 fn a_string_that_is_no_decimal_is_a_type_mismatch_whatever_it_says() {
     let rows = three_parcels();
     let run = |literal: &str| {
-        let query = WireQuery::try_from(json!({ "filter": { "field": "price", "op": "eq", "value": literal } })).unwrap();
+        let query = WireQuery::try_from(
+            json!({ "filter": { "field": "price", "op": "eq", "value": literal } }),
+        )
+        .unwrap();
         open_rows(&query, &rows, WireLimits::default()).map(|out| out.len())
     };
-    for literal in ["range", "scale", "strange", "out of range", "scaled", "1 scale", "e", "1e", "--1", "1.2.3", "", "junk"] {
+    for literal in [
+        "range",
+        "scale",
+        "strange",
+        "out of range",
+        "scaled",
+        "1 scale",
+        "e",
+        "1e",
+        "--1",
+        "1.2.3",
+        "",
+        "junk",
+    ] {
         let reply = run(literal);
-        assert!(matches!(&reply, Err(Refusal::Wire(WireError::TypeMismatch { field, .. })) if field == "price"), "`{literal}` is {reply:?}");
+        assert!(
+            matches!(&reply, Err(Refusal::Wire(WireError::TypeMismatch { field, .. })) if field == "price"),
+            "`{literal}` is {reply:?}"
+        );
     }
-    for literal in ["1e400", "1e-40", "79228162514264337593543950336", "0.00000000000000000000000000001"] {
+    for literal in [
+        "1e400",
+        "1e-40",
+        "79228162514264337593543950336",
+        "0.00000000000000000000000000001",
+    ] {
         let reply = run(literal);
-        assert!(matches!(&reply, Err(Refusal::Wire(WireError::ValueOutOfRange { field, .. })) if field == "price"), "`{literal}` is {reply:?}");
+        assert!(
+            matches!(&reply, Err(Refusal::Wire(WireError::ValueOutOfRange { field, .. })) if field == "price"),
+            "`{literal}` is {reply:?}"
+        );
     }
     for literal in ["1.25", "+1.250", " 125e-2 ", "0.0125E2"] {
         assert_eq!(run(literal), Ok(3), "`{literal}`");
@@ -1378,8 +1916,13 @@ fn a_string_that_is_no_decimal_is_a_type_mismatch_whatever_it_says() {
 fn a_byte_literal_without_a_prefix_is_hex() {
     let rows = three_parcels();
     let bound = |literal: &str| {
-        let query = WireQuery::try_from(json!({ "filter": { "field": "blob", "op": "eq", "value": literal } })).unwrap();
-        query.compile::<Parcel>().map(|compiled| compiled.params_unredacted().to_vec())
+        let query = WireQuery::try_from(
+            json!({ "filter": { "field": "blob", "op": "eq", "value": literal } }),
+        )
+        .unwrap();
+        query
+            .compile::<Parcel>()
+            .map(|compiled| compiled.params_unredacted().to_vec())
     };
     let bytes = |bytes: &[u8]| Ok(vec![Scalar::Bytes(bytes.to_vec())]);
     for (literal, expected) in [
@@ -1394,18 +1937,35 @@ fn a_byte_literal_without_a_prefix_is_hex() {
         assert_eq!(bound(literal), bytes(expected), "`{literal}`");
     }
     for literal in ["q80=", "AAA=", "Zm9v", "base64:q80", "0xq80=", "abc"] {
-        assert!(matches!(bound(literal), Err(WireError::TypeMismatch { .. })), "`{literal}` is {:?}", bound(literal));
+        assert!(
+            matches!(bound(literal), Err(WireError::TypeMismatch { .. })),
+            "`{literal}` is {:?}",
+            bound(literal)
+        );
     }
     // A returned value is a literal for the same bytes.
-    let returned = open_rows(&WireQuery::try_from(r#"{"select":["blob"],"take":1}"#).unwrap(), &rows, WireLimits::default()).unwrap();
-    assert_eq!(bound(returned[0]["blob"].as_str().unwrap()), bytes(&rows[0].blob));
+    let returned = open_rows(
+        &WireQuery::try_from(r#"{"select":["blob"],"take":1}"#).unwrap(),
+        &rows,
+        WireLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        bound(returned[0]["blob"].as_str().unwrap()),
+        bytes(&rows[0].blob)
+    );
 }
 
 /// A key column that may be sorted, projected and used as a cursor, and not filtered.
 fn no_filter_on_the_key() -> Policy {
     let mut rules = vec![model::Rule::OPEN; COLS.len()];
     rules[ID].filter = Decision::Deny;
-    Policy { scope: Scope::All, rules: Some(rules), strict: false, beside: None }
+    Policy {
+        scope: Scope::All,
+        rules: Some(rules),
+        strict: false,
+        beside: None,
+    }
 }
 
 /// Resuming after a cursor is a use of the cursor, so every page of a key that refuses a
@@ -1414,12 +1974,20 @@ fn no_filter_on_the_key() -> Policy {
 fn a_page_that_was_served_can_be_followed() {
     let (rows, policy) = (three_parcels(), no_filter_on_the_key());
     let stage = Stage::new(&rows, &policy, WireLimits::default());
-    let first = WireQuery::try_from(r#"{"order_by":[{"field":"id"}],"select":["id"],"take":2}"#).unwrap();
+    let first =
+        WireQuery::try_from(r#"{"order_by":[{"field":"id"}],"select":["id"],"take":2}"#).unwrap();
     for mode in MODES {
         let page = stage.page(&first, mode).expect("the first page");
         assert_eq!((ids(&page.items), page.has_more), (vec![1, 2], true));
-        let next = WireQuery { cursor: page.next_cursor, ..first.clone() };
-        assert_eq!(stage.page(&next, mode).map(|page| ids(&page.items)), Ok(vec![3]), "{mode:?}");
+        let next = WireQuery {
+            cursor: page.next_cursor,
+            ..first.clone()
+        };
+        assert_eq!(
+            stage.page(&next, mode).map(|page| ids(&page.items)),
+            Ok(vec![3]),
+            "{mode:?}"
+        );
     }
 }
 
@@ -1427,7 +1995,12 @@ fn a_page_that_was_served_can_be_followed() {
 fn no_filter_on_the_gem() -> Policy {
     let mut rules = vec![model::Rule::OPEN; COLS.len()];
     rules[col_named("gem").unwrap()].filter = Decision::Deny;
-    Policy { scope: Scope::All, rules: Some(rules), strict: false, beside: None }
+    Policy {
+        scope: Scope::All,
+        rules: Some(rules),
+        strict: false,
+        beside: None,
+    }
 }
 
 /// A request is checked against its compiling grant before parsing operands.
@@ -1437,19 +2010,40 @@ fn compilation_and_execution_each_enforce_their_own_grant() {
     let (rows, policy) = (three_parcels(), no_filter_on_the_gem());
     let stage = Stage::new(&rows, &policy, WireLimits::default());
     let refused = WireQuery::try_from(r#"{"filter":{"field":"gem","op":"is_null"}}"#).unwrap();
-    let wrong = WireQuery::try_from(r#"{"filter":{"field":"gem","op":"eq","value":"Granite"}}"#).unwrap();
+    let wrong =
+        WireQuery::try_from(r#"{"filter":{"field":"gem","op":"eq","value":"Granite"}}"#).unwrap();
     for mode in [Mode::Argument, Mode::Both] {
         let reply = stage.rows(&wrong, mode);
-        assert!(matches!(&reply, Err(Refusal::Denied(denied)) if denied.field == "gem"), "{mode:?} replied {reply:?}");
+        assert!(
+            matches!(&reply, Err(Refusal::Denied(denied)) if denied.field == "gem"),
+            "{mode:?} replied {reply:?}"
+        );
         assert_eq!(reply, stage.rows(&refused, mode), "{mode:?}");
-        assert_eq!(stage.page(&wrong, mode).err(), reply.err(), "a page, {mode:?}");
+        assert_eq!(
+            stage.page(&wrong, mode).err(),
+            reply.err(),
+            "a page, {mode:?}"
+        );
     }
     // Compiling is a step of its own and knows only the permit it is given.
-    assert!(matches!(stage.permit.answers(stage.limits).compile(&wrong), Err(WireError::AccessDenied(_))));
-    assert!(matches!(Permit::<Parcel>::unrestricted().answers(stage.limits).compile(&wrong), Err(WireError::TypeMismatch { .. })));
-    let q = Permit::<Parcel>::unrestricted().answers(stage.limits).compile(&refused).unwrap();
+    assert!(matches!(
+        stage.permit.answers(stage.limits).compile(&wrong),
+        Err(WireError::AccessDenied(_))
+    ));
+    assert!(matches!(
+        Permit::<Parcel>::unrestricted()
+            .answers(stage.limits)
+            .compile(&wrong),
+        Err(WireError::TypeMismatch { .. })
+    ));
+    let q = Permit::<Parcel>::unrestricted()
+        .answers(stage.limits)
+        .compile(&refused)
+        .unwrap();
     let unread = rows.under(&stage.permit).ask(&q);
-    assert!(matches!(unread, Err(WireExecError::Wire(WireError::AccessDenied(ref d))) if d.field == "gem" && d.usage == ColumnUsage::Filter));
+    assert!(
+        matches!(unread, Err(WireExecError::Wire(WireError::AccessDenied(ref d))) if d.field == "gem" && d.usage == ColumnUsage::Filter)
+    );
 }
 
 /// A day or an instant a row returns is one a request can ask for, in any year. A year
@@ -1457,7 +2051,10 @@ fn compilation_and_execution_each_enforce_their_own_grant() {
 #[test]
 fn a_day_that_was_returned_can_be_asked_for() {
     let limits = WireLimits::default();
-    let first = WireQuery::try_from(r#"{"filter":{"field":"id","op":"eq","value":1},"select":["day","seen"]}"#).unwrap();
+    let first = WireQuery::try_from(
+        r#"{"filter":{"field":"id","op":"eq","value":1},"select":["day","seen"]}"#,
+    )
+    .unwrap();
     for (year, day, seen) in [
         (-1, "-0001-01-01", "-0001-01-01T00:00:00.000000Z"),
         (0, "0000-01-01", "0000-01-01T00:00:00.000000Z"),
@@ -1471,17 +2068,36 @@ fn a_day_that_was_returned_can_be_asked_for() {
         assert_eq!(returned, [json!({ "day": day, "seen": seen })]);
         for field in ["day", "seen"] {
             let asked = WireQuery::try_from(json!({ "filter": { "field": field, "op": "eq", "value": returned[0][field] }, "select": ["id"] })).unwrap();
-            assert_eq!(open_rows(&asked, &rows, limits).map(|out| ids(&out)), Ok(vec![1]), "`{field}` was returned as {}", returned[0][field]);
+            assert_eq!(
+                open_rows(&asked, &rows, limits).map(|out| ids(&out)),
+                Ok(vec![1]),
+                "`{field}` was returned as {}",
+                returned[0][field]
+            );
         }
     }
     // A year too large for any day is out of range, and a year of three digits is no date.
     let ask = |day: &str| {
-        let query = WireQuery::try_from(json!({ "filter": { "field": "day", "op": "eq", "value": day } })).unwrap();
+        let query =
+            WireQuery::try_from(json!({ "filter": { "field": "day", "op": "eq", "value": day } }))
+                .unwrap();
         open_rows(&query, &three_parcels(), limits)
     };
-    assert!(matches!(ask("99999999999-01-01"), Err(Refusal::Wire(WireError::ValueOutOfRange { .. }))));
-    for day in ["-001-01-01", "999-01-01", "+-2024-01-01", "2024-1-01", "20240101"] {
-        assert!(matches!(ask(day), Err(Refusal::Wire(WireError::TypeMismatch { .. }))), "`{day}`");
+    assert!(matches!(
+        ask("99999999999-01-01"),
+        Err(Refusal::Wire(WireError::ValueOutOfRange { .. }))
+    ));
+    for day in [
+        "-001-01-01",
+        "999-01-01",
+        "+-2024-01-01",
+        "2024-1-01",
+        "20240101",
+    ] {
+        assert!(
+            matches!(ask(day), Err(Refusal::Wire(WireError::TypeMismatch { .. }))),
+            "`{day}`"
+        );
     }
 }
 
@@ -1493,16 +2109,53 @@ fn the_oracle_reads_a_number_exactly() {
     assert_eq!(exact("0e99"), Some((false, String::new(), 0)));
     assert_eq!(exact("16777217"), Some((false, "16777217".into(), 0)));
     assert_eq!(exact("1e999999999"), None);
-    assert!(bound_as_written(col_named("gain").unwrap(), "16777216.0", &Scalar::F64(linqr::ir::Real(16_777_216.0))).is_ok());
-    assert!(bound_as_written(col_named("gain").unwrap(), "16777217", &Scalar::F64(linqr::ir::Real(16_777_216.0))).is_err());
-    assert!(bound_as_written(col_named("ratio").unwrap(), "1e-400", &Scalar::F64(linqr::ir::Real(0.0))).is_err());
+    assert!(
+        bound_as_written(
+            col_named("gain").unwrap(),
+            "16777216.0",
+            &Scalar::F64(linqr::ir::Real(16_777_216.0))
+        )
+        .is_ok()
+    );
+    assert!(
+        bound_as_written(
+            col_named("gain").unwrap(),
+            "16777217",
+            &Scalar::F64(linqr::ir::Real(16_777_216.0))
+        )
+        .is_err()
+    );
+    assert!(
+        bound_as_written(
+            col_named("ratio").unwrap(),
+            "1e-400",
+            &Scalar::F64(linqr::ir::Real(0.0))
+        )
+        .is_err()
+    );
     assert!(bound_as_written(col_named("weight").unwrap(), "10", &Scalar::I64(1)).is_err());
     assert_eq!(instant("1970-01-01T00:00:00Z"), Some(0));
     assert_eq!(instant("1969-12-31t23:59:59.999999z"), Some(-1));
-    assert_eq!(instant("2024-02-29T05:30:00.1200000+05:30"), Some(1_709_164_800_120_000));
-    assert_eq!(instant("0001-01-01T00:00:00Z"), Some(-62_135_596_800_000_000));
-    assert_eq!(instant("-0001-01-01T00:00:00Z"), Some(-62_198_755_200_000_000));
-    for no_instant in ["2024-02-30T00:00:00Z", "2024-01-01T24:00:00Z", "2024-01-01T23:59:60Z", "2024-01-01T00:00:00.1234567Z", "2024-01-01T00:00:00", "2024-01-01T00:00:00.Z"] {
+    assert_eq!(
+        instant("2024-02-29T05:30:00.1200000+05:30"),
+        Some(1_709_164_800_120_000)
+    );
+    assert_eq!(
+        instant("0001-01-01T00:00:00Z"),
+        Some(-62_135_596_800_000_000)
+    );
+    assert_eq!(
+        instant("-0001-01-01T00:00:00Z"),
+        Some(-62_198_755_200_000_000)
+    );
+    for no_instant in [
+        "2024-02-30T00:00:00Z",
+        "2024-01-01T24:00:00Z",
+        "2024-01-01T23:59:60Z",
+        "2024-01-01T00:00:00.1234567Z",
+        "2024-01-01T00:00:00",
+        "2024-01-01T00:00:00.Z",
+    ] {
         assert_eq!(instant(no_instant), None, "{no_instant}");
     }
 }
@@ -1512,12 +2165,24 @@ fn the_model_names_the_schema() {
     let columns = &Parcel::schema().columns;
     assert_eq!(columns.len(), COLS.len());
     for (column, model) in columns.iter().zip(COLS) {
-        assert_eq!((column.path.join("."), column.nullable), (model.name.to_owned(), model.nullable));
+        assert_eq!(
+            (column.path.join("."), column.nullable),
+            (model.name.to_owned(), model.nullable)
+        );
     }
     assert_eq!(Parcel::KEY, &[linqr::ir::FieldId(ID as u16)]);
     // The limits the generators aim at are the documented ones.
     assert_eq!((MAX_FILTER_DEPTH, MAX_IN_VALUES), (64, 1_024));
-    let _ = (Permit::<Parcel>::unrestricted().schema(), Permit::<Parcel>::unrestricted().answers(WireLimits { max_take: 1, ..Default::default() }).describe_tool("p"), json!(null));
+    let _ = (
+        Permit::<Parcel>::unrestricted().schema(),
+        Permit::<Parcel>::unrestricted()
+            .answers(WireLimits {
+                max_take: 1,
+                ..Default::default()
+            })
+            .describe_tool("p"),
+        json!(null),
+    );
 }
 
 // ----------------------------------------------------------------------------
@@ -1528,7 +2193,14 @@ fn the_model_names_the_schema() {
 fn is_numeric_kind(kind: Kind) -> bool {
     matches!(
         kind,
-        Kind::U64 | Kind::U8 | Kind::I64 | Kind::I16 | Kind::I32 | Kind::F64 | Kind::F32 | Kind::Dec
+        Kind::U64
+            | Kind::U8
+            | Kind::I64
+            | Kind::I16
+            | Kind::I32
+            | Kind::F64
+            | Kind::F32
+            | Kind::Dec
     )
 }
 
@@ -1634,7 +2306,10 @@ fn analytical_to_wire(spec: &AnalyticalSpec) -> WireQuery {
     let mut map = serde_json::Map::new();
     let put_filter = |m: &mut serde_json::Map<String, Value>, f: &Option<MFilter>| {
         if let Some(filter) = f {
-            m.insert("filter".into(), serde_json::from_str(&filter_json(filter).text()).unwrap());
+            m.insert(
+                "filter".into(),
+                serde_json::from_str(&filter_json(filter).text()).unwrap(),
+            );
         }
     };
     let build_aggs = |measures: &[(String, &'static str, Option<usize>)]| {
@@ -1652,13 +2327,25 @@ fn analytical_to_wire(spec: &AnalyticalSpec) -> WireQuery {
     match spec {
         AnalyticalSpec::Terminal { exists, filter } => {
             put_filter(&mut map, filter);
-            map.insert("terminal".into(), json!(if *exists { "exists" } else { "count" }));
+            map.insert(
+                "terminal".into(),
+                json!(if *exists { "exists" } else { "count" }),
+            );
         }
-        AnalyticalSpec::Distinct { filter, select, order, skip, take } => {
+        AnalyticalSpec::Distinct {
+            filter,
+            select,
+            order,
+            skip,
+            take,
+        } => {
             put_filter(&mut map, filter);
             map.insert("distinct".into(), json!(true));
             if let Some(cols) = select {
-                map.insert("select".into(), json!(cols.iter().map(|&c| COLS[c].name).collect::<Vec<_>>()));
+                map.insert(
+                    "select".into(),
+                    json!(cols.iter().map(|&c| COLS[c].name).collect::<Vec<_>>()),
+                );
             }
             if !order.is_empty() {
                 map.insert(
@@ -1669,14 +2356,25 @@ fn analytical_to_wire(spec: &AnalyticalSpec) -> WireQuery {
                         .collect::<Vec<_>>()),
                 );
             }
-            if let Some(s) = skip { map.insert("skip".into(), json!(s)); }
-            if let Some(t) = take { map.insert("take".into(), json!(t)); }
+            if let Some(s) = skip {
+                map.insert("skip".into(), json!(s));
+            }
+            if let Some(t) = take {
+                map.insert("take".into(), json!(t));
+            }
         }
         AnalyticalSpec::Aggregate { filter, measures } => {
             put_filter(&mut map, filter);
             map.insert("aggregate".into(), build_aggs(measures));
         }
-        AnalyticalSpec::GroupBy { filter, keys, measures, order_slot, skip, take } => {
+        AnalyticalSpec::GroupBy {
+            filter,
+            keys,
+            measures,
+            order_slot,
+            skip,
+            take,
+        } => {
             put_filter(&mut map, filter);
             let key_names: Vec<&str> = keys.iter().map(|&c| COLS[c].name).collect();
             map.insert("group_by".into(), json!(key_names));
@@ -1684,7 +2382,8 @@ fn analytical_to_wire(spec: &AnalyticalSpec) -> WireQuery {
                 map.insert("aggregate".into(), build_aggs(measures));
             }
             if let Some((slot, desc)) = order_slot {
-                let mut names: Vec<String> = keys.iter().map(|&c| COLS[c].name.to_owned()).collect();
+                let mut names: Vec<String> =
+                    keys.iter().map(|&c| COLS[c].name.to_owned()).collect();
                 names.extend(measures.iter().map(|(a, _, _)| a.clone()));
                 if let Some(target) = names.get(*slot % names.len().max(1)) {
                     map.insert(
@@ -1693,8 +2392,12 @@ fn analytical_to_wire(spec: &AnalyticalSpec) -> WireQuery {
                     );
                 }
             }
-            if let Some(s) = skip { map.insert("skip".into(), json!(s)); }
-            if let Some(t) = take { map.insert("take".into(), json!(t)); }
+            if let Some(s) = skip {
+                map.insert("skip".into(), json!(s));
+            }
+            if let Some(t) = take {
+                map.insert("take".into(), json!(t));
+            }
         }
         AnalyticalSpec::ConflictingModes => {
             map.insert("terminal".into(), json!("count"));

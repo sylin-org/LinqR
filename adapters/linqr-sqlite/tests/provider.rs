@@ -8,10 +8,7 @@ use linqr::prelude::*;
 use linqr_conformance::fixture::*;
 use linqr_conformance::*;
 use linqr_sqlite::*;
-use linqr_store::{
-    lower_to_physical, PlanCompiler,
-    StorageError, SyncDriver, Fetch,
-};
+use linqr_store::{Fetch, PlanCompiler, StorageError, SyncDriver, lower_to_physical};
 use std::collections::HashSet;
 use std::sync::Mutex;
 
@@ -134,18 +131,25 @@ async fn sync_and_async_scope_permit_seek_and_cache() -> anyhow::Result<()> {
     let named = direct
         .query(|p| p.tenant_id == 42)
         .order_by(|p| p.id)
-        .select(|p| p.id).all()?;
+        .select(|p| p.id)
+        .all()?;
     let awaited = products_tbl
         .query(|p| p.tenant_id == 42)
         .order_by(|p| p.id)
-        .select(|p| p.id).all().await?;
+        .select(|p| p.id)
+        .all()
+        .await?;
     assert_eq!(awaited, named);
     let tenant_rows = Product::rule(|p| p.tenant_id == 42).count();
     assert_eq!(direct.ask(&tenant_rows)?, named.len());
-    assert_eq!(products_tbl.query(|p| p.tenant_id == 42).count().await?, named.len());
+    assert_eq!(
+        products_tbl.query(|p| p.tenant_id == 42).count().await?,
+        named.len()
+    );
 
     // 1. Direct and worker reads return identical results.
-    let rows_sync: Vec<Product> = direct.scoped(|p| p.tenant_id == 42)
+    let rows_sync: Vec<Product> = direct
+        .scoped(|p| p.tenant_id == 42)
         .query(|p| p.tier == Tier::Clearance || p.featured || p.available)
         .order_by(|p| p.id)
         .all()?;
@@ -155,7 +159,10 @@ async fn sync_and_async_scope_permit_seek_and_cache() -> anyhow::Result<()> {
         .all()
         .await?;
     assert_eq!(rows_sync, rows_async);
-    assert_eq!(rows_sync.iter().map(|p| p.id).collect::<Vec<_>>(), vec![3, 4]);
+    assert_eq!(
+        rows_sync.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![3, 4]
+    );
 
     let top_two: Vec<Product> = tenant_42.order_by(|p| p.id).take(2).all().await?;
     assert_eq!(top_two.iter().map(|p| p.id).collect::<Vec<_>>(), vec![3, 4]);
@@ -173,7 +180,9 @@ async fn sync_and_async_scope_permit_seek_and_cache() -> anyhow::Result<()> {
     let permitted_ids: Vec<u64> = products_tbl
         .under(&permit)
         .order_by(|p| p.id)
-        .select(|p| p.id).all().await?;
+        .select(|p| p.id)
+        .all()
+        .await?;
     assert_eq!(permitted_ids, vec![3, 4]);
 
     // 3. `.seek_after(..)` paginates cleanly.
@@ -191,8 +200,14 @@ async fn sync_and_async_scope_permit_seek_and_cache() -> anyhow::Result<()> {
     let hits = products.query(|p| p.name.starts_with("100%_")).all()?;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].id, 3);
-    let nul_err = products.query(|p| p.name.starts_with("a\0b")).all().unwrap_err();
-    assert!(matches!(refused(&nul_err), Some(SqliteRefusal::EmbeddedNul { .. })));
+    let nul_err = products
+        .query(|p| p.name.starts_with("a\0b"))
+        .all()
+        .unwrap_err();
+    assert!(matches!(
+        refused(&nul_err),
+        Some(SqliteRefusal::EmbeddedNul { .. })
+    ));
 
     // 5. Invalid capture is rejected before execution.
     let tick = std::cell::Cell::new(0);
@@ -203,7 +218,9 @@ async fn sync_and_async_scope_permit_seek_and_cache() -> anyhow::Result<()> {
     let plan = Product::plan().query(unstable);
     assert!(matches!(
         plan.on(products).count(),
-        Err(StorageError::Eval(EvalError::Capture(CaptureError::ReplayDrift)))
+        Err(StorageError::Eval(EvalError::Capture(
+            CaptureError::ReplayDrift
+        )))
     ));
 
     Ok(())
@@ -232,9 +249,14 @@ impl StoreFixture for SqliteTarget {
         &self,
         slot: usize,
         seed: &[T],
-    ) -> Result<linqr_store::Dataset<'_, impl SyncDriver<
-        Explanation = Result<linqr_store::ExecutionPlan, StorageError>,
-    >, T>, StorageError> {
+    ) -> Result<
+        linqr_store::Dataset<
+            '_,
+            impl SyncDriver<Explanation = Result<linqr_store::ExecutionPlan, StorageError>>,
+            T,
+        >,
+        StorageError,
+    > {
         let name = format!("_tck_{slot}_{}", T::schema().entity.to_lowercase());
         {
             let mut created = self.created.lock().unwrap();
@@ -286,28 +308,47 @@ async fn relational_attributes_joins_left_joins_and_self_joins() -> Result<(), S
 
     let people_tbl = db.create_table::<Person>()?;
     db.insert(&[
-        Person { id: 1, name: "Ada".into(), home: Address { city: "Paris".into() } },
-        Person { id: 2, name: "Bo".into(), home: Address { city: "Paris".into() } },
-        Person { id: 3, name: "Cy".into(), home: Address { city: "Oslo".into() } },
+        Person {
+            id: 1,
+            name: "Ada".into(),
+            home: Address {
+                city: "Paris".into(),
+            },
+        },
+        Person {
+            id: 2,
+            name: "Bo".into(),
+            home: Address {
+                city: "Paris".into(),
+            },
+        },
+        Person {
+            id: 3,
+            name: "Cy".into(),
+            home: Address {
+                city: "Oslo".into(),
+            },
+        },
     ])?;
     let people = &people_tbl;
 
     let plan = Person::plan().query(|p| p.name == "Bo");
-    let (tpl, _) =
-        lower_to_physical(None, &plan, Fetch::All)
-            .unwrap();
+    let (tpl, _) = lower_to_physical(None, &plan, Fetch::All).unwrap();
     let sql = SqliteCompiler::compile(&tpl).expect("supported").sql;
     assert!(
-        sql.contains("FROM \"people\" AS") && sql.contains("full_name") && sql.contains("home_city"),
+        sql.contains("FROM \"people\" AS")
+            && sql.contains("full_name")
+            && sql.contains("home_city"),
         "{sql}"
     );
 
     let pairs: Vec<(String, String)> = people
         .join(people.on(|a, b| a.home.city == b.home.city))
         .query(|a, b| a.id < b.id)
-        .select(|a, b| (a.name.clone(), b.name.clone()))
-        .order_by(|p| (p.0.clone(), p.1.clone()))
-        .all().await?;
+        .select(|a, b| (a.name, b.name))
+        .order_by(|p| (p.0, p.1))
+        .all()
+        .await?;
     assert_eq!(pairs, vec![("Ada".to_owned(), "Bo".to_owned())]);
 
     // Both contributions are necessary to select Bo. Rebinding the same base
@@ -330,7 +371,8 @@ async fn relational_attributes_joins_left_joins_and_self_joins() -> Result<(), S
         people
             .with(selected.on(|p, q| p.id == q.id))
             .select(|p| p.id)
-            .all().await?,
+            .all()
+            .await?,
         [2]
     );
 
@@ -375,14 +417,12 @@ async fn relational_attributes_joins_left_joins_and_self_joins() -> Result<(), S
         .order_by(|r| r.0)
         .all()
         .await?;
-    assert_eq!(
-        left_rows,
-        vec![(1, Some("GPU".to_owned())), (2, None)]
-    );
+    assert_eq!(left_rows, vec![(1, Some("GPU".to_owned())), (2, None)]);
 
     let total: linqr::Decimal = scoped_orders
         .join(lines.on(|o, l| o.id == l.order_id))
-        .sum(|_, l| l.qty * l.unit_price).await?;
+        .sum(|_, l| l.qty * l.unit_price)
+        .await?;
     assert_eq!(total, dec("201.00"));
     Ok(())
 }
@@ -395,7 +435,10 @@ fn managed_fixtures_refuse_nullable_keys_before_sqlite_can_assign_a_rowid() {
     }
     let db = Sqlite::in_memory().unwrap();
     let err = db.create_table::<Draft>().unwrap_err();
-    assert_eq!(err.reason::<SqliteRefusal>(), Some(&SqliteRefusal::NullableKey));
+    assert_eq!(
+        err.reason::<SqliteRefusal>(),
+        Some(&SqliteRefusal::NullableKey)
+    );
 }
 
 #[test]
@@ -438,10 +481,26 @@ fn complex_ends_with_and_nullable_in_set_execute_on_sqlite() -> anyhow::Result<(
     let db = Sqlite::in_memory()?.blocking();
     let tbl = db.create_table::<Tagged>()?;
     db.insert(&[
-        Tagged { id: 1, tag: Some("alpha_fix".into()), alt: Some("z".into()) },
-        Tagged { id: 2, tag: None, alt: Some("a".into()) },
-        Tagged { id: -1, tag: Some("nope".into()), alt: Some("a".into()) },
-        Tagged { id: -2, tag: Some("nope".into()), alt: None },
+        Tagged {
+            id: 1,
+            tag: Some("alpha_fix".into()),
+            alt: Some("z".into()),
+        },
+        Tagged {
+            id: 2,
+            tag: None,
+            alt: Some("a".into()),
+        },
+        Tagged {
+            id: -1,
+            tag: Some("nope".into()),
+            alt: Some("a".into()),
+        },
+        Tagged {
+            id: -2,
+            tag: Some("nope".into()),
+            alt: None,
+        },
     ])?;
 
     let fallback = "fallback_fix".to_string();
@@ -454,7 +513,9 @@ fn complex_ends_with_and_nullable_in_set_execute_on_sqlite() -> anyhow::Result<(
 
     let targets = [Some("a".to_string()), None];
     let matched_in: Vec<i64> = (&tbl)
-        .query(q!(|r| (if r.id > 0 { r.tag } else { r.alt }).is_in(targets.as_slice())))
+        .query(q!(
+            |r| (if r.id > 0 { r.tag } else { r.alt }).is_in(targets.as_slice())
+        ))
         .order_by(|r| r.id)
         .select(|r| r.id)
         .all()?;
@@ -525,17 +586,25 @@ async fn mapped_tables_verify_the_live_sqlite_schema() -> anyhow::Result<()> {
 fn collation_belongs_to_one_exact_identifier() -> anyhow::Result<()> {
     use linqr_store::SchemaDrift;
     #[derive(Queryable)]
-    struct Name { name: String }
+    struct Name {
+        name: String,
+    }
     #[derive(Queryable)]
-    struct Alternate { name_alt: String }
+    struct Alternate {
+        name_alt: String,
+    }
     #[derive(Queryable)]
-    struct Title { title: String }
+    struct Title {
+        title: String,
+    }
     let conn = rusqlite::Connection::open_in_memory()?;
-    conn.execute_batch("CREATE TABLE labels (
+    conn.execute_batch(
+        "CREATE TABLE labels (
         name TEXT NOT NULL DEFAULT 'COLLATE NOCASE',
         `name_alt` TEXT NOT NULL COLLATE NOCASE,
         [title] VARCHAR(40) NOT NULL COLLATE\nNOCASE
-    )")?;
+    )",
+    )?;
     let db = Sqlite::from_connection(conn)?.blocking();
     db.table_named::<Name>("labels").verify()?;
     for (expected, result) in [

@@ -17,7 +17,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let after = Ticket::rule(|t| t.open && (t.assignee.is_none() || t.points >= 8));
 
     let added = after.except(&before);
-    assert_eq!(before.except(&after).is_satisfiable(), Satisfiability::Unsatisfiable);
+    assert_eq!(
+        before.except(&after).is_satisfiable(),
+        Satisfiability::Unsatisfiable
+    );
     let example = added
         .is_satisfiable()
         .materialize()?

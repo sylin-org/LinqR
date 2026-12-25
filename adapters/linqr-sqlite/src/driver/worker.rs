@@ -2,7 +2,7 @@ use super::Session;
 use linqr_store::StorageError;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{mpsc, Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
 
@@ -30,7 +30,8 @@ impl WorkerHandle {
                     };
                     // A job that panics drops its completion slot, which reports the failure
                     // to its caller. The worker stays up for the jobs that follow.
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut guard)));
+                    let _ =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut guard)));
                     guard.reap();
                 }
             })
@@ -143,4 +144,3 @@ impl<R> Drop for CompletionSlot<R> {
         }
     }
 }
-

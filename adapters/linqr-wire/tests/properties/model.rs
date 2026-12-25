@@ -81,7 +81,11 @@ pub struct Col {
 }
 
 const fn col(name: &'static str, kind: Kind, nullable: bool) -> Col {
-    Col { name, kind, nullable }
+    Col {
+        name,
+        kind,
+        nullable,
+    }
 }
 
 /// The columns of [`Parcel`] in schema order. `the_model_names_the_schema` holds this to the derive.
@@ -201,7 +205,9 @@ pub fn copy_column(row: &mut Parcel, col: usize, from: &Parcel) {
 pub fn cmp_present(a: &Cell, b: &Cell) -> Ordering {
     match (a, b) {
         (Cell::Int(x), Cell::Int(y)) | (Cell::Dec(x), Cell::Dec(y)) => x.cmp(y),
-        (Cell::Real(x), Cell::Real(y)) => x.partial_cmp(y).expect("no NaN in a dataset or a literal"),
+        (Cell::Real(x), Cell::Real(y)) => {
+            x.partial_cmp(y).expect("no NaN in a dataset or a literal")
+        }
         (Cell::Bool(x), Cell::Bool(y)) => x.cmp(y),
         (Cell::Text(x), Cell::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
         (Cell::Gem(x), Cell::Gem(y)) => x.cmp(y),
@@ -268,7 +274,20 @@ pub fn civil(mut days: i64) -> (i64, u32, u32) {
             break;
         }
     }
-    let lengths = [31, if leap(year) { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let lengths = [
+        31,
+        if leap(year) { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
     let mut month = 0;
     while days >= lengths[month] {
         days -= lengths[month];
@@ -279,7 +298,17 @@ pub fn civil(mut days: i64) -> (i64, u32, u32) {
 
 /// A year outside 0000 to 9999 is written with its sign.
 pub fn year_text(year: i64) -> String {
-    format!("{}{:04}", if year < 0 { "-" } else if year > 9999 { "+" } else { "" }, year.abs())
+    format!(
+        "{}{:04}",
+        if year < 0 {
+            "-"
+        } else if year > 9999 {
+            "+"
+        } else {
+            ""
+        },
+        year.abs()
+    )
 }
 
 fn day_text(days: i64) -> String {
@@ -296,7 +325,13 @@ const DAY_MICROS: i64 = 86_400_000_000;
 pub fn time_text(micros: i64) -> String {
     let (day, rest) = (micros.div_euclid(DAY_MICROS), micros.rem_euclid(DAY_MICROS));
     let (secs, frac) = (rest / 1_000_000, rest % 1_000_000);
-    format!("{}T{:02}:{:02}:{:02}.{frac:06}Z", day_text(day), secs / 3600, secs / 60 % 60, secs % 60)
+    format!(
+        "{}T{:02}:{:02}:{:02}.{frac:06}Z",
+        day_text(day),
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
 }
 
 pub fn hex_text(bytes: &[u8]) -> String {
@@ -305,13 +340,23 @@ pub fn hex_text(bytes: &[u8]) -> String {
 
 pub fn uuid_text(value: u128) -> String {
     let h = format!("{value:032x}");
-    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    )
 }
 
 /// A decimal held as ten-thousandths, without trailing fractional zeros.
 pub fn dec_text(value: i128) -> String {
     let unit = 10i128.pow(DEC_SCALE.into());
-    let (whole, frac) = (value.unsigned_abs() / unit as u128, value.unsigned_abs() % unit as u128);
+    let (whole, frac) = (
+        value.unsigned_abs() / unit as u128,
+        value.unsigned_abs() % unit as u128,
+    );
     let sign = if value < 0 { "-" } else { "" };
     if frac == 0 {
         return format!("{sign}{whole}");
@@ -459,7 +504,12 @@ impl GuardContributor<()> for Table {
 
 impl Policy {
     pub fn open() -> Self {
-        Policy { scope: Scope::All, rules: None, strict: false, beside: None }
+        Policy {
+            scope: Scope::All,
+            rules: None,
+            strict: false,
+            beside: None,
+        }
     }
 
     /// This grant and `other` together.
@@ -470,7 +520,10 @@ impl Policy {
 
     /// This grant without the one beside it.
     pub fn alone(&self) -> Self {
-        Policy { beside: None, ..self.clone() }
+        Policy {
+            beside: None,
+            ..self.clone()
+        }
     }
 
     /// The permit of this grant alone.
@@ -478,7 +531,11 @@ impl Policy {
         match &self.rules {
             None => Permit::from(self.scope.filter()),
             Some(rules) => {
-                let guard = if self.strict { Guard::new() } else { Guard::allow_unclassified() };
+                let guard = if self.strict {
+                    Guard::new()
+                } else {
+                    Guard::allow_unclassified()
+                };
                 Permit::new(self.scope.filter(), guard.with(Table(rules.clone())), ())
             }
         }
@@ -493,11 +550,17 @@ impl Policy {
     /// cursor key and is filtered or sorted only with an explicit grant, and a strict guard
     /// needs a grant for every use. Two grants allow what each allows.
     pub fn allows(&self, col: usize, usage: ColumnUsage) -> bool {
-        self.alone_allows(col, usage) && self.beside.as_ref().is_none_or(|other| other.allows(col, usage))
+        self.alone_allows(col, usage)
+            && self
+                .beside
+                .as_ref()
+                .is_none_or(|other| other.allows(col, usage))
     }
 
     fn alone_allows(&self, col: usize, usage: ColumnUsage) -> bool {
-        let Some(rules) = &self.rules else { return true };
+        let Some(rules) = &self.rules else {
+            return true;
+        };
         let rule = &rules[col];
         let decision = rule.decision(usage);
         if decision == Decision::Deny {
@@ -507,7 +570,9 @@ impl Policy {
             if usage == ColumnUsage::Cursor {
                 return false;
             }
-            if matches!(usage, ColumnUsage::Filter | ColumnUsage::Sort) && decision != Decision::Permit {
+            if matches!(usage, ColumnUsage::Filter | ColumnUsage::Sort)
+                && decision != Decision::Permit
+            {
                 return false;
             }
         }
@@ -515,16 +580,25 @@ impl Policy {
     }
 
     pub fn veils(&self, col: usize) -> bool {
-        self.rules.as_ref().is_some_and(|rules| rules[col].veil) || self.beside.as_ref().is_some_and(|other| other.veils(col))
+        self.rules.as_ref().is_some_and(|rules| rules[col].veil)
+            || self.beside.as_ref().is_some_and(|other| other.veils(col))
     }
 
     /// What a client receives for one column of a row it may project.
     pub fn presented(&self, col: usize, row: &Parcel) -> Value {
-        if self.veils(col) { Value::String(VEILED.into()) } else { shown(&cell(row, col)) }
+        if self.veils(col) {
+            Value::String(VEILED.into())
+        } else {
+            shown(&cell(row, col))
+        }
     }
 
     fn reads_for_its_scope(&self, col: usize) -> bool {
-        self.scope.column() == Some(col) || self.beside.as_ref().is_some_and(|other| other.reads_for_its_scope(col))
+        self.scope.column() == Some(col)
+            || self
+                .beside
+                .as_ref()
+                .is_some_and(|other| other.reads_for_its_scope(col))
     }
 
     /// Columns whose stored values no request can observe: refused for every use, or veiled
@@ -549,9 +623,36 @@ fn pick<T: Clone + std::fmt::Debug + 'static>(values: &[T]) -> BoxedStrategy<T> 
 /// Text that row values and request literals share, so comparisons hit, miss and tie.
 pub fn arb_text() -> BoxedStrategy<String> {
     let fixed = [
-        "", "a", "A", "ab", "aB", "AB", "abc", "b", "B", "\u{e9}", "\u{c9}", "stra\u{df}e", "STRASSE",
-        "\u{391}\u{3a3}", "\u{3b1}\u{3c3}\u{3b1}", "\0", "a\0b", "\u{1f600}", "a\u{1f600}b", "\u{10ffff}",
-        "tab\there", "line\nbreak", "quote\"s", "back\\slash", " a", "0", "null", "id", "%", "_",
+        "",
+        "a",
+        "A",
+        "ab",
+        "aB",
+        "AB",
+        "abc",
+        "b",
+        "B",
+        "\u{e9}",
+        "\u{c9}",
+        "stra\u{df}e",
+        "STRASSE",
+        "\u{391}\u{3a3}",
+        "\u{3b1}\u{3c3}\u{3b1}",
+        "\0",
+        "a\0b",
+        "\u{1f600}",
+        "a\u{1f600}b",
+        "\u{10ffff}",
+        "tab\there",
+        "line\nbreak",
+        "quote\"s",
+        "back\\slash",
+        " a",
+        "0",
+        "null",
+        "id",
+        "%",
+        "_",
     ];
     prop_oneof![
         4 => pick(&fixed).prop_map(str::to_owned),
@@ -560,21 +661,87 @@ pub fn arb_text() -> BoxedStrategy<String> {
     .boxed()
 }
 
-const CHARS: [char; 8] = ['a', 'A', 'b', '\u{e9}', '\u{1f600}', '\0', ' ', '\u{10ffff}'];
+const CHARS: [char; 8] = [
+    'a',
+    'A',
+    'b',
+    '\u{e9}',
+    '\u{1f600}',
+    '\0',
+    ' ',
+    '\u{10ffff}',
+];
 /// Days on both sides of the years 0000 and 9999, where the written year gains a sign.
 const DAYS: [(i32, u32, u32); 12] = [
-    (1970, 1, 1), (1969, 12, 31), (2000, 2, 29), (1, 1, 1), (9999, 12, 31), (2024, 3, 15), (1900, 3, 1), (1600, 2, 29),
-    (0, 2, 29), (-1, 12, 31), (10_000, 1, 1), (-4713, 11, 24),
+    (1970, 1, 1),
+    (1969, 12, 31),
+    (2000, 2, 29),
+    (1, 1, 1),
+    (9999, 12, 31),
+    (2024, 3, 15),
+    (1900, 3, 1),
+    (1600, 2, 29),
+    (0, 2, 29),
+    (-1, 12, 31),
+    (10_000, 1, 1),
+    (-4713, 11, 24),
 ];
 const MOMENTS: [i64; 11] = [
-    0, 1, -1, DAY_MICROS, 1_700_000_000_123_456, -62_135_596_800_000_000, 253_402_300_799_999_999, 951_782_400_000_000,
-    -DAY_MICROS + 500_000, 253_402_300_800_000_000, -62_198_755_200_000_000,
+    0,
+    1,
+    -1,
+    DAY_MICROS,
+    1_700_000_000_123_456,
+    -62_135_596_800_000_000,
+    253_402_300_799_999_999,
+    951_782_400_000_000,
+    -DAY_MICROS + 500_000,
+    253_402_300_800_000_000,
+    -62_198_755_200_000_000,
 ];
-const UUIDS: [u128; 5] = [0, 1, u128::MAX, 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef, 1 << 127];
-const DECIMALS: [(i64, u8); 9] = [(0, 0), (5, 1), (-5, 1), (125, 2), (1, 0), (-1, 0), (10_001, 4), (99_999, 0), (-12, 3)];
-const RATIOS: [f64; 12] = [0.0, -0.0, 0.5, -0.5, 1.0, 1.5, 0.1, -2.0, 0.001, 123_456.75, 9_007_199_254_740_992.0, 1e300];
+const UUIDS: [u128; 5] = [
+    0,
+    1,
+    u128::MAX,
+    0x0123_4567_89ab_cdef_0123_4567_89ab_cdef,
+    1 << 127,
+];
+const DECIMALS: [(i64, u8); 9] = [
+    (0, 0),
+    (5, 1),
+    (-5, 1),
+    (125, 2),
+    (1, 0),
+    (-1, 0),
+    (10_001, 4),
+    (99_999, 0),
+    (-12, 3),
+];
+const RATIOS: [f64; 12] = [
+    0.0,
+    -0.0,
+    0.5,
+    -0.5,
+    1.0,
+    1.5,
+    0.1,
+    -2.0,
+    0.001,
+    123_456.75,
+    9_007_199_254_740_992.0,
+    1e300,
+];
 const GAINS: [f32; 9] = [0.0, -0.0, 0.5, 0.1, 1.0, -1.5, 16_777_216.0, 3.25, 1e-30];
-const BLOBS: [&[u8]; 8] = [&[], &[0], &[0, 255], &[171, 205], &[1, 2, 3], &[255], &[0, 0], &[105, 183, 29]];
+const BLOBS: [&[u8]; 8] = [
+    &[],
+    &[0],
+    &[0, 255],
+    &[171, 205],
+    &[1, 2, 3],
+    &[255],
+    &[0, 0],
+    &[105, 183, 29],
+];
 
 /// A present value of a column's kind, from the pool its rows also draw on.
 pub fn arb_cell(kind: Kind) -> BoxedStrategy<Cell> {
@@ -582,7 +749,18 @@ pub fn arb_cell(kind: Kind) -> BoxedStrategy<Cell> {
     match kind {
         Kind::U64 => ints(&IDS.map(i128::from)),
         Kind::U8 => ints(&[0, 1, 2, 3, 255]),
-        Kind::I64 => ints(&[-3, -2, -1, 0, 1, 2, 3, i64::MIN.into(), i64::MAX.into(), (1 << 53) + 1]),
+        Kind::I64 => ints(&[
+            -3,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            3,
+            i64::MIN.into(),
+            i64::MAX.into(),
+            (1 << 53) + 1,
+        ]),
         Kind::I16 => ints(&[-2, -1, 0, 1, 2, i16::MIN.into(), i16::MAX.into()]),
         Kind::I32 => ints(&[-1, 0, 1, i32::MIN.into(), i32::MAX.into()]),
         Kind::F64 => pick(&RATIOS).prop_map(Cell::Real).boxed(),
@@ -592,17 +770,49 @@ pub fn arb_cell(kind: Kind) -> BoxedStrategy<Cell> {
         Kind::Char => pick(&CHARS).prop_map(|c| Cell::Text(c.to_string())).boxed(),
         Kind::Gem => (0..GEMS.len()).prop_map(Cell::Gem).boxed(),
         Kind::Bytes => pick(&BLOBS).prop_map(|b| Cell::Bytes(b.to_vec())).boxed(),
-        Kind::Date => pick(&DAYS).prop_map(|(y, m, d)| Cell::Date(Date::from_ymd(y, m, d).unwrap().days())).boxed(),
+        Kind::Date => pick(&DAYS)
+            .prop_map(|(y, m, d)| Cell::Date(Date::from_ymd(y, m, d).unwrap().days()))
+            .boxed(),
         Kind::Time => pick(&MOMENTS).prop_map(Cell::Time).boxed(),
         Kind::Uuid => pick(&UUIDS).prop_map(Cell::Uuid).boxed(),
-        Kind::Dec => pick(&DECIMALS).prop_map(|(m, s)| dec_cell(Decimal::new(m, s))).boxed(),
+        Kind::Dec => pick(&DECIMALS)
+            .prop_map(|(m, s)| dec_cell(Decimal::new(m, s)))
+            .boxed(),
     }
 }
 
 /// Row keys, with the ends of the integer ranges a JSON number meets on the way in.
 const IDS: [u64; 30] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 255, 256,
-    1 << 53, (1 << 53) + 1, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX - 1, u64::MAX,
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    255,
+    256,
+    1 << 53,
+    (1 << 53) + 1,
+    i64::MAX as u64,
+    i64::MAX as u64 + 1,
+    u64::MAX - 1,
+    u64::MAX,
 ];
 pub const MAX_ROWS: usize = 24;
 
@@ -615,59 +825,95 @@ fn int_of(cell: Cell) -> i128 {
 
 fn arb_parcel() -> BoxedStrategy<Parcel> {
     let nullable = |kind| prop::option::weighted(0.7, arb_cell(kind));
-    let numbers = (arb_cell(Kind::U8), arb_cell(Kind::I64), arb_cell(Kind::I16), pick(&RATIOS), pick(&GAINS), nullable(Kind::I64), nullable(Kind::I32));
-    let texts = (arb_text(), pick(&CHARS), prop::option::weighted(0.7, arb_text()), arb_text());
-    let enums = (any::<bool>(), 0..GEMS.len(), prop::option::weighted(0.7, 0..GEMS.len()));
-    let values = (pick(&BLOBS), pick(&DAYS), prop::option::weighted(0.7, pick(&MOMENTS)), pick(&UUIDS), pick(&DECIMALS));
-    (numbers, texts, enums, values).prop_map(
-        |((tenant, weight, slot, ratio, gain, bonus, bay), (label, grade, memo, region), (live, gem, mood), (blob, day, seen, uid, price))| Parcel {
-            id: 0,
-            tenant: int_of(tenant) as u8,
-            label,
-            grade,
-            weight: int_of(weight) as i64,
-            slot: int_of(slot) as i16,
-            ratio,
-            gain,
-            live,
-            gem: GEM_VALUES[gem],
-            mood: mood.map(|g| GEM_VALUES[g]),
-            memo,
-            bonus: bonus.map(|n| int_of(n) as i64),
-            blob: blob.to_vec(),
-            day: Date::from_ymd(day.0, day.1, day.2).unwrap(),
-            seen: seen.map(Timestamp::from_micros),
-            uid: Uuid::from_u128(uid),
-            price: Decimal::new(price.0, price.1),
-            depot: Depot { region, bay: bay.map(|n| int_of(n) as i32) },
-        },
-    )
-    .boxed()
+    let numbers = (
+        arb_cell(Kind::U8),
+        arb_cell(Kind::I64),
+        arb_cell(Kind::I16),
+        pick(&RATIOS),
+        pick(&GAINS),
+        nullable(Kind::I64),
+        nullable(Kind::I32),
+    );
+    let texts = (
+        arb_text(),
+        pick(&CHARS),
+        prop::option::weighted(0.7, arb_text()),
+        arb_text(),
+    );
+    let enums = (
+        any::<bool>(),
+        0..GEMS.len(),
+        prop::option::weighted(0.7, 0..GEMS.len()),
+    );
+    let values = (
+        pick(&BLOBS),
+        pick(&DAYS),
+        prop::option::weighted(0.7, pick(&MOMENTS)),
+        pick(&UUIDS),
+        pick(&DECIMALS),
+    );
+    (numbers, texts, enums, values)
+        .prop_map(
+            |(
+                (tenant, weight, slot, ratio, gain, bonus, bay),
+                (label, grade, memo, region),
+                (live, gem, mood),
+                (blob, day, seen, uid, price),
+            )| Parcel {
+                id: 0,
+                tenant: int_of(tenant) as u8,
+                label,
+                grade,
+                weight: int_of(weight) as i64,
+                slot: int_of(slot) as i16,
+                ratio,
+                gain,
+                live,
+                gem: GEM_VALUES[gem],
+                mood: mood.map(|g| GEM_VALUES[g]),
+                memo,
+                bonus: bonus.map(|n| int_of(n) as i64),
+                blob: blob.to_vec(),
+                day: Date::from_ymd(day.0, day.1, day.2).unwrap(),
+                seen: seen.map(Timestamp::from_micros),
+                uid: Uuid::from_u128(uid),
+                price: Decimal::new(price.0, price.1),
+                depot: Depot {
+                    region,
+                    bay: bay.map(|n| int_of(n) as i32),
+                },
+            },
+        )
+        .boxed()
 }
 
 fn keyed(len: impl Into<prop::collection::SizeRange>) -> BoxedStrategy<Vec<Parcel>> {
-    (prop::collection::vec(arb_parcel(), len), Just(IDS.to_vec()).prop_shuffle()).prop_map(|(mut rows, ids)| {
-        for (row, id) in rows.iter_mut().zip(ids) {
-            row.id = id;
-        }
-        rows
-    })
-    .boxed()
+    (
+        prop::collection::vec(arb_parcel(), len),
+        Just(IDS.to_vec()).prop_shuffle(),
+    )
+        .prop_map(|(mut rows, ids)| {
+            for (row, id) in rows.iter_mut().zip(ids) {
+                row.id = id;
+            }
+            rows
+        })
+        .boxed()
 }
 
 /// Up to [`MAX_ROWS`] rows with distinct keys in no particular order.
 pub fn arb_rows() -> BoxedStrategy<Vec<Parcel>> {
-    keyed(0..=MAX_ROWS)
-    .boxed()
+    keyed(0..=MAX_ROWS).boxed()
 }
 
 /// A dataset and a second one of the same length to take replacement values from.
 pub fn arb_twin_rows() -> BoxedStrategy<(Vec<Parcel>, Vec<Parcel>)> {
-    arb_rows().prop_flat_map(|rows| {
-        let len = rows.len();
-        (Just(rows), keyed(len))
-    })
-    .boxed()
+    arb_rows()
+        .prop_flat_map(|rows| {
+            let len = rows.len();
+            (Just(rows), keyed(len))
+        })
+        .boxed()
 }
 
 /// `rows` with every column in `columns` taken from `other`.
@@ -693,8 +939,15 @@ fn arb_decision(permit: u32, deny: u32) -> BoxedStrategy<Decision> {
 fn arb_rule(permit: u32, deny: u32, veil: f64) -> BoxedStrategy<Rule> {
     let d = move || arb_decision(permit, deny);
     (d(), d(), d(), d(), d(), prop::bool::weighted(veil))
-        .prop_map(|(filter, sort, project, cursor, explain, veil)| Rule { filter, sort, project, cursor, explain, veil })
-    .boxed()
+        .prop_map(|(filter, sort, project, cursor, explain, veil)| Rule {
+            filter,
+            sort,
+            project,
+            cursor,
+            explain,
+            veil,
+        })
+        .boxed()
 }
 
 fn arb_scope() -> BoxedStrategy<Scope> {
@@ -720,14 +973,20 @@ pub fn arb_policy() -> BoxedStrategy<Policy> {
 
 /// Two grants at once.
 pub fn arb_two_policies() -> BoxedStrategy<Policy> {
-    (prop_oneof![arb_policy(), arb_mild_policy()], prop_oneof![arb_policy(), arb_mild_policy()])
+    (
+        prop_oneof![arb_policy(), arb_mild_policy()],
+        prop_oneof![arb_policy(), arb_mild_policy()],
+    )
         .prop_map(|(one, other)| one.beside(other))
         .boxed()
 }
 
 /// A policy that refuses little, for properties that need requests to run.
 pub fn arb_mild_policy() -> BoxedStrategy<Policy> {
-    let mild = prop::collection::vec(prop_oneof![9 => Just(Rule::OPEN), 1 => arb_rule(2, 2, 0.3)], COLS.len());
+    let mild = prop::collection::vec(
+        prop_oneof![9 => Just(Rule::OPEN), 1 => arb_rule(2, 2, 0.3)],
+        COLS.len(),
+    );
     prop_oneof![
         1 => arb_scope().prop_map(|scope| Policy { scope, rules: None, strict: false, beside: None }),
         3 => (arb_scope(), mild).prop_map(|(scope, rules)| Policy { scope, rules: Some(rules), strict: false, beside: None }),

@@ -27,11 +27,7 @@ async fn a_detached_scope_gates_reads_sync_and_async() -> anyhow::Result<()> {
     assert_eq!(initial, [Record { id: 2, tenant }]);
 
     // Even `.query(|_| true)` cannot widen the sealed scope.
-    let authorized: Vec<Record> = scoped
-        .query(|_| true)
-        .order_by(|row| row.id)
-        .all()
-        .await?;
+    let authorized: Vec<Record> = scoped.query(|_| true).order_by(|row| row.id).all().await?;
     assert_eq!(
         authorized.into_iter().map(|row| row.id).collect::<Vec<_>>(),
         [2, 3]

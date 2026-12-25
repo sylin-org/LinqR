@@ -13,6 +13,7 @@ fn is_noop_subquery(sub: &PhysicalSubquery) -> bool {
         && sub.blocks[0].semi_joins.is_empty()
         && matches!(sub.blocks[0].ordering, PhysicalOrdering::Unordered)
         && sub.blocks[0].window == PhysicalWindow::Unbounded
+        && sub.blocks[0].group_window.is_none()
 }
 
 /// `fenced` keeps a predicate of the enclosing query out of this relation. A planner
@@ -103,7 +104,11 @@ fn compile_subquery_as(
         current_from,
         &current_alias,
         ChunkList::from_raw(&cols_sql),
-        if fenced { BlockPlacement::FencedInput } else { BlockPlacement::Terminal },
+        if fenced {
+            BlockPlacement::FencedInput
+        } else {
+            BlockPlacement::Terminal
+        },
         alias_seq,
         binds,
     )?;
@@ -329,14 +334,17 @@ pub fn compile_relational(
         | TerminalDemand::First(ProjectionShape::Exprs(_)) => {
             has_fallible_projection
                 && (last_block.window != PhysicalWindow::Unbounded
+                    || last_block.group_window.is_some()
                     || matches!(last_block.ordering, PhysicalOrdering::By(_))
                     || last_block.checked_filter(ctx.nodes)
                     || count_output)
         }
         _ => !tpl.projection_checks.is_empty(),
     };
-    let select_first =
-        checked_output || (count_output && last_block.window != PhysicalWindow::Unbounded);
+    let select_first = checked_output
+        || (count_output
+            && (last_block.window != PhysicalWindow::Unbounded
+                || last_block.group_window.is_some()));
     let mut precounted_col: Option<String> = None;
     if select_first {
         let input = ChunkList::from_raw(&current_cols_sql);
@@ -368,7 +376,7 @@ pub fn compile_relational(
                 &current_alias,
                 &mut binds,
             )?;
-            let mut counted = ChunkList::from_raw(&format!(
+            let mut counted = ChunkList::from_raw(format!(
                 "(SELECT _selected.*, COUNT(*) OVER () AS {total_col} FROM "
             ));
             counted.append(current_from);
@@ -471,12 +479,16 @@ pub fn compile_relational(
                 // and window. Consume checks once, before stepping any accumulator.
                 let mut predicate = ChunkList::from_raw("(");
                 predicate.append(render_evaluation_marker(
-                    &ctx, dialect, tpl.projection_checks.iter().copied(), &current_alias, &mut binds,
+                    &ctx,
+                    dialect,
+                    tpl.projection_checks.iter().copied(),
+                    &current_alias,
+                    &mut binds,
                 )?);
                 predicate.push_raw(") >= 0");
                 (current_from, current_alias, Some(predicate))
-            } else if last_block.window
-                != PhysicalWindow::Unbounded
+            } else if last_block.window != PhysicalWindow::Unbounded
+                || last_block.group_window.is_some()
                 || last_block.requires_input
                 || last_block.checked_order()
             {
@@ -535,7 +547,12 @@ pub fn compile_relational(
                     &last_block.ordering,
                     &mut binds,
                 )?;
-                if dialect.is_pg() && matches!(op.output_type_nodes(&tpl.nodes).kind, ValueKind::Decimal | ValueKind::U64) {
+                if dialect.is_pg()
+                    && matches!(
+                        op.output_type_nodes(&tpl.nodes).kind,
+                        ValueKind::Decimal | ValueKind::U64
+                    )
+                {
                     select_parts.push(pg_cast_text(rendered));
                 } else {
                     select_parts.push(rendered);
@@ -582,6 +599,7 @@ pub fn compile_relational(
                 && !checked_order
                 && !last_block.requires_input
                 && last_block.window == PhysicalWindow::Unbounded
+                && last_block.group_window.is_none()
                 && total_blocks == 1
                 && tpl.groups.is_empty()
             {
@@ -687,6 +705,33 @@ fn render_semi_join(
         eq_parts.push(eq);
     }
 
+    if let Some(res) = &sj.residual {
+        let mut combined_cols =
+            Vec::with_capacity(usize::from(res.left_width) + right_rel.cols.len());
+        for i in 0..usize::from(res.left_width) {
+            let col = ctx.col_name(FieldId(i as u16));
+            if outer_alias.is_empty() {
+                combined_cols.push(col.to_owned());
+            } else {
+                combined_cols.push(format!("{outer_alias}.{col}"));
+            }
+        }
+        for rcol in &right_rel.cols {
+            combined_cols.push(format!("{}.{rcol}", right_rel.alias));
+        }
+        let res_ctx = ExprCtx {
+            schema: res.schema,
+            nodes: &res.nodes,
+            base_cols: &combined_cols,
+            syn: ctx.syn,
+        };
+        let pred = render_predicate(&res_ctx, dialect, res.root, "", binds)?;
+        let mut wrapped = ChunkList::from_raw("(");
+        wrapped.append(pred);
+        wrapped.push_raw(")");
+        eq_parts.push(wrapped);
+    }
+
     let prefix = if sj.presence {
         "EXISTS (SELECT 1 FROM "
     } else {
@@ -694,8 +739,10 @@ fn render_semi_join(
     };
     let mut c = ChunkList::from_raw(prefix);
     c.append(right_rel.from_clause);
-    c.push_raw(" WHERE ");
-    c.append(ChunkList::join(eq_parts, " AND "));
+    if !eq_parts.is_empty() {
+        c.push_raw(" WHERE ");
+        c.append(ChunkList::join(eq_parts, " AND "));
+    }
     c.push_raw(")");
     Ok(c)
 }
@@ -711,7 +758,8 @@ pub(super) fn render_block_where(
     if block.filter.is_none() && block.semi_joins.is_empty() {
         return Ok(None);
     }
-    let mut parts = Vec::with_capacity(usize::from(block.filter.is_some()) + block.semi_joins.len());
+    let mut parts =
+        Vec::with_capacity(usize::from(block.filter.is_some()) + block.semi_joins.len());
     if let Some(fid) = block.filter {
         let mut expr = render_predicate(ctx, dialect, fid, alias, binds)?;
         if !block.semi_joins.is_empty() {
@@ -788,6 +836,76 @@ pub(super) fn render_block_subquery(
     alias_seq: &mut usize,
     binds: &mut Vec<BindRecipe>,
 ) -> Result<ChunkList, RelationalShapeRefusal> {
+    if let Some(gw) = &block.group_window {
+        let rn = window_column(ctx, alias_seq);
+        let mut part_exprs = Vec::with_capacity(gw.keys.len());
+        for &k in &gw.keys {
+            part_exprs.push(render_binary(ctx, dialect, k, alias, binds)?);
+        }
+        let order = if gw.order.is_empty() {
+            ChunkList::new()
+        } else {
+            render_order(
+                ctx,
+                dialect,
+                &PhysicalOrdering::By(gw.order.clone()),
+                alias,
+                binds,
+            )?
+        };
+        let mut sql = ChunkList::from_raw("SELECT ");
+        sql.append(select_cols);
+        sql.push_raw(&format!(" FROM (SELECT {alias}.*, ROW_NUMBER() OVER ("));
+        if !part_exprs.is_empty() {
+            sql.push_raw("PARTITION BY ");
+            sql.append(ChunkList::join(part_exprs, ", "));
+            if !order.is_empty() {
+                sql.push_raw(" ");
+            }
+        }
+        if !order.is_empty() {
+            sql.push_raw("ORDER BY ");
+            sql.append(order);
+        }
+        sql.push_raw(&format!(") AS {rn} FROM "));
+        sql.append(from_source);
+        sql.push_raw(&format!(") AS {alias}"));
+        let mut push_bind = |sql: &mut ChunkList, p: ParamId| {
+            sql.push_bind(binds.len());
+            binds.push(BindRecipe::Direct(p));
+        };
+        match gw.window {
+            PhysicalWindow::Unbounded => {
+                if placement != BlockPlacement::Terminal {
+                    sql.push_raw(dialect.fence());
+                }
+            }
+            PhysicalWindow::Empty => {
+                sql.push_raw(&format!(" WHERE {alias}.{rn} = 0"));
+            }
+            PhysicalWindow::Take(take) => {
+                sql.push_raw(&format!(" WHERE {alias}.{rn} <= "));
+                push_bind(&mut sql, take);
+            }
+            PhysicalWindow::Offset { skip, take: None } => {
+                sql.push_raw(&format!(" WHERE {alias}.{rn} > "));
+                push_bind(&mut sql, skip);
+            }
+            PhysicalWindow::Offset {
+                skip,
+                take: Some(take),
+            } => {
+                sql.push_raw(&format!(" WHERE {alias}.{rn} > "));
+                push_bind(&mut sql, skip);
+                sql.push_raw(&format!(" AND ({alias}.{rn} - "));
+                push_bind(&mut sql, skip);
+                sql.push_raw(") <= ");
+                push_bind(&mut sql, take);
+            }
+        }
+        return Ok(sql);
+    }
+
     let checked_order = block.checked_order();
     let checked_filter = block.checked_filter(ctx.nodes);
     let empty = block.window == PhysicalWindow::Empty;
@@ -809,7 +927,7 @@ pub(super) fn render_block_subquery(
         // non-null result even for SQL NULL and depends only on the current row.
         input.append(from_source);
         let col = ctx.col_name(FieldId(0));
-        let mut guarded = ChunkList::from_raw(&format!("(typeof({alias}.{col}) IS NULL OR ("));
+        let mut guarded = ChunkList::from_raw(format!("(typeof({alias}.{col}) IS NULL OR ("));
         guarded.append(where_clause.take().unwrap());
         guarded.push_raw("))");
         where_clause = Some(guarded);
@@ -828,7 +946,7 @@ pub(super) fn render_block_subquery(
         input.append(from_source);
         input.push_raw(&format!(") AS {alias}"));
         if let Some(predicate) = where_clause.take() {
-            let mut guarded = ChunkList::from_raw(&format!("({alias}.{row} IS NULL OR ("));
+            let mut guarded = ChunkList::from_raw(format!("({alias}.{row} IS NULL OR ("));
             guarded.append(predicate);
             guarded.push_raw("))");
             where_clause = Some(guarded);
@@ -836,11 +954,11 @@ pub(super) fn render_block_subquery(
     } else {
         input.append(from_source);
     }
-    if !(require_input && empty) {
-        if let Some(predicate) = where_clause.take() {
-            input.push_raw(" WHERE ");
-            input.append(predicate);
-        }
+    if !(require_input && empty)
+        && let Some(predicate) = where_clause.take()
+    {
+        input.push_raw(" WHERE ");
+        input.append(predicate);
     }
     let mut checked_count = ChunkList::new();
     if require_input {

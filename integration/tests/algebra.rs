@@ -62,12 +62,7 @@ async fn distinguishes_take_then_filter_from_filter_then_take_across_all_three_o
         .take(4)
         .query(|p| p.available);
     let unfused_a = eval_unfused_rows(None, &plan_take_first, &data).unwrap();
-    let (tpl_a, params_a) = lower_to_physical(
-        None,
-        &plan_take_first,
-        Fetch::All,
-    )
-    .unwrap();
+    let (tpl_a, params_a) = lower_to_physical(None, &plan_take_first, Fetch::All).unwrap();
     assert_eq!(
         tpl_a.blocks.len(),
         2,
@@ -84,22 +79,14 @@ async fn distinguishes_take_then_filter_from_filter_then_take_across_all_three_o
 
     assert_eq!(unfused_a, fused_a);
     assert_eq!(unfused_a, sql_a);
-    assert_eq!(
-        sql_a.iter().map(|p| p.id).collect::<Vec<_>>(),
-        vec![3, 4]
-    );
+    assert_eq!(sql_a.iter().map(|p| p.id).collect::<Vec<_>>(), vec![3, 4]);
 
     let plan_filter_first = Product::plan()
         .order_by(|p| p.id)
         .query(|p| p.available)
         .take(4);
     let unfused_b = eval_unfused_rows(None, &plan_filter_first, &data).unwrap();
-    let (tpl_b, params_b) = lower_to_physical(
-        None,
-        &plan_filter_first,
-        Fetch::All,
-    )
-    .unwrap();
+    let (tpl_b, params_b) = lower_to_physical(None, &plan_filter_first, Fetch::All).unwrap();
     assert_eq!(
         tpl_b.blocks.len(),
         1,
@@ -132,12 +119,7 @@ async fn fuses_take_then_skip_and_preserves_take_zero_cardinality() {
 
     let plan = Product::plan().order_by(|p| p.id).take(6).skip(2);
     let unfused = eval_unfused_rows(None, &plan, &data).unwrap();
-    let (tpl, params) = lower_to_physical(
-        None,
-        &plan,
-        Fetch::All,
-    )
-    .unwrap();
+    let (tpl, params) = lower_to_physical(None, &plan, Fetch::All).unwrap();
     assert_eq!(tpl.blocks.len(), 1);
     let fused = eval_fused_rows(&tpl, &params, &data).unwrap();
     let sql_rows: Vec<Product> = db.order_by(|p| p.id).take(6).skip(2).all().await.unwrap();
@@ -170,12 +152,7 @@ fn checked_arithmetic_does_not_reorder_fallible_expression_ahead_of_guard() {
         .query(|p| (p.price + 100) >= 300);
 
     let unfused = eval_unfused_rows(None, &plan, &data).unwrap();
-    let (tpl, params) = lower_to_physical(
-        None,
-        &plan,
-        Fetch::All,
-    )
-    .unwrap();
+    let (tpl, params) = lower_to_physical(None, &plan, Fetch::All).unwrap();
     let fused = eval_fused_rows(&tpl, &params, &data).unwrap();
     assert_eq!(unfused, fused);
 
@@ -230,7 +207,17 @@ fn arb_product(id: u64) -> impl Strategy<Value = Product> {
         ]),
     )
         .prop_map(
-            move |(tenant_id, name, category, available, featured, tier_i, price, discount, tag)| {
+            move |(
+                tenant_id,
+                name,
+                category,
+                available,
+                featured,
+                tier_i,
+                price,
+                discount,
+                tag,
+            )| {
                 Product {
                     id,
                     tenant_id,
@@ -286,8 +273,11 @@ struct LiveVectors(linqr_qdrant::QdrantDb, String);
 
 impl LiveVectors {
     fn discover() -> Option<Self> {
-        let uri = std::env::var("LINQR_TEST_QDRANT_URI").ok().filter(|s| !s.trim().is_empty());
-        let required = uri.is_some() || std::env::var_os("LINQR_REQUIRE_QDRANT").is_some()
+        let uri = std::env::var("LINQR_TEST_QDRANT_URI")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let required = uri.is_some()
+            || std::env::var_os("LINQR_REQUIRE_QDRANT").is_some()
             || std::env::var_os("LINQR_REQUIRE_LIVE_DATABASES").is_some();
         let db = linqr_qdrant::Qdrant::connect(uri.as_deref().unwrap_or("http://127.0.0.1:6333"));
         if let Err(err) = db.health_check() {
@@ -295,8 +285,14 @@ impl LiveVectors {
             eprintln!("SKIPPED Qdrant vector comparisons (set LINQR_TEST_QDRANT_URI)");
             return None;
         }
-        let name = format!("linqr_algebra_{}_{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+        let name = format!(
+            "linqr_algebra_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
         db.create_collection_named::<VecDoc>(&name).unwrap();
         Some(Self(db, name))
     }
@@ -318,7 +314,10 @@ impl Drop for LiveVectors {
 // Reuse each database across generated cases. Bind both sides of a join
 // to the same driver and run the very same assertions for every provider.
 fn input_stores() -> (linqr_parquet::ParquetDb, linqr_redb::RedbDb) {
-    (linqr_parquet::Parquet::with_row_group_size(2), linqr_redb::Redb::in_memory().unwrap())
+    (
+        linqr_parquet::Parquet::with_row_group_size(2),
+        linqr_redb::Redb::in_memory().unwrap(),
+    )
 }
 
 macro_rules! check_inputs {
@@ -704,22 +703,21 @@ fn arb_work_item(id: u64) -> impl Strategy<Value = WorkItem> {
         -20i64..=40,
         0i64..=6,
         0usize..4,
-        prop::option::of(prop_oneof![
-            Just("ana".to_string()),
-            Just("bo".to_string())
-        ]),
+        prop::option::of(prop_oneof![Just("ana".to_string()), Just("bo".to_string())]),
     )
-        .prop_map(move |(title, done, points, updated_at, pri, reviewer)| WorkItem {
-            id,
-            title,
-            done,
-            points,
-            meta: WorkMeta {
-                updated_at: updated_at * 50,
-                priority: Priority::ALL[pri],
-                reviewer,
+        .prop_map(
+            move |(title, done, points, updated_at, pri, reviewer)| WorkItem {
+                id,
+                title,
+                done,
+                points,
+                meta: WorkMeta {
+                    updated_at: updated_at * 50,
+                    priority: Priority::ALL[pri],
+                    reviewer,
+                },
             },
-        })
+        )
 }
 
 fn arb_work_step() -> impl Strategy<Value = WorkStep> {
@@ -744,7 +742,10 @@ fn arb_work_step() -> impl Strategy<Value = WorkStep> {
 #[test]
 fn proptest_pipeline_equivalence_on_nested_entity() {
     let (parquet, redb) = input_stores();
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let pg = linqr_live::postgres::discover_uri()
         .map(|uri| linqr_live::postgres::Fixture::connect(&rt, &uri).unwrap());
     let scratch = mongo_database().map(|db| live::Fixture::new(&db));
@@ -1499,7 +1500,9 @@ fn proptest_cross_topology_oracles() {
     );
 
     let sqlite_db = Sqlite::in_memory().unwrap();
-    let sq_orders_owned = sqlite_db.create_table_named::<LedgerOrder>("orders").unwrap();
+    let sq_orders_owned = sqlite_db
+        .create_table_named::<LedgerOrder>("orders")
+        .unwrap();
     let sq_lines_owned = sqlite_db.create_table_named::<LedgerLine>("lines").unwrap();
     let sq_orders = &sq_orders_owned;
     let sq_lines = &sq_lines_owned;
@@ -1703,7 +1706,9 @@ fn proptest_rebuild_operators_and_left_join_across_oracles() {
     );
 
     let sqlite_db = Sqlite::in_memory().unwrap().blocking();
-    let sq_orders_owned = sqlite_db.create_table_named::<LedgerOrder>("orders").unwrap();
+    let sq_orders_owned = sqlite_db
+        .create_table_named::<LedgerOrder>("orders")
+        .unwrap();
     let sq_lines_owned = sqlite_db.create_table_named::<LedgerLine>("lines").unwrap();
     let sq_orders = &sq_orders_owned;
     let sq_lines = &sq_lines_owned;
@@ -1948,7 +1953,9 @@ fn wildcard_oracle<T: Eq>(
 #[test]
 fn proptest_wildcards_agree_across_paths_plans_and_streams() {
     use linqr_fs::prelude::{EntryKind, ExplicitPathMatches, FileEntry, PathMatches};
-    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
     proptest!(algebra_config(), |(
         path in "[abé/]{1,12}",
         pattern in "[abé/*?]{0,12}",
@@ -1962,7 +1969,7 @@ fn proptest_wildcards_agree_across_paths_plans_and_streams() {
             path, name: String::new(), extension: None, depth: 1, kind: EntryKind::File,
             size: 0, readonly: false, modified_ns: None,
         }];
-        let saved = linqr_fs::fs.files(".").matching(&pattern).plan();
+        let saved = linqr_fs::fs.files(".").query(|f| f.matches(&pattern)).plan();
         let explicit = FileEntry::plan().query(q!(|f| f.path.matches(&pattern)));
         prop_assert_eq!(saved.on(&data).exists().unwrap(), expected);
         prop_assert_eq!(explicit.on(&data).exists().unwrap(), expected);
@@ -2142,3 +2149,148 @@ fn proptest_vector_parquet_and_redb_oracles_agree_with_memory() {
 
 #[path = "algebra/composed.rs"]
 mod composed;
+
+#[test]
+fn proptest_group_window_and_correlated_semi_join_oracles_agree() {
+    #[derive(Queryable, Clone, Debug, PartialEq, Eq)]
+    struct Parent {
+        #[linqr(key)]
+        id: u64,
+        group: Option<i64>,
+        score: i64,
+        limit: i64,
+    }
+    #[derive(Queryable, Clone, Debug, PartialEq, Eq)]
+    struct Child {
+        #[linqr(key)]
+        id: u64,
+        parent_id: u64,
+        value: i64,
+    }
+
+    let sqlite = Sqlite::in_memory().unwrap().blocking();
+    let sq_p_owned = sqlite.create_table_named::<Parent>("gw_parents").unwrap();
+    let sq_c_owned = sqlite.create_table_named::<Child>("gw_children").unwrap();
+    let (sq_p, sq_c) = (&sq_p_owned, &sq_c_owned);
+
+    let jsondoc = JsonDoc::new();
+    let jd_p_owned = jsondoc.collection_named::<Parent>("gw_parents");
+    let jd_c_owned = jsondoc.collection_named::<Child>("gw_children");
+    let (jd_p, jd_c) = (&jd_p_owned, &jd_c_owned);
+
+    let parquet = linqr_parquet::Parquet::with_row_group_size(3);
+    let pq_p_owned = parquet.dataset_named::<Parent>("gw_parents");
+    let pq_c_owned = parquet.dataset_named::<Child>("gw_children");
+    let (pq_p, pq_c) = (&pq_p_owned, &pq_c_owned);
+
+    let redb = linqr_redb::Redb::in_memory().unwrap();
+    let rb_p_owned = redb.table_named::<Parent>("gw_parents");
+    let rb_c_owned = redb.table_named::<Child>("gw_children");
+    let (rb_p, rb_c) = (&rb_p_owned, &rb_c_owned);
+
+    proptest!(algebra_config(), |(
+        parents in prop::collection::vec((prop::option::of(0i64..=3), -20i64..=20, -10i64..=30), 0..=10)
+            .prop_map(|v| v.into_iter().enumerate().map(|(i, (group, score, limit))| Parent {
+                id: (i + 1) as u64, group, score, limit,
+            }).collect::<Vec<_>>()),
+        children in prop::collection::vec((1u64..=10, -15i64..=35), 0..=14)
+            .prop_map(|v| v.into_iter().enumerate().map(|(i, (parent_id, value))| Child {
+                id: (i + 1) as u64, parent_id, value,
+            }).collect::<Vec<_>>()),
+        skip in 0usize..=3,
+        take in prop::option::of(0usize..=3),
+        top_n in 0usize..=3,
+        at_most_n in 0usize..=3,
+        sum_bound in -10i64..=30,
+        margin in -5i64..=10,
+    )| {
+        sqlite.replace_rows_named("gw_parents", &parents).unwrap();
+        sqlite.replace_rows_named("gw_children", &children).unwrap();
+        jsondoc.replace_named("gw_parents", &parents).unwrap();
+        jsondoc.replace_named("gw_children", &children).unwrap();
+        parquet.replace_named("gw_parents", &parents).unwrap();
+        parquet.replace_named("gw_children", &children).unwrap();
+        redb.replace_named("gw_parents", &parents).unwrap();
+        redb.replace_named("gw_children", &children).unwrap();
+
+        // 1. Per-group top-N and skip/take window across all 6 oracles + both frontends.
+        let top_c = Parent::plan()
+            .group_by(|p| p.group)
+            .top(top_n, |p| (p.score, p.id))
+            .order_by(|p| p.id);
+        let top_q = Parent::plan()
+            .group_by(q!(|p| p.group))
+            .top(top_n, q!(|p| (p.score, p.id)))
+            .order_by(q!(|p| p.id));
+
+        let expected_top = eval_unfused_rows(None, &top_c, &parents).unwrap();
+        let (tpl_top, params_top) = lower_to_physical(None, &top_c, Fetch::All).unwrap();
+        prop_assert_eq!(eval_fused_rows(&tpl_top, &params_top, &parents).unwrap(), expected_top.clone());
+        prop_assert_eq!(
+            top_q.on(&parents).all().unwrap().into_iter().cloned().collect::<Vec<_>>(),
+            expected_top.clone()
+        );
+        prop_assert_eq!(top_c.on(sq_p).all().unwrap(), expected_top.clone());
+        prop_assert_eq!(top_c.on(jd_p).all().unwrap(), expected_top.clone());
+        prop_assert_eq!(top_c.on(pq_p).all().unwrap(), expected_top.clone());
+        prop_assert_eq!(top_c.on(rb_p).all().unwrap(), expected_top);
+
+        let win_plan = match take {
+            Some(t) => Parent::plan()
+                .group_by(|p| p.group)
+                .order_by(|p| (p.score.desc(), p.id))
+                .skip(skip)
+                .take(t)
+                .order_by(|p| p.id),
+            None => Parent::plan()
+                .group_by(|p| p.group)
+                .order_by(|p| (p.score.desc(), p.id))
+                .skip(skip)
+                .into_plan()
+                .order_by(|p| p.id),
+        };
+        let expected_win = eval_unfused_rows(None, &win_plan, &parents).unwrap();
+        let (tpl_win, params_win) = lower_to_physical(None, &win_plan, Fetch::All).unwrap();
+        prop_assert_eq!(eval_fused_rows(&tpl_win, &params_win, &parents).unwrap(), expected_win.clone());
+        prop_assert_eq!(win_plan.on(sq_p).all().unwrap(), expected_win.clone());
+        prop_assert_eq!(win_plan.on(jd_p).all().unwrap(), expected_win.clone());
+        prop_assert_eq!(win_plan.on(pq_p).all().unwrap(), expected_win.clone());
+        prop_assert_eq!(win_plan.on(rb_p).all().unwrap(), expected_win);
+
+        // 2. Correlated semi-join (`on` residual + `every_with` + `at_most` + `RelatedSum::at_most`) across Memory, SQLite, JsonDoc, Parquet, Redb.
+        let rel = linqr::Rel::<Parent, Child>::new(|p, c| p.id == c.parent_id);
+        let corr = linqr::Rel::<Parent, Child>::new(move |p, c| {
+            p.id == c.parent_id && c.value + margin > p.limit
+        });
+
+        let expected_corr: Vec<u64> = (&parents).with(corr.on(&children)).order_by(|p| p.id).select(|p| p.id).all().unwrap();
+        prop_assert_eq!(sq_p.with(corr.on(sq_c)).order_by(|p| p.id).select(|p| p.id).all().unwrap(), expected_corr.clone());
+        prop_assert_eq!(jd_p.with(corr.on(jd_c)).order_by(|p| p.id).select(|p| p.id).all().unwrap(), expected_corr.clone());
+        prop_assert_eq!(pq_p.with(corr.on(pq_c)).order_by(|p| p.id).select(|p| p.id).all().unwrap(), expected_corr.clone());
+        prop_assert_eq!(rb_p.with(corr.on(rb_c)).order_by(|p| p.id).select(|p| p.id).all().unwrap(), expected_corr);
+
+        let expected_every: Vec<u64> = (&parents)
+            .with(rel.on(&children).every_with(move |p, c| c.value <= p.limit + margin))
+            .order_by(|p| p.id).select(|p| p.id).all().unwrap();
+        prop_assert_eq!(sq_p.with(rel.on(sq_c).every_with(move |p, c| c.value <= p.limit + margin)).order_by(|p| p.id).select(|p| p.id).all().unwrap(), expected_every.clone());
+        prop_assert_eq!(jd_p.with(rel.on(jd_c).every_with(move |p, c| c.value <= p.limit + margin)).order_by(|p| p.id).select(|p| p.id).all().unwrap(), expected_every.clone());
+        prop_assert_eq!(pq_p.with(rel.on(pq_c).every_with(move |p, c| c.value <= p.limit + margin)).order_by(|p| p.id).select(|p| p.id).all().unwrap(), expected_every.clone());
+        prop_assert_eq!(rb_p.with(rel.on(rb_c).every_with(move |p, c| c.value <= p.limit + margin)).order_by(|p| p.id).select(|p| p.id).all().unwrap(), expected_every);
+
+        let expected_at_most: Vec<u64> = (&parents)
+            .with(rel.on(&children).at_most(at_most_n))
+            .order_by(|p| p.id).select(|p| p.id).all().unwrap();
+        prop_assert_eq!(sq_p.with(rel.on(sq_c).at_most(at_most_n)).order_by(|p| p.id).select(|p| p.id).all().unwrap(), expected_at_most.clone());
+        prop_assert_eq!(jd_p.with(rel.on(jd_c).at_most(at_most_n)).order_by(|p| p.id).select(|p| p.id).all().unwrap(), expected_at_most.clone());
+        prop_assert_eq!(pq_p.with(rel.on(pq_c).at_most(at_most_n)).order_by(|p| p.id).select(|p| p.id).all().unwrap(), expected_at_most.clone());
+        prop_assert_eq!(rb_p.with(rel.on(rb_c).at_most(at_most_n)).order_by(|p| p.id).select(|p| p.id).all().unwrap(), expected_at_most);
+
+        let expected_sum: Vec<u64> = (&parents)
+            .with(rel.on(&children).sum(|c| c.value).at_most(sum_bound))
+            .order_by(|p| p.id).select(|p| p.id).all().unwrap();
+        prop_assert_eq!(sq_p.with(rel.on(sq_c).sum(|c| c.value).at_most(sum_bound)).order_by(|p| p.id).select(|p| p.id).all().unwrap(), expected_sum.clone());
+        prop_assert_eq!(jd_p.with(rel.on(jd_c).sum(|c| c.value).at_most(sum_bound)).order_by(|p| p.id).select(|p| p.id).all().unwrap(), expected_sum.clone());
+        prop_assert_eq!(pq_p.with(rel.on(pq_c).sum(|c| c.value).at_most(sum_bound)).order_by(|p| p.id).select(|p| p.id).all().unwrap(), expected_sum.clone());
+        prop_assert_eq!(rb_p.with(rel.on(rb_c).sum(|c| c.value).at_most(sum_bound)).order_by(|p| p.id).select(|p| p.id).all().unwrap(), expected_sum);
+    });
+}

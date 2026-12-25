@@ -1,5 +1,9 @@
 # ADR 0007: Typed expression nodes, standard collections as sources, and MongoDB lowering
 
+> [Current API](../QUICKSHEET.md) · Bind a saved sequence with `plan.on(&rows)` and a saved question with `rows.ask(&question)?`.
+>
+> The decision below retains its original terminology.
+
 ## Status
 
 Accepted.

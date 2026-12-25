@@ -277,7 +277,7 @@ and still waiting for an assignee? Apply the rule on SQLite and join by ID.
 ```rust
 use linqr::prelude::*;
 let shortlist = vec![42_i64, 43];
-let (waiting_tickets, ids) = locally((table.matching(&waiting), &shortlist), 4);
+let (waiting_tickets, ids) = locally((table.query(waiting.test()), &shortlist), 4);
 let matching = waiting_tickets.join(ids.on(|ticket, id| ticket.id == *id))
     .select(|ticket, _| ticket.id)
     .all().await?;
@@ -379,7 +379,7 @@ Use `reason::<T>()` to inspect a nested cause such as `SqliteRefusal`, `SqlxRefu
 ## Conformance matrix
 
 Each column below represents an execution mode. `certify` checks its results and
-runs 28 deliberately altered implementations to test the suite itself. Each mode
+runs 30 deliberately altered implementations to test the suite itself. Each mode
 must pass all six mandatory capabilities. A refusal means the mode cannot cover
 the entire capability. Individual queries in that category may still work.
 For instance, a simple distinct projection can work on SQLx SQLite even though
@@ -434,3 +434,4 @@ MongoDB (sync and async) and Qdrant measure execution against live servers. (`Te
 | `DateOrder` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
 | `UuidColumn` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
 | `VectorDistance` |  | verified | refused | refused | verified | verified | refused | verified | verified | verified |
+| `GroupWindow` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |

@@ -1,6 +1,6 @@
 use linqr::prelude::*;
 use linqr_live::mongo as live;
-use linqr_mongodb::{Mongo};
+use linqr_mongodb::Mongo;
 use linqr_sqlite::Sqlite;
 use std::collections::HashSet;
 use std::hint::black_box;
@@ -130,9 +130,7 @@ fn local() {
         open.on(black_box(&rows)).sum(scaled).unwrap()
     });
     measure("LinqR inline scalar checked sum", total * rate, || {
-        open.on(black_box(&rows))
-            .sum(|t| t.points * rate)
-            .unwrap()
+        open.on(black_box(&rows)).sum(|t| t.points * rate).unwrap()
     });
 
     let ids = open.select(|t| t.id);
@@ -149,11 +147,7 @@ fn local() {
         ids.on(black_box(&rows)).take(20).all().unwrap()
     });
     measure("LinqR first pull of 20", expected[..20].to_vec(), || {
-        ids.on(black_box(&rows))
-            .rows()
-            .pull(20)
-            .unwrap()
-            .unwrap()
+        ids.on(black_box(&rows)).rows().pull(20).unwrap().unwrap()
     });
     let expected_sum = expected.iter().sum::<i64>();
     measure("Rust full traversal in pages of 256", expected_sum, || {
@@ -371,7 +365,7 @@ fn databases() -> anyhow::Result<()> {
 }
 
 fn portable_summary() -> anyhow::Result<()> {
-    use mongodb::bson::{doc, Bson, Document};
+    use mongodb::bson::{Bson, Document, doc};
     use std::sync::Mutex;
 
     let rows = tickets(10_000);
@@ -388,7 +382,8 @@ fn portable_summary() -> anyhow::Result<()> {
     println!("Portable summary: 10,000 tickets, 5,000 open, median microseconds per call");
     measure("Vec handwritten checked fold", expected, native);
     measure("Vec LinqR", expected, || {
-        backlog.on(black_box(&rows))
+        backlog
+            .on(black_box(&rows))
             .aggregate(|g| (g.count(), g.points.sum()))
             .unwrap()
     });
@@ -434,7 +429,8 @@ fn portable_summary() -> anyhow::Result<()> {
     measure("SQLite LinqR async", expected, || {
         runtime
             .block_on(async {
-                backlog.on(sqlite)
+                backlog
+                    .on(sqlite)
                     .aggregate(|g| (g.count(), g.points.sum()))
                     .await
             })
@@ -455,10 +451,10 @@ fn portable_summary() -> anyhow::Result<()> {
             doc! { "$match": { "open": true } },
             doc! { "$project": { "v": { "$toDecimal": "$points" } } },
             doc! { "$setWindowFields": { "sortBy": { "_id": 1 },
-                "output": { "prefix": { "$sum": "$v",
-                    "window": { "documents": [Bson::from("unbounded"), Bson::from("current")] } } } } },
+            "output": { "prefix": { "$sum": "$v",
+                "window": { "documents": [Bson::from("unbounded"), Bson::from("current")] } } } } },
             doc! { "$group": { "_id": Bson::Null, "count": { "$sum": 1i64 },
-                "n": { "$sum": "$v" }, "lo": { "$min": "$prefix" }, "hi": { "$max": "$prefix" } } },
+            "n": { "$sum": "$v" }, "lo": { "$min": "$prefix" }, "hi": { "$max": "$prefix" } } },
             doc! { "$project": { "_id": 0, "count": 1, "n": { "$cond": [
                 doc! { "$and": [doc! { "$gte": ["$lo", i64::MIN] }, doc! { "$lte": ["$hi", i64::MAX] }] },
                 doc! { "$toLong": "$n" },
@@ -471,13 +467,17 @@ fn portable_summary() -> anyhow::Result<()> {
             let mut cursor = raw_async_coll.aggregate(manual_pipeline()).await.unwrap();
             assert!(cursor.advance().await.unwrap());
             let row = cursor.deserialize_current().unwrap();
-            (row.get_i64("count").unwrap() as u64, row.get_i64("n").unwrap())
+            (
+                row.get_i64("count").unwrap() as u64,
+                row.get_i64("n").unwrap(),
+            )
         })
     });
     measure("MongoDB LinqR async", expected, || {
         runtime
             .block_on(async {
-                backlog.on(mongo)
+                backlog
+                    .on(mongo)
                     .aggregate(|g| (g.count(), g.points.sum()))
                     .await
             })

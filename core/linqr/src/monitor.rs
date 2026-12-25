@@ -127,11 +127,7 @@ impl Progress {
 
     fn percent_of(&self, done: u64, total: u64) -> u8 {
         if total == 0 {
-            if self.finished {
-                100
-            } else {
-                0
-            }
+            if self.finished { 100 } else { 0 }
         } else {
             ((u128::from(done.min(total)) * 100) / u128::from(total)) as u8
         }
@@ -224,6 +220,8 @@ impl<Item: ?Sized, M: Observe<Item>> Observe<Item> for Reporting<M> {
     }
 }
 
+type ErrorHook<'a> = Box<dyn FnMut(&dyn Display, Progress) + Send + 'a>;
+
 #[derive(Default)]
 struct LifecycleHooks<'a> {
     starts: Vec<Box<dyn FnMut(RunFacts) + Send + 'a>>,
@@ -231,7 +229,7 @@ struct LifecycleHooks<'a> {
     percents: Vec<Box<dyn FnMut(u8) + Send + 'a>>,
     last_percent: Option<u8>,
     finishes: Vec<Box<dyn FnMut(RunReport) + Send + 'a>>,
-    errors: Vec<Box<dyn FnMut(&dyn Display, Progress) + Send + 'a>>,
+    errors: Vec<ErrorHook<'a>>,
     cancels: Vec<Box<dyn FnMut(Progress) + Send + 'a>>,
     last_report: Option<RunReport>,
 }
@@ -248,14 +246,13 @@ impl<'a> LifecycleHooks<'a> {
         for hook in &mut self.progresses {
             hook(progress);
         }
-        if !self.percents.is_empty() {
-            if let Some(value) = progress.percent() {
-                if self.last_percent != Some(value) {
-                    self.last_percent = Some(value);
-                    for hook in &mut self.percents {
-                        hook(value);
-                    }
-                }
+        if !self.percents.is_empty()
+            && let Some(value) = progress.percent()
+            && self.last_percent != Some(value)
+        {
+            self.last_percent = Some(value);
+            for hook in &mut self.percents {
+                hook(value);
             }
         }
     }
@@ -310,12 +307,17 @@ impl<'a, H> Monitor<'a, H> {
     }
 
     /// Registers a callback invoked for each delivered item.
-    pub fn on_item<T: ?Sized>(self, f: impl FnMut(&T, Progress) + Send + 'a)
-        -> Monitor<'a, impl Observe<T>>
+    pub fn on_item<T: ?Sized>(
+        self,
+        f: impl FnMut(&T, Progress) + Send + 'a,
+    ) -> Monitor<'a, impl Observe<T>>
     where
         H: Observe<T>,
     {
-        Monitor { lifecycle: self.lifecycle, items: ItemHook(self.items, f) }
+        Monitor {
+            lifecycle: self.lifecycle,
+            items: ItemHook(self.items, f),
+        }
     }
 
     /// Registers a callback invoked whenever progress advances.

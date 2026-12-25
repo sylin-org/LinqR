@@ -30,9 +30,14 @@ impl StoreFixture for RedbTarget {
         &self,
         slot: usize,
         seed: &[T],
-    ) -> Result<linqr_store::Dataset<'_, impl SyncDriver<
-        Explanation = Result<linqr_store::ExecutionPlan, StorageError>,
-    >, T>, StorageError> {
+    ) -> Result<
+        linqr_store::Dataset<
+            '_,
+            impl SyncDriver<Explanation = Result<linqr_store::ExecutionPlan, StorageError>>,
+            T,
+        >,
+        StorageError,
+    > {
         let name = format!("tck_{}_{slot}", bucket_name(T::schema()));
         self.db.replace_named(&name, seed)?;
         self.created.lock().unwrap().insert(name.clone());
@@ -85,10 +90,7 @@ fn a_count_never_opens_a_value_and_only_reached_cells_are_decoded() {
         Redb::from_database(db)
     };
     assert_eq!(
-        fixture(&[])
-            .table_named::<Event>("events")
-            .count()
-            .unwrap(),
+        fixture(&[]).table_named::<Event>("events").count().unwrap(),
         1
     );
 
@@ -113,7 +115,8 @@ fn a_count_never_opens_a_value_and_only_reached_cells_are_decoded() {
     assert!(
         events
             .query(|e| e.level < 0)
-            .select(|e| e.body).all()
+            .select(|e| e.body)
+            .all()
             .unwrap()
             .is_empty()
     );
@@ -159,7 +162,8 @@ fn btree_point_get_multi_point_and_composite_key_range_avoid_full_scans() {
     db.reset_scan_stats();
     let one: Vec<String> = tbl
         .query(|e| e.tenant == 3 && e.seq == -2)
-        .select(|e| e.label).all()
+        .select(|e| e.label)
+        .all()
         .unwrap();
     assert_eq!(one, vec!["t3-s-2"]);
     let st = db.scan_stats();
@@ -172,7 +176,8 @@ fn btree_point_get_multi_point_and_composite_key_range_avoid_full_scans() {
     let range: Vec<i64> = tbl
         .query(|e| e.tenant == 3 && e.seq >= -1 && e.seq < 2)
         .order_by(|e| e.seq)
-        .select(|e| e.seq).all()
+        .select(|e| e.seq)
+        .all()
         .unwrap();
     assert_eq!(range, vec![-1, 0, 1]);
     let st = db.scan_stats();
@@ -186,7 +191,8 @@ fn btree_point_get_multi_point_and_composite_key_range_avoid_full_scans() {
     let multi: Vec<i64> = tbl
         .query(q!(|e| e.tenant == 4 && e.seq.is_in(targets.as_slice())))
         .order_by(|e| e.seq)
-        .select(|e| e.seq).all()
+        .select(|e| e.seq)
+        .all()
         .unwrap();
     assert_eq!(multi, vec![-5, 0, 10]);
     let st = db.scan_stats();
@@ -225,10 +231,7 @@ fn btree_point_get_multi_point_and_composite_key_range_avoid_full_scans() {
     assert_eq!(db.scan_stats().entries_read, 1);
 
     db.reset_scan_stats();
-    let mut cursor = tbl
-        .query(|e| e.seq >= -5)
-        .select(|e| e.seq)
-        .rows();
+    let mut cursor = tbl.query(|e| e.seq >= -5).select(|e| e.seq).rows();
     assert_eq!(cursor.next().unwrap(), Some(-5));
     assert_eq!(cursor.total(), None);
     drop(cursor);
@@ -244,7 +247,8 @@ fn btree_point_get_multi_point_and_composite_key_range_avoid_full_scans() {
     let top = tbl
         .order_by(|e| e.seq.desc())
         .take(1)
-        .select(|e| e.seq).all()
+        .select(|e| e.seq)
+        .all()
         .unwrap();
     assert_eq!(top, vec![14]);
     assert_eq!(db.scan_stats().entries_read, 100);
@@ -257,7 +261,10 @@ fn btree_point_get_multi_point_and_composite_key_range_avoid_full_scans() {
     assert_eq!(db.scan_stats().entries_read, 1);
 
     // 4. Explain reports index access without leaking column names or literals.
-    let plan = tbl.query(|e| e.tenant == 3 && e.seq == 1).explain().unwrap();
+    let plan = tbl
+        .query(|e| e.tenant == 3 && e.seq == 1)
+        .explain()
+        .unwrap();
     assert_eq!(plan.engine, "redb");
     assert!(plan.uses_index());
     assert!(!plan.scans_table());
@@ -293,8 +300,16 @@ fn key_pushdown_never_suppresses_fallible_arithmetic_errors() {
 
     let db = Redb::in_memory().unwrap();
     db.insert(&[
-        DivRow { id: 1, num: 10, den: 0 },
-        DivRow { id: 2, num: 20, den: 2 },
+        DivRow {
+            id: 1,
+            num: 10,
+            den: 0,
+        },
+        DivRow {
+            id: 2,
+            num: 20,
+            den: 2,
+        },
     ])
     .unwrap();
     let tbl = db.table::<DivRow>();
@@ -304,13 +319,17 @@ fn key_pushdown_never_suppresses_fallible_arithmetic_errors() {
         .query(|r| (r.num / r.den) > 5 && r.id == 2)
         .all()
         .unwrap_err();
-    assert!(matches!(err, StorageError::Eval(linqr::ir::EvalError::DivisionByZero)));
+    assert!(matches!(
+        err,
+        StorageError::Eval(linqr::ir::EvalError::DivisionByZero)
+    ));
 
     // Key predicate first -> PointGet reads only id=2 and skips row 1 safely!
     db.reset_scan_stats();
     let ok: Vec<i64> = tbl
         .query(|r| r.id == 2 && (r.num / r.den) > 5)
-        .select(|r| r.id).all()
+        .select(|r| r.id)
+        .all()
         .unwrap();
     assert_eq!(ok, vec![2]);
     let st = db.scan_stats();
@@ -349,9 +368,21 @@ fn single_file_persistence_and_three_way_redb_parquet_sqlite_seam_join() {
         let writer = Redb::open(&db_path).unwrap();
         writer
             .insert(&[
-                Account { id: 1, tenant: 7, handle: "ada".into() },
-                Account { id: 2, tenant: 7, handle: "grace".into() },
-                Account { id: 3, tenant: 9, handle: "other".into() },
+                Account {
+                    id: 1,
+                    tenant: 7,
+                    handle: "ada".into(),
+                },
+                Account {
+                    id: 2,
+                    tenant: 7,
+                    handle: "grace".into(),
+                },
+                Account {
+                    id: 3,
+                    tenant: 9,
+                    handle: "other".into(),
+                },
             ])
             .unwrap();
     }
@@ -362,18 +393,45 @@ fn single_file_persistence_and_three_way_redb_parquet_sqlite_seam_join() {
     let flags = sqlite.blocking().create_table::<Flag>().unwrap();
     sqlite
         .insert(&[
-            Flag { id: 10, account_id: 1, enabled: true },
-            Flag { id: 11, account_id: 2, enabled: false },
-            Flag { id: 12, account_id: 3, enabled: true },
+            Flag {
+                id: 10,
+                account_id: 1,
+                enabled: true,
+            },
+            Flag {
+                id: 11,
+                account_id: 2,
+                enabled: false,
+            },
+            Flag {
+                id: 12,
+                account_id: 3,
+                enabled: true,
+            },
         ])
         .unwrap();
 
     // 3. Analytical events in Parquet.
     let pq = Parquet::with_row_group_size(2);
     pq.insert(&[
-        Event { id: 100, tenant: 7, account_id: 1, ms: 12 },
-        Event { id: 101, tenant: 7, account_id: 2, ms: 99 },
-        Event { id: 102, tenant: 9, account_id: 3, ms: 5 },
+        Event {
+            id: 100,
+            tenant: 7,
+            account_id: 1,
+            ms: 12,
+        },
+        Event {
+            id: 101,
+            tenant: 7,
+            account_id: 2,
+            ms: 99,
+        },
+        Event {
+            id: 102,
+            tenant: 9,
+            account_id: 3,
+            ms: 5,
+        },
     ])
     .unwrap();
 
@@ -382,7 +440,8 @@ fn single_file_persistence_and_three_way_redb_parquet_sqlite_seam_join() {
     let scoped_events = pq.dataset::<Event>().scoped(|e| e.tenant == 7);
 
     // Three-way federated join across KV (redb) + Relational (SQLite) + Columnar (Parquet)!
-    let (scoped_accounts, enabled_flags, scoped_events) = locally((&scoped_accounts, &enabled_flags, &scoped_events), 100);
+    let (scoped_accounts, enabled_flags, scoped_events) =
+        locally((&scoped_accounts, &enabled_flags, &scoped_events), 100);
     let rows: Vec<(String, i64)> = scoped_accounts
         .join(enabled_flags.on(|a, f| a.id == f.account_id))
         .join(scoped_events.on(|a, _f, e| a.id == e.account_id))
@@ -444,7 +503,9 @@ fn text_and_bytes_borrow_the_guard_across_repeated_reads() {
 #[test]
 fn reopening_a_keyless_bucket_appends_to_existing_rows() {
     #[derive(Queryable, Debug, PartialEq)]
-    struct Visit { n: u64 }
+    struct Visit {
+        n: u64,
+    }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("visits.redb");
     let rows: Vec<_> = (0..5).map(|n| Visit { n }).collect();

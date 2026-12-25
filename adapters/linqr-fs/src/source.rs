@@ -4,16 +4,16 @@ use super::scan::WalkItem;
 use super::{Entries, FileEntry, ScopedEntries};
 use linqr::group::MeasureFold;
 use linqr::ir::LogicalPlan;
-use linqr::question::{Measures, Question};
 use linqr::prelude::{LinqSource, Under};
+use linqr::question::{Measures, Question};
 use linqr::scoped::prepend_scope_logical;
 use linqr::streaming::{StreamingSelection, StreamingStages};
 use linqr::{
-    Executor, Fetch, Rule, FromRow, Plan, ReadyCursor, RowSource,
-    RunFacts, SyncCursor, SyncRowSource,
+    Executor, Fetch, FromRow, Plan, ReadyCursor, RowSource, Rule, RunFacts, SyncCursor,
+    SyncRowSource,
 };
 use linqr_stream::FeedError;
-use std::future::{ready, Ready};
+use std::future::{Ready, ready};
 
 type Result<T> = std::result::Result<T, FeedError>;
 type Selection = LogicalPlan<FileEntry>;
@@ -282,7 +282,11 @@ macro_rules! impl_fs_source {
                 Out: 'a,
                 Mode: 'a;
 
-            fn open_rows<'a>(self, plan: Plan<Self::Entity, Out, Mode>, with_total: bool) -> Self::OpenFuture<'a>
+            fn open_rows<'a>(
+                self,
+                plan: Plan<Self::Entity, Out, Mode>,
+                with_total: bool,
+            ) -> Self::OpenFuture<'a>
             where
                 Self: 'a,
                 Out: 'a,
@@ -322,8 +326,14 @@ macro_rules! impl_fs_source {
 
 impl_fs_source!(Entries, |this| (this, None));
 impl_fs_source!(&Entries, |this| (*this, None));
-impl_fs_source!(super::OwnedScopedEntries, |this| (&this.0.entries, Some(&this.0.mandatory_scope)));
-impl_fs_source!(&ScopedEntries, |this| (&this.entries, Some(&this.mandatory_scope)));
+impl_fs_source!(super::OwnedScopedEntries, |this| (
+    &this.0.entries,
+    Some(&this.0.mandatory_scope)
+));
+impl_fs_source!(&ScopedEntries, |this| (
+    &this.entries,
+    Some(&this.mandatory_scope)
+));
 
 #[cfg(test)]
 mod tests {
@@ -344,10 +354,7 @@ mod tests {
         std::fs::write(dir.join("c.txt"), "ccc").unwrap();
 
         let files = fs.files(&dir);
-        let mut rows = files
-            .order_by(|f| f.name)
-            .query(|f| f.size >= 2)
-            .rows();
+        let mut rows = files.order_by(|f| f.name).query(|f| f.size >= 2).rows();
         let mut names = Vec::new();
         while let Some(entry) = rows.next().unwrap() {
             names.push(entry.name);

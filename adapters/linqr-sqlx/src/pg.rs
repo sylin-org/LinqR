@@ -4,23 +4,23 @@
 //! [`Rows`](linqr::Rows) cursors, and [`Monitor`](linqr::Monitor)s.
 
 use crate::cursor::{NativeRow, SqlxCursor};
-use crate::shared::{on_target, Target};
-use crate::pg_types::{check_temporal_scalar, PgDate, PgTimestamp};
+use crate::pg_types::{PgDate, PgTimestamp, check_temporal_scalar};
+use crate::shared::{Target, on_target};
 use crate::{
-    bind_postgres_params, map_shape_refusal, map_sqlx_error, map_value_issue,
-    push_postgres_chunks, PostgresChunkCompiler, PostgresPgVectorChunkCompiler, SqlxRefusal,
-    POSTGRES_CACHE, POSTGRES_PGVECTOR_CACHE,
+    POSTGRES_CACHE, POSTGRES_PGVECTOR_CACHE, PostgresChunkCompiler, PostgresPgVectorChunkCompiler,
+    SqlxRefusal, bind_postgres_params, map_shape_refusal, map_sqlx_error, map_value_issue,
+    push_postgres_chunks,
 };
 use linqr::RunFacts;
 use linqr_store::sql::{
-    check_relational_scalar, column_name, compile_relational, format_pg_vector, quote_ident,
-    table_name, CompiledRelational, RelationalDialect, RelationalValue,
+    CompiledRelational, RelationalDialect, RelationalValue, check_relational_scalar, column_name,
+    compile_relational, format_pg_vector, quote_ident, table_name,
 };
 use linqr_store::{
-    canonical_finite_f64, enum_value, ArtifactCache, AsyncDriver, BoxFuture,
-    ColType, Db, Decimal, DriverBase, ExecutionPlan, ExplainFuture, FieldId, FromRow,
-    PhysicalRequest, PhysicalTemplate, PlanCompiler, PlanStep, Queryable, Scalar,
-    Schema, StepKind, StorageError, Table, ValueKind, ValueType,
+    ArtifactCache, AsyncDriver, BoxFuture, ColType, Db, Decimal, DriverBase, ExecutionPlan,
+    ExplainFuture, FieldId, FromRow, PhysicalRequest, PhysicalTemplate, PlanCompiler, PlanStep,
+    Queryable, Scalar, Schema, StepKind, StorageError, Table, ValueKind, ValueType,
+    canonical_finite_f64, enum_value,
 };
 use sqlx::postgres::PgRow;
 use sqlx::{Column, PgConnection, PgPool, QueryBuilder, Row, TypeInfo};
@@ -56,7 +56,11 @@ pub(crate) static POSTGRES_COUNTED_PGVECTOR_CACHE: ArtifactCache<CompiledRelatio
 struct PgBindings(Vec<RelationalValue>);
 
 impl PgBindings {
-    fn new(art: &CompiledRelational, params: &[Scalar], pgvector: bool) -> Result<Self, StorageError> {
+    fn new(
+        art: &CompiledRelational,
+        params: &[Scalar],
+        pgvector: bool,
+    ) -> Result<Self, StorageError> {
         bind_postgres_params(&art.binds, params, pgvector).map(Self)
     }
 
@@ -134,7 +138,9 @@ fn decode_pg_cell(row: &PgRow, idx: usize, ty: ValueType) -> Result<Scalar, Stor
         ValueKind::U64 if row.column(idx).type_info().name() == "TEXT" => {
             let raw: Option<&str> = row.try_get(idx).map_err(map_sqlx_error)?;
             raw.map_or(Ok(Scalar::Null), |s| {
-                s.parse().map(Scalar::U64).map_err(|_| StorageError::engine("invalid unsigned result"))
+                s.parse()
+                    .map(Scalar::U64)
+                    .map_err(|_| StorageError::engine("invalid unsigned result"))
             })
         }
         ValueKind::U64 => {
@@ -174,7 +180,10 @@ fn decode_pg_cell(row: &PgRow, idx: usize, ty: ValueType) -> Result<Scalar, Stor
             let v: Option<PgTimestamp> = row.try_get(idx).map_err(map_sqlx_error)?;
             match v {
                 None => Ok(Scalar::Null),
-                Some(v) => v.to_unix().map(Scalar::Timestamp).map_err(StorageError::value),
+                Some(v) => v
+                    .to_unix()
+                    .map(Scalar::Timestamp)
+                    .map_err(StorageError::value),
             }
         }
         ValueKind::Date => {
@@ -228,14 +237,15 @@ fn parse_pg_vector_text(text: &str, expected_dim: u16) -> Result<Scalar, Storage
     let inner = trimmed
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
-        .ok_or_else(|| StorageError::engine(format!("invalid pgvector text literal `{trimmed}`")))?;
+        .ok_or_else(|| {
+            StorageError::engine(format!("invalid pgvector text literal `{trimmed}`"))
+        })?;
     let mut coords = Vec::with_capacity(usize::from(expected_dim));
     if !inner.is_empty() {
         for part in inner.split(',') {
-            let f = part
-                .trim()
-                .parse::<f32>()
-                .map_err(|_| StorageError::engine(format!("invalid pgvector coordinate `{part}`")))?;
+            let f = part.trim().parse::<f32>().map_err(|_| {
+                StorageError::engine(format!("invalid pgvector coordinate `{part}`"))
+            })?;
             if !f.is_finite() {
                 return Err(StorageError::engine(
                     "non-finite float coordinate in stored pgvector column",
@@ -265,10 +275,7 @@ impl NativeRow for PgRow {
     }
 }
 
-fn push_seed_batch(
-    builder: &mut QueryBuilder<sqlx::Postgres>,
-    batch: &[Vec<Scalar>],
-) {
+fn push_seed_batch(builder: &mut QueryBuilder<sqlx::Postgres>, batch: &[Vec<Scalar>]) {
     for (r_i, vals) in batch.iter().enumerate() {
         if r_i > 0 {
             builder.push(", ");
@@ -368,7 +375,7 @@ impl Postgres {
     where
         'c: 'a,
     {
-        let conn: &'a mut PgConnection = &mut **tx;
+        let conn: &'a mut PgConnection = tx;
         Db::new(PostgresDriver {
             target: Target::Tx(Arc::new(Mutex::new(conn))),
             pgvector: false,
@@ -420,7 +427,8 @@ impl<'a> PostgresDriver<'a> {
         let statement = sqlx::query(sqlx::AssertSqlSafe(sql));
         on_target!(self.target, |executor| {
             statement.execute(executor).await.map(|_| ())
-        }).map_err(map_sqlx_error)
+        })
+        .map_err(map_sqlx_error)
     }
 
     async fn fetch_all_bound(
@@ -433,7 +441,8 @@ impl<'a> PostgresDriver<'a> {
         on_target!(self.target, |executor| {
             let mut builder = bound.query(prefix, art, tables)?;
             builder.build().fetch_all(executor).await
-        }).map_err(map_sqlx_error)
+        })
+        .map_err(map_sqlx_error)
     }
 
     async fn fetch_one_bound(
@@ -446,7 +455,8 @@ impl<'a> PostgresDriver<'a> {
         on_target!(self.target, |executor| {
             let mut builder = bound.query(prefix, art, tables)?;
             builder.build().fetch_one(executor).await
-        }).map_err(map_sqlx_error)
+        })
+        .map_err(map_sqlx_error)
     }
 
     /// Drops `name` if it exists (`DROP TABLE IF EXISTS "..."`).
@@ -483,12 +493,19 @@ impl<'a> PostgresDriver<'a> {
     }
 
     /// Create a session-local table. Use a transaction or a dedicated connection.
-    pub async fn create_temp_table_named<T: Queryable>(&self, name: &str) -> Result<(), StorageError> {
+    pub async fn create_temp_table_named<T: Queryable>(
+        &self,
+        name: &str,
+    ) -> Result<(), StorageError> {
         self.create_schema::<T>(name, "TEMP ").await
     }
 
     /// Append a validated batch to an existing table.
-    pub async fn insert_named<T: Queryable>(&self, name: &str, rows: &[T]) -> Result<(), StorageError> {
+    pub async fn insert_named<T: Queryable>(
+        &self,
+        name: &str,
+        rows: &[T],
+    ) -> Result<(), StorageError> {
         self.insert_seed::<T>(name, &self.encode_seed(rows)?).await
     }
 
@@ -543,7 +560,7 @@ impl<'a> PostgresDriver<'a> {
                 _ => {
                     return Err(StorageError::unsupported(SqlxRefusal::UnsupportedOperator(
                         "unsupported column type for PostgreSQL DDL",
-                    )))
+                    )));
                 }
             };
             let fid = FieldId(i as u16);
@@ -554,7 +571,10 @@ impl<'a> PostgresDriver<'a> {
             } else {
                 "NOT NULL"
             };
-            col_defs.push(format!("{} {ty} {constraint}", quote_ident(&column_name(c))));
+            col_defs.push(format!(
+                "{} {ty} {constraint}",
+                quote_ident(&column_name(c))
+            ));
         }
         if schema.key.len() > 1 {
             let pk_cols: Vec<String> = schema
@@ -591,7 +611,8 @@ impl<'a> PostgresDriver<'a> {
                 let mut builder = QueryBuilder::<sqlx::Postgres>::new(&prefix);
                 push_seed_batch(&mut builder, batch);
                 builder.build().execute(executor).await
-            }).map_err(map_sqlx_error)?;
+            })
+            .map_err(map_sqlx_error)?;
         }
         Ok(())
     }
@@ -605,10 +626,7 @@ impl<'a> PostgresDriver<'a> {
         let (art, _) = compile_cached_pg(tpl, self.pgvector).map_err(StorageError::unsupported)?;
         let bound = PgBindings::new(&art, params, self.pgvector)?;
         let pg_rows = self.fetch_all_bound("", &bound, &art, tables).await?;
-        pg_rows
-            .iter()
-            .map(|r| r.scalars(&art.outputs))
-            .collect()
+        pg_rows.iter().map(|r| r.scalars(&art.outputs)).collect()
     }
 
     async fn exec_count(
@@ -659,8 +677,8 @@ impl<'a> DriverBase for PostgresDriver<'a> {
         let params = req.params;
         let tables = req.relations.to_vec();
         Box::pin(async move {
-            let (art, cache_hit) = compile_cached_pg(&template, driver.pgvector)
-                .map_err(StorageError::unsupported)?;
+            let (art, cache_hit) =
+                compile_cached_pg(&template, driver.pgvector).map_err(StorageError::unsupported)?;
             let bound = PgBindings::new(&art, &params, driver.pgvector)?;
             let row = driver
                 .fetch_one_bound("EXPLAIN (FORMAT JSON, COSTS OFF) ", &bound, &art, &tables)
@@ -695,10 +713,7 @@ impl<'a> AsyncDriver<'a> for PostgresDriver<'a> {
         relations: Vec<String>,
         _exact_output_total: bool,
     ) -> BoxFuture<'a, Result<Vec<Vec<Scalar>>, StorageError>> {
-        Box::pin(async move {
-            self.exec_projected(&template, &params, &relations)
-                .await
-        })
+        Box::pin(async move { self.exec_projected(&template, &params, &relations).await })
     }
 
     fn query_decoded_async<Out: FromRow>(
@@ -712,8 +727,8 @@ impl<'a> AsyncDriver<'a> for PostgresDriver<'a> {
         Self: Sized + 'a,
     {
         Box::pin(async move {
-            let (art, _) = compile_cached_pg(&template, self.pgvector)
-                .map_err(StorageError::unsupported)?;
+            let (art, _) =
+                compile_cached_pg(&template, self.pgvector).map_err(StorageError::unsupported)?;
             let bound = PgBindings::new(&art, &params, self.pgvector)?;
             let pg_rows = self.fetch_all_bound("", &bound, &art, &relations).await?;
             pg_rows
@@ -729,10 +744,7 @@ impl<'a> AsyncDriver<'a> for PostgresDriver<'a> {
         params: Vec<Scalar>,
         relations: Vec<String>,
     ) -> BoxFuture<'a, Result<usize, StorageError>> {
-        Box::pin(async move {
-            self.exec_count(&template, &params, &relations)
-                .await
-        })
+        Box::pin(async move { self.exec_count(&template, &params, &relations).await })
     }
 
     fn query_exists_async(
@@ -741,10 +753,7 @@ impl<'a> AsyncDriver<'a> for PostgresDriver<'a> {
         params: Vec<Scalar>,
         relations: Vec<String>,
     ) -> BoxFuture<'a, Result<bool, StorageError>> {
-        Box::pin(async move {
-            self.exec_exists(&template, &params, &relations)
-                .await
-        })
+        Box::pin(async move { self.exec_exists(&template, &params, &relations).await })
     }
 
     fn open_cursor_async<'c>(
@@ -767,15 +776,18 @@ impl<'a> AsyncDriver<'a> for PostgresDriver<'a> {
                 .map_err(StorageError::unsupported)?;
                 let bound = PgBindings::new(&art, &params, self.pgvector)?;
 
-                SqlxCursor::start("PostgreSQL stream closed before startup", move |sink| async move {
-                    let mut builder = bound.query("", &art, &relations)?;
-                    let query = builder.build();
-                    sink.forward(query.fetch(&pool), &art.outputs, exact_output_total).await
-                }).await
+                SqlxCursor::start(
+                    "PostgreSQL stream closed before startup",
+                    move |sink| async move {
+                        let mut builder = bound.query("", &art, &relations)?;
+                        let query = builder.build();
+                        sink.forward(query.fetch(&pool), &art.outputs, exact_output_total)
+                            .await
+                    },
+                )
+                .await
             } else {
-                let rows = self
-                    .exec_projected(&template, &params, &relations)
-                    .await?;
+                let rows = self.exec_projected(&template, &params, &relations).await?;
                 Ok(SqlxCursor::buffered(rows, exact_output_total))
             }
         })
@@ -830,7 +842,8 @@ impl<'a> linqr_store::VerifySchema for PostgresDriver<'a> {
                     .bind(&quoted)
                     .fetch_one(executor)
                     .await
-            }).map_err(map_sqlx_error)?;
+            })
+            .map_err(map_sqlx_error)?;
 
             let Some(table_oid) = oid_opt else {
                 return Err(StorageError::engine(SchemaDrift::MissingTable {
@@ -844,9 +857,14 @@ impl<'a> linqr_store::VerifySchema for PostgresDriver<'a> {
                            JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
                            LEFT JOIN pg_catalog.pg_collation c ON c.oid = a.attcollation \
                            WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped";
-            let col_rows: Vec<(String, String, bool, String, String)> = on_target!(self.target, |executor| {
-                sqlx::query_as(col_sql).bind(table_oid).fetch_all(executor).await
-            }).map_err(map_sqlx_error)?;
+            let col_rows: Vec<(String, String, bool, String, String)> =
+                on_target!(self.target, |executor| {
+                    sqlx::query_as(col_sql)
+                        .bind(table_oid)
+                        .fetch_all(executor)
+                        .await
+                })
+                .map_err(map_sqlx_error)?;
 
             for col in &schema.columns {
                 let expected_name = column_name(col);
@@ -902,8 +920,12 @@ impl<'a> linqr_store::VerifySchema for PostgresDriver<'a> {
                                WHERE i.indrelid = $1 AND i.indisunique AND i.indisvalid AND i.indpred IS NULL \
                                GROUP BY i.indexrelid";
                 let unique_sets: Vec<(Vec<String>,)> = on_target!(self.target, |executor| {
-                    sqlx::query_as(idx_sql).bind(table_oid).fetch_all(executor).await
-                }).map_err(map_sqlx_error)?;
+                    sqlx::query_as(idx_sql)
+                        .bind(table_oid)
+                        .fetch_all(executor)
+                        .await
+                })
+                .map_err(map_sqlx_error)?;
 
                 let mut expected_keys: Vec<String> = schema
                     .key

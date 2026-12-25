@@ -60,13 +60,19 @@ impl TryFrom<SystemTime> for Timestamp {
         if span.subsec_nanos() % 1_000 != 0 {
             return Err(());
         }
-        i64::try_from(span.as_micros()).map(|m| Timestamp(sign * m)).map_err(|_| ())
+        i64::try_from(span.as_micros())
+            .map(|m| Timestamp(sign * m))
+            .map_err(|_| ())
     }
 }
 impl From<Timestamp> for SystemTime {
     fn from(t: Timestamp) -> SystemTime {
         let span = Duration::from_micros(t.0.unsigned_abs());
-        if t.0 >= 0 { UNIX_EPOCH + span } else { UNIX_EPOCH - span }
+        if t.0 >= 0 {
+            UNIX_EPOCH + span
+        } else {
+            UNIX_EPOCH - span
+        }
     }
 }
 /// `1970-01-01T00:00:00.000000Z`.
@@ -74,7 +80,15 @@ impl fmt::Display for Timestamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let in_day = self.0.rem_euclid(MICROS_PER_DAY);
         let (secs, micros) = (in_day / 1_000_000, in_day % 1_000_000);
-        write!(f, "{}T{:02}:{:02}:{:02}.{:06}Z", self.date(), secs / 3600, secs / 60 % 60, secs % 60, micros)
+        write!(
+            f,
+            "{}T{:02}:{:02}:{:02}.{:06}Z",
+            self.date(),
+            secs / 3600,
+            secs / 60 % 60,
+            secs % 60,
+            micros
+        )
     }
 }
 
@@ -102,7 +116,11 @@ impl Date {
         if day == 0 || day > len {
             return None;
         }
-        let (y, m, d) = (i64::from(year) - i64::from(month <= 2), i64::from(month), i64::from(day));
+        let (y, m, d) = (
+            i64::from(year) - i64::from(month <= 2),
+            i64::from(month),
+            i64::from(day),
+        );
         let era = y.div_euclid(400);
         let yoe = y - era * 400;
         let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
@@ -119,7 +137,11 @@ impl Date {
         let mp = (5 * doy + 2) / 153;
         let day = doy - (153 * mp + 2) / 5 + 1;
         let month = if mp < 10 { mp + 3 } else { mp - 9 };
-        ((yoe + era * 400 + i64::from(month <= 2)) as i32, month as u32, day as u32)
+        (
+            (yoe + era * 400 + i64::from(month <= 2)) as i32,
+            month as u32,
+            day as u32,
+        )
     }
     /// Midnight UTC at the start of this day.
     pub fn start(self) -> Timestamp {
@@ -131,7 +153,13 @@ impl Date {
 impl fmt::Display for Date {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (y, m, d) = self.ymd();
-        let sign = if y < 0 { "-" } else if y > 9999 { "+" } else { "" };
+        let sign = if y < 0 {
+            "-"
+        } else if y > 9999 {
+            "+"
+        } else {
+            ""
+        };
         write!(f, "{sign}{:04}-{m:02}-{d:02}", y.unsigned_abs())
     }
 }
@@ -195,13 +223,23 @@ impl ColumnType for Timestamp {
         Some(crate::collections::prepared::NativeRead::Timestamp(|v| v.0));
     const VALIDATES: bool = false;
     const COL: ColType = ColType::Timestamp;
-    const DOMAIN: ScalarDomain = ScalarDomain::Timestamp { min: i64::MIN, max: i64::MAX };
-    fn to_scalar(&self) -> Scalar { Scalar::Timestamp(self.0) }
-    fn dup(&self) -> Self { *self }
+    const DOMAIN: ScalarDomain = ScalarDomain::Timestamp {
+        min: i64::MIN,
+        max: i64::MAX,
+    };
+    fn to_scalar(&self) -> Scalar {
+        Scalar::Timestamp(self.0)
+    }
+    fn dup(&self) -> Self {
+        *self
+    }
     fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
         match s {
             Scalar::Timestamp(v) => Ok(Timestamp(v)),
-            other => Err(DecodeError(format!("expected a timestamp scalar, got {:?}", other.kind()))),
+            other => Err(DecodeError(format!(
+                "expected a timestamp scalar, got {:?}",
+                other.kind()
+            ))),
         }
     }
 }
@@ -210,13 +248,23 @@ impl ColumnType for Date {
         Some(crate::collections::prepared::NativeRead::Date(|v| v.0));
     const VALIDATES: bool = false;
     const COL: ColType = ColType::Date;
-    const DOMAIN: ScalarDomain = ScalarDomain::Date { min: i32::MIN, max: i32::MAX };
-    fn to_scalar(&self) -> Scalar { Scalar::Date(self.0) }
-    fn dup(&self) -> Self { *self }
+    const DOMAIN: ScalarDomain = ScalarDomain::Date {
+        min: i32::MIN,
+        max: i32::MAX,
+    };
+    fn to_scalar(&self) -> Scalar {
+        Scalar::Date(self.0)
+    }
+    fn dup(&self) -> Self {
+        *self
+    }
     fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
         match s {
             Scalar::Date(v) => Ok(Date(v)),
-            other => Err(DecodeError(format!("expected a date scalar, got {:?}", other.kind()))),
+            other => Err(DecodeError(format!(
+                "expected a date scalar, got {:?}",
+                other.kind()
+            ))),
         }
     }
 }
@@ -226,12 +274,19 @@ impl ColumnType for Uuid {
     const VALIDATES: bool = false;
     const COL: ColType = ColType::Uuid;
     const DOMAIN: ScalarDomain = ScalarDomain::Uuid;
-    fn to_scalar(&self) -> Scalar { Scalar::Uuid(self.0) }
-    fn dup(&self) -> Self { *self }
+    fn to_scalar(&self) -> Scalar {
+        Scalar::Uuid(self.0)
+    }
+    fn dup(&self) -> Self {
+        *self
+    }
     fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
         match s {
             Scalar::Uuid(v) => Ok(Uuid(v)),
-            other => Err(DecodeError(format!("expected a UUID scalar, got {:?}", other.kind()))),
+            other => Err(DecodeError(format!(
+                "expected a UUID scalar, got {:?}",
+                other.kind()
+            ))),
         }
     }
 }
@@ -325,8 +380,14 @@ impl Decimal {
         mantissa: Self::MAX_MANTISSA,
         scale: 0,
     };
-    pub const ZERO: Self = Self { mantissa: 0, scale: 0 };
-    pub const ONE: Self = Self { mantissa: 1, scale: 0 };
+    pub const ZERO: Self = Self {
+        mantissa: 0,
+        scale: 0,
+    };
+    pub const ONE: Self = Self {
+        mantissa: 1,
+        scale: 0,
+    };
 
     /// Smallest representable [`Decimal`] strictly greater than `self`, or `None` at [`Self::MAX`].
     pub fn next_up(self) -> Option<Self> {
@@ -358,14 +419,14 @@ impl Decimal {
                 let factor = 10u128.pow(u32::from(self.scale - t));
                 (m / factor).checked_add(1)
             };
-            if let Some(cm) = candidate_m.filter(|&v| v <= max_m) {
-                if let Some(cand) = Self::try_new(cm as i128, t) {
-                    debug_assert!(cand > self);
-                    best = Some(match best {
-                        Some(prev) if prev <= cand => prev,
-                        _ => cand,
-                    });
-                }
+            if let Some(cm) = candidate_m.filter(|&v| v <= max_m)
+                && let Some(cand) = Self::try_new(cm as i128, t)
+            {
+                debug_assert!(cand > self);
+                best = Some(match best {
+                    Some(prev) if prev <= cand => prev,
+                    _ => cand,
+                });
             }
         }
         best
@@ -392,19 +453,19 @@ impl Decimal {
             let factor = 10u128.pow(u32::from(t - self.scale));
             let cm = match U192::mul_u128(m, factor) {
                 Some(prod) => match prod.as_u128() {
-                    Some(v) if v == 0 => 0,
+                    Some(0) => 0,
                     Some(v) => (v - 1).min(max_m),
                     None => max_m,
                 },
                 None => max_m,
             };
-            if let Some(cand) = Self::try_new(cm as i128, t) {
-                if cand < self {
-                    best = Some(match best {
-                        Some(prev) if prev >= cand => prev,
-                        _ => cand,
-                    });
-                }
+            if let Some(cand) = Self::try_new(cm as i128, t)
+                && cand < self
+            {
+                best = Some(match best {
+                    Some(prev) if prev >= cand => prev,
+                    _ => cand,
+                });
             }
         }
         best
@@ -481,7 +542,11 @@ impl Decimal {
 
     fn from_signed_192(signed: U192) -> Option<Self> {
         let neg = (signed.0[2] >> 63) != 0;
-        let mag = if neg { signed.twos_complement_neg() } else { signed };
+        let mag = if neg {
+            signed.twos_complement_neg()
+        } else {
+            signed
+        };
         Self::from_u192_scaled(neg, mag, Self::MAX_SCALE)
     }
 
@@ -1165,7 +1230,6 @@ impl<const N: usize> ColumnType for Vector<N> {
             ))),
         }
     }
-
 }
 
 impl<const N: usize> crate::entity::Field for Vector<N> {
@@ -1195,10 +1259,7 @@ impl<const N: usize> crate::entity::Field for Vector<N> {
     fn leaf_at(a: &mut crate::ir::PlanArena, base: u16) -> crate::explicit::Ex<Vector<N>> {
         crate::explicit::Ex::new(a.intern(crate::ir::ExprNode::Field(crate::ir::FieldId(base))))
     }
-    fn make_nullable_proxy_at(
-        _: crate::capture::Probe,
-        field_base: u16,
-    ) -> Self::NullableProxy {
+    fn make_nullable_proxy_at(_: crate::capture::Probe, field_base: u16) -> Self::NullableProxy {
         crate::capture::Val::field(crate::ir::FieldId(field_base))
     }
     fn nullable_fields_at(_: u16) -> Self::NullableFields {

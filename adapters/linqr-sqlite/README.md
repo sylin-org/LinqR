@@ -34,8 +34,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ])?;
 
     let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
-    let ids = tickets.matching(&waiting).order_by(|t| t.id).select(|t| t.id).all()?;
-    let points = tickets.matching(&waiting).sum(|t| t.points)?;
+    let ids = waiting.on(&tickets).order_by(|t| t.id).select(|t| t.id).all()?;
+    let points = waiting.on(&tickets).sum(|t| t.points)?;
 
     assert_eq!((ids, points), (vec![41, 43], 16));
     Ok(())

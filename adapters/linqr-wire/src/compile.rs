@@ -1,5 +1,5 @@
-use super::*;
 use super::parse::parse_non_null_scalar;
+use super::*;
 
 // ============================================================================
 // Schema Resolution & Type-Checked Scalar Parsing
@@ -73,20 +73,20 @@ pub(crate) fn check_wire_demand(
     for &usage in demand.usages {
         grants.check(demand.col, usage)?;
     }
-    if let Some(refusal) = demand.veil_refusal {
-        if grants.veils(demand.col) {
-            return Err(match refusal {
-                VeilRefusal::AccessDenied(usage, reason) => WireError::AccessDenied(Denied {
-                    field: demand.col.path.join("."),
-                    usage,
-                    reason: reason.into(),
-                }),
-                VeilRefusal::MissingKey(reason) => WireError::MissingKeyColumn {
-                    field: demand.col.path.join("."),
-                    reason,
-                },
-            });
-        }
+    if let Some(refusal) = demand.veil_refusal
+        && grants.veils(demand.col)
+    {
+        return Err(match refusal {
+            VeilRefusal::AccessDenied(usage, reason) => WireError::AccessDenied(Denied {
+                field: demand.col.path.join("."),
+                usage,
+                reason: reason.into(),
+            }),
+            VeilRefusal::MissingKey(reason) => WireError::MissingKeyColumn {
+                field: demand.col.path.join("."),
+                reason,
+            },
+        });
     }
     Ok(())
 }
@@ -153,7 +153,6 @@ impl<'a> DemandRecorder<'a> {
     }
 }
 
-
 // ============================================================================
 // Rule, Sort, Window & Plan Compilation
 // ============================================================================
@@ -174,14 +173,14 @@ fn compile_predicate<'id>(
 
     match op {
         WireOp::IsNull | WireOp::IsNotNull => {
-            if let Some(v) = value {
-                if !v.is_null() {
-                    return Err(WireError::TypeMismatch {
-                        field: field.to_owned(),
-                        expected: "null or omitted value".into(),
-                        detail: format!("`{}` does not accept {v}", op.as_str()),
-                    });
-                }
+            if let Some(v) = value
+                && !v.is_null()
+            {
+                return Err(WireError::TypeMismatch {
+                    field: field.to_owned(),
+                    expected: "null or omitted value".into(),
+                    detail: format!("`{}` does not accept {v}", op.as_str()),
+                });
             }
             Ok(arena.intern(if op == WireOp::IsNull {
                 ExprNode::IsNull(field_expr)
@@ -210,7 +209,15 @@ fn compile_predicate<'id>(
                 }));
             }
             let scalar = parse_non_null_scalar(field, col, v)?;
-            Ok(arena.compare_literal(if op == WireOp::Ne { CmpOp::Ne } else { CmpOp::Eq }, field_expr, scalar))
+            Ok(arena.compare_literal(
+                if op == WireOp::Ne {
+                    CmpOp::Ne
+                } else {
+                    CmpOp::Eq
+                },
+                field_expr,
+                scalar,
+            ))
         }
         WireOp::Lt | WireOp::Le | WireOp::Gt | WireOp::Ge => {
             if matches!(col.ty, ColType::Bool | ColType::Vector(_)) {
@@ -271,8 +278,7 @@ fn compile_predicate<'id>(
                     return Err(WireError::TypeMismatch {
                         field: field.to_owned(),
                         expected: "non-null list element".into(),
-                        detail: "null elements are not allowed in `in` lists; use `is_null`"
-                            .into(),
+                        detail: "null elements are not allowed in `in` lists; use `is_null`".into(),
                     });
                 }
                 scalars.push(parse_non_null_scalar(field, col, item)?);
@@ -371,7 +377,10 @@ fn compile_filter_node<'id>(
 
 /// The row limit of a request. One that names no `take` receives the default, so every
 /// request has a limit and none exceeds `max_take`.
-pub(crate) fn resolve_take(requested: Option<usize>, limits: WireLimits) -> Result<usize, WireError> {
+pub(crate) fn resolve_take(
+    requested: Option<usize>,
+    limits: WireLimits,
+) -> Result<usize, WireError> {
     match requested {
         Some(n) if n > limits.max_take => Err(WireError::TakeExceedsLimit {
             requested: n,
@@ -408,7 +417,9 @@ pub(crate) fn resolve_sort_specs(
 
 pub(crate) fn map_seek_error<E: fmt::Display>(err: SeekError<E>) -> WireError {
     match err {
-        SeekError::ZeroLimit => WireError::InvalidCursor("seek limit must be greater than zero".into()),
+        SeekError::ZeroLimit => {
+            WireError::InvalidCursor("seek limit must be greater than zero".into())
+        }
         SeekError::RequiresOrderBy => {
             WireError::InvalidCursor("cursor pagination requires non-empty order_by".into())
         }
@@ -478,7 +489,9 @@ pub(crate) fn resolve_projection(
             let mut ids = Vec::new();
             let mut cols = Vec::new();
             for (idx, col) in schema.columns.iter().enumerate() {
-                if rec.grants.allows(col, ColumnUsage::Project) && !(distinct && rec.grants.veils(col)) {
+                if rec.grants.allows(col, ColumnUsage::Project)
+                    && !(distinct && rec.grants.veils(col))
+                {
                     ids.push(FieldId(idx as u16));
                     cols.push(col);
                 }
@@ -494,8 +507,19 @@ pub(crate) fn resolve_projection(
 /// Each accepted clause must have one consumer. Destructure exhaustively so a
 /// new wire operation cannot disappear into a less expressive delivery.
 pub(crate) fn validate(wire: &WireQuery, delivery: WireDelivery) -> Result<(), WireError> {
-    let WireQuery { filter: _, order_by, select, distinct, terminal, aggregate, group_by,
-        skip, take, page, cursor } = wire;
+    let WireQuery {
+        filter: _,
+        order_by,
+        select,
+        distinct,
+        terminal,
+        aggregate,
+        group_by,
+        skip,
+        take,
+        page,
+        cursor,
+    } = wire;
     let answer = delivery == WireDelivery::Answer;
     let grouped = group_by.is_some();
     if answer && terminal.is_some() && (aggregate.is_some() || grouped) {
@@ -509,7 +533,10 @@ pub(crate) fn validate(wire: &WireQuery, delivery: WireDelivery) -> Result<(), W
     let rows = window && !grouped;
     for (operation, refused) in [
         ("order_by", !order_by.is_empty() && !window),
-        ("select", select.is_some() && !(rows || delivery == WireDelivery::KeyedSnapshot)),
+        (
+            "select",
+            select.is_some() && !(rows || delivery == WireDelivery::KeyedSnapshot),
+        ),
         ("distinct", *distinct && !rows),
         ("terminal", terminal.is_some() && !answer),
         ("aggregate", aggregate.is_some() && !answer),
@@ -520,14 +547,21 @@ pub(crate) fn validate(wire: &WireQuery, delivery: WireDelivery) -> Result<(), W
         ("cursor", cursor.is_some() && !rows),
     ] {
         if refused {
-            return Err(WireError::UnsupportedOperation { operation, delivery });
+            return Err(WireError::UnsupportedOperation {
+                operation,
+                delivery,
+            });
         }
     }
     if (*page || cursor.is_some()) && (*distinct || skip.is_some()) {
-        return Err(WireError::InvalidCursor("pagination excludes distinct and skip".into()));
+        return Err(WireError::InvalidCursor(
+            "pagination excludes distinct and skip".into(),
+        ));
     }
     Ok(())
 }
+
+type KeyedProjection = (Vec<FieldId>, Vec<&'static ColumnDef>, Vec<usize>);
 
 /// Validates that `schema` has declared keys and every key column is selected, permitted, and
 /// unmasked under `rec`. Authorizes and records all required key columns before
@@ -537,7 +571,7 @@ pub(crate) fn resolve_keyed_projection(
     schema: &'static Schema,
     select: Option<&[impl AsRef<str>]>,
     rec: &mut DemandRecorder<'_>,
-) -> Result<(Vec<FieldId>, Vec<&'static ColumnDef>, Vec<usize>), WireError> {
+) -> Result<KeyedProjection, WireError> {
     if schema.key.is_empty() {
         return Err(WireError::MissingKeyColumn {
             field: "<key>".into(),
@@ -585,7 +619,15 @@ pub(crate) fn resolve_distinct_specs(
     wire: &WireQuery,
     rec: &mut DemandRecorder<'_>,
     limits: WireLimits,
-) -> Result<(Vec<FieldId>, Vec<&'static ColumnDef>, Vec<(usize, SortDir)>, usize), WireError> {
+) -> Result<
+    (
+        Vec<FieldId>,
+        Vec<&'static ColumnDef>,
+        Vec<(usize, SortDir)>,
+        usize,
+    ),
+    WireError,
+> {
     let (ids, columns) = resolve_projection(schema, wire.select.as_deref(), rec, true)?;
     for &col in &columns {
         rec.require(WireColumnDemand {
@@ -646,11 +688,14 @@ pub(crate) fn resolve_wire_aggs(
                 FieldAggregate::Count
             }
             WireAggOp::Sum | WireAggOp::Avg | WireAggOp::Min | WireAggOp::Max => {
-                let field = spec.field.as_deref().ok_or_else(|| WireError::TypeMismatch {
-                    field: alias.clone(),
-                    expected: "field name".into(),
-                    detail: format!("`{:?}` requires a `field`", spec.op),
-                })?;
+                let field = spec
+                    .field
+                    .as_deref()
+                    .ok_or_else(|| WireError::TypeMismatch {
+                        field: alias.clone(),
+                        expected: "field name".into(),
+                        detail: format!("`{:?}` requires a `field`", spec.op),
+                    })?;
                 let (fid, col) = lookup_column(schema, field)?;
                 rec.require(WireColumnDemand {
                     col,
@@ -703,8 +748,16 @@ pub(crate) fn resolve_group_specs(
     key_names: &[String],
     rec: &mut DemandRecorder<'_>,
     limits: WireLimits,
-) -> Result<(Vec<FieldId>, Vec<FieldAggregate>, Vec<(usize, SortDir)>, Vec<String>, usize), WireError>
-{
+) -> Result<
+    (
+        Vec<FieldId>,
+        Vec<FieldAggregate>,
+        Vec<(usize, SortDir)>,
+        Vec<String>,
+        usize,
+    ),
+    WireError,
+> {
     if key_names.is_empty() || key_names.len() > 8 {
         return Err(WireError::TypeMismatch {
             field: "group_by".into(),
@@ -747,6 +800,15 @@ pub(crate) fn resolve_group_specs(
         let Some(slot_idx) = out_names.iter().position(|n| n == &sort.field) else {
             return Err(WireError::UnknownField(sort.field.clone()));
         };
+        if slot_idx < key_ids.len()
+            && matches!(schema.col(key_ids[slot_idx]).ty, ColType::Vector(_))
+        {
+            return Err(WireError::TypeMismatch {
+                field: sort.field.clone(),
+                expected: "ordered column".into(),
+                detail: "vector columns cannot be sorted directly".into(),
+            });
+        }
         if order.iter().any(|&(slot, _)| slot == slot_idx) {
             return Err(WireError::DuplicateSort(sort.field.clone()));
         }
@@ -776,4 +838,3 @@ pub(crate) fn encode_group_rows(out_names: &[String], rows: Vec<ScalarRow>) -> W
     }
     WireResponse::Groups(out)
 }
-

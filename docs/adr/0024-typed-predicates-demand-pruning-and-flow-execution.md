@@ -1,5 +1,9 @@
 # ADR 0024: Typed predicates, demand pruning, and unified item-flow execution
 
+> [Current API](../QUICKSHEET.md) · Build `Rule<T>` with `T::rule(&ready)`. Use `rows.query(&ready)` for current inputs or `rows.query(rule.test())` for frozen inputs. Use `rows.audit(&policy)?` for an audit.
+>
+> The decision below retains its original terminology.
+
 ## Status
 
 Accepted.

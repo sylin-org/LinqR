@@ -1,6 +1,6 @@
-use super::{mongo_error, PreparedPipeline};
+use super::{PreparedPipeline, mongo_error};
 use linqr_store::{ExecutionPlan, PlanStep, StepKind, StorageError};
-use mongodb::bson::{doc, Bson, Document};
+use mongodb::bson::{Bson, Document, doc};
 
 /// Limit traversal to planner-owned fields. Rejected candidates, operands and
 /// the server's echoed command can all contain application data.

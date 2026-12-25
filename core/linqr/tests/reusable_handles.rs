@@ -30,7 +30,12 @@ struct Line {
 struct AllowNotes(bool);
 
 impl GuardContributor<AllowNotes> for AllowNotes {
-    fn check_column(&self, col: &ColumnDef, _usage: ColumnUsage, ctx: &AllowNotes) -> AccessDecision {
+    fn check_column(
+        &self,
+        col: &ColumnDef,
+        _usage: ColumnUsage,
+        ctx: &AllowNotes,
+    ) -> AccessDecision {
         if col.note("guard", "class") == Some("pii.note") {
             return if ctx.0 {
                 AccessDecision::Permit
@@ -101,8 +106,15 @@ fn row_scopeted_and_guarded_handles_are_reusable_without_borrows_and_seal_scopes
 
     // The alternative matches a row outside the grant. Neither binding can expose it.
     let either = Invoice::rule(|i| i.id == 2).or(|i| i.tenant_id == 2);
-    assert_eq!(invoices.matching(&either).count().unwrap(), 2);
-    assert_eq!(tenant_invoices.matching(&either).select(|i| i.id).all().unwrap(), [2]);
+    assert_eq!(invoices.query(either.test()).count().unwrap(), 2);
+    assert_eq!(
+        tenant_invoices
+            .query(either.test())
+            .select(|i| i.id)
+            .all()
+            .unwrap(),
+        [2]
+    );
     assert_eq!(tenant_invoices.query(either.test()).count().unwrap(), 1);
     assert_eq!(
         tenant_invoices
@@ -178,7 +190,7 @@ fn row_scopeted_and_guarded_handles_are_reusable_without_borrows_and_seal_scopes
             .unwrap(),
         vec![1, 2]
     );
-    assert!(guarded.select(|i| i.note.clone()).all().is_err());
+    assert!(guarded.select(|i| i.note).all().is_err());
     // Still alive after error and multiple runs!
     assert_eq!(guarded.sum(|i| i.amount).unwrap(), 350);
 
@@ -192,7 +204,7 @@ fn row_scopeted_and_guarded_handles_are_reusable_without_borrows_and_seal_scopes
     assert_eq!(
         permitted
             .order_by(|i| i.id)
-            .select(|i| i.note.clone())
+            .select(|i| i.note)
             .all()
             .unwrap(),
         vec!["alpha".to_owned(), "beta".to_owned()]

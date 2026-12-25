@@ -94,8 +94,13 @@ fn check<T: Queryable + PartialEq + std::fmt::Debug>(
     let source = db.collection_named::<T>(&name);
     for rule in rules {
         assert_eq!(
-            source.matching(rule).all().unwrap().iter().collect::<Vec<_>>(),
-            rows.matching(rule).all().unwrap()
+            source
+                .query(rule.test())
+                .all()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            rows.query(rule.test()).all().unwrap()
         );
     }
 }

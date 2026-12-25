@@ -37,14 +37,102 @@ fn seed() -> Vec<Product> {
         tag: tag.map(Into::into),
     };
     vec![
-        mk(1, "RTX 3060 Ti", "GPU", true, false, false, Tier::Vip, 400, Some(20), None),
-        mk(2, "RX 7900 XTX", "GPU", true, true, false, Tier::Vip, 950, Some(100), Some("LAUNCH")),
-        mk(3, "Archive Poster", "Art", true, false, true, Tier::Standard, 600, None, Some("LEGACY")),
-        mk(4, "RTX 3050", "GPU", true, false, false, Tier::Clearance, 300, Some(10), None),
-        mk(5, "Thin Client", "Node", false, false, false, Tier::Clearance, 80, None, Some("LEGACY")),
-        mk(6, "RX 7800 XT", "GPU", false, true, false, Tier::Standard, 500, Some(25), None),
-        mk(7, "RTX 4090", "GPU", true, true, false, Tier::Vip, 1600, Some(0), Some("vip")),
-        mk(8, "Sticker", "Art", true, false, false, Tier::Clearance, 5, Some(5), None),
+        mk(
+            1,
+            "RTX 3060 Ti",
+            "GPU",
+            true,
+            false,
+            false,
+            Tier::Vip,
+            400,
+            Some(20),
+            None,
+        ),
+        mk(
+            2,
+            "RX 7900 XTX",
+            "GPU",
+            true,
+            true,
+            false,
+            Tier::Vip,
+            950,
+            Some(100),
+            Some("LAUNCH"),
+        ),
+        mk(
+            3,
+            "Archive Poster",
+            "Art",
+            true,
+            false,
+            true,
+            Tier::Standard,
+            600,
+            None,
+            Some("LEGACY"),
+        ),
+        mk(
+            4,
+            "RTX 3050",
+            "GPU",
+            true,
+            false,
+            false,
+            Tier::Clearance,
+            300,
+            Some(10),
+            None,
+        ),
+        mk(
+            5,
+            "Thin Client",
+            "Node",
+            false,
+            false,
+            false,
+            Tier::Clearance,
+            80,
+            None,
+            Some("LEGACY"),
+        ),
+        mk(
+            6,
+            "RX 7800 XT",
+            "GPU",
+            false,
+            true,
+            false,
+            Tier::Standard,
+            500,
+            Some(25),
+            None,
+        ),
+        mk(
+            7,
+            "RTX 4090",
+            "GPU",
+            true,
+            true,
+            false,
+            Tier::Vip,
+            1600,
+            Some(0),
+            Some("vip"),
+        ),
+        mk(
+            8,
+            "Sticker",
+            "Art",
+            true,
+            false,
+            false,
+            Tier::Clearance,
+            5,
+            Some(5),
+            None,
+        ),
     ]
 }
 
@@ -72,6 +160,7 @@ macro_rules! case {
     }};
 }
 
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 #[tokio::test]
 async fn one_predicate_body_five_agreeing_evaluations() -> anyhow::Result<()> {
     let seed = seed();
@@ -86,13 +175,19 @@ async fn one_predicate_body_five_agreeing_evaluations() -> anyhow::Result<()> {
     case!(db, seed, |p| p.available && !p.featured);
     case!(db, seed, |p| p.available && p.price >= min);
     case!(db, seed, |p| p.price > min + 50 && p.price < 1000);
-    case!(db, seed, |p| p.available && (p.featured || p.price < cheap * 40));
-    case!(db, seed, |p| p.category == "GPU" && p.price - p.discount.unwrap_or(0) >= min);
-    case!(db, seed, |p| p.category == cat.as_str() && p.name.starts_with("RTX"));
-    case!(db, seed, |p| (p.tier == Tier::Clearance || p.tier == Tier::Vip) && p.available);
+    case!(db, seed, |p| p.available
+        && (p.featured || p.price < cheap * 40));
+    case!(db, seed, |p| p.category == "GPU"
+        && p.price - p.discount.unwrap_or(0) >= min);
+    case!(db, seed, |p| p.category == cat.as_str()
+        && p.name.starts_with("RTX"));
+    case!(db, seed, |p| (p.tier == Tier::Clearance
+        || p.tier == Tier::Vip)
+        && p.available);
     case!(db, seed, |p| p.tier == Tier::Standard || p.id == 1);
     case!(db, seed, |p| p.discount == Some(20) || p.discount.is_none());
     case!(db, seed, |p| p.discount != Some(20));
+
     case!(db, seed, |p| !(p.price < 100) && p.discount.is_some());
     let empty = case!(db, seed, |p| p.available && !p.available);
     assert!(empty.is_empty());
@@ -148,7 +243,9 @@ async fn helper_functions_compose_inside_q() -> anyhow::Result<()> {
             .map(|p| p.id)
             .collect();
         let rows: Vec<Product> = db
-            .query(q!(|p| purchasable(p) && net_price_at_least(p, min) && p.category == "GPU"))
+            .query(q!(|p| purchasable(p)
+                && net_price_at_least(p, min)
+                && p.category == "GPU"))
             .all()
             .await?;
         assert_eq!(ids(&rows), native, "min={min}");
@@ -172,8 +269,15 @@ fn user_code_runs_once_under_q_and_many_times_under_concolic() {
         v
     };
     let _ = Product::plan().query(q!(|p| p.available && !p.featured && p.price >= bump(min)));
-    assert_eq!(evals.get(), 1, "q! evaluates each captured expression exactly once");
-    assert!(concolic_runs > 1, "concolic capture re-runs the closure per probe");
+    assert_eq!(
+        evals.get(),
+        1,
+        "q! evaluates each captured expression exactly once"
+    );
+    assert!(
+        concolic_runs > 1,
+        "concolic capture re-runs the closure per probe"
+    );
 }
 
 #[tokio::test]
@@ -183,13 +287,22 @@ async fn same_call_site_survives_changing_and_colliding_captures() -> anyhow::Re
     let table_owned = sqlite.create_table::<Product>()?;
     sqlite.insert(&seed)?;
     let db = &table_owned;
-    for (lo, hi) in [(300i64, 600i64), (400, 400), (0, 5), (950, 950), (100, 2000)] {
+    for (lo, hi) in [
+        (300i64, 600i64),
+        (400, 400),
+        (0, 5),
+        (950, 950),
+        (100, 2000),
+    ] {
         let native: Vec<u64> = seed
             .iter()
             .filter(|p| p.price >= lo && p.price <= hi)
             .map(|p| p.id)
             .collect();
-        let via_q: Vec<Product> = db.query(q!(|p| p.price >= lo && p.price <= hi)).all().await?;
+        let via_q: Vec<Product> = db
+            .query(q!(|p| p.price >= lo && p.price <= hi))
+            .all()
+            .await?;
         assert_eq!(ids(&via_q), native, "q! lo={lo} hi={hi}");
         let via_c: Vec<Product> = db.query(|p| p.price >= lo && p.price <= hi).all().await?;
         assert_eq!(ids(&via_c), native, "concolic lo={lo} hi={hi}");
@@ -219,7 +332,11 @@ async fn same_call_site_survives_shape_change() -> anyhow::Result<()> {
             .query(|p| p.available && (!only_featured || p.featured))
             .all()
             .await?;
-        assert_eq!(ids(&via_c), native, "concolic only_featured={only_featured}");
+        assert_eq!(
+            ids(&via_c),
+            native,
+            "concolic only_featured={only_featured}"
+        );
     }
     Ok(())
 }

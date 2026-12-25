@@ -130,7 +130,9 @@ pub(super) fn emit_in_set(
     if pg {
         let (prefix, suffix, item, kind) = match ty.kind {
             ValueKind::Bytes => ("UPPER(ENCODE(", ", 'hex'))", "_e #>> '{}'", "string"),
-            ValueKind::Str | ValueKind::Enum(_) => ("(", " COLLATE \"C\")", "_e #>> '{}'", "string"),
+            ValueKind::Str | ValueKind::Enum(_) => {
+                ("(", " COLLATE \"C\")", "_e #>> '{}'", "string")
+            }
             ValueKind::Bool => ("", "", "(_e)::boolean", "boolean"),
             ValueKind::F64 => ("", "", "(_e)::double precision", "number"),
             ValueKind::I64 | ValueKind::U64 => ("", "", "(_e)::bigint", "number"),

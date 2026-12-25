@@ -1,16 +1,15 @@
 //! `MongoCompiler` checked without a server: emitted BSON pipelines, value-free caching,
 //! `$expr` validators, PCRE prefix/suffix escaping, and wire-format refusals.
 
+use linqr::Decimal;
 use linqr::ir::{CaptureError, EvalError, TRIM_WHITESPACE};
 use linqr::prelude::*;
-use linqr::Decimal;
 use linqr_conformance::fixture::*;
 use linqr_mongodb::*;
 use linqr_store::{
-    lower_to_physical, PlanCompiler, Scalar, StorageError, Fetch,
-    ValueKind, ValueType,
+    Fetch, PlanCompiler, Scalar, StorageError, ValueKind, ValueType, lower_to_physical,
 };
-use mongodb::bson::{doc, Document};
+use mongodb::bson::{Document, doc};
 
 fn refused(error: &StorageError) -> Option<&MongoRefusal> {
     matches!(error, StorageError::Value(_))
@@ -32,7 +31,10 @@ fn pipeline<T: Queryable>(plan: &Plan<T>) -> Vec<Document> {
 fn validator_binds_the_filter_and_refuses_other_plan_shapes() {
     let plan = Product::plan().query(|p| p.name.trim() == "$literal-looking");
     let validator = MongoArtifact::validator(&plan).unwrap();
-    assert_eq!(&validator, pipeline(&plan)[0].get_document("$match").unwrap());
+    assert_eq!(
+        &validator,
+        pipeline(&plan)[0].get_document("$match").unwrap()
+    );
     assert_eq!(MongoArtifact::validator(&Product::plan()).unwrap(), doc! {});
 
     let projected = Product::plan().select(|p| p.name);
@@ -67,7 +69,9 @@ fn validator_does_not_emit_a_filter_from_a_refused_capture() {
     });
     assert!(matches!(
         MongoArtifact::validator(&plan),
-        Err(StorageError::Eval(EvalError::Capture(CaptureError::ReplayDrift)))
+        Err(StorageError::Eval(EvalError::Capture(
+            CaptureError::ReplayDrift
+        )))
     ));
 }
 
@@ -107,9 +111,7 @@ fn binding_a_missing_parameter_or_relation_returns_a_value_error() {
 
 #[test]
 fn sort_window_prefix_suffix_and_case_fold_compile_cleanly() {
-    let got = pipeline(
-        &Product::plan().order_by(|p| ((p.price, SortDir::Desc), p.discount, p.id)),
-    );
+    let got = pipeline(&Product::plan().order_by(|p| ((p.price, SortDir::Desc), p.discount, p.id)));
     assert_eq!(
         got,
         [
@@ -164,7 +166,10 @@ fn the_artifact_holds_no_value_and_is_cached_by_shape() {
     assert!(std::sync::Arc::ptr_eq(&first, &second));
 
     let debug = format!("{first:?}");
-    assert!(!debug.contains("111111") && !debug.contains("secret.rs"), "{debug}");
+    assert!(
+        !debug.contains("111111") && !debug.contains("secret.rs"),
+        "{debug}"
+    );
 
     let a = format!("{:?}", first.bind(&params_a).unwrap());
     let b = format!("{:?}", first.bind(&params_b).unwrap());
@@ -201,7 +206,8 @@ fn values_the_wire_format_cannot_carry_are_refused_at_bind() {
     let got = MongoCompiler::compile(&tpl).unwrap().bind(&params).unwrap();
     assert_eq!(got[0], doc! { "$match": { "tenant_id": { "$eq": 7i64 } } });
 
-    let selected = Product::plan().query(|p| p.price >= 10)
+    let selected = Product::plan()
+        .query(|p| p.price >= 10)
         .aggregate(|g| (g.count(), g.price.sum()));
     let (agg_tpl, _) = lower_to_physical(None, selected.plan(), Fetch::All).unwrap();
     assert_eq!(
@@ -215,9 +221,14 @@ fn values_the_wire_format_cannot_carry_are_refused_at_bind() {
 
 #[test]
 fn checked_output_survives_the_window_and_the_ordered_fold() {
-    let selected = Product::plan().skip(1).select(|p| 12 / p.price).aggregate(|g| g.count());
-    let folded = Product::plan().query(|p| 12 / p.price > 0)
-        .select(|p| 42 / (p.price - 1)).aggregate(|g| g.count());
+    let selected = Product::plan()
+        .skip(1)
+        .select(|p| 12 / p.price)
+        .aggregate(|g| g.count());
+    let folded = Product::plan()
+        .query(|p| 12 / p.price > 0)
+        .select(|p| 42 / (p.price - 1))
+        .aggregate(|g| g.count());
     let compile = |plan: &linqr::ir::LogicalPlan<Product>| {
         let (tpl, params) = lower_to_physical(None, plan, Fetch::All).unwrap();
         assert_eq!(tpl.projection_checks.len(), 1);
@@ -225,11 +236,20 @@ fn checked_output_survives_the_window_and_the_ordered_fold() {
     };
     let stages = compile(selected.plan());
     let skip = stages.iter().position(|s| s.contains_key("$skip")).unwrap();
-    let check = stages.iter().position(|s| s.contains_key("$match")).unwrap();
-    let group = stages.iter().position(|s| s.contains_key("$group")).unwrap();
+    let check = stages
+        .iter()
+        .position(|s| s.contains_key("$match"))
+        .unwrap();
+    let group = stages
+        .iter()
+        .position(|s| s.contains_key("$group"))
+        .unwrap();
     assert!(skip < check && check < group);
     assert!(stages[check].to_string().contains("$price"));
     let pipeline = compile(folded.plan());
-    let fold = pipeline.iter().find(|s| s.to_string().contains("$reduce")).unwrap();
+    let fold = pipeline
+        .iter()
+        .find(|s| s.to_string().contains("$reduce"))
+        .unwrap();
     assert!(fold.to_string().contains("42"));
 }

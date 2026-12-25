@@ -14,12 +14,15 @@ pub struct Group<'a, T: Queryable, K = (), S = ()> {
 
 impl<T: Queryable, K, S> Deref for Group<'_, T, K, S> {
     type Target = T::Proxy;
-    fn deref(&self) -> &Self::Target { self.__input }
+    fn deref(&self) -> &Self::Target {
+        self.__input
+    }
 }
 
 impl<T: Queryable, K, S> Group<'_, T, K, S> {
     pub(crate) fn build<Sh: SlotKind>(
-        plan: &mut Plan<T>, f: impl Fn(Group<'_, T, K, S>) -> Sh,
+        plan: &mut Plan<T>,
+        f: impl Fn(Group<'_, T, K, S>) -> Sh,
     ) -> Result<Sh, CaptureError> {
         Self::capture(&mut plan.logical.data_mut().arena, f)
     }
@@ -27,12 +30,20 @@ impl<T: Queryable, K, S> Group<'_, T, K, S> {
     // The shape fixes the operation in each slot. Trace only its row
     // operands, just like the fields of a tuple projection.
     pub(super) fn capture<Sh: SlotKind>(
-        arena: &mut PlanArena, f: impl Fn(Group<'_, T, K, S>) -> Sh,
+        arena: &mut PlanArena,
+        f: impl Fn(Group<'_, T, K, S>) -> Sh,
     ) -> Result<Sh, CaptureError> {
         let mut slot = None;
         let ids = capture_values::<T, _, _, _>(
-            arena, Sh::INPUTS,
-            |input| f(Group { __input: input, __owner: BuilderId::current(), _marker: PhantomData }),
+            arena,
+            Sh::INPUTS,
+            |input| {
+                f(Group {
+                    __input: input,
+                    __owner: BuilderId::current(),
+                    _marker: PhantomData,
+                })
+            },
             |mut shape, sink| {
                 let owner = BuilderId::current();
                 if !shape.inputs(owner, &mut |id| sink(LeafTerm::Expr(*id))) {
@@ -42,7 +53,9 @@ impl<T: Queryable, K, S> Group<'_, T, K, S> {
                 Ok(())
             },
         );
-        if let Some(error) = arena.capture_error() { return Err(error); }
+        if let Some(error) = arena.capture_error() {
+            return Err(error);
+        }
         let (owner, mut shape) = slot.expect("successful capture produced a shape");
         let mut ids = ids.into_iter();
         shape.inputs(owner, &mut |id| *id = ids.next().unwrap());
@@ -50,44 +63,75 @@ impl<T: Queryable, K, S> Group<'_, T, K, S> {
     }
 
     /// Count every row, including rows with absent fields.
-    pub fn count(&self) -> Count { Count { owner: self.__owner } }
+    pub fn count(&self) -> Count {
+        Count {
+            owner: self.__owner,
+        }
+    }
 
     /// Apply a saved selector or `q!` expression to each row before reducing.
     pub fn value<P: IntoSelect<T>>(&self, f: impl Fn(&T::Proxy) -> P) -> Val<P::Out>
-    where P::Out: Measure {
+    where
+        P::Out: Measure,
+    {
         crate::capture::selected::<T, P>(self.__owner, f)
     }
 }
 
 impl<T: Queryable, K: FromRow, S> Group<'_, T, K, S> {
     /// The value used to partition the rows. A field named `key` remains `g.key`.
-    pub fn key(&self) -> Key<K> { Key(self.__owner, PhantomData) }
+    pub fn key(&self) -> Key<K> {
+        Key(self.__owner, PhantomData)
+    }
 }
 
 impl<T: Queryable, K, S: MemSource<Entity = T>> Group<'_, T, K, S> {
     /// Retain the actual members of this group in source order.
-    pub fn rows(&self) -> Rows<S::Item> { Rows(self.__owner, PhantomData) }
+    pub fn rows(&self) -> Rows<S::Item> {
+        Rows(self.__owner, PhantomData)
+    }
 }
 
 impl<C: Measure> Val<C> {
     /// Sum non-null values using checked arithmetic. An empty sum is zero.
-    pub fn sum(self) -> Sum<TotalOf<C>> where C::Base: Summable {
-        Sum { owner: BuilderId::current(), expr: self.id(), _value: PhantomData }
+    pub fn sum(self) -> Sum<TotalOf<C>>
+    where
+        C::Base: Summable,
+    {
+        Sum {
+            owner: BuilderId::current(),
+            expr: self.id(),
+            _value: PhantomData,
+        }
     }
 
     /// Mean of non-null values, or `None` if there are none.
-    pub fn avg(self) -> Avg where C::Base: Summable {
-        Avg { owner: BuilderId::current(), expr: self.id() }
+    pub fn avg(self) -> Avg
+    where
+        C::Base: Summable,
+    {
+        Avg {
+            owner: BuilderId::current(),
+            expr: self.id(),
+        }
     }
 
     /// Smallest non-null value.
     pub fn min(self) -> Extreme<C::Base, false> {
-        Extreme { owner: BuilderId::current(), expr: self.id(), _value: PhantomData }
+        Extreme {
+            owner: BuilderId::current(),
+            expr: self.id(),
+            _value: PhantomData,
+        }
     }
 
     /// Largest non-null value.
     pub fn max(self) -> Extreme<C::Base, true> {
-        Extreme { owner: BuilderId::current(), expr: self.id(), _value: PhantomData }
+        Extreme {
+            owner: BuilderId::current(),
+            expr: self.id(),
+            _value: PhantomData,
+        }
     }
 }
 
@@ -247,7 +291,9 @@ impl<K> Copy for Key<K> {}
 impl<K> SlotKind for Key<K> {
     type Kind = PortableKind;
     const INPUTS: usize = 0;
-    fn inputs(&mut self, owner: BuilderId, _: &mut dyn FnMut(&mut ExprId)) -> bool { self.0 == owner }
+    fn inputs(&mut self, owner: BuilderId, _: &mut dyn FnMut(&mut ExprId)) -> bool {
+        self.0 == owner
+    }
 }
 impl<K: FromRow> PortableGroupShape for Key<K> {
     type Out = K;
@@ -321,7 +367,10 @@ measure_slot!(Sum<V>, [V: SumTotal], 1, expr);
 impl<V: SumTotal> PortableGroupShape for Sum<V> {
     type Out = V;
     fn push_slots(&self, emit: &mut dyn FnMut(GroupSlot)) {
-        emit(GroupSlot::Aggregate(AggregateOp::Sum { expr: self.expr, total: V::KIND }));
+        emit(GroupSlot::Aggregate(AggregateOp::Sum {
+            expr: self.expr,
+            total: V::KIND,
+        }));
     }
 }
 
@@ -432,7 +481,12 @@ impl<T: Queryable, I, V: ColumnType, const MAX: bool> GroupShape<T, I> for Extre
     fn init(&self) -> Option<Scalar> {
         None
     }
-    fn observe(&self, acc: &mut Option<Scalar>, arena: &PlanArena, row: &T) -> Result<(), EvalError> {
+    fn observe(
+        &self,
+        acc: &mut Option<Scalar>,
+        arena: &PlanArena,
+        row: &T,
+    ) -> Result<(), EvalError> {
         self.observe_value(acc, value(arena, self.expr, row)?)
     }
     fn finish(&self, acc: Option<Scalar>, _key: &[Scalar]) -> Result<Option<V>, EvalError> {
@@ -445,7 +499,9 @@ pub struct Rows<I>(BuilderId, PhantomData<fn() -> I>);
 impl<I> SlotKind for Rows<I> {
     type Kind = RowsKind;
     const INPUTS: usize = 0;
-    fn inputs(&mut self, owner: BuilderId, _: &mut dyn FnMut(&mut ExprId)) -> bool { self.0 == owner }
+    fn inputs(&mut self, owner: BuilderId, _: &mut dyn FnMut(&mut ExprId)) -> bool {
+        self.0 == owner
+    }
 }
 impl<T: Queryable, I> GroupShape<T, I> for Rows<I> {
     type Acc = Vec<I>;
@@ -551,4 +607,3 @@ where
         self.eval_vec()
     }
 }
-

@@ -1,12 +1,10 @@
 use linqr::ir::{CmpOp, ExprNode, FieldId};
 use linqr::prelude::*;
-use linqr_conformance::{arbitrary_row, GeneratedRow};
+use linqr_conformance::{GeneratedRow, arbitrary_row};
 use linqr_jsondoc::JsonDoc;
 use linqr_live::mongo as live;
 use linqr_sqlite::Sqlite;
-use linqr_store::{
-    eval_fused_rows, eval_unfused_rows, lower_to_physical, Fetch,
-};
+use linqr_store::{Fetch, eval_fused_rows, eval_unfused_rows, lower_to_physical};
 use mongodb::sync::Database;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, FileFailurePersistence, TestCaseError, TestRunner};
@@ -108,7 +106,8 @@ fn check_case(case: Case, mongo: Option<&Database>) -> Result<(), TestCaseError>
     let right = Entry::rule(q!(|p| {
         p.active && p.amount.between(lo, hi) && !p.quantity.is_in(&blocked)
     }));
-    let right_probed = Entry::rule(|p| p.active && p.amount.between(lo, hi) && !p.quantity.is_in(&blocked));
+    let right_probed =
+        Entry::rule(|p| p.active && p.amount.between(lo, hi) && !p.quantity.is_in(&blocked));
 
     let where_ids = |accept: fn(bool, bool) -> bool| {
         rows.iter()
@@ -135,31 +134,15 @@ fn check_case(case: Case, mongo: Option<&Database>) -> Result<(), TestCaseError>
         ("double complement", !&not_left, &lhs),
         ("explicit membership and range", right.clone(), &rhs),
         ("probed membership and range", right_probed, &rhs),
-        (
-            "negated disjunction",
-            !(&left | &right),
-            &neither,
-        ),
-        (
-            "conjoined complements",
-            not_left.then(&not_right),
-            &neither,
-        ),
+        ("negated disjunction", !(&left | &right), &neither),
+        ("conjoined complements", not_left.then(&not_right), &neither),
         ("negated conjunction", !(left & right), &not_both),
-        (
-            "disjoined complements",
-            not_left | not_right,
-            &not_both,
-        ),
+        ("disjoined complements", not_left | not_right, &not_both),
     ] {
         let plan = plan.order_by(|p| p.id);
-        let (tpl, params) = lower_to_physical(
-            None,
-            &plan,
-            Fetch::All,
-        )
-        .unwrap();
-        let vec_rows: Vec<Entry> = plan.on(&rows)
+        let (tpl, params) = lower_to_physical(None, &plan, Fetch::All).unwrap();
+        let vec_rows: Vec<Entry> = plan
+            .on(&rows)
             .all()
             .unwrap()
             .into_iter()

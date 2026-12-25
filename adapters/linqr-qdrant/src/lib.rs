@@ -32,7 +32,7 @@ use linqr_store::{
     InputRows, PhysicalRequest, PhysicalWindow, PlanStep, StepKind, StorageError,
 };
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -121,10 +121,7 @@ impl Qdrant {
     }
 
     /// Connects to a Qdrant REST endpoint with an explicit [`SearchMode`].
-    pub fn connect_with_mode(
-        base_url: impl Into<String>,
-        mode: SearchMode,
-    ) -> QdrantDb {
+    pub fn connect_with_mode(base_url: impl Into<String>, mode: SearchMode) -> QdrantDb {
         Self::connect_with_api_key(base_url, None, mode)
     }
 
@@ -187,12 +184,20 @@ impl QdrantDriver {
 
     /// Returns cumulative scan and search statistics recorded on this client.
     pub fn scan_stats(&self) -> QdrantScanStats {
-        *self.inner.stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        *self
+            .inner
+            .stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Resets scan and search statistics to zero.
     pub fn reset_scan_stats(&self) {
-        *self.inner.stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = QdrantScanStats::default();
+        *self
+            .inner
+            .stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = QdrantScanStats::default();
     }
 
     /// Verifies that the Qdrant server responds cleanly to `/readyz`.
@@ -278,11 +283,17 @@ impl QdrantDriver {
     }
 
     fn write_named<T: Queryable>(
-        &self, name: &str, rows: &[T], replace: bool,
+        &self,
+        name: &str,
+        rows: &[T],
+        replace: bool,
     ) -> Result<(), StorageError> {
         // Validate the entire batch before changing the collection. Time-ordered
         // UUIDs keep append order in this process without a per-client counter.
-        let points = rows.iter().map(encode_point).collect::<Result<Vec<_>, _>>()?;
+        let points = rows
+            .iter()
+            .map(encode_point)
+            .collect::<Result<Vec<_>, _>>()?;
         self.ensure_collection_named::<T>(name)?;
         if replace {
             self.clear_named(name)?;
@@ -316,13 +327,15 @@ impl QdrantDriver {
         if let Some(f) = filter {
             body.insert("filter".to_owned(), f);
         }
-        let resp = self
-            .inner
-            .http
-            .post_json(&collection_path(name, "/points/count"), &Value::Object(body))?;
+        let resp = self.inner.http.post_json(
+            &collection_path(name, "/points/count"),
+            &Value::Object(body),
+        )?;
         resp.pointer("/result/count")
             .and_then(Value::as_u64)
-            .ok_or_else(|| StorageError::engine(format!("unexpected Qdrant count response: {resp}")))
+            .ok_or_else(|| {
+                StorageError::engine(format!("unexpected Qdrant count response: {resp}"))
+            })
     }
 
     fn scroll_relation(
@@ -367,12 +380,19 @@ impl QdrantDriver {
                         "unexpected Qdrant scroll response: {resp}"
                     ))));
                 };
-                let mut stats = driver.inner.stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut stats = driver
+                    .inner
+                    .stats
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 stats.scrolls += 1;
                 stats.points_fetched += page.len();
                 stats.last_exactness = Some(SearchExactness::Exact);
                 points = page.into_iter();
-                if let Some(next) = resp.pointer("/result/next_page_offset").filter(|v| !v.is_null()) {
+                if let Some(next) = resp
+                    .pointer("/result/next_page_offset")
+                    .filter(|v| !v.is_null())
+                {
                     body["offset"] = next.clone();
                     done = false;
                 }
@@ -500,7 +520,11 @@ impl QdrantDriver {
         };
 
         {
-            let mut stats = self.inner.stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut stats = self
+                .inner
+                .stats
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             stats.vector_searches += 1;
             stats.points_fetched += points.len();
             stats.last_exactness = Some(if is_approx {
@@ -539,7 +563,6 @@ impl QdrantDriver {
         }
         Ok(())
     }
-
 }
 
 impl DriverBase for QdrantDriver {

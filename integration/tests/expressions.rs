@@ -1,11 +1,11 @@
 use linqr::prelude::*;
-use linqr_conformance::{arbitrary_row, GeneratedRow};
-use linqr_jsondoc::{compile_cached_jsondoc, JsonDoc};
+use linqr_conformance::{GeneratedRow, arbitrary_row};
+use linqr_jsondoc::{JsonDoc, compile_cached_jsondoc};
 use linqr_mongodb::compile_cached_mongo;
-use linqr_sqlite::{compile_cached_sqlite, Sqlite};
+use linqr_sqlite::{Sqlite, compile_cached_sqlite};
 use linqr_store::{
-    decode_rows, eval_fused_rows, eval_unfused_rows, lower_to_physical, PhysicalRequest,
-    SyncDriver, Fetch,
+    Fetch, PhysicalRequest, SyncDriver, decode_rows, eval_fused_rows, eval_unfused_rows,
+    lower_to_physical,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, FileFailurePersistence};
@@ -47,7 +47,7 @@ fn membership_reuses_one_template_and_rebinds_each_list() {
         let plan = Sample::plan().query(q!(|p| p.id.is_in(&values)));
         let probed = Sample::plan().query(|p| p.id.is_in(&values));
         let demand = Fetch::All;
-        let (template, params) = lower_to_physical(None, &plan, demand.clone()).unwrap();
+        let (template, params) = lower_to_physical(None, &plan, demand).unwrap();
         assert!(template == lower_to_physical(None, &probed, demand).unwrap().0);
         assert_eq!(
             params,

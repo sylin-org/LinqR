@@ -71,11 +71,7 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
                 );
             }
             if let Some(coll) = &coll {
-                assert_eq!(
-                    evaluated(p.on(coll).all()),
-                    expected,
-                    "MongoDB {p}"
-                );
+                assert_eq!(evaluated(p.on(coll).all()), expected, "MongoDB {p}");
             }
         }};
     }
@@ -171,15 +167,7 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
         .take(4)
         .query(|r| r.id != 4)
         .take(2)
-        .aggregate(|g| {
-            (
-                g.count(),
-                g.id.sum(),
-                g.id.avg(),
-                g.id.min(),
-                g.id.max(),
-            )
-        });
+        .aggregate(|g| (g.count(), g.id.sum(), g.id.avg(), g.id.min(), g.id.max()));
     let expected = rows.ask(&summary)?;
     assert_eq!(expected, (2, 8, Some(4.0), Some(3), Some(5)));
     assert_eq!(js.ask(&summary)?, expected);
@@ -197,7 +185,8 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
             drop(pager);
 
             let ids = Mutex::new(Vec::new());
-            bounded.on(source)
+            bounded
+                .on(source)
                 .observe(Monitor::new().on_item(|id: &i64, _| ids.lock().unwrap().push(*id)))
                 .for_each(async |_| {})
                 .await?;
@@ -208,7 +197,8 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
                 .skip(2)
                 .take(3)
                 .select(|r| r.id)
-                .with_total().rows();
+                .with_total()
+                .rows();
             assert_eq!(pages.pull(2).await?, Some(vec![5, 4]));
             assert_eq!(pages.total(), Some(3));
             assert_eq!(pages.pull(2).await?, Some(vec![3]));

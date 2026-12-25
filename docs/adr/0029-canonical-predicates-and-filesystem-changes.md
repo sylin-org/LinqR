@@ -17,12 +17,13 @@ Prove equivalence at capture and execution. A provider can optimize the resultin
 regardless of how the caller wrote it.
 
 ```rust
-fs.files("src").query(|f| f.path.matches("**/*.rs"))
-fs.files("src").query(|f| f.matches("**/*.rs"))
-fs.files("src").matching("**/*.rs")
+fs.files("src").query(|f| f.path.matches("**/*.rs"));
+fs.files("src").query(|f| f.matches("**/*.rs"));
+let rust = FileEntry::value(|f| f.matches("**/*.rs"));
+fs.files("src").query(&rust);
 ```
 
-A row uses `f.matches(pattern)`. The adapter translates a pattern into a `Rule<FileEntry>` for `matching` on a source or query.
+Both `f.matches(pattern)` and `f.path.matches(pattern)` build the same predicate.
 The entry's natural field is its relative path. The file source owns the literal root,
 which kinds to enumerate, path normalization and the choice of separator. The plan owns
 the predicate and its captured value. Core defines a whole-text, case-sensitive operation

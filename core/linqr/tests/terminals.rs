@@ -69,18 +69,32 @@ fn sample_items() -> Vec<Item> {
 fn direct_answers_on_collections_and_saved_questions() -> Result<(), EvalError> {
     let items = sample_items();
     let active = Item::rule(|i| i.active);
-    let rows = items.matching(&active).all()?;
+    let rows = items.query(active.test()).all()?;
     assert_eq!(rows.len(), 4);
     assert!(std::ptr::eq(rows[0], &items[0]));
-    assert_eq!(items.matching(&active).order_by(|i| i.id).first()?.unwrap().id, 10);
+    assert_eq!(
+        items
+            .query(active.test())
+            .order_by(|i| i.id)
+            .first()?
+            .unwrap()
+            .id,
+        10
+    );
     let set: BTreeSet<&Item> = items.query(|i| i.score >= 30).collect()?;
     assert_eq!(set.len(), 4);
     assert!(items.query(|i| !i.active).exists()?);
-    assert_eq!(items.matching(&active).sum(|i| i.price * i.qty)?, 250);
+    assert_eq!(items.query(active.test()).sum(|i| i.price * i.qty)?, 250);
     let summary = active.aggregate(|g| (g.count(), g.score.sum(), g.price.max()));
     assert_eq!(items.as_slice().ask(&summary)?, (4, 220, Some(40)));
-    let page = items.order_by(|i| (i.score.desc(), i.id)).seek_after(None, 2).unwrap();
-    assert_eq!(page.items.iter().map(|i| i.id).collect::<Vec<_>>(), [42, 50]);
+    let page = items
+        .order_by(|i| (i.score.desc(), i.id))
+        .seek_after(None, 2)
+        .unwrap();
+    assert_eq!(
+        page.items.iter().map(|i| i.id).collect::<Vec<_>>(),
+        [42, 50]
+    );
     #[cfg(feature = "policy")]
     {
         let audit = items.audit(&Item::policy())?;
@@ -135,11 +149,21 @@ fn report_and_reusable_lifecycle_monitor_track_success_error_and_cancel() {
     assert_eq!(vec_out.len(), 4);
     assert_eq!(mon.last_report().unwrap().progress.yielded, 4);
 
-    let count_out: usize = items.query(|i| i.active).observe(&mut mon).count().unwrap().0;
+    let count_out: usize = items
+        .query(|i| i.active)
+        .observe(&mut mon)
+        .count()
+        .unwrap()
+        .0;
     assert_eq!(count_out, 4);
     assert_eq!(mon.last_report().unwrap().progress.yielded, 1);
 
-    let (sum_out, _) = items.as_slice().query(|i| i.active).observe(&mut mon).sum(|i| i.score).unwrap();
+    let (sum_out, _) = items
+        .as_slice()
+        .query(|i| i.active)
+        .observe(&mut mon)
+        .sum(|i| i.score)
+        .unwrap();
     assert_eq!(sum_out, 220);
     assert_eq!(mon.last_report().unwrap().progress.yielded, 1);
     drop(mon);
@@ -211,7 +235,9 @@ fn rows_pages_and_callbacks_share_delivery() -> Result<(), Box<dyn std::error::E
     assert_eq!(pages.percent(), Some(100));
 
     let mut visited = Vec::new();
-    let report = items.query(|i| i.active).order_by(|i| i.id)
+    let report = items
+        .query(|i| i.active)
+        .order_by(|i| i.id)
         .for_each(|item| visited.push(item.id))?;
     assert_eq!(visited, [10, 30, 42, 50]);
     assert_eq!(report.progress.yielded, 4);
@@ -222,22 +248,22 @@ fn rows_pages_and_callbacks_share_delivery() -> Result<(), Box<dyn std::error::E
     let mut errored = false;
     let mut partial = Vec::new();
     let loop_err = items
-            .as_slice()
-            .order_by(|i| i.id)
-            .observe(
-                Monitor::new()
-                    .on_cancel(|p| canceled_at = Some(p.yielded))
-                    .on_finish(|_| finished = true)
-                    .on_error(|_, _| errored = true),
-            )
-            .try_for_each(|item| {
-                partial.push(item.id);
-                if partial.len() == 2 {
-                    return Err(EvalError::DivisionByZero);
-                }
-                Ok::<(), EvalError>(())
-            })
-            .unwrap_err();
+        .as_slice()
+        .order_by(|i| i.id)
+        .observe(
+            Monitor::new()
+                .on_cancel(|p| canceled_at = Some(p.yielded))
+                .on_finish(|_| finished = true)
+                .on_error(|_, _| errored = true),
+        )
+        .try_for_each(|item| {
+            partial.push(item.id);
+            if partial.len() == 2 {
+                return Err(EvalError::DivisionByZero);
+            }
+            Ok::<(), EvalError>(())
+        })
+        .unwrap_err();
     assert_eq!(loop_err, EvalError::DivisionByZero);
     assert_eq!(partial, vec![10, 20]);
     assert_eq!(canceled_at, Some(2));
@@ -350,14 +376,8 @@ fn every_and_none_match_frontends_vacuous_truth_short_circuit_and_null_semantics
             divisor: 0,
         },
     ];
-    assert_eq!(
-        short_circuit.every(q!(|r| 10 / r.divisor > 10)),
-        Ok(false)
-    );
-    assert_eq!(
-        short_circuit.none(q!(|r| 10 / r.divisor > 1)),
-        Ok(false)
-    );
+    assert_eq!(short_circuit.every(q!(|r| 10 / r.divisor > 10)), Ok(false));
+    assert_eq!(short_circuit.none(q!(|r| 10 / r.divisor > 1)), Ok(false));
     assert_eq!(
         short_circuit
             .query(|r| r.id >= 1)
@@ -412,22 +432,34 @@ fn all_materializes_the_final_selection() {
     let items = sample_items();
 
     // Whole rows, after a filter and a sort.
-    let direct = items.query(|x| x.score >= 70).order_by(|x| x.id).all().unwrap();
-    assert_eq!(direct.iter().map(|i| i.id).collect::<Vec<_>>(), vec![42, 50]);
+    let direct = items
+        .query(|x| x.score >= 70)
+        .order_by(|x| x.id)
+        .all()
+        .unwrap();
+    assert_eq!(
+        direct.iter().map(|i| i.id).collect::<Vec<_>>(),
+        vec![42, 50]
+    );
 
     // A projection, from either frontend.
     let pairs = items
         .query(|x| x.score >= 70)
         .order_by(|x| x.id)
-        .select(|x| (x.id, x.name)).all()
+        .select(|x| (x.id, x.name))
+        .all()
         .unwrap();
     let pairs_q = items
         .query(q!(|x| x.score >= 70))
         .order_by(q!(|x| x.id))
-        .select(q!(|x| (x.id, x.name))).all()
+        .select(q!(|x| (x.id, x.name)))
+        .all()
         .unwrap();
     assert_eq!(pairs, pairs_q);
-    assert_eq!(pairs, vec![(42, "beta".to_string()), (50, "epsilon".to_string())]);
+    assert_eq!(
+        pairs,
+        vec![(42, "beta".to_string()), (50, "epsilon".to_string())]
+    );
 
     // A computed value, and the same question saved from a detached plan.
     let prices = items.select(|x| x.price + 10).all().unwrap();
@@ -454,7 +486,10 @@ fn all_materializes_the_final_selection() {
         .observe(Monitor::new().on_item(|id: &u64, _| seen.push(*id)))
         .all()
         .unwrap();
-    assert_eq!((ids.as_slice(), seen.as_slice()), (&[42, 50][..], &[42, 50][..]));
+    assert_eq!(
+        (ids.as_slice(), seen.as_slice()),
+        (&[42, 50][..], &[42, 50][..])
+    );
     let (named_ids, named_report) = items
         .query(|x| x.score >= 70)
         .order_by(|x| x.id)
@@ -465,8 +500,18 @@ fn all_materializes_the_final_selection() {
     assert_eq!(ids, named_ids);
     assert_eq!(report.progress, named_report.progress);
     let groups = items.group_by(|x| x.active).all().unwrap();
-    let counts = items.group_by(|x| x.active).select(|g| (g.key(), g.count())).all().unwrap();
-    assert_eq!(counts, groups.iter().map(|(k, v)| (*k, v.len() as u64)).collect::<Vec<_>>());
+    let counts = items
+        .group_by(|x| x.active)
+        .select(|g| (g.key(), g.count()))
+        .all()
+        .unwrap();
+    assert_eq!(
+        counts,
+        groups
+            .iter()
+            .map(|(k, v)| (*k, v.len() as u64))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -480,7 +525,10 @@ fn questions_and_groupings_can_share_a_plan() {
     #[cfg(feature = "policy")]
     let _ = plan.audit(&Item::policy());
     let items = sample_items();
-    assert_eq!(items.ask(&plan.count()).unwrap(), items.iter().filter(|i| i.active).count());
+    assert_eq!(
+        items.ask(&plan.count()).unwrap(),
+        items.iter().filter(|i| i.active).count()
+    );
 }
 
 #[test]
@@ -504,7 +552,7 @@ fn first_respects_the_source_and_its_rules() -> Result<(), EvalError> {
     let inactive = Item::rule(|i| !i.active);
     assert_eq!(rows.ask(&Item::plan().first())?, rows.first());
     assert_eq!(rows.query(|i| !i.active).first()?, Some(&rows[2]));
-    assert_eq!(rows.matching(&inactive).first()?, Some(&rows[2]));
+    assert_eq!(rows.query(inactive.test()).first()?, Some(&rows[2]));
     assert_eq!(rows.scoped(|i| !i.active).first()?, Some(&rows[2]));
     #[cfg(feature = "guard")]
     {
@@ -525,11 +573,20 @@ fn requested_memory_totals_count_the_selection_and_groups_know_their_size() {
     let mut rows = items.query(|i| i.active).with_total().rows();
     assert!(rows.next().unwrap().is_some());
     assert_eq!(rows.total(), Some(active));
-    let mut owned = items.clone().into_source().query(|i| i.active).skip(1)
-        .select(|i| i.id).with_total().rows();
+    let mut owned = items
+        .clone()
+        .into_source()
+        .query(|i| i.active)
+        .skip(1)
+        .select(|i| i.id)
+        .with_total()
+        .rows();
     assert_eq!(owned.pull(100).unwrap().unwrap().len() as u64, active - 1);
     assert_eq!(owned.total(), Some(active - 1));
-    let mut grouped = items.group_by(|i| i.active).select(|g| (g.key(), g.count())).rows();
+    let mut grouped = items
+        .group_by(|i| i.active)
+        .select(|g| (g.key(), g.count()))
+        .rows();
     assert!(grouped.next().unwrap().is_some());
     assert_eq!(grouped.total(), Some(2));
     let mut empty = items.query(|i| i.id == 999).with_total().rows();

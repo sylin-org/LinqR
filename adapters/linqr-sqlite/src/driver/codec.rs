@@ -1,9 +1,9 @@
 use super::*;
 use crate::udf::{engine, wide_unsigned};
-use linqr_store::sql::{check_relational_scalar, RelationalValueIssue};
-use linqr_store::{decode_from_access, DecodeError, FromRow, RowAccess};
-use rusqlite::types::{Type, Value as SqlValue, ValueRef};
+use linqr_store::sql::{RelationalValueIssue, check_relational_scalar};
+use linqr_store::{DecodeError, FromRow, RowAccess, decode_from_access};
 use rusqlite::Connection;
+use rusqlite::types::{Type, Value as SqlValue, ValueRef};
 
 // ============================================================================
 // Physical execution, row encoding & decoding helpers
@@ -114,9 +114,7 @@ pub(crate) fn map_relational_issue(issue: RelationalValueIssue) -> StorageError 
         RelationalValueIssue::EmbeddedNul { param_index } => {
             StorageError::value(SqliteRefusal::EmbeddedNul { param_index })
         }
-        RelationalValueIssue::NonFiniteFloat => {
-            StorageError::value(SqliteRefusal::NonFiniteFloat)
-        }
+        RelationalValueIssue::NonFiniteFloat => StorageError::value(SqliteRefusal::NonFiniteFloat),
         RelationalValueIssue::UnsignedOverflow { value } => {
             StorageError::value(SqliteRefusal::UnsignedOverflow { value })
         }
@@ -126,9 +124,9 @@ pub(crate) fn map_relational_issue(issue: RelationalValueIssue) -> StorageError 
         RelationalValueIssue::InvalidBindSlot { param_index } => {
             StorageError::value(format!("missing parameter at bind slot {param_index}"))
         }
-        RelationalValueIssue::ExpectedList { param_index } => {
-            StorageError::value(format!("expected list parameter at bind slot {param_index}"))
-        }
+        RelationalValueIssue::ExpectedList { param_index } => StorageError::value(format!(
+            "expected list parameter at bind slot {param_index}"
+        )),
     }
 }
 
@@ -139,7 +137,10 @@ pub(super) fn encode_rows<T: Queryable>(rows: &[T]) -> Result<Vec<Vec<SqlValue>>
         .collect()
 }
 
-pub(super) fn encode_row<T: Queryable>(row: &T, index: usize) -> Result<Vec<SqlValue>, StorageError> {
+pub(super) fn encode_row<T: Queryable>(
+    row: &T,
+    index: usize,
+) -> Result<Vec<SqlValue>, StorageError> {
     (0..T::schema().columns.len())
         .map(|field| {
             let value = row.field_scalar(FieldId(field as u16));
@@ -182,7 +183,7 @@ fn scalar_to_sql(s: Scalar) -> Result<SqlValue, StorageError> {
         other => {
             return Err(StorageError::value(SqliteRefusal::UnsupportedValue(
                 format!("{:?}", other.kind()),
-            )))
+            )));
         }
     })
 }
@@ -249,7 +250,7 @@ pub(super) fn decode_cell_ref(
                 )));
             }
             let mut coords = Vec::with_capacity(usize::from(dim));
-            for chunk in bytes.chunks_exact(4) {
+            for chunk in bytes.as_chunks::<4>().0 {
                 let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 if !f.is_finite() {
                     return Err(StorageError::value(SqliteRefusal::NonFiniteFloat));
@@ -271,7 +272,7 @@ pub(super) fn decode_cell_ref(
                 None => {
                     return Err(StorageError::engine(format!(
                         "`{name}` is not a variant of the stored enum"
-                    )))
+                    )));
                 }
             }
         }
@@ -302,7 +303,10 @@ pub(super) fn read_decoded_scalars(
     Ok(out)
 }
 
-pub(super) fn create_table_on_conn<T: Queryable>(conn: &Connection, table: &str) -> Result<(), StorageError> {
+pub(super) fn create_table_on_conn<T: Queryable>(
+    conn: &Connection,
+    table: &str,
+) -> Result<(), StorageError> {
     let schema = T::schema();
     // SQLite assigns a rowid to NULL in an INTEGER PRIMARY KEY, changing the input.
     if schema.key.iter().any(|&key| schema.col(key).nullable) {
@@ -319,17 +323,19 @@ pub(super) fn create_table_on_conn<T: Queryable>(conn: &Connection, table: &str)
         .enumerate()
         .map(|(i, c)| {
             let ty = match c.ty {
-                ColType::U64 | ColType::I64 | ColType::Bool | ColType::Timestamp | ColType::Date => {
-                    "INTEGER"
-                }
+                ColType::U64
+                | ColType::I64
+                | ColType::Bool
+                | ColType::Timestamp
+                | ColType::Date => "INTEGER",
                 ColType::Text | ColType::Sym => "TEXT",
                 ColType::Bytes | ColType::Uuid | ColType::Decimal | ColType::Vector(_) => "BLOB",
                 ColType::F64 => "REAL",
                 #[allow(unreachable_patterns)]
-        other => {
+                other => {
                     return Err(StorageError::unsupported(
                         SqliteRefusal::UnsupportedColumnType(format!("{other:?}")),
-                    ))
+                    ));
                 }
             };
             let fid = FieldId(i as u16);
@@ -435,4 +441,3 @@ pub(super) fn with_savepoint<R>(
         }
     }
 }
-

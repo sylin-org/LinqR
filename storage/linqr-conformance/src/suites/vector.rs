@@ -1,9 +1,6 @@
 use super::*;
 
-pub(crate) fn vector<D: ConformanceTarget>(
-    driver: &D,
-    outcomes: &mut Vec<TckOutcome>,
-) {
+pub(crate) fn vector<D: ConformanceTarget>(driver: &D, outcomes: &mut Vec<TckOutcome>) {
     // 32. VectorDistance: fixed-dimension `Vector<3>` storage, equality, exact `l2_distance`,
     //     `cosine_distance`, `inner_product`, optional vectors, zero-norm refusal, and pre-filtering.
     {
@@ -127,8 +124,7 @@ pub(crate) fn vector<D: ConformanceTarget>(
             OrderState::TotalOrder,
         );
 
-        let zero_norm = EmbeddingDoc::plan()
-            .select(|d| d.embedding.cosine_distance(&target));
+        let zero_norm = EmbeddingDoc::plan().select(|d| d.embedding.cosine_distance(&target));
         check_projected_error(
             driver,
             outcomes,

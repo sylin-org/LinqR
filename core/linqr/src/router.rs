@@ -11,8 +11,11 @@
 //! [`Delta::matching`] verification, while unindexable or fallible predicates fall back cleanly
 //! to the candidate baseline.
 
-use crate::ir::{CmpOp, Delta, EvalError, ExprId, ExprNode, FieldId, Rule, KnownExpr, LogicalStage, PlanArena, Scalar};
 use crate::Queryable;
+use crate::ir::{
+    CmpOp, Delta, EvalError, ExprId, ExprNode, FieldId, KnownExpr, LogicalStage, PlanArena, Rule,
+    Scalar,
+};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -190,10 +193,10 @@ impl FieldIndex {
             candidates.extend_from_slice(ids);
         }
 
-        if let Scalar::Str(s) = val {
-            if !self.prefix_trie.is_empty() {
-                self.prefix_trie.collect_prefixes(s.as_bytes(), candidates);
-            }
+        if let Scalar::Str(s) = val
+            && !self.prefix_trie.is_empty()
+        {
+            self.prefix_trie.collect_prefixes(s.as_bytes(), candidates);
         }
 
         if !self.lt.is_empty() {
@@ -362,6 +365,7 @@ impl<T: Queryable> Router<T> {
     /// Return only the sides that match each subscription, in subscription order.
     /// A pair of matching rows need not differ. Let the listener compare its
     /// own presentation without reading unrelated fields for equality.
+    #[allow(clippy::type_complexity)]
     pub fn route_pair<'a>(
         &self,
         before: Option<&'a T>,
@@ -393,7 +397,11 @@ impl<T: Queryable> Router<T> {
         Ok(out)
     }
 
-    fn pair_candidates(&self, before: Option<&T>, after: Option<&T>) -> impl Iterator<Item = (SubId, &Rule<T>)> {
+    fn pair_candidates(
+        &self,
+        before: Option<&T>,
+        after: Option<&T>,
+    ) -> impl Iterator<Item = (SubId, &Rule<T>)> {
         let mut ids = Vec::new();
         self.candidates(before.into_iter().chain(after), &mut ids);
         ids.into_iter().map(|id| (id, &self.subs[&id].filter))
@@ -485,7 +493,9 @@ enum IndexPlan {
 fn analyze_subscription<T: Queryable>(filter: &Rule<T>) -> IndexPlan {
     if let Some(known) = filter.known_filter() {
         return match known {
-            KnownExpr::Field(fid) => IndexPlan::Triggers(vec![TriggerAtom::Eq(fid, Scalar::Bool(true))]),
+            KnownExpr::Field(fid) => {
+                IndexPlan::Triggers(vec![TriggerAtom::Eq(fid, Scalar::Bool(true))])
+            }
             KnownExpr::Signed(fid, CmpOp::Eq, n) => {
                 IndexPlan::Triggers(vec![TriggerAtom::Eq(fid, Scalar::I64(n))])
             }
@@ -574,7 +584,9 @@ fn extract_dnf_triggers(arena: &PlanArena, id: ExprId) -> BranchSet {
     match arena.node(id) {
         ExprNode::ConstBool(false) => BranchSet::Impossible,
         ExprNode::ConstBool(true) => BranchSet::Unindexed,
-        ExprNode::Field(fid) => BranchSet::Branches(vec![vec![TriggerAtom::Eq(*fid, Scalar::Bool(true))]]),
+        ExprNode::Field(fid) => {
+            BranchSet::Branches(vec![vec![TriggerAtom::Eq(*fid, Scalar::Bool(true))]])
+        }
         ExprNode::Not(inner) => {
             if let ExprNode::Field(fid) = arena.node(*inner) {
                 BranchSet::Branches(vec![vec![TriggerAtom::Eq(*fid, Scalar::Bool(false))]])
@@ -752,7 +764,7 @@ mod tests {
                 .unwrap();
                 let mut router = Router::new();
                 let sub = router.subscribe(filter.clone()).unwrap();
-                let selected = rows.matching(&filter).all().unwrap();
+                let selected = rows.query(filter.test()).all().unwrap();
                 for (row, hit) in rows.iter().zip(expected) {
                     assert_eq!(filter.matches(row), Ok(hit));
                     assert_eq!(selected.contains(&row), hit);
@@ -823,9 +835,7 @@ mod tests {
         }
         let mut router = Router::new();
         let first = router.subscribe(Sample::rule(|s| s.id == 1)).unwrap();
-        router
-            .subscribe(Sample::rule(|s| s.detail > 0.0))
-            .unwrap();
+        router.subscribe(Sample::rule(|s| s.detail > 0.0)).unwrap();
         router.subscribe(Sample::rule(|s| s.id == 1)).unwrap();
         let bad = Sample {
             id: 1,
@@ -908,13 +918,21 @@ mod tests {
         // `before` (800) -> `after` (1500): enters `whale_sub`, exits `small_sub`!
         assert_eq!(
             router.route_pair(Some(&before), Some(&after)).unwrap(),
-            [(whale_sub, None, Some(&after)), (small_sub, Some(&before), None)]
+            [
+                (whale_sub, None, Some(&after)),
+                (small_sub, Some(&before), None)
+            ]
         );
         assert_eq!(
             router.route_pair(Some(&after), Some(&after)).unwrap(),
             [(whale_sub, Some(&after), Some(&after))]
         );
-        assert!(router.route_cdc(Some(&after), Some(&after)).unwrap().is_empty());
+        assert!(
+            router
+                .route_cdc(Some(&after), Some(&after))
+                .unwrap()
+                .is_empty()
+        );
         let deltas = router.route_cdc(Some(&before), Some(&after)).unwrap();
         assert_eq!(
             deltas,
@@ -1032,19 +1050,34 @@ mod tests {
             id: i64,
             tag: Option<String>,
         }
-        let signal = |id, tag: Option<&str>| Signal { id, tag: tag.map(str::to_owned) };
+        let signal = |id, tag: Option<&str>| Signal {
+            id,
+            tag: tag.map(str::to_owned),
+        };
 
         let filters = [
             Signal::rule(|s| s.tag.is_in([None, Some("vip".to_owned())])),
             Signal::rule(|s| s.tag.is_in([None::<String>])),
-            Signal::rule(|s| s.tag.is_in([Some("vip".to_owned()), Some("staff".to_owned())])),
+            Signal::rule(|s| {
+                s.tag
+                    .is_in([Some("vip".to_owned()), Some("staff".to_owned())])
+            }),
             Signal::rule(|s| s.id > 0 && s.tag.is_in([None, Some("staff".to_owned())])),
         ];
         let mut router = Router::<Signal>::new();
-        let ids: Vec<SubId> = filters.iter().map(|f| router.subscribe(f.clone()).unwrap()).collect();
+        let ids: Vec<SubId> = filters
+            .iter()
+            .map(|f| router.subscribe(f.clone()).unwrap())
+            .collect();
 
         // Every delivery is exactly what each filter decides on its own.
-        for event in [signal(1, None), signal(2, Some("vip")), signal(3, Some("staff")), signal(4, Some("guest")), signal(0, None)] {
+        for event in [
+            signal(1, None),
+            signal(2, Some("vip")),
+            signal(3, Some("staff")),
+            signal(4, Some("guest")),
+            signal(0, None),
+        ] {
             let expected: Vec<SubId> = filters
                 .iter()
                 .zip(&ids)
@@ -1053,7 +1086,10 @@ mod tests {
                 .collect();
             assert_eq!(router.route(&event).unwrap(), expected, "{event:?}");
         }
-        assert_eq!(router.route(&signal(1, None)).unwrap(), [ids[0], ids[1], ids[3]]);
+        assert_eq!(
+            router.route(&signal(1, None)).unwrap(),
+            [ids[0], ids[1], ids[3]]
+        );
 
         // Leaving removes the null posting with the others.
         router.unsubscribe(ids[1]);
@@ -1072,7 +1108,9 @@ mod tests {
         for i in 0..1_000 {
             let threshold = f64::from(i);
             router
-                .subscribe(Sensor::rule(|s| s.temp >= threshold && s.temp < threshold + 1.0))
+                .subscribe(Sensor::rule(|s| {
+                    s.temp >= threshold && s.temp < threshold + 1.0
+                }))
                 .unwrap();
         }
         assert!(
@@ -1082,7 +1120,10 @@ mod tests {
         let hits = router.route(&Sensor { id: 1, temp: 42.5 }).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(
-            router.route(&Sensor { id: 2, temp: f64::NAN }),
+            router.route(&Sensor {
+                id: 2,
+                temp: f64::NAN
+            }),
             Err(EvalError::NonFiniteFloat)
         );
     }
@@ -1092,12 +1133,16 @@ mod tests {
     fn permitted_route_outlives_the_borrowed_review_context() {
         use crate::guard::Guard;
         #[derive(Queryable)]
-        struct Item { id: u64 }
+        struct Item {
+            id: u64,
+        }
         let mut router = Router::<Item>::new();
         let sub = {
             let context = String::from("reviewer");
             let grant = Guard::allow_unclassified().on(&context);
-            router.subscribe_permitted(&grant, &Item::rule(|i| i.id == 7)).unwrap()
+            router
+                .subscribe_permitted(&grant, &Item::rule(|i| i.id == 7))
+                .unwrap()
         };
         assert_eq!(router.route(&Item { id: 7 }).unwrap(), vec![sub]);
     }
@@ -1106,7 +1151,9 @@ mod tests {
     #[test]
     fn subscribe_permitted_enforces_column_grants_and_sealed_scope_before_fallible_predicates() {
         use crate::entity::ColumnDef;
-        use crate::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError, Permit};
+        use crate::guard::{
+            AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError, Permit,
+        };
 
         #[derive(Clone, Debug, Queryable)]
         struct Item {

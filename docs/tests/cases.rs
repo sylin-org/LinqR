@@ -96,7 +96,7 @@ mod readme {
         ));
 
         example!(net_diff);
-        assert_eq!(tickets.matching(&proposed).count()?, count);
+        assert_eq!(tickets.query(proposed.test()).count()?, count);
         example!(net_moves);
         assert_eq!((added, removed), (vec![42], vec![41]));
         example!(net_witness);
@@ -124,6 +124,10 @@ mod readme {
         let limits = linqr_wire::WireLimits::default();
         example!(quick_ask);
         assert_eq!(now, 2);
+        assert!(waiting.on(&tickets).exists()?);
+        assert!(!tickets.none(waiting.test())?);
+        assert!(tickets.take(0).none(waiting.test())?);
+        assert!(tickets.take(0).every(waiting.test())?);
         example!(quick_console);
         assert_eq!(tool["name"], "search");
         let linqr_wire::WireResponse::Rows(rows) = answer else { panic!("expected rows") };
@@ -250,7 +254,7 @@ mod readme {
         edited[2].assignee = Some("Jo".into());
         db.driver().replace_rows(&edited)?;
         assert_eq!(updates.try_next().await?, None);
-        assert_eq!(edited.matching(&waiting).select(|t| t.id).all()?, [41]);
+        assert_eq!(edited.query(waiting.test()).select(|t| t.id).all()?, [41]);
 
         example!(readme_proposed);
         assert_eq!(total, now);
@@ -356,6 +360,8 @@ mod wiki {
         let tickets = backlog();
         example!(wiki_count);
         assert_eq!(queue, [41, 43]);
+        assert!(waiting.matches(&tickets[0])?);
+        assert!(!tickets.every(waiting.test())?);
         example!(wiki_reuse);
         example!(wiki_handoff);
         let flagged: Vec<_> = findings.iter().map(|(t, _)| t.id).collect();
@@ -569,6 +575,8 @@ mod reference {
         example!(measure_inputs);
         example!(groups);
         example!(measures);
+        example!(group_window);
+        assert_eq!(ids(top_per_tenant), [1, 2, 5]);
         example!(watch);
         Ok(())
     }
@@ -783,7 +791,7 @@ mod scenarios {
             let witness = possible.materialize()?.expect("a lower cutoff admits a ticket");
             assert!(proposed.matches(&witness)? && !priority_backlog.matches(&witness)?);
             assert_eq!((here, visible), (1, 0));
-            assert_eq!(tickets.matching(&added).select(|t| t.id).all()?, [2]);
+            assert_eq!(tickets.query(added.test()).select(|t| t.id).all()?, [2]);
 
             let mut revised = backlog_rows();
             revised[1].points = 8;
@@ -1191,7 +1199,7 @@ mod diagnostics {
         let products: Vec<Product> = [(1, true, false, 50), (2, true, false, 250), (3, false, true, 900)]
             .map(|(id, available, adult_only, price)| Product { id, available, adult_only, price })
             .into();
-        let matching = |rule: &Rule<Product>| products.matching(rule).count();
+        let matching = |rule: &Rule<Product>| products.query(rule.test()).count();
 
         example!(diagnostic_terminal);
         assert_eq!(count, 3);
@@ -1220,7 +1228,7 @@ mod diagnostics {
         struct Record { tag: OpaqueId }
         let records = vec![Record { tag: OpaqueId(1) }, Record { tag: OpaqueId(2) }];
         example!(diagnostic_flag);
-        assert_eq!(records.matching(&exact).count()?, 1);
+        assert_eq!(records.query(exact.test()).count()?, 1);
         example!(diagnostic_inline);
         assert_eq!((matching(&half_price)?, matching(&above_five)?), (2, 3));
         example!(diagnostic_projection);

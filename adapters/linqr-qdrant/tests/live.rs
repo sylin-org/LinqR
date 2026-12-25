@@ -5,15 +5,13 @@
 //! Without a server, normal `cargo test` skips cleanly; run with `--include-ignored` to enforce
 //! that a live Qdrant server is reachable.
 
-use linqr::prelude::*;
 use linqr::Vector;
+use linqr::prelude::*;
 use linqr_conformance::fixture::EmbeddingDoc;
 use linqr_conformance::*;
 use linqr_qdrant::{Qdrant, QdrantDriver, QdrantExactness, QdrantSearchMode};
 use linqr_sqlite::Sqlite;
-use linqr_store::{
-    Db, StepKind, StorageError, SyncDriver,
-};
+use linqr_store::{Db, StepKind, StorageError, SyncDriver};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,7 +27,10 @@ fn discover_qdrant_uri() -> Option<String> {
         }
     }
     let probe = Qdrant::connect(DEFAULT_LOCAL_URI);
-    probe.health_check().ok().map(|()| DEFAULT_LOCAL_URI.to_owned())
+    probe
+        .health_check()
+        .ok()
+        .map(|()| DEFAULT_LOCAL_URI.to_owned())
 }
 
 fn next_collection_name(tag: &str) -> String {
@@ -62,7 +63,8 @@ impl QdrantFixture {
         let name = if let Some(existing) = self.collections.borrow().get(&key) {
             existing.clone()
         } else {
-            let created = next_collection_name(&format!("tck_{slot}_{}", T::schema().entity.to_lowercase()));
+            let created =
+                next_collection_name(&format!("tck_{slot}_{}", T::schema().entity.to_lowercase()));
             self.db.create_collection_named::<T>(&created)?;
             self.collections.borrow_mut().insert(key, created.clone());
             created
@@ -84,10 +86,17 @@ impl StoreFixture for QdrantFixture {
     const NAME: &'static str = "linqr-qdrant";
 
     fn seed<T: TckEntity>(
-        &self, slot: usize, rows: &[T],
-    ) -> Result<linqr_store::Dataset<'_, impl SyncDriver<
-        Explanation = Result<linqr_store::ExecutionPlan, StorageError>,
-    >, T>, StorageError> {
+        &self,
+        slot: usize,
+        rows: &[T],
+    ) -> Result<
+        linqr_store::Dataset<
+            '_,
+            impl SyncDriver<Explanation = Result<linqr_store::ExecutionPlan, StorageError>>,
+            T,
+        >,
+        StorageError,
+    > {
         Ok(self.db.dataset_named(self.load(slot, rows)?))
     }
 }
@@ -166,7 +175,9 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
     };
     let db = Qdrant::connect(&uri);
     let coll_name = next_collection_name("search_and_seam");
-    let docs = db.create_collection_named::<EmbeddingDoc>(&coll_name).unwrap();
+    let docs = db
+        .create_collection_named::<EmbeddingDoc>(&coll_name)
+        .unwrap();
 
     let seed = vec![
         EmbeddingDoc {
@@ -211,9 +222,15 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
     assert_eq!(top2[1].0, 3);
 
     let stats = db.scan_stats();
-    assert_eq!(stats.vector_searches, 1, "expected native /points/query pushdown");
+    assert_eq!(
+        stats.vector_searches, 1,
+        "expected native /points/query pushdown"
+    );
     assert_eq!(stats.scrolls, 0, "expected zero fallback scrolls");
-    assert_eq!(stats.points_fetched, 2, "expected only top-2 points fetched");
+    assert_eq!(
+        stats.points_fetched, 2,
+        "expected only top-2 points fetched"
+    );
     assert_eq!(stats.last_exactness, Some(QdrantExactness::Exact));
 
     let explained = plan.on(&docs).explain().unwrap();
@@ -267,7 +284,10 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
     let checked = (&approx_docs)
         .order_by(|d| (d.embedding.l2_distance(probe), 10 / (2 - d.id)))
         .take(1);
-    assert!(matches!(checked.all(), Err(StorageError::Eval(linqr::EvalError::DivisionByZero))));
+    assert!(matches!(
+        checked.all(),
+        Err(StorageError::Eval(linqr::EvalError::DivisionByZero))
+    ));
     assert_eq!(approx_db.scan_stats().vector_searches, 0);
     let approx_plan = plan.on(&approx_docs).explain().unwrap();
     assert!(approx_plan.uses_index());
@@ -278,7 +298,10 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
     assert_eq!(approx_top2[0].0, 1);
     let approx_stats = approx_db.scan_stats();
     assert_eq!(approx_stats.vector_searches, 1);
-    assert_eq!(approx_stats.last_exactness, Some(QdrantExactness::Approximate));
+    assert_eq!(
+        approx_stats.last_exactness,
+        Some(QdrantExactness::Approximate)
+    );
 
     // 3. Cross-engine `locally` join: Qdrant Top-2 vector hits enriched from SQLite metadata!
     #[derive(Queryable, Debug, PartialEq)]
@@ -291,10 +314,22 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
     let titles = sqlite.blocking().create_table::<DocTitle>().unwrap();
     sqlite
         .insert(&[
-            DocTitle { id: 1, title: "Exact match".into() },
-            DocTitle { id: 2, title: "Orthogonal".into() },
-            DocTitle { id: 3, title: "Close neighbor".into() },
-            DocTitle { id: 4, title: "Other tenant".into() },
+            DocTitle {
+                id: 1,
+                title: "Exact match".into(),
+            },
+            DocTitle {
+                id: 2,
+                title: "Orthogonal".into(),
+            },
+            DocTitle {
+                id: 3,
+                title: "Close neighbor".into(),
+            },
+            DocTitle {
+                id: 4,
+                title: "Other tenant".into(),
+            },
         ])
         .unwrap();
 

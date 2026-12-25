@@ -31,9 +31,11 @@ impl InputRow for Record {
             Ticket::F_OPEN => FieldValue::owned(Scalar::Bool(self.2)),
             Ticket::F_TITLE => FieldValue::Text(
                 std::str::from_utf8(self.3)
-                    .map_err(|e| StorageError::Eval(linqr::EvalError::InvalidValue(
-                        linqr::entity::EncodeError(e.to_string()),
-                    )))?
+                    .map_err(|e| {
+                        StorageError::Eval(linqr::EvalError::InvalidValue(
+                            linqr::entity::EncodeError(e.to_string()),
+                        ))
+                    })?
                     .into(),
             ),
             _ => return Err(StorageError::engine("unknown field")),
@@ -143,7 +145,8 @@ fn a_native_snapshot_inherits_the_query_language() -> Result<(), StorageError> {
     let titles = page.on(&tickets).all()?;
     // A different grant reaches the malformed title in the very first row.
     assert!(
-        urgent.on(&db.dataset::<Ticket>().scoped(|t| t.tenant == 2))
+        urgent
+            .on(&db.dataset::<Ticket>().scoped(|t| t.tenant == 2))
             .exists()
             .is_err()
     );
@@ -184,9 +187,13 @@ fn a_bad_binding_never_opens_a_reader() {
         reads: Arc::default(),
     };
     let question = Ticket::rule(|t| t.tenant == 42).count();
-    let (template, _) = linqr_store::lower_to_physical(None, question.plan(), linqr::Fetch::All).unwrap();
+    let (template, _) =
+        linqr_store::lower_to_physical(None, question.plan(), linqr::Fetch::All).unwrap();
     let request = PhysicalRequest {
-        template, params: vec![], relations: &["tickets".into()], exact_output_total: false,
+        template,
+        params: vec![],
+        relations: &["tickets".into()],
+        exact_output_total: false,
     };
     assert!(source.query_count_sync(request.clone()).is_err());
     assert!(source.clone().open_cursor_sync(request).is_err());

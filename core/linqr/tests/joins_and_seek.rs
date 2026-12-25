@@ -47,26 +47,74 @@ impl Line {
 
 fn sample_orders() -> Vec<Order> {
     vec![
-        Order { tenant: 1, id: 10, paid: true, total: 500 },
-        Order { tenant: 1, id: 20, paid: false, total: 120 },
-        Order { tenant: 1, id: 30, paid: true, total: 0 },
-        Order { tenant: 2, id: 10, paid: true, total: 900 },
+        Order {
+            tenant: 1,
+            id: 10,
+            paid: true,
+            total: 500,
+        },
+        Order {
+            tenant: 1,
+            id: 20,
+            paid: false,
+            total: 120,
+        },
+        Order {
+            tenant: 1,
+            id: 30,
+            paid: true,
+            total: 0,
+        },
+        Order {
+            tenant: 2,
+            id: 10,
+            paid: true,
+            total: 900,
+        },
     ]
 }
 
 fn sample_lines() -> Vec<Line> {
     vec![
-        Line { tenant: 1, order_id: 10, qty: 2, price: 30 },  // sub 60
-        Line { tenant: 1, order_id: 10, qty: 5, price: 20 },  // sub 100
-        Line { tenant: 1, order_id: 20, qty: 1, price: 40 },  // sub 40
-        Line { tenant: 2, order_id: 10, qty: 3, price: 25 },  // sub 75 (tenant 2!)
+        Line {
+            tenant: 1,
+            order_id: 10,
+            qty: 2,
+            price: 30,
+        }, // sub 60
+        Line {
+            tenant: 1,
+            order_id: 10,
+            qty: 5,
+            price: 20,
+        }, // sub 100
+        Line {
+            tenant: 1,
+            order_id: 20,
+            qty: 1,
+            price: 40,
+        }, // sub 40
+        Line {
+            tenant: 2,
+            order_id: 10,
+            qty: 3,
+            price: 25,
+        }, // sub 75 (tenant 2!)
     ]
 }
 
 fn sample_refunds() -> Vec<Refund> {
     vec![
-        Refund { tenant: 1, order_id: 10, cents: 50 },
-        Refund { tenant: 2, order_id: 10, cents: 250 },
+        Refund {
+            tenant: 1,
+            order_id: 10,
+            cents: 50,
+        },
+        Refund {
+            tenant: 2,
+            order_id: 10,
+            cents: 250,
+        },
     ]
 }
 
@@ -94,18 +142,35 @@ struct SumBucket {
 #[test]
 fn associative_integer_sum_is_order_independent_and_checks_final_bounds() {
     let entries = vec![
-        SignedEntry { seq: 1, bucket: 1, amount: i64::MAX },
-        SignedEntry { seq: 2, bucket: 1, amount: 1 },
-        SignedEntry { seq: 3, bucket: 1, amount: -1 },
+        SignedEntry {
+            seq: 1,
+            bucket: 1,
+            amount: i64::MAX,
+        },
+        SignedEntry {
+            seq: 2,
+            bucket: 1,
+            amount: 1,
+        },
+        SignedEntry {
+            seq: 3,
+            bucket: 1,
+            amount: -1,
+        },
     ];
     let buckets = vec![SumBucket { id: 1 }];
 
     // `[i64::MAX, 1, -1]` sums to `Ok(i64::MAX)` in both Asc and Desc orders.
     assert_eq!(entries.order_by(|r| r.seq).sum(|r| r.amount), Ok(i64::MAX));
-    assert_eq!(entries.order_by(|r| r.seq.desc()).sum(|r| r.amount), Ok(i64::MAX));
+    assert_eq!(
+        entries.order_by(|r| r.seq.desc()).sum(|r| r.amount),
+        Ok(i64::MAX)
+    );
 
     assert_eq!(
-        entries.order_by(|r| r.seq).aggregate(|g| (g.count(), g.amount.sum())),
+        entries
+            .order_by(|r| r.seq)
+            .aggregate(|g| (g.count(), g.amount.sum())),
         Ok((3, i64::MAX))
     );
     assert_eq!(
@@ -140,17 +205,32 @@ fn associative_integer_sum_is_order_independent_and_checks_final_bounds() {
     );
     assert_eq!(
         buckets
-            .join(entries.order_by(|r| r.seq.desc()).on(|b, r| b.id == r.bucket))
+            .join(
+                entries
+                    .order_by(|r| r.seq.desc())
+                    .on(|b, r| b.id == r.bucket)
+            )
             .sum(|_, r| r.amount),
         Ok(i64::MAX)
     );
 
     // Final sum exceeding i64::MAX or u64::MAX fails with ArithmeticOverflow.
     let signed_overflow = vec![
-        SignedEntry { seq: 1, bucket: 1, amount: i64::MAX },
-        SignedEntry { seq: 2, bucket: 1, amount: 1 },
+        SignedEntry {
+            seq: 1,
+            bucket: 1,
+            amount: i64::MAX,
+        },
+        SignedEntry {
+            seq: 2,
+            bucket: 1,
+            amount: 1,
+        },
     ];
-    assert_eq!(signed_overflow.sum(|r| r.amount), Err(EvalError::ArithmeticOverflow));
+    assert_eq!(
+        signed_overflow.sum(|r| r.amount),
+        Err(EvalError::ArithmeticOverflow)
+    );
     assert_eq!(
         signed_overflow.aggregate(|g| (g.count(), g.amount.sum())),
         Err(EvalError::ArithmeticOverflow)
@@ -173,7 +253,10 @@ fn associative_integer_sum_is_order_independent_and_checks_final_bounds() {
         UnsignedEntry { amount: u64::MAX },
         UnsignedEntry { amount: 1 },
     ];
-    assert_eq!(unsigned_overflow.sum(|r| r.amount), Err(EvalError::ArithmeticOverflow));
+    assert_eq!(
+        unsigned_overflow.sum(|r| r.amount),
+        Err(EvalError::ArithmeticOverflow)
+    );
     assert_eq!(
         unsigned_overflow.aggregate(|g| (g.count(), g.amount.sum())),
         Err(EvalError::ArithmeticOverflow)
@@ -192,12 +275,21 @@ fn a_joined_value_has_the_same_sum_before_and_after_projection() {
     let matched = || orders.join(items.on(&lines)).query(|o, _| o.paid);
     assert_eq!(matched().sum(|_, l| l.qty * l.price), Ok(235));
     assert_eq!(matched().sum(q!(|o, l| l.qty * l.price)), Ok(235));
-    assert_eq!(matched().select(|_, l| l.qty * l.price)
-        .aggregate(|n| (n.count(), n.sum())), Ok((3, 235)));
+    assert_eq!(
+        matched()
+            .select(|_, l| l.qty * l.price)
+            .aggregate(|n| (n.count(), n.sum())),
+        Ok((3, 235))
+    );
 
     let invalid = Err(EvalError::DivisionByZero);
     assert_eq!(matched().sum(|_, l| l.price / (l.qty - 3)), invalid);
-    assert_eq!(matched().select(|_, l| l.price / (l.qty - 3)).aggregate(|n| n.sum()), invalid);
+    assert_eq!(
+        matched()
+            .select(|_, l| l.price / (l.qty - 3))
+            .aggregate(|n| n.sum()),
+        invalid
+    );
 }
 
 #[test]
@@ -322,7 +414,10 @@ fn one_relationship_selects_pairs_and_parents() {
         .select(|o, l| (o.tenant, o.id, l.qty))
         .all()
         .unwrap();
-    assert_eq!(via_rel, vec![(1, 10, 2), (1, 10, 5), (1, 20, 1), (2, 10, 3)]);
+    assert_eq!(
+        via_rel,
+        vec![(1, 10, 2), (1, 10, 5), (1, 20, 1), (2, 10, 3)]
+    );
 
     let refunded = orders
         .with(refunded_by.on(&refunds))
@@ -385,16 +480,43 @@ struct RankedItem {
 fn stateless_keyset_seek_after_handles_nullable_ties_projections_and_tampered_cursors() {
     // Deliberately unsorted input with non-unique nullable scores and distinct ids.
     let rows = vec![
-        RankedItem { id: 10, score: None },
-        RankedItem { id: 5, score: Some(20) },
-        RankedItem { id: 2, score: Some(20) },
-        RankedItem { id: 8, score: Some(20) },
-        RankedItem { id: 3, score: Some(15) },
-        RankedItem { id: 9, score: Some(10) },
-        RankedItem { id: 1, score: Some(10) },
-        RankedItem { id: 7, score: Some(5) },
+        RankedItem {
+            id: 10,
+            score: None,
+        },
+        RankedItem {
+            id: 5,
+            score: Some(20),
+        },
+        RankedItem {
+            id: 2,
+            score: Some(20),
+        },
+        RankedItem {
+            id: 8,
+            score: Some(20),
+        },
+        RankedItem {
+            id: 3,
+            score: Some(15),
+        },
+        RankedItem {
+            id: 9,
+            score: Some(10),
+        },
+        RankedItem {
+            id: 1,
+            score: Some(10),
+        },
+        RankedItem {
+            id: 7,
+            score: Some(5),
+        },
         RankedItem { id: 4, score: None },
-        RankedItem { id: 6, score: Some(1) },
+        RankedItem {
+            id: 6,
+            score: Some(1),
+        },
     ];
 
     // Expected order for `.order_by(|r| r.score.desc())` with tie-break on `id` asc and None last:
@@ -436,7 +558,8 @@ fn stateless_keyset_seek_after_handles_nullable_ties_projections_and_tampered_cu
         .order_by(|r| r.score)
         .seek_after(None, 10)
         .unwrap();
-    let asc_pairs: Vec<(u64, Option<i64>)> = asc_page.items.iter().map(|r| (r.id, r.score)).collect();
+    let asc_pairs: Vec<(u64, Option<i64>)> =
+        asc_page.items.iter().map(|r| (r.id, r.score)).collect();
     assert_eq!(
         asc_pairs,
         vec![
@@ -495,10 +618,34 @@ struct DeptTicket {
 #[test]
 fn seek_after_preserves_inherited_sort_keys_and_directions_across_intervening_filters() {
     let tickets = vec![
-        DeptTicket { id: 1, department: "ops".into(), priority: 10, points: 5, open: true },
-        DeptTicket { id: 2, department: "eng".into(), priority: 20, points: 5, open: true },
-        DeptTicket { id: 3, department: "sec".into(), priority: 30, points: 5, open: true },
-        DeptTicket { id: 4, department: "fin".into(), priority: 10, points: 9, open: false },
+        DeptTicket {
+            id: 1,
+            department: "ops".into(),
+            priority: 10,
+            points: 5,
+            open: true,
+        },
+        DeptTicket {
+            id: 2,
+            department: "eng".into(),
+            priority: 20,
+            points: 5,
+            open: true,
+        },
+        DeptTicket {
+            id: 3,
+            department: "sec".into(),
+            priority: 30,
+            points: 5,
+            open: true,
+        },
+        DeptTicket {
+            id: 4,
+            department: "fin".into(),
+            priority: 10,
+            points: 9,
+            open: false,
+        },
     ];
 
     // 1. P0.3 grouped reproducer: `order_by(key)` -> `query(count > 0)` -> `order_by(count)`.
@@ -507,9 +654,9 @@ fn seek_after_preserves_inherited_sort_keys_and_directions_across_intervening_fi
         tickets
             .as_slice()
             .query(|t| t.open)
-            .group_by(|t| t.department.clone())
+            .group_by(|t| t.department)
             .select(|g| (g.key(), g.count()))
-            .order_by(|r| r.0.clone())
+            .order_by(|r| r.0)
             .query(|r| r.1 > 0)
             .order_by(|r| r.1)
     };
@@ -538,7 +685,7 @@ fn seek_after_preserves_inherited_sort_keys_and_directions_across_intervening_fi
     // Grouped query WITHOUT unique group-key sort must be explicitly refused:
     let non_unique_grouped = tickets
         .as_slice()
-        .group_by(|t| t.department.clone())
+        .group_by(|t| t.department)
         .select(|g| (g.key(), g.count()))
         .order_by(|r| r.1)
         .seek_after(None, 1);
@@ -607,15 +754,41 @@ fn related_queries_keep_their_inputs_across_filters_and_terminals() {
     let orders = sample_orders();
     let lines = sample_lines();
     let items = Rel::<Order, Line>::new(|o, l| o.tenant == l.tenant && o.id == l.order_id);
-    let chosen = orders.with(items.on(lines.query(|l| l.qty > 1).query(|l| l.qty < 5))).plan();
+    let chosen = orders
+        .with(items.on(lines.query(|l| l.qty > 1).query(|l| l.qty < 5)))
+        .plan();
     let sources = (&orders, &lines);
-    let empty = orders.with(items.on(lines.query(|l| l.qty > 1).query(|l| l.qty < 2))).plan();
+    let empty = orders
+        .with(items.on(lines.query(|l| l.qty > 1).query(|l| l.qty < 2)))
+        .plan();
     assert!(!sources.ask(&empty.exists()).unwrap());
     assert_eq!(sources.ask(&chosen.count()).unwrap(), 2);
-    assert_eq!(sources.ask(&chosen.skip(None).take(Some(1)).count()).unwrap(), 1);
-    assert_eq!(sources.ask(&chosen.skip(Some(1)).take(None).count()).unwrap(), 1);
-    let page = chosen.query(|o| o.id == 10).order_by(|o| o.tenant).skip(1).take(1);
-    assert_eq!(sources.ask(&page.select(|o| o.tenant).first()).unwrap(), Some(2));
+    assert_eq!(
+        sources
+            .ask(&chosen.skip(None).take(Some(1)).count())
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        sources
+            .ask(&chosen.skip(Some(1)).take(None).count())
+            .unwrap(),
+        1
+    );
+    let page = chosen
+        .query(|o| o.id == 10)
+        .order_by(|o| o.tenant)
+        .skip(1)
+        .take(1);
+    assert_eq!(
+        sources.ask(&page.select(|o| o.tenant).first()).unwrap(),
+        Some(2)
+    );
     assert_eq!(sources.ask(&chosen.sum(|o| o.id)).unwrap(), 20);
-    assert_eq!(sources.ask(&chosen.aggregate(|g| (g.count(), g.id.sum()))).unwrap(), (2, 20));
+    assert_eq!(
+        sources
+            .ask(&chosen.aggregate(|g| (g.count(), g.id.sum())))
+            .unwrap(),
+        (2, 20)
+    );
 }

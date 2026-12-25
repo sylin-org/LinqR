@@ -6,6 +6,10 @@ crates, traits and test files in an older record may since have been renamed,
 merged or removed. A later record can refine or supersede an earlier one. The
 table lists the relations that the records state themselves.
 
+For current calls, use the [quicksheet](../QUICKSHEET.md) or the
+[query reference](../QUERY.md). See the [migration table](../ROADMAP.md#m124--one-predicate-vocabulary)
+for named conditions, frozen rules and file patterns.
+
 For the design as it stands, read [the architecture](../ARCHITECTURE.md). Where
 a record and the code disagree, the code and the architecture document are right.
 

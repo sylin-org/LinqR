@@ -1,5 +1,5 @@
 //! Vary how callers express one question. Keep the facts and the expected answer fixed.
-use futures_util::{stream, TryStreamExt};
+use futures_util::{TryStreamExt, stream};
 use linqr::ir::FieldId;
 use linqr::prelude::*;
 use linqr_jsondoc::JsonDoc;
@@ -147,11 +147,7 @@ async fn stage_boundaries_preserve_membership_order_and_demand() -> anyhow::Resu
                 .order_by(|t| t.id)
                 .skip(skip)
                 .take(2);
-            for plan in [
-                direct,
-                a.then(&b).then(&c),
-                a.then(&b.then(&c)),
-            ] {
+            for plan in [direct, a.then(&b).then(&c), a.then(&b.then(&c))] {
                 let selected = plan.select(|t| t.id);
                 let all = selected.all();
                 let (observed, report) = rows.measure().ask(&all)?;
@@ -187,8 +183,7 @@ async fn scoped_summaries_keep_their_original_expressions() -> anyhow::Result<()
     // The scope reads a string and the summary reads two different integers.
     // A stale expression ID could produce a panic or a plausible, wrong total.
     let base = Ticket::plan().query(|t| t.points < 30);
-    let question = base
-        .aggregate(|g| (g.count(), (g.points * 3).sum(), (g.id + 7).sum()));
+    let question = base.aggregate(|g| (g.count(), (g.points * 3).sum(), (g.id + 7).sum()));
     let feed = || Feed::new(stream::iter(tickets()));
     for cutoff in [0, 5, 12] {
         let scope = Ticket::rule(|t| t.title.starts_with("item") && t.id >= cutoff);
@@ -213,13 +208,11 @@ async fn scoped_summaries_keep_their_original_expressions() -> anyhow::Result<()
         }
         assert_eq!(table.under(&scope).ask(&question).await?, expected);
         assert_eq!(docs.under(&scope).ask(&question)?, expected);
-        assert_eq!(
-            feed().under(&scope).ask(&question).await?,
-            expected
-        );
+        assert_eq!(feed().under(&scope).ask(&question).await?, expected);
         let answers: Vec<_> = feed()
             .under(&scope)
-            .running().ask(&question)
+            .running()
+            .ask(&question)
             .try_collect()
             .await?;
         assert_eq!(answers, prefixes);
@@ -242,7 +235,9 @@ fn lookup_uses_the_computed_key_over_a_same_typed_column() -> anyhow::Result<()>
     impl linqr::HasKey for Label {
         type Key = i64;
         const KEY_FIELDS: &'static [FieldId] = &[FieldId(1)];
-        fn key(&self) -> i64 { self.id }
+        fn key(&self) -> i64 {
+            self.id
+        }
     }
 
     let rows = tickets();
@@ -262,10 +257,7 @@ fn lookup_uses_the_computed_key_over_a_same_typed_column() -> anyhow::Result<()>
             let question = plan.clone().find(key);
             assert_eq!(rows.ask(&question)?, expected);
             assert_eq!((&table).ask(&question)?, expected);
-            assert_eq!(
-                plan.on(&rows).query(|t| t.id == key).first()?,
-                expected
-            );
+            assert_eq!(plan.on(&rows).query(|t| t.id == key).first()?, expected);
         }
     }
     Ok(())
@@ -409,9 +401,7 @@ async fn projected_sources_preserve_suffix_demand() -> anyhow::Result<()> {
     assert_eq!(project.on(&table).ask(&sum).await?, -8);
     assert_eq!(project.on(&json).ask(&sum)?, -8);
     assert_eq!(
-        project.on(Feed::new(stream::iter(rows)))
-            .ask(&sum)
-            .await?,
+        project.on(Feed::new(stream::iter(rows))).ask(&sum).await?,
         -8
     );
     Ok(())
@@ -423,10 +413,7 @@ fn plans_report_only_the_consumed_output_columns() {
     assert!(sum.plan().mentions(FieldId(1)));
     assert_eq!(sum.plan().needed_fields(true), vec![FieldId(1)]);
     let pair = Ticket::plan().select(|t| (t.id, t.points));
-    assert_eq!(
-        pair.select(|p| p.0).needed_fields(false),
-        vec![FieldId(2)]
-    );
+    assert_eq!(pair.select(|p| p.0).needed_fields(false), vec![FieldId(2)]);
     assert!(pair.count().plan().needed_fields(true).is_empty());
 }
 
@@ -480,20 +467,36 @@ fn explaining_a_rejection_precedes_the_next_rows_arithmetic() -> anyhow::Result<
     rows[1].points = i64::MAX;
     let policy = Ticket::policy()
         .must("eligible", "First row is ineligible", |t| t.id > 2)?
-        .must("ratio", "Check ratio independently", |t| 10 / (t.id - 2) > 0)?
+        .must("ratio", "Check ratio independently", |t| {
+            10 / (t.id - 2) > 0
+        })?
         .must("increase", "Can increase", q!(|t| t.points + 1 > 0))?;
 
     // The Boolean decision short-circuits. The first row's explanation still
     // reaches the division before the second row can overflow.
     assert!(!policy.passing().matches(&rows[0])?);
-    assert_eq!(policy.passing().matches(&rows[1]), Err(EvalError::ArithmeticOverflow));
-    assert!(matches!(policy.validate(&rows[0]), Err(Rejected::Evaluation {
-        error: EvalError::DivisionByZero, ..
-    })));
-    assert!(matches!(policy.validate_batch(&rows), Err(Rejected::Evaluation {
-        error: EvalError::DivisionByZero, ..
-    })));
-    assert!(matches!(policy.triage(&rows), Err(EvalError::DivisionByZero)));
+    assert_eq!(
+        policy.passing().matches(&rows[1]),
+        Err(EvalError::ArithmeticOverflow)
+    );
+    assert!(matches!(
+        policy.validate(&rows[0]),
+        Err(Rejected::Evaluation {
+            error: EvalError::DivisionByZero,
+            ..
+        })
+    ));
+    assert!(matches!(
+        policy.validate_batch(&rows),
+        Err(Rejected::Evaluation {
+            error: EvalError::DivisionByZero,
+            ..
+        })
+    ));
+    assert!(matches!(
+        policy.triage(&rows),
+        Err(EvalError::DivisionByZero)
+    ));
     Ok(())
 }
 
@@ -556,7 +559,7 @@ fn a_cursor_reads_its_keys_as_cursor_use_wherever_its_stage_lands() {
     let first = rows.ask(&ordered().seek_after(None, 1)).unwrap();
     let next = ordered().seek_after(first.next_cursor.as_ref(), 1);
     // A scope placed ahead moves the stage that resumes after the cursor.
-    let scope = Ticket::rule(|t| t.title != "");
+    let scope = Ticket::rule(|t| !t.title.is_empty());
     let scoped = linqr::scoped::prepend_scope_logical(&scope, next.plan());
     for (plan, scope_reads) in [(next.plan().clone(), false), (scoped, true)] {
         let mut uses = std::collections::BTreeSet::new();
@@ -566,7 +569,10 @@ fn a_cursor_reads_its_keys_as_cursor_use_wherever_its_stage_lands() {
         assert!(uses.contains(&(FieldId(2), ColumnUsage::Cursor)));
         assert!(!uses.contains(&(FieldId(2), ColumnUsage::Filter)));
         assert!(uses.contains(&(FieldId(1), ColumnUsage::Filter)));
-        assert_eq!(uses.contains(&(FieldId(0), ColumnUsage::Filter)), scope_reads);
+        assert_eq!(
+            uses.contains(&(FieldId(0), ColumnUsage::Filter)),
+            scope_reads
+        );
     }
     assert_eq!(rows.ask(&next).unwrap().items[0].id, 5);
 }
@@ -581,7 +587,9 @@ fn composed_seek_uses_the_source_key_and_inherited_order() -> anyhow::Result<()>
     impl linqr::HasKey for View {
         type Key = i64;
         const KEY_FIELDS: &'static [FieldId] = &[FieldId(1)];
-        fn key(&self) -> i64 { self.id }
+        fn key(&self) -> i64 {
+            self.id
+        }
     }
     let mut rows = tickets();
     rows[1].points = 10;
@@ -605,7 +613,8 @@ fn composed_seek_uses_the_source_key_and_inherited_order() -> anyhow::Result<()>
         ($source:expr) => {{
             let mut cursor = None;
             for expected in ["item 2", "item 5", "item 9"] {
-                let direct = view.on($source)
+                let direct = view
+                    .on($source)
                     .order_by(|v| v.id)
                     .seek_after(cursor.as_ref(), 1)?;
                 let saved = View::plan()
@@ -670,10 +679,7 @@ fn composed_refusal_preserves_terminal_demand() {
     let expected = || GuardedError::Source(EvalError::Capture(CaptureError::RowDependentDirection));
     assert_eq!(bad().count(), Err(expected()));
     assert_eq!(bad().ask(&Ticket::plan().count()), Err(expected()));
-    assert_eq!(
-        bad().ask(&Ticket::plan().at_least(0)),
-        Err(expected())
-    );
+    assert_eq!(bad().ask(&Ticket::plan().at_least(0)), Err(expected()));
     assert_eq!(
         bad().ask(&Ticket::plan().sum(|t| t.points)),
         Err(expected())
@@ -740,24 +746,20 @@ async fn composed_reductions_observe_checked_output_in_order() -> anyhow::Result
         (&json).ask(&grouped),
         Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
     ));
-    check!(Ticket::plan()
-        .select(|t| (12 / (t.id - 2), t.id + i64::MAX))
-        .aggregate(|g| g.count()));
-    let last = projected
-        .skip(2)
-        .aggregate(|g| (g.count(), g.0.sum()));
+    check!(
+        Ticket::plan()
+            .select(|t| (12 / (t.id - 2), t.id + i64::MAX))
+            .aggregate(|g| g.count())
+    );
+    let last = projected.skip(2).aggregate(|g| (g.count(), g.0.sum()));
     assert_eq!(rows.ask(&last)?, (1, 30));
     assert_eq!((&table).ask(&last).await?, (1, 30));
     assert_eq!((&json).ask(&last)?, (1, 30));
     assert_eq!(feed().ask(&last).await?, (1, 30));
+    assert_eq!(projected.on(&rows).take(1).aggregate(|g| g.count())?, 1);
     assert_eq!(
-        projected.on(&rows)
-            .take(1)
-            .aggregate(|g| g.count())?,
-        1
-    );
-    assert_eq!(
-        projected.on(&rows)
+        projected
+            .on(&rows)
             .select(|v| v.0)
             .aggregate(|g| g.count())?,
         3
@@ -783,17 +785,32 @@ async fn a_warning_can_fail_an_audit_but_cannot_change_a_decision() -> anyhow::R
     // advisory rule must still surface its arithmetic error on every source.
     let audit = Ticket::plan().audit(&rules);
     assert_eq!(rows.ask(&audit), Err(EvalError::DivisionByZero));
-    assert!(matches!(collection.ask(&audit),
-        Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))));
-    assert!(matches!(table.ask(&audit).await,
-        Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))));
+    assert!(matches!(
+        collection.ask(&audit),
+        Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
+    ));
+    assert!(matches!(
+        table.ask(&audit).await,
+        Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
+    ));
     assert_eq!(rules.triage(&rows)?.accepted.len(), 2);
-    assert_eq!(table.matching(rules.failing()).select(|t| t.id).all().await?, [5]);
+    assert_eq!(
+        table
+            .query(rules.failing().test())
+            .select(|t| t.id)
+            .all()
+            .await?,
+        [5]
+    );
     let accepted = rules.validate(&rows[0]).unwrap();
     assert!(std::ptr::eq(accepted, &rows[0]));
-    assert!(matches!(rules.validate(&rows[1]), Err(Rejected::Violations { value, violations })
-        if value.id == 5 && violations.len() == 1 && violations[0].code == "eligible"));
-    assert!(matches!(rules.validate_batch(rows), Err(Rejected::Violations { value, violations })
-        if value.len() == 3 && violations[0].index == Some(1)));
+    assert!(
+        matches!(rules.validate(&rows[1]), Err(Rejected::Violations { value, violations })
+        if value.id == 5 && violations.len() == 1 && violations[0].code == "eligible")
+    );
+    assert!(
+        matches!(rules.validate_batch(rows), Err(Rejected::Violations { value, violations })
+        if value.len() == 3 && violations[0].index == Some(1))
+    );
     Ok(())
 }

@@ -48,7 +48,7 @@ pub const VEC_INNER: &str = "_linqr_vec_inner";
 
 /// All SQLite UDF names registered for checked execution.
 pub const ALL: &[&str] = &[
-    F64, LOWER, UPPER, ADD, SUB, MUL, DIV, UADD, USUB, UMUL, UDIV, FADD, FSUB, FMUL, FDIV,
-    DEC_ADD, DEC_SUB, DEC_MUL, DEC_DIV, SUM_I64, SUM_U64, SUM_F64, SUM_DEC, AVG, AVG_DEC,
-    VEC_L2, VEC_COSINE, VEC_INNER,
+    F64, LOWER, UPPER, ADD, SUB, MUL, DIV, UADD, USUB, UMUL, UDIV, FADD, FSUB, FMUL, FDIV, DEC_ADD,
+    DEC_SUB, DEC_MUL, DEC_DIV, SUM_I64, SUM_U64, SUM_F64, SUM_DEC, AVG, AVG_DEC, VEC_L2,
+    VEC_COSINE, VEC_INNER,
 ];

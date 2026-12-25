@@ -22,16 +22,20 @@ where
     C: std::borrow::Borrow<Ctx> + Send + Sync,
 {
     fn check(&self, column: &ColumnDef, usage: ColumnUsage) -> Result<(), Denied> {
-        self.guard.allowed_column(column, usage, self.context.borrow())
+        self.guard
+            .allowed_column(column, usage, self.context.borrow())
     }
 
     fn publish(&self, column: &ColumnDef, usage: ColumnUsage) {
-        self.guard.publish_column(column, usage, self.context.borrow());
+        self.guard
+            .publish_column(column, usage, self.context.borrow());
     }
 
     fn replacement(&self, column: &ColumnDef, value: &Scalar) -> Option<String> {
         let context = self.context.borrow();
-        self.guard.veil(column, context).map(|render| render(value, context))
+        self.guard
+            .veil(column, context)
+            .map(|render| render(value, context))
     }
 
     fn veils(&self, column: &ColumnDef) -> bool {
@@ -47,7 +51,10 @@ where
 }
 
 /// The column policies of a binding, without its row predicates.
-pub struct Columns<'g, T: Queryable>(pub(super) Vec<Arc<dyn ColumnRule + 'g>>, pub(super) PhantomData<fn() -> T>);
+pub struct Columns<'g, T: Queryable>(
+    pub(super) Vec<Arc<dyn ColumnRule + 'g>>,
+    pub(super) PhantomData<fn() -> T>,
+);
 
 impl<T: Queryable> Clone for Columns<'_, T> {
     fn clone(&self) -> Self {
@@ -58,7 +65,11 @@ impl<T: Queryable> Clone for Columns<'_, T> {
 impl<'g, T: Queryable> Columns<'g, T> {
     pub(super) fn extend(&mut self, extra: &Self) {
         for guard in &extra.0 {
-            if !self.0.iter().any(|g| Arc::ptr_eq(g, guard) || g.identity() == guard.identity()) {
+            if !self
+                .0
+                .iter()
+                .any(|g| Arc::ptr_eq(g, guard) || g.identity() == guard.identity())
+            {
                 self.0.push(guard.clone());
             }
         }
@@ -71,7 +82,11 @@ impl<'g, T: Queryable> Columns<'g, T> {
         self.check_touches(&collect_plan_touches(plan), true)
     }
 
-    pub(super) fn check_question<K: Terminal>(&self, question: &Question<T, K>, notify: bool) -> Result<(), Denied> {
+    pub(super) fn check_question<K: Terminal>(
+        &self,
+        question: &Question<T, K>,
+        notify: bool,
+    ) -> Result<(), Denied> {
         if self.0.is_empty() {
             return Ok(());
         }
@@ -82,7 +97,11 @@ impl<'g, T: Queryable> Columns<'g, T> {
         self.check_touches(&touches, notify)
     }
 
-    fn check_touches(&self, touches: &BTreeSet<(u16, ColumnUsage)>, notify: bool) -> Result<(), Denied> {
+    fn check_touches(
+        &self,
+        touches: &BTreeSet<(u16, ColumnUsage)>,
+        notify: bool,
+    ) -> Result<(), Denied> {
         let schema = T::schema();
         for rule in &self.0 {
             for &(fid, usage) in touches {
@@ -132,7 +151,12 @@ impl<'g, T: Queryable> Columns<'g, T> {
         ProjectedColumns(self)
     }
 
-    fn format(&self, column: Option<&ColumnDef>, value: &Scalar, diagnostic: bool) -> Option<String> {
+    fn format(
+        &self,
+        column: Option<&ColumnDef>,
+        value: &Scalar,
+        diagnostic: bool,
+    ) -> Option<String> {
         let Some(column) = column else {
             return Some("[REDACTED]".into());
         };
@@ -199,7 +223,10 @@ impl<Ctx: Sync> Guard<Ctx> {
     /// Bind the guard to a borrowed request context.
     pub fn on<'g, T: Queryable>(&self, context: &'g Ctx) -> Permit<'g, T> {
         let mut grant = Permit::unrestricted();
-        grant.columns.0.push(Arc::new(StoredGuard { guard: self.clone(), context }));
+        grant.columns.0.push(Arc::new(StoredGuard {
+            guard: self.clone(),
+            context,
+        }));
         grant
     }
 }
@@ -247,7 +274,10 @@ impl<'g, T: Queryable> Permit<'g, T> {
     pub fn and(&self, extra: &Self) -> Self {
         let mut narrowed = self.clone();
         narrowed.scope = extra.narrow(
-            narrowed.scope, &mut narrowed.parts, &mut narrowed.columns, |rule, part| rule & part,
+            narrowed.scope,
+            &mut narrowed.parts,
+            &mut narrowed.columns,
+            |rule, part| rule & part,
         );
         narrowed
     }
@@ -304,7 +334,7 @@ impl<'g, T: Queryable> Permit<'g, T> {
         self.check(filter.exists().plan())?;
         let scope = self.scope.matcher().map_err(GuardedError::Source)?;
         let matches = filter.matcher().map_err(GuardedError::Source)?;
-        Ok(scope(row).map_err(GuardedError::Source)? && matches(row).map_err(GuardedError::Source)?)
+        Ok(scope(row).map_err(GuardedError::Source)?
+            && matches(row).map_err(GuardedError::Source)?)
     }
 }
-

@@ -32,12 +32,15 @@ struct Page<T: Queryable> {
 
 impl<T: Queryable> Page<T> {
     fn prepare(&self) -> &(LogicalPlan<T>, Result<SeekLayout, SeekError>) {
-        self.prepared.get_or_init(|| self.input.prepare_page(self.cursor.as_ref(), self.limit))
+        self.prepared
+            .get_or_init(|| self.input.prepare_page(self.cursor.as_ref(), self.limit))
     }
 }
 
 impl<T: Queryable, K> AsRef<LogicalPlan<T>> for Question<T, K> {
-    fn as_ref(&self) -> &LogicalPlan<T> { self.plan() }
+    fn as_ref(&self) -> &LogicalPlan<T> {
+        self.plan()
+    }
 }
 
 impl<T: Queryable, K: Clone> Clone for Question<T, K> {
@@ -46,18 +49,37 @@ impl<T: Queryable, K: Clone> Clone for Question<T, K> {
             Input::Direct(plan) => Input::Direct(plan.clone()),
             Input::Page(page) => Input::Page(page.clone()),
         };
-        Self { input, terminal: self.terminal.clone() }
+        Self {
+            input,
+            terminal: self.terminal.clone(),
+        }
     }
 }
 
 impl<T: Queryable, K> Question<T, K> {
     pub(crate) fn new(plan: LogicalPlan<T>, terminal: K) -> Self {
-        Self { input: Input::Direct(plan), terminal }
+        Self {
+            input: Input::Direct(plan),
+            terminal,
+        }
     }
 
-    pub(crate) fn page(input: LogicalPlan<T>, cursor: Option<Cursor>, limit: usize, terminal: K) -> Self {
-        let page = Page { input, cursor, limit, prepared: OnceLock::new() };
-        Self { input: Input::Page(Arc::new(page)), terminal }
+    pub(crate) fn page(
+        input: LogicalPlan<T>,
+        cursor: Option<Cursor>,
+        limit: usize,
+        terminal: K,
+    ) -> Self {
+        let page = Page {
+            input,
+            cursor,
+            limit,
+            prepared: OnceLock::new(),
+        };
+        Self {
+            input: Input::Page(Arc::new(page)),
+            terminal,
+        }
     }
 
     pub(crate) fn prepend<S: Queryable, M>(&self, prefix: Plan<S, T, M>) -> Question<S, K::Decoder>
@@ -68,7 +90,10 @@ impl<T: Queryable, K> Question<T, K> {
         match &self.input {
             Input::Direct(plan) => Question::new(prefix.append_logical(plan), decoder),
             Input::Page(page) => Question::page(
-                prefix.append_logical(&page.input), page.cursor.clone(), page.limit, decoder,
+                prefix.append_logical(&page.input),
+                page.cursor.clone(),
+                page.limit,
+                decoder,
             ),
         }
     }
@@ -80,7 +105,9 @@ impl<T: Queryable, K> Question<T, K> {
         }
     }
 
-    pub fn terminal(&self) -> &K { &self.terminal }
+    pub fn terminal(&self) -> &K {
+        &self.terminal
+    }
 
     pub fn into_parts(self) -> (LogicalPlan<T>, K) {
         let plan = match self.input {
@@ -93,11 +120,19 @@ impl<T: Queryable, K> Question<T, K> {
     pub(crate) fn preparation_error(&self) -> Option<PreparationError> {
         match &self.input {
             Input::Direct(_) => None,
-            Input::Page(page) => page.prepare().1.as_ref().err().map(|e| Box::new(e.clone()) as _),
+            Input::Page(page) => page
+                .prepare()
+                .1
+                .as_ref()
+                .err()
+                .map(|e| Box::new(e.clone()) as _),
         }
     }
 
-    pub fn describe(&self) -> String where K: Terminal {
+    pub fn describe(&self) -> String
+    where
+        K: Terminal,
+    {
         let plan = self.plan();
         let mut terminal = self.terminal.describe(plan);
         if let Input::Page(page) = &self.input {
@@ -112,7 +147,9 @@ impl<T: Queryable, K> Question<T, K> {
 
 impl<T: Queryable, O> Question<T, crate::exec::SeekOp<O>> {
     pub(crate) fn layout(&self) -> Result<SeekLayout, SeekError> {
-        let Input::Page(page) = &self.input else { unreachable!("seek question has a page") };
+        let Input::Page(page) = &self.input else {
+            unreachable!("seek question has a page")
+        };
         page.prepare().1.clone()
     }
 }

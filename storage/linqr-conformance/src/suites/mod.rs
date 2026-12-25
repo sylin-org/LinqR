@@ -20,6 +20,8 @@ mod left_join;
 pub(super) use left_join::left_join;
 mod vector;
 pub(super) use vector::vector;
+mod group_window;
+pub(super) use group_window::group_window;
 
 fn check_projected<D: ConformanceTarget, T: TckEntity>(
     driver: &D,
@@ -30,12 +32,9 @@ fn check_projected<D: ConformanceTarget, T: TckEntity>(
     plan: &LogicalPlan<T>,
     order_state: OrderState,
 ) {
-    let expected = eval_unfused_projected(None, plan, seed).expect("reference projected query succeeded");
-    let (tpl, params) = lower_to_physical(
-        None,
-        plan,
-        Fetch::All,
-    ).unwrap();
+    let expected =
+        eval_unfused_projected(None, plan, seed).expect("reference projected query succeeded");
+    let (tpl, params) = lower_to_physical(None, plan, Fetch::All).unwrap();
     assert_eq!(
         eval_fused_projected(&tpl, &params, seed).expect("fused projected query succeeded"),
         expected,
@@ -48,9 +47,7 @@ fn check_projected<D: ConformanceTarget, T: TckEntity>(
         other => TckOutcome::Failed {
             case_name,
             capability: cap,
-            reason: format!(
-                "order_state={order_state:?}, expected {expected:?}, got {other:?}"
-            ),
+            reason: format!("order_state={order_state:?}, expected {expected:?}, got {other:?}"),
         },
     });
 }
@@ -64,13 +61,15 @@ fn check_projected_error<D: ConformanceTarget, T: TckEntity>(
     plan: &LogicalPlan<T>,
     expected: EvalError,
 ) {
-    let (tpl, params) = lower_to_physical(
-        None,
-        plan,
-        Fetch::All,
-    ).unwrap();
-    assert_eq!(eval_unfused_projected(None, plan, seed), Err(expected.clone()));
-    assert_eq!(eval_fused_projected(&tpl, &params, seed), Err(expected.clone()));
+    let (tpl, params) = lower_to_physical(None, plan, Fetch::All).unwrap();
+    assert_eq!(
+        eval_unfused_projected(None, plan, seed),
+        Err(expected.clone())
+    );
+    assert_eq!(
+        eval_fused_projected(&tpl, &params, seed),
+        Err(expected.clone())
+    );
     outcomes.push(match driver.execute_projected(seed, &tpl, &params) {
         Err(StorageError::Eval(actual)) if actual == expected => TckOutcome::Verified(capability),
         Err(err) if err.is_refusal() => TckOutcome::Unsupported(capability),
@@ -146,7 +145,15 @@ fn check_rows<D: ConformanceTarget, T: TckEntity>(
     let expected = eval_unfused_rows(None, &plan, seed).expect("reference oracle succeeded");
     let order_state = plan.order_state(OrderState::UnorderedBag);
     outcomes.push(match driver.execute_rows(seed, &plan) {
-        Ok(actual) if rows_match_by_order_state(&relation_rows(&expected), &relation_rows(&actual), order_state) => TckOutcome::Verified(cap),
+        Ok(actual)
+            if rows_match_by_order_state(
+                &relation_rows(&expected),
+                &relation_rows(&actual),
+                order_state,
+            ) =>
+        {
+            TckOutcome::Verified(cap)
+        }
         Ok(actual) => TckOutcome::Failed {
             case_name,
             capability: cap,
@@ -173,9 +180,13 @@ fn check_bounded_count<D: ConformanceTarget>(
     plan: &Plan<Product>,
     bound: usize,
 ) -> TckOutcome {
-    let expected = eval_unfused_rows(scope, plan, seed).unwrap().len().min(bound);
+    let expected = eval_unfused_rows(scope, plan, seed)
+        .unwrap()
+        .len()
+        .min(bound);
     let question = plan.at_least(bound);
-    let (template, params) = lower_to_physical(scope.map(|v| &**v), question.plan(), Fetch::All).unwrap();
+    let (template, params) =
+        lower_to_physical(scope.map(|v| &**v), question.plan(), Fetch::All).unwrap();
     match driver.execute_count(seed, &template, &params) {
         Ok(actual) if actual == expected => TckOutcome::Verified(CapabilityTag::BoundedCount),
         Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::BoundedCount),

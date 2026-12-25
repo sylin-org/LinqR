@@ -51,17 +51,19 @@ struct Readme;
 mod eval;
 
 pub use linqr_store::doc::{
-    collection_name, compile_cached_document, document_cache_stats as jsondoc_cache_stats,
-    DocPipeline, DocShapeRefusal, DocVal, DocumentCompiler, DocumentResult,
+    DocPipeline, DocShapeRefusal, DocVal, DocumentCompiler, DocumentResult, collection_name,
+    compile_cached_document, document_cache_stats as jsondoc_cache_stats,
 };
 pub use linqr_store::{
-    Collection, Db, DriverBase, ExecutionPlan, PhysicalRequest, PlanStep, StepKind,
-    StorageError, SyncDriver,
+    Collection, Db, DriverBase, ExecutionPlan, PhysicalRequest, PlanStep, StepKind, StorageError,
+    SyncDriver,
 };
 
 use linqr::{Decimal, Queryable, RunFacts};
-use linqr_store::{enum_value, PhysicalTemplate, PlanCompiler, Real, Scalar, Schema, ValueKind, ValueType};
-use serde_json::{json, Value};
+use linqr_store::{
+    PhysicalTemplate, PlanCompiler, Real, Scalar, Schema, ValueKind, ValueType, enum_value,
+};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -164,14 +166,16 @@ pub(crate) fn to_hex(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn from_hex(hex: &str) -> Result<Vec<u8>, StorageError> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err(StorageError::engine("odd-length hex byte string"));
     }
     // Read as bytes: a stored string can hold any character, and a `str` slice that splits
     // one panics.
     let digit = |byte: u8| char::from(byte).to_digit(16).map(|d| d as u8);
     hex.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?))
         .collect::<Option<Vec<u8>>>()
         .ok_or_else(|| StorageError::engine("invalid hex byte string"))
@@ -309,7 +313,9 @@ fn decode(ty: ValueType, raw: Value) -> Result<Scalar, StorageError> {
 fn decode_count(docs: &[Value]) -> Result<usize, StorageError> {
     match docs.first() {
         None => Ok(0),
-        Some(doc) => doc.get("n").and_then(Value::as_u64)
+        Some(doc) => doc
+            .get("n")
+            .and_then(Value::as_u64)
             .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| StorageError::engine("expected a nonnegative document count")),
     }
@@ -406,7 +412,9 @@ impl std::fmt::Debug for JsonDocDriver {
 
 impl JsonDocDriver {
     fn collections(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Vec<Value>>>> {
-        self.collections.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.collections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Creates an empty JSON document driver.
@@ -483,7 +491,10 @@ impl JsonDocDriver {
             .collect()
     }
 
-    fn run(&self, req: PhysicalRequest<'_>) -> Result<(Arc<DocPipeline>, Vec<Value>), StorageError> {
+    fn run(
+        &self,
+        req: PhysicalRequest<'_>,
+    ) -> Result<(Arc<DocPipeline>, Vec<Value>), StorageError> {
         let (plan, _) = compile_cached_jsondoc(&req.template).map_err(StorageError::unsupported)?;
         let owned = self.snapshot_relations(req.relations);
         let slices: Vec<_> = owned.iter().map(|v| v.as_slice()).collect();
@@ -518,7 +529,11 @@ impl DriverBase for JsonDocDriver {
             .iter()
             .map(|stage| match stage {
                 DocVal::Doc(pairs) if pairs.len() == 1 => {
-                    let kind = if pairs[0].0 == "$sort" { StepKind::Sort } else { StepKind::Other };
+                    let kind = if pairs[0].0 == "$sort" {
+                        StepKind::Sort
+                    } else {
+                        StepKind::Other
+                    };
                     PlanStep::new(pairs[0].0.to_string(), kind)
                 }
                 _ => PlanStep::new("stage", StepKind::Other),
@@ -575,7 +590,10 @@ impl SyncDriver for JsonDocDriver {
         Self: 'a,
     {
         let exact = req.exact_output_total;
-        Ok(linqr_store::FusedCursor::buffered(self.query_rows_sync(req)?, exact))
+        Ok(linqr_store::FusedCursor::buffered(
+            self.query_rows_sync(req)?,
+            exact,
+        ))
     }
 }
 
@@ -583,10 +601,14 @@ impl SyncDriver for JsonDocDriver {
 fn snapshots_and_clear_recover_after_poison() {
     let db = JsonDocDriver::new();
     let map = db.collections.clone();
-    assert!(std::thread::spawn(move || {
-        let _guard = map.lock().unwrap();
-        panic!("poison");
-    }).join().is_err());
+    assert!(
+        std::thread::spawn(move || {
+            let _guard = map.lock().unwrap();
+            panic!("poison");
+        })
+        .join()
+        .is_err()
+    );
     assert!(db.docs("test").is_empty());
     db.clear_named("test");
     assert!(db.docs("test").is_empty());

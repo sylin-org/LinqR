@@ -46,8 +46,8 @@ use std::fmt;
 /// list; collisions are rejected eagerly by [`CodecBuilder::build`].
 pub const RESERVED_KEYWORDS: &[&str] = &[
     "where", "orderby", "order_by", "sortby", "sort_by", "select", "fields", "distinct", "skip",
-    "offset", "take", "limit", "top", "page", "cursor", "count", "exists", "and", "or", "not", "is", "null", "asc",
-    "desc",
+    "offset", "take", "limit", "top", "page", "cursor", "count", "exists", "and", "or", "not",
+    "is", "null", "asc", "desc",
 ];
 
 /// Returns `true` if `word` matches a reserved LinqR relational keyword
@@ -254,6 +254,14 @@ pub enum CodecError {
         valid_fields: Vec<String>,
         span: Span,
     },
+    /// A column visible to this caller is not permitted in this clause position.
+    DisallowedField {
+        entity: String,
+        field: String,
+        clause: &'static str,
+        valid_fields: Vec<String>,
+        span: Span,
+    },
     /// An unrecognized clause keyword or bare token appeared at clause level.
     UnknownToken {
         token: String,
@@ -296,6 +304,7 @@ impl CodecError {
         match self {
             Self::UnknownEntity { span, .. }
             | Self::UnknownField { span, .. }
+            | Self::DisallowedField { span, .. }
             | Self::UnknownToken { span, .. }
             | Self::Syntax { span, .. }
             | Self::InvalidClauseValue { span, .. }
@@ -338,6 +347,22 @@ impl fmt::Display for CodecError {
                 }
                 if !valid_fields.is_empty() {
                     write!(f, "; valid fields: {}", valid_fields.join(", "))?;
+                }
+                Ok(())
+            }
+            Self::DisallowedField {
+                entity,
+                field,
+                clause,
+                valid_fields,
+                ..
+            } => {
+                write!(
+                    f,
+                    "field `{field}` cannot be used in `{clause}` on entity `{entity}`"
+                )?;
+                if !valid_fields.is_empty() {
+                    write!(f, "; allowed fields: {}", valid_fields.join(", "))?;
                 }
                 Ok(())
             }
@@ -396,7 +421,9 @@ impl fmt::Display for CodecError {
             // The host can inspect the typed refusal. Keep grant internals
             // and unavailable key names out of console diagnostics.
             Self::Refused(WireError::AccessDenied(_)) => f.write_str("field use denied"),
-            Self::Refused(WireError::MissingKeyColumn { .. }) => f.write_str("a complete visible key is required"),
+            Self::Refused(WireError::MissingKeyColumn { .. }) => {
+                f.write_str("a complete visible key is required")
+            }
             Self::Refused(err) => err.fmt(f),
             Self::Complexity { message } => write!(f, "query complexity limit exceeded: {message}"),
         }
@@ -562,7 +589,11 @@ impl EntityEntry {
     }
 
     fn valid_field_names(&self, allows: fn(&OfferedField) -> bool) -> Vec<String> {
-        self.columns.iter().filter(|c| allows(&c.field)).map(|c| c.canonical.clone()).collect()
+        self.columns
+            .iter()
+            .filter(|c| allows(&c.field))
+            .map(|c| c.canonical.clone())
+            .collect()
     }
 
     fn offers(&self, word: &str) -> bool {
@@ -570,12 +601,22 @@ impl EntityEntry {
             None => true,
             Some(WireDelivery::KeyedSnapshot) if self.columns.is_empty() => false,
             Some(delivery) => match parser::relational_clause(word).unwrap_or(word) {
-                "where" | "and" | "or" | "not" | "is" | "null" => self.columns.iter().any(|c| c.field.filter),
+                "where" | "and" | "or" | "not" | "is" | "null" => {
+                    self.columns.iter().any(|c| c.field.filter)
+                }
                 "select" => self.columns.iter().any(|c| c.field.project),
                 "orderby" | "asc" | "desc" => self.columns.iter().any(|c| c.field.sort),
                 _ => delivery == WireDelivery::Answer,
             },
         }
+    }
+
+    pub(crate) fn delivery_supports_clause(&self, clause: &str) -> bool {
+        !matches!(
+            (self.delivery, clause),
+            (Some(WireDelivery::KeyedSnapshot), "orderby")
+                | (Some(WireDelivery::Rule), "orderby" | "select")
+        )
     }
 }
 
@@ -589,21 +630,31 @@ pub struct CodecBuilder {
 impl CodecBuilder {
     /// Register a full schema for a trusted dialect. Use [`Self::questions`]
     /// when the names or field uses depend on the caller.
-    pub fn schema(
-        self,
-        name: &str,
-        aliases: &[&str],
-        schema: &'static Schema,
-    ) -> Self {
-        self.register(name, aliases, schema, None, schema.columns.iter().map(|column| OfferedField {
-            column, filter: true, sort: true, project: true,
-        }))
+    pub fn schema(self, name: &str, aliases: &[&str], schema: &'static Schema) -> Self {
+        self.register(
+            name,
+            aliases,
+            schema,
+            None,
+            schema.columns.iter().map(|column| OfferedField {
+                column,
+                filter: true,
+                sort: true,
+                project: true,
+            }),
+        )
     }
 
     /// Index the permitted fields for a host dialect or a multi-entity catalog.
     /// The host handles its extensions and compiles under the same authority.
     pub fn questions<Q: Questions>(self, name: &str, aliases: &[&str], questions: &Q) -> Self {
-        self.register(name, aliases, Q::Entity::schema(), Some(Q::DELIVERY), questions.fields())
+        self.register(
+            name,
+            aliases,
+            Q::Entity::schema(),
+            Some(Q::DELIVERY),
+            questions.fields(),
+        )
     }
 
     fn register(
@@ -615,15 +666,21 @@ impl CodecBuilder {
         fields: impl Iterator<Item = OfferedField>,
     ) -> Self {
         let mut column_index = HashMap::new();
-        let columns = fields.enumerate().map(|(i, field)| {
-            let canonical = field.column.path.join(".");
-            column_index.insert(canonical.to_ascii_lowercase(), i);
-            ColumnEntry { canonical, field }
-        }).collect();
+        let columns = fields
+            .enumerate()
+            .map(|(i, field)| {
+                let canonical = field.column.path.join(".");
+                column_index.insert(canonical.to_ascii_lowercase(), i);
+                ColumnEntry { canonical, field }
+            })
+            .collect();
         self.entities.push(EntityEntry {
             name: name.to_owned(),
             aliases: aliases.iter().map(|s| (*s).to_owned()).collect(),
-            schema, delivery, column_index, columns,
+            schema,
+            delivery,
+            column_index,
+            columns,
         });
         self
     }
@@ -656,7 +713,11 @@ fn index_names<T>(
     clause: bool,
 ) -> Result<HashMap<String, usize>, CodecBuildError> {
     let mut index: HashMap<String, usize> = HashMap::new();
-    let (kind, alias) = if clause { ("clause", "clause alias") } else { ("entity", "entity alias") };
+    let (kind, alias) = if clause {
+        ("clause", "clause alias")
+    } else {
+        ("entity", "entity alias")
+    };
     for (i, entry) in entries.iter().enumerate() {
         let (name, aliases) = names(entry);
         validate_token_name(kind, name)?;
@@ -666,7 +727,8 @@ fn index_names<T>(
         for token in std::iter::once(name).chain(aliases.iter().map(String::as_str)) {
             if clause && is_reserved_keyword(token) {
                 return Err(CodecBuildError::ReservedKeywordCollision {
-                    clause: name.to_owned(), token: token.to_owned(),
+                    clause: name.to_owned(),
+                    token: token.to_owned(),
                 });
             }
             if let Some(prev) = index.insert(token.to_ascii_lowercase(), i) {
@@ -674,9 +736,17 @@ fn index_names<T>(
                 let existing = names(&entries[prev]).0.to_owned();
                 let new = name.to_owned();
                 return Err(if clause {
-                    CodecBuildError::DuplicateClause { token, existing, new }
+                    CodecBuildError::DuplicateClause {
+                        token,
+                        existing,
+                        new,
+                    }
                 } else {
-                    CodecBuildError::DuplicateEntity { token, existing, new }
+                    CodecBuildError::DuplicateEntity {
+                        token,
+                        existing,
+                        new,
+                    }
                 });
             }
         }
@@ -725,12 +795,16 @@ impl<'a, Q: Questions> Console<'a, Q> {
 
     /// Parse a full command, including the registered entity name.
     pub fn parse(&self, text: &str) -> Result<Q::Question, CodecError> {
-        self.questions.compile(&self.codec.parse(text)?.query).map_err(CodecError::Refused)
+        self.questions
+            .compile(&self.codec.parse(text)?.query)
+            .map_err(CodecError::Refused)
     }
 
     /// Parse a CLI command without joining or re-tokenizing arguments.
     pub fn parse_tokens(&self, tokens: &[String]) -> Result<Q::Question, CodecError> {
-        self.questions.compile(&self.codec.parse_tokens(tokens)?.query).map_err(CodecError::Refused)
+        self.questions
+            .compile(&self.codec.parse_tokens(tokens)?.query)
+            .map_err(CodecError::Refused)
     }
 }
 
@@ -882,7 +956,8 @@ impl Codec {
                         ty: col_type_label(c.field.column.ty),
                         nullable: c.field.column.nullable,
                         variants: c
-                            .field.column
+                            .field
+                            .column
                             .variants
                             .unwrap_or(&[])
                             .iter()
@@ -910,7 +985,10 @@ impl Codec {
         self.entity_index
             .get(&entity.to_ascii_lowercase())
             .map(|&idx| &self.entities[idx])
-            .filter(|e| e.columns.len() == e.schema.columns.len() && e.columns.iter().all(|c| c.field.project))
+            .filter(|e| {
+                e.columns.len() == e.schema.columns.len()
+                    && e.columns.iter().all(|c| c.field.project)
+            })
             .map(|e| e.schema)
     }
 
@@ -1008,9 +1086,7 @@ pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
         curr[0] = i;
         for j in 1..=n {
             let cost = usize::from(a_bytes[i - 1] != b_bytes[j - 1]);
-            curr[j] = (prev[j] + 1)
-                .min(curr[j - 1] + 1)
-                .min(prev[j - 1] + cost);
+            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
         }
         std::mem::swap(&mut prev, &mut curr);
     }
@@ -1042,9 +1118,11 @@ fn argv_len(tokens: &[String]) -> usize {
 
 impl DecodedQuery {
     fn require_relational(&self, len: usize) -> Result<(), CodecError> {
-        self.clauses.reject_unhandled(&[]).map_err(|clause| CodecError::UnhandledClause {
-            clause,
-            span: Span::new(0, len),
-        })
+        self.clauses
+            .reject_unhandled(&[])
+            .map_err(|clause| CodecError::UnhandledClause {
+                clause,
+                span: Span::new(0, len),
+            })
     }
 }

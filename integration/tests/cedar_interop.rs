@@ -3,10 +3,10 @@ use linqr::prelude::*;
 use linqr_cedar::cedar_policy::{
     Authorizer, Context, Decision, Entities, EntityUid, PolicySet, Request,
 };
-use linqr_cedar::{when, authorized, CedarEmitRefusal, CedarLiftRefusal};
+use linqr_cedar::{CedarEmitRefusal, CedarLiftRefusal, authorized, when};
 use linqr_live::mongo as live;
 use linqr_sqlite::Sqlite;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 #[derive(Queryable)]
 struct Details {
@@ -133,7 +133,8 @@ async fn cedar_partial_authorization_matches_vec_sqlite_and_live_mongodb() -> an
     let sqlite_db = Sqlite::in_memory()?;
     let sqlite_table = sqlite_db.create_table::<Record>()?;
     sqlite_db.insert(&rows)?;
-    let sql: Vec<i64> = sqlite_table.matching(&plan)
+    let sql: Vec<i64> = sqlite_table
+        .query(plan.test())
         .order_by(|p| p.id)
         .select(|p| p.id)
         .all()
@@ -142,7 +143,9 @@ async fn cedar_partial_authorization_matches_vec_sqlite_and_live_mongodb() -> an
 
     if let Some(db) = live::database() {
         let mongo = live::Scratch::seeded(db, &rows)?;
-        let docs: Vec<i64> = mongo.0.matching(&plan)
+        let docs: Vec<i64> = mongo
+            .0
+            .query(plan.test())
             .order_by(|p| p.id)
             .select(|p| p.id)
             .all()?;
@@ -213,13 +216,17 @@ fn a_policy_when_clause_preserves_rule_selection_and_string_literals() -> anyhow
         }
     }
     let policy = Policy::<Record>::new()
-        .must("range", "Eligible score and tenant", q!(|p| p.tenant == tenant && p.details.score >= 0))?
+        .must(
+            "range",
+            "Eligible score and tenant",
+            q!(|p| p.tenant == tenant && p.details.score >= 0),
+        )?
         .must("open", "Open to review", |p| p.open)?
         .warn("hold", "Flag holds during review", |p| !p.hold)?;
     let plan = policy.passing();
     let clause = when(&plan)?;
     let cedar: PolicySet = format!("permit (principal, action, resource) {clause};").parse()?;
-    let expected: Vec<i64> = rows.matching(&plan).select(|p| p.id).all()?;
+    let expected: Vec<i64> = rows.query(plan.test()).select(|p| p.id).all()?;
     assert_eq!(expected.len(), 3);
     assert_eq!(allowed_ids(&cedar, &entities(&rows), &rows), expected);
     Ok(())
@@ -295,8 +302,8 @@ fn allowed_rich_ids(cedar: &PolicySet, entities: &Entities, rows: &[RichRecord])
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn cedar_round_trips_enums_unsigned_ints_sets_and_guarded_optionals_across_backends(
-) -> anyhow::Result<()> {
+async fn cedar_round_trips_enums_unsigned_ints_sets_and_guarded_optionals_across_backends()
+-> anyhow::Result<()> {
     let rows = [
         RichRecord {
             id: 1,
@@ -367,7 +374,8 @@ async fn cedar_round_trips_enums_unsigned_ints_sets_and_guarded_optionals_across
     let forbid_none = when(&RichRecord::rule(|p| p.note.is_none()))?;
     assert!(forbid_none.to_string().contains("has"));
 
-    let cedar: PolicySet = format!("permit (principal, action, resource) {when_clause};").parse()?;
+    let cedar: PolicySet =
+        format!("permit (principal, action, resource) {when_clause};").parse()?;
     let entities = rich_entities(&rows);
     assert_eq!(allowed_rich_ids(&cedar, &entities, &rows), expected);
 
@@ -437,10 +445,7 @@ async fn cedar_round_trips_enums_unsigned_ints_sets_and_guarded_optionals_across
         let bad: PolicySet =
             format!("permit (principal, action, resource) when {{ {cond} }};").parse()?;
         let resp = Authorizer::new().is_authorized_partial(&request(), &bad, &Entities::empty());
-        assert_eq!(
-            authorized::<RichRecord>(&resp).unwrap_err(),
-            expected_err
-        );
+        assert_eq!(authorized::<RichRecord>(&resp).unwrap_err(), expected_err);
     }
 
     Ok(())
@@ -449,16 +454,26 @@ async fn cedar_round_trips_enums_unsigned_ints_sets_and_guarded_optionals_across
 #[test]
 fn nested_presence_is_a_resource_rooted_path() -> anyhow::Result<()> {
     #[derive(Queryable)]
-    struct Address { city: Option<String> }
+    struct Address {
+        city: Option<String>,
+    }
     #[derive(Queryable)]
-    struct Customer { id: i64, address: Address }
+    struct Customer {
+        id: i64,
+        address: Address,
+    }
     let emitted = when(&Customer::rule(|c| c.address.city.is_some()))?;
     let _: PolicySet = format!("permit(principal, action, resource) {emitted};").parse()?;
-    assert!(emitted.to_string().contains("resource has address.city"), "{emitted}");
+    assert!(
+        emitted.to_string().contains("resource has address.city"),
+        "{emitted}"
+    );
 
     let rows = [("Oslo", 1), ("", 2), ("Bergen", 3), ("", 4)].map(|(city, id)| Customer {
         id,
-        address: Address { city: (!city.is_empty()).then(|| city.to_owned()) },
+        address: Address {
+            city: (!city.is_empty()).then(|| city.to_owned()),
+        },
     });
     let entities = Entities::from_json_value(
         Value::Array(
@@ -503,16 +518,20 @@ fn nested_presence_is_a_resource_rooted_path() -> anyhow::Result<()> {
         (Customer::rule(|c| c.address.city.is_some()), vec![1, 3]),
         (Customer::rule(|c| c.address.city.is_none()), vec![2, 4]),
         (Customer::rule(|c| c.address.city == Some("Oslo")), vec![1]),
-        (Customer::rule(|c| c.address.city != Some("Oslo") && c.id > 2), vec![3, 4]),
+        (
+            Customer::rule(|c| c.address.city != Some("Oslo") && c.id > 2),
+            vec![3, 4],
+        ),
     ] {
         let clause = when(&question)?;
         let cedar: PolicySet = format!("permit (principal, action, resource) {clause};").parse()?;
-        let local: Vec<i64> = rows.matching(&question).select(|c| c.id).all()?;
+        let local: Vec<i64> = rows.query(question.test()).select(|c| c.id).all()?;
         assert_eq!(local, expected, "{clause}");
         assert_eq!(decided(&cedar), expected, "{clause}");
-        let partial = Authorizer::new().is_authorized_partial(&request(), &cedar, &Entities::empty());
+        let partial =
+            Authorizer::new().is_authorized_partial(&request(), &cedar, &Entities::empty());
         let lifted = authorized::<Customer>(&partial)?;
-        let lifted_ids: Vec<i64> = rows.matching(&lifted).select(|c| c.id).all()?;
+        let lifted_ids: Vec<i64> = rows.query(lifted.test()).select(|c| c.id).all()?;
         assert_eq!(lifted_ids, expected, "{clause}");
     }
 

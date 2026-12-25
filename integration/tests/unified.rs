@@ -14,9 +14,7 @@ use std::fmt::Debug;
 
 fn three_oracles<T: Queryable + PartialEq + Debug>(data: &[T], plan: &Plan<T>) -> Vec<T> {
     let unfused = eval_unfused_rows(None, plan, data).unwrap();
-    let (tpl, params) =
-        lower_to_physical(None, plan, Fetch::All)
-            .unwrap();
+    let (tpl, params) = lower_to_physical(None, plan, Fetch::All).unwrap();
     let fused = eval_fused_rows(&tpl, &params, data).unwrap();
     let art = SqliteCompiler::compile(&tpl).unwrap();
     let sqlite_db = Sqlite::in_memory().unwrap().blocking();
@@ -29,9 +27,7 @@ fn three_oracles<T: Queryable + PartialEq + Debug>(data: &[T], plan: &Plan<T>) -
 }
 
 fn block_orderings<T: Queryable>(plan: &Plan<T>) -> Vec<usize> {
-    let (tpl, _) =
-        lower_to_physical(None, plan, Fetch::All)
-            .unwrap();
+    let (tpl, _) = lower_to_physical(None, plan, Fetch::All).unwrap();
     tpl.blocks
         .iter()
         .map(|b| match &b.ordering {
@@ -206,8 +202,8 @@ async fn both_frontends_in_every_position_without_annotations() -> anyhow::Resul
     assert_eq!(ids(&rows), vec![2, 4]);
 
     let cheap = q!(|p: &ProductProxy| p.price < 300);
-    assert_eq!(db.query(&cheap).count().await?, 2);
-    assert_eq!(data.query(&cheap).query(|p| p.available).count()?, 0);
+    assert_eq!(db.query(cheap).count().await?, 2);
+    assert_eq!(data.query(cheap).query(|p| p.available).count()?, 0);
 
     let mut seen = Vec::new();
     for p in data
@@ -324,11 +320,21 @@ async fn q_lowers_let_match_and_if_to_case_when() -> anyhow::Result<()> {
 
     let native: Vec<u64> = data
         .iter()
-        .filter(|p| if p.available { p.price > cutoff } else { p.id == 1 })
+        .filter(|p| {
+            if p.available {
+                p.price > cutoff
+            } else {
+                p.id == 1
+            }
+        })
         .map(|p| p.id)
         .collect();
     let rows: Vec<Product> = db
-        .query(q!(|p| if p.available { p.price > cutoff } else { p.id == 1 }))
+        .query(q!(|p| if p.available {
+            p.price > cutoff
+        } else {
+            p.id == 1
+        }))
         .order_by(q!(|p| p.id))
         .all()
         .await?;
@@ -363,31 +369,90 @@ struct Ticket {
 }
 
 fn tickets() -> Vec<Ticket> {
-    let mk = |number,
-              title: &str,
-              status,
-              priority,
-              escalated,
-              points,
-              assignee: Option<&str>,
-              due| Ticket {
-        number,
-        title: title.into(),
-        status,
-        priority,
-        escalated,
-        points,
-        assignee: assignee.map(Into::into),
-        due_in_days: due,
-    };
+    let mk =
+        |number, title: &str, status, priority, escalated, points, assignee: Option<&str>, due| {
+            Ticket {
+                number,
+                title: title.into(),
+                status,
+                priority,
+                escalated,
+                points,
+                assignee: assignee.map(Into::into),
+                due_in_days: due,
+            }
+        };
     vec![
-        mk(101, "Login loop", Status::Open, Priority::High, true, 8, Some("ana"), Some(1)),
-        mk(102, "Typo on invoice", Status::Open, Priority::Low, false, 1, None, None),
-        mk(103, "Export times out", Status::Pending, Priority::High, false, 5, Some("bo"), Some(3)),
-        mk(104, "Dark mode", Status::Closed, Priority::Low, false, 3, Some("ana"), None),
-        mk(105, "Data loss on sync", Status::Pending, Priority::High, true, 13, None, Some(0)),
-        mk(106, "Login banner", Status::Closed, Priority::High, true, 2, Some("cy"), Some(9)),
-        mk(107, "Slow search", Status::Open, Priority::Low, false, 5, Some("bo"), Some(3)),
+        mk(
+            101,
+            "Login loop",
+            Status::Open,
+            Priority::High,
+            true,
+            8,
+            Some("ana"),
+            Some(1),
+        ),
+        mk(
+            102,
+            "Typo on invoice",
+            Status::Open,
+            Priority::Low,
+            false,
+            1,
+            None,
+            None,
+        ),
+        mk(
+            103,
+            "Export times out",
+            Status::Pending,
+            Priority::High,
+            false,
+            5,
+            Some("bo"),
+            Some(3),
+        ),
+        mk(
+            104,
+            "Dark mode",
+            Status::Closed,
+            Priority::Low,
+            false,
+            3,
+            Some("ana"),
+            None,
+        ),
+        mk(
+            105,
+            "Data loss on sync",
+            Status::Pending,
+            Priority::High,
+            true,
+            13,
+            None,
+            Some(0),
+        ),
+        mk(
+            106,
+            "Login banner",
+            Status::Closed,
+            Priority::High,
+            true,
+            2,
+            Some("cy"),
+            Some(9),
+        ),
+        mk(
+            107,
+            "Slow search",
+            Status::Open,
+            Priority::Low,
+            false,
+            5,
+            Some("bo"),
+            Some(3),
+        ),
     ]
 }
 
@@ -411,10 +476,7 @@ macro_rules! ticket_case {
         assert_eq!(numbers(&sql_q), native, "q!/sqlite: {what}");
         assert_eq!($data.query(|$t| $body).count()?, native.len());
         assert_eq!($db.query(q!(|$t| $body)).count().await?, native.len());
-        assert_eq!(
-            $data.query(q!(|$t| $body)).exists()?,
-            !native.is_empty()
-        );
+        assert_eq!($data.query(q!(|$t| $body)).exists()?, !native.is_empty());
         assert_eq!($db.query(|$t| $body).exists().await?, !native.is_empty());
         native
     }};
@@ -431,28 +493,18 @@ async fn second_entity_through_both_frontends() -> anyhow::Result<()> {
 
     ticket_case!(db, data, |t| t.escalated);
     ticket_case!(db, data, |t| t.escalated && t.points >= min);
-    ticket_case!(
-        db,
-        data,
-        |t| t.status == Status::Open || t.priority == Priority::High
-    );
+    ticket_case!(db, data, |t| t.status == Status::Open
+        || t.priority == Priority::High);
     ticket_case!(db, data, |t| t.status != Status::Closed && !t.escalated);
-    ticket_case!(
-        db,
-        data,
-        |t| (t.status == Status::Open || t.status == Status::Pending) && t.points < 6
-    );
-    ticket_case!(db, data, |t| t.due_in_days == Some(due) || t.assignee.is_none());
-    ticket_case!(
-        db,
-        data,
-        |t| t.due_in_days != Some(3) && t.title.starts_with("Login")
-    );
-    ticket_case!(
-        db,
-        data,
-        |t| t.priority == Priority::Low && t.points - t.due_in_days.unwrap_or(0) > 0
-    );
+    ticket_case!(db, data, |t| (t.status == Status::Open
+        || t.status == Status::Pending)
+        && t.points < 6);
+    ticket_case!(db, data, |t| t.due_in_days == Some(due)
+        || t.assignee.is_none());
+    ticket_case!(db, data, |t| t.due_in_days != Some(3)
+        && t.title.starts_with("Login"));
+    ticket_case!(db, data, |t| t.priority == Priority::Low
+        && t.points - t.due_in_days.unwrap_or(0) > 0);
     let none = ticket_case!(db, data, |t| t.number == 999);
     assert!(none.is_empty());
 
@@ -525,7 +577,7 @@ async fn second_entity_through_both_frontends() -> anyhow::Result<()> {
                     weight + 10
                 } else {
                     weight
-                }
+                },
             )
         }))
         .collect::<HashMap<_, _>>()

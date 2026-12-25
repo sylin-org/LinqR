@@ -1,5 +1,5 @@
 use futures_channel::mpsc;
-use futures_util::{stream, task::noop_waker_ref, FutureExt};
+use futures_util::{FutureExt, stream, task::noop_waker_ref};
 use linqr::prelude::*;
 use linqr_stream::{Feed, FeedError};
 use std::future::{Future, IntoFuture};
@@ -98,7 +98,12 @@ fn cardinality_checks_only_the_projected_arrivals_it_consumes() {
 #[test]
 fn uniqueness_waits_for_a_second_match_or_exhaustion() {
     let (mut tx, rx) = mpsc::channel::<Event>(1);
-    let mut run = Box::pin(Feed::new(rx).query(|event| event.visible).exactly(1).into_future());
+    let mut run = Box::pin(
+        Feed::new(rx)
+            .query(|event| event.visible)
+            .exactly(1)
+            .into_future(),
+    );
     let mut cx = Context::from_waker(noop_waker_ref());
     tx.try_send(matching_event(1)).unwrap();
     assert!(run.as_mut().poll(&mut cx).is_pending());
@@ -118,10 +123,15 @@ fn a_window_can_exhaust_the_feed_and_zero_needs_no_input() {
         Some(Ok(true))
     ));
 
-    let empty_demand = || Feed::new(stream::poll_fn(|_| -> Poll<Option<Event>> {
-        panic!("a zero threshold needs no arrivals");
-    }));
-    assert_eq!(empty_demand().at_least(0).into_future().now_or_never(), Some(Ok(true)));
+    let empty_demand = || {
+        Feed::new(stream::poll_fn(|_| -> Poll<Option<Event>> {
+            panic!("a zero threshold needs no arrivals");
+        }))
+    };
+    assert_eq!(
+        empty_demand().at_least(0).into_future().now_or_never(),
+        Some(Ok(true))
+    );
     let feed = empty_demand();
     assert!(matches!(
         feed.order_by(|event| event.id)

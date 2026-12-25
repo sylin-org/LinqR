@@ -48,7 +48,7 @@ impl BlockBuilder {
             (0, Some(take)) => PhysicalWindow::Take(bind(take)?),
             (skip, take) => PhysicalWindow::Offset {
                 skip: bind(skip)?,
-                take: take.map(|n| bind(n)).transpose()?,
+                take: take.map(bind).transpose()?,
             },
         };
 
@@ -60,6 +60,7 @@ impl BlockBuilder {
             local_order_len,
             ordering,
             window,
+            group_window: None,
         })
     }
 }
@@ -86,10 +87,13 @@ fn fuse_stage_slice(
     } else {
         LogicalStage::ordered_prefix(
             arena,
-            stages.iter().enumerate().filter_map(|(i, stage)| match stage {
-                LoweredStage::Logical(stage) => Some((i, stage)),
-                LoweredStage::SemiJoin(_) => None,
-            }),
+            stages
+                .iter()
+                .enumerate()
+                .filter_map(|(i, stage)| match stage {
+                    LoweredStage::Logical(stage) => Some((i, stage)),
+                    LoweredStage::SemiJoin(_) => None,
+                }),
         )
     };
     for (index, stage) in stages.into_iter().enumerate() {
@@ -103,6 +107,7 @@ fn fuse_stage_slice(
                     && cur.filter.is_some_and(|id| arena.can_error(id))
             }
             LoweredStage::Logical(LogicalStage::Take(_)) => false,
+            LoweredStage::Logical(LogicalStage::GroupWindow(_)) => !cur.is_noop(),
             LoweredStage::Logical(stage) => {
                 cur.has_window()
                     || !cur.order_checks.is_empty()
@@ -140,7 +145,7 @@ fn fuse_stage_slice(
                         .filter(|&id| arena.is_fallible(id)),
                 );
                 let mut merged = new_keys;
-                merged.extend(cur.sorts.drain(..));
+                merged.append(&mut cur.sorts);
                 cur.sorts = normalize_sort_keys(arena, merged, &domain);
             }
             LoweredStage::Logical(LogicalStage::Skip(n)) => {
@@ -165,6 +170,32 @@ fn fuse_stage_slice(
             LoweredStage::Logical(LogicalStage::Take(n)) => {
                 cur.take = Some(cur.take.map_or(n, |rem| rem.min(n)));
             }
+            LoweredStage::Logical(LogicalStage::GroupWindow(spec)) => {
+                let mut bind = |n: usize| arena.push_binding(Scalar::U64(n as u64));
+                let window = match (spec.skip, spec.take) {
+                    (_, Some(0)) => PhysicalWindow::Empty,
+                    (0, None) => PhysicalWindow::Unbounded,
+                    (0, Some(take)) => PhysicalWindow::Take(bind(take)?),
+                    (skip, take) => PhysicalWindow::Offset {
+                        skip: bind(skip)?,
+                        take: take.map(bind).transpose()?,
+                    },
+                };
+                blocks.push(QueryBlock {
+                    requires_input: false,
+                    filter: None,
+                    semi_joins: Vec::new(),
+                    order_checks: Vec::new(),
+                    local_order_len: 0,
+                    ordering: PhysicalOrdering::Unordered,
+                    window: PhysicalWindow::Unbounded,
+                    group_window: Some(PhysicalGroupWindow {
+                        keys: spec.keys,
+                        order: spec.order,
+                        window,
+                    }),
+                });
+            }
             LoweredStage::Logical(LogicalStage::Group(_)) => {
                 unreachable!("Group barriers split stage slices beforehand")
             }
@@ -180,6 +211,11 @@ fn fuse_stage_slice(
     let last = blocks.len() - 1;
     let mut streaming_check = false;
     for (i, b) in blocks.iter_mut().enumerate() {
+        if b.group_window.is_some() {
+            inherited.clear();
+            streaming_check = false;
+            continue;
+        }
         let establishes_order = b.local_order_len != 0;
         let mut effective: Vec<SortSpec> = match &b.ordering {
             PhysicalOrdering::By(keys) => keys.clone(),
@@ -235,17 +271,21 @@ fn shift_local_params(
             _ => {}
         }
     }
+    let shift_win = |win: &mut PhysicalWindow| match win {
+        PhysicalWindow::Unbounded | PhysicalWindow::Empty => {}
+        PhysicalWindow::Take(take) => take.0 += offset,
+        PhysicalWindow::Offset { skip, take } => {
+            skip.0 += offset;
+            if let Some(take) = take {
+                take.0 += offset;
+            }
+        }
+    };
     // The nested semi-join subqueries already use the shared parameter indexes.
     for block in groups.iter_mut().flat_map(|g| &mut g.blocks).chain(blocks) {
-        match &mut block.window {
-            PhysicalWindow::Unbounded | PhysicalWindow::Empty => {}
-            PhysicalWindow::Take(take) => take.0 += offset,
-            PhysicalWindow::Offset { skip, take } => {
-                skip.0 += offset;
-                if let Some(take) = take {
-                    take.0 += offset;
-                }
-            }
+        shift_win(&mut block.window);
+        if let Some(gw) = &mut block.group_window {
+            shift_win(&mut gw.window);
         }
     }
 }
@@ -261,21 +301,31 @@ fn map_demand<T: Queryable>(
             let shape = match plan.projections() {
                 [] => ProjectionShape::AllEntityColumns,
                 exprs => ProjectionShape::Exprs(
-                    exprs.iter().map(|&id| arena.import_expr(plan.arena(), id)).collect(),
+                    exprs
+                        .iter()
+                        .map(|&id| arena.import_expr(plan.arena(), id))
+                        .collect(),
                 ),
             };
-            return (match fetch {
-                Fetch::All => TerminalDemand::Rows(shape),
-                Fetch::First => TerminalDemand::First(shape),
-            }, Vec::new());
+            return (
+                match fetch {
+                    Fetch::All => TerminalDemand::Rows(shape),
+                    Fetch::First => TerminalDemand::First(shape),
+                },
+                Vec::new(),
+            );
         }
         Reduction::Count(Some(1)) => TerminalDemand::Exists,
         Reduction::Count(_) => TerminalDemand::Count,
         Reduction::Measures(ops) => TerminalDemand::Aggregate(
-            ops.as_slice().iter().map(|op| op.import_into(arena, plan.arena())).collect(),
+            ops.as_slice()
+                .iter()
+                .map(|op| op.import_into(arena, plan.arena()))
+                .collect(),
         ),
     };
-    let checks = plan.projection_checks()
+    let checks = plan
+        .projection_checks()
         .map(|id| arena.import_expr(plan.arena(), id))
         .collect();
     (demand, checks)
@@ -288,10 +338,11 @@ fn partition_and_fuse_stages(
     final_order_sens: bool,
 ) -> Result<(Vec<GroupSegment>, Vec<QueryBlock>), EvalError> {
     let fuse = |arena: &mut PlanArena, stages, groups: &[GroupSegment], ordered| {
-        let domain = groups.last().map_or(
-            UniqueDomain::Entity(unique_key),
-            |prev| UniqueDomain::Group(&prev.group),
-        );
+        let domain = groups
+            .last()
+            .map_or(UniqueDomain::Entity(unique_key), |prev| {
+                UniqueDomain::Group(&prev.group)
+            });
         let mut blocks = fuse_stage_slice(arena, stages, domain, ordered)?;
         // A later filter may reject everything, including when its predicate is
         // constant only after parameters are bound. Carry the obligation across
@@ -363,7 +414,9 @@ fn push_logical<Meta>(
         while let Some(last) = stages.last() {
             if matches!(
                 last,
-                LoweredStage::Logical(LogicalStage::Sort(_) | LogicalStage::Group(_))
+                LoweredStage::Logical(
+                    LogicalStage::Sort(_) | LogicalStage::Group(_) | LogicalStage::GroupWindow(_)
+                )
             ) {
                 break;
             }
@@ -396,15 +449,36 @@ fn lower_stages<Meta: Clone>(
             } => {
                 push_logical(&mut stages, stage.import_into(arena, source), relations);
             }
-            RelationOp::SemiJoin { presence, right, on } => {
-                let key_pairs =
-                    checked_join_keys(on.as_ref().map_err(Clone::clone)?, rel.schema.columns.len())?;
+            RelationOp::SemiJoin {
+                presence,
+                right,
+                on,
+            } => {
+                let on = on.as_ref().map_err(Clone::clone)?;
+                let left_width = rel.schema.columns.len();
+                let (key_pairs, residual) = on.split_semi_join_predicate(left_width)?;
+                let residual = match residual {
+                    Some(res) => {
+                        let (mut res_nodes, res_params) = (*res.arena).clone().into_parts();
+                        let offset = next_slot(shared_params.len(), res_params.len())?.0;
+                        shift_local_params(&mut res_nodes, &mut [], &mut [], offset);
+                        shared_params.extend(res_params);
+                        Some(PhysicalResidual {
+                            schema: res.schema,
+                            left_width: left_width as u16,
+                            nodes: res_nodes,
+                            root: res.root,
+                        })
+                    }
+                    None => None,
+                };
                 let (relation_slot, right) =
                     lower_subquery_relation(right, shared_params, relations, false)?;
                 stages.push(LoweredStage::SemiJoin(PhysicalSemiJoin {
                     relation_slot,
                     presence: *presence,
                     key_pairs,
+                    residual,
                     right,
                 }));
             }
@@ -616,6 +690,9 @@ pub fn lower_join_to_physical<Shape: Queryable, Meta: Clone>(
 }
 
 /// Lower directly from adapter leaves, borrowing each relation in encounter order.
+/// Lowered multi-relation join: first leaf handle, value-free template, bindings, and relation metadata.
+pub type LoweredBoundJoin<'a, Leaf, Meta> = (&'a Leaf, PhysicalTemplate, Vec<Scalar>, Vec<Meta>);
+
 /// The first leaf supplies the execution handle. The adapter defines binding identity
 /// and the error for mixing execution contexts. No mapped tree or cloned plans are needed.
 pub fn lower_bound_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a>(
@@ -625,7 +702,7 @@ pub fn lower_bound_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a>(
     relation: impl Fn(&'a Leaf) -> &'a StorageRelation<Meta>,
     compatible: impl Fn(&'a Leaf, &'a Leaf) -> bool,
     refusal: impl Fn() -> StorageError,
-) -> Result<(&'a Leaf, PhysicalTemplate, Vec<Scalar>, Vec<Meta>), StorageError> {
+) -> Result<LoweredBoundJoin<'a, Leaf, Meta>, StorageError> {
     lower_join(tree, post_plan, fetch, relation, |first, next| {
         compatible(first, next).then_some(()).ok_or_else(&refusal)
     })
@@ -637,7 +714,7 @@ fn lower_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
     fetch: Fetch,
     relation: impl Fn(&'a Leaf) -> &'a StorageRelation<Meta>,
     check: impl Fn(&'a Leaf, &'a Leaf) -> Result<(), E>,
-) -> Result<(&'a Leaf, PhysicalTemplate, Vec<Scalar>, Vec<Meta>), E> {
+) -> Result<LoweredBoundJoin<'a, Leaf, Meta>, E> {
     let mut shared_params: Vec<Scalar> = Vec::new();
     let mut relations: Vec<Meta> = Vec::new();
     let prepared = post_plan.prepare().map_err(EvalError::from)?;
