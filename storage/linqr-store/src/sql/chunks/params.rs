@@ -164,7 +164,7 @@ pub fn scalar_to_relational(
                 RelationalValue::Bool(*b)
             }
         }
-        Scalar::I64(n) => RelationalValue::I64(*n),
+        Scalar::I64(n) | Scalar::Duration(n) => RelationalValue::I64(*n),
         Scalar::U64(u) => RelationalValue::I64(*u as i64),
         Scalar::Str(s) => RelationalValue::Text(s.clone()),
         Scalar::Sym(t) => RelationalValue::Text(t.name().to_owned()),
@@ -324,7 +324,7 @@ pub fn format_json_array(
                 }
             }
             Scalar::Null => out.push_str("null"),
-            Scalar::I64(value) | Scalar::Timestamp(value) => {
+            Scalar::I64(value) | Scalar::Timestamp(value) | Scalar::Duration(value) => {
                 write!(out, "{value}").unwrap();
             }
             Scalar::Date(value) => {

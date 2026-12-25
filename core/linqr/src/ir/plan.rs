@@ -424,7 +424,11 @@ fn validate_field_agg<T: Queryable>(
             let total = arena.ty(expr).kind;
             if !matches!(
                 total,
-                ValueKind::I64 | ValueKind::U64 | ValueKind::F64 | ValueKind::Decimal
+                ValueKind::I64
+                    | ValueKind::U64
+                    | ValueKind::F64
+                    | ValueKind::Decimal
+                    | ValueKind::Duration
             ) {
                 return Err(DecodeError::new(format!(
                     "sum requires a numeric column, got {total:?}"

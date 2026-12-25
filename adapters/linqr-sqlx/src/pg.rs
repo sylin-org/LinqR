@@ -135,6 +135,7 @@ fn decode_pg_cell(row: &PgRow, idx: usize, ty: ValueType) -> Result<Scalar, Stor
             Ok(v.map_or(Scalar::Null, Scalar::Bool))
         }
         ValueKind::I64 => Ok(pg_integer(row, idx)?.map_or(Scalar::Null, Scalar::I64)),
+        ValueKind::Duration => Ok(pg_integer(row, idx)?.map_or(Scalar::Null, Scalar::Duration)),
         ValueKind::U64 if row.column(idx).type_info().name() == "TEXT" => {
             let raw: Option<&str> = row.try_get(idx).map_err(map_sqlx_error)?;
             raw.map_or(Ok(Scalar::Null), |s| {
@@ -375,6 +376,13 @@ fn decode_pg_array_cell(
                 }
             }
         }
+        E::Duration => {
+            let v: Option<Vec<i64>> = row.try_get(idx).map_err(map_sqlx_error)?;
+            match v {
+                None => Scalar::Null,
+                Some(items) => Scalar::Array(items.into_iter().map(Scalar::Duration).collect()),
+            }
+        }
         E::Empty => Scalar::Array(Vec::new()),
         _ => {
             return Err(StorageError::engine(
@@ -448,7 +456,7 @@ fn push_seed_batch(
                 Scalar::Bool(b) => {
                     builder.push_bind(*b);
                 }
-                Scalar::I64(n) => {
+                Scalar::I64(n) | Scalar::Duration(n) => {
                     builder.push_bind(*n);
                 }
                 Scalar::U64(u) => {
@@ -716,7 +724,7 @@ impl<'a> PostgresDriver<'a> {
         for (i, c) in schema.columns.iter().enumerate() {
             let ty: std::borrow::Cow<'static, str> = match c.ty {
                 ColType::Bool => "BOOLEAN".into(),
-                ColType::U64 | ColType::I64 => "BIGINT".into(),
+                ColType::U64 | ColType::I64 | ColType::Duration => "BIGINT".into(),
                 ColType::Text | ColType::Sym => "TEXT COLLATE \"C\"".into(),
                 ColType::Bytes => "BYTEA".into(),
                 ColType::F64 => "DOUBLE PRECISION".into(),
@@ -727,9 +735,9 @@ impl<'a> PostgresDriver<'a> {
                 ColType::Vector(dim) if self.pgvector => format!("vector({dim})").into(),
                 ColType::Array(elem_ty) => match elem_ty {
                     linqr::entity::ArrayElemType::Bool => "BOOLEAN[]".into(),
-                    linqr::entity::ArrayElemType::I64 | linqr::entity::ArrayElemType::U64 => {
-                        "BIGINT[]".into()
-                    }
+                    linqr::entity::ArrayElemType::I64
+                    | linqr::entity::ArrayElemType::U64
+                    | linqr::entity::ArrayElemType::Duration => "BIGINT[]".into(),
                     linqr::entity::ArrayElemType::Text | linqr::entity::ArrayElemType::Sym => {
                         "TEXT[]".into()
                     }
@@ -984,7 +992,9 @@ impl<'a> AsyncDriver<'a> for PostgresDriver<'a> {
 fn pg_type_matches(col_ty: ColType, typname: &str, formatted: &str) -> bool {
     match col_ty {
         ColType::Bool => typname == "bool",
-        ColType::I64 | ColType::U64 => matches!(typname, "int2" | "int4" | "int8"),
+        ColType::I64 | ColType::U64 | ColType::Duration => {
+            matches!(typname, "int2" | "int4" | "int8")
+        }
         ColType::F64 => matches!(typname, "float4" | "float8"),
         ColType::Decimal => typname == "numeric",
         ColType::Text | ColType::Sym => matches!(typname, "text" | "varchar" | "bpchar"),
@@ -995,7 +1005,9 @@ fn pg_type_matches(col_ty: ColType, typname: &str, formatted: &str) -> bool {
         ColType::Vector(dim) => typname == "vector" && formatted == format!("vector({dim})"),
         ColType::Array(elem_ty) => match elem_ty {
             linqr::entity::ArrayElemType::Bool => typname == "_bool",
-            linqr::entity::ArrayElemType::I64 | linqr::entity::ArrayElemType::U64 => {
+            linqr::entity::ArrayElemType::I64
+            | linqr::entity::ArrayElemType::U64
+            | linqr::entity::ArrayElemType::Duration => {
                 matches!(typname, "_int2" | "_int4" | "_int8")
             }
             linqr::entity::ArrayElemType::F64 => matches!(typname, "_float4" | "_float8"),
@@ -1015,7 +1027,7 @@ fn pg_type_matches(col_ty: ColType, typname: &str, formatted: &str) -> bool {
 fn pg_expected_type(col_ty: ColType) -> String {
     match col_ty {
         ColType::Bool => "BOOL".to_owned(),
-        ColType::I64 | ColType::U64 => "BIGINT".to_owned(),
+        ColType::I64 | ColType::U64 | ColType::Duration => "BIGINT".to_owned(),
         ColType::F64 => "DOUBLE PRECISION".to_owned(),
         ColType::Decimal => "NUMERIC".to_owned(),
         ColType::Text | ColType::Sym => "TEXT".to_owned(),
@@ -1026,9 +1038,9 @@ fn pg_expected_type(col_ty: ColType) -> String {
         ColType::Vector(dim) => format!("vector({dim})"),
         ColType::Array(elem_ty) => match elem_ty {
             linqr::entity::ArrayElemType::Bool => "BOOL[]".to_owned(),
-            linqr::entity::ArrayElemType::I64 | linqr::entity::ArrayElemType::U64 => {
-                "BIGINT[]".to_owned()
-            }
+            linqr::entity::ArrayElemType::I64
+            | linqr::entity::ArrayElemType::U64
+            | linqr::entity::ArrayElemType::Duration => "BIGINT[]".to_owned(),
             linqr::entity::ArrayElemType::F64 => "DOUBLE PRECISION[]".to_owned(),
             linqr::entity::ArrayElemType::Decimal => "NUMERIC[]".to_owned(),
             linqr::entity::ArrayElemType::Text | linqr::entity::ArrayElemType::Sym => {

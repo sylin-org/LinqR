@@ -82,6 +82,7 @@ fn match_value_for_col(col: &ColumnDef, scalar: &Scalar) -> Option<Value> {
         (ColType::Sym, Scalar::Sym(sym)) => Some(Value::String(sym.name().to_owned())),
         (ColType::Date, Scalar::Date(d)) => Some(json!(*d)),
         (ColType::Timestamp, Scalar::Timestamp(ts)) => Some(json!(*ts)),
+        (ColType::Duration, Scalar::Duration(us)) => Some(json!(*us)),
         (ColType::Uuid, Scalar::Uuid(u)) => Some(Value::String(format!("{u:032x}"))),
         (ColType::F64, Scalar::F64(Real(f))) if f.is_finite() => Some(exact_f64_value(*f)),
         _ => None,
@@ -93,6 +94,7 @@ fn range_number_for_col(col: &ColumnDef, scalar: &Scalar) -> Option<Value> {
         (ColType::I64, Scalar::I64(n)) => Some(json!(*n)),
         (ColType::Date, Scalar::Date(d)) => Some(json!(*d)),
         (ColType::Timestamp, Scalar::Timestamp(ts)) => Some(json!(*ts)),
+        (ColType::Duration, Scalar::Duration(us)) => Some(json!(*us)),
         _ => None,
     }
 }

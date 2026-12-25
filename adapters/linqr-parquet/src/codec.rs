@@ -2,16 +2,17 @@
 
 use crate::ParquetRefusal;
 use arrow_array::builder::{
-    BinaryBuilder, BooleanBuilder, Date32Builder, FixedSizeBinaryBuilder, FixedSizeListBuilder,
-    Float32Builder, Float64Builder, Int64Builder, ListBuilder, StringBuilder,
-    TimestampMicrosecondBuilder, UInt64Builder,
+    BinaryBuilder, BooleanBuilder, Date32Builder, DurationMicrosecondBuilder,
+    FixedSizeBinaryBuilder, FixedSizeListBuilder, Float32Builder, Float64Builder, Int64Builder,
+    ListBuilder, StringBuilder, TimestampMicrosecondBuilder, UInt64Builder,
 };
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
-    FixedSizeListArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
-    LargeBinaryArray, LargeListArray, LargeStringArray, ListArray, RecordBatch, StringArray,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array,
+    DurationMicrosecondArray, FixedSizeBinaryArray, FixedSizeListArray, Float32Array, Float64Array,
+    Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeListArray,
+    LargeStringArray, ListArray, RecordBatch, StringArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
+    UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit};
 use bytes::Bytes;
@@ -53,6 +54,7 @@ pub fn arrow_type_for(ty: ColType) -> Result<DataType, StorageError> {
         ColType::Text | ColType::Sym => DataType::Utf8,
         ColType::Bytes => DataType::Binary,
         ColType::Timestamp => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+        ColType::Duration => DataType::Duration(TimeUnit::Microsecond),
         ColType::Date => DataType::Date32,
         ColType::Uuid => DataType::FixedSizeBinary(16),
         ColType::Vector(dim) if dim != 0 => DataType::FixedSizeList(
@@ -203,6 +205,18 @@ pub fn entities_to_record_batch<T: Queryable>(rows: &[T]) -> Result<RecordBatch,
                     match row.field_scalar(fid) {
                         Scalar::Null => b.append_null(),
                         Scalar::Timestamp(us) => b.append_value(us),
+                        Scalar::Invalid(e) => return Err(StorageError::value(e)),
+                        other => return Err(unexpected_scalar(col, &other)),
+                    }
+                }
+                Arc::new(b.finish())
+            }
+            ColType::Duration => {
+                let mut b = DurationMicrosecondBuilder::with_capacity(num_rows);
+                for row in rows {
+                    match row.field_scalar(fid) {
+                        Scalar::Null => b.append_null(),
+                        Scalar::Duration(us) => b.append_value(us),
                         Scalar::Invalid(e) => return Err(StorageError::value(e)),
                         other => return Err(unexpected_scalar(col, &other)),
                     }
@@ -521,6 +535,19 @@ pub(crate) fn decode_cell<'a>(
                 return Err(type_mismatch_err(col_def, "Timestamp", arr.data_type()));
             }
         }
+        ColType::Duration => {
+            if let Some(a) = arr.as_any().downcast_ref::<DurationMicrosecondArray>() {
+                Scalar::Duration(a.value(i))
+            } else if let Some(a) = arr.as_any().downcast_ref::<Int64Array>() {
+                Scalar::Duration(a.value(i))
+            } else {
+                return Err(type_mismatch_err(
+                    col_def,
+                    "Duration(Microsecond)",
+                    arr.data_type(),
+                ));
+            }
+        }
         ColType::Date => {
             let a = arr
                 .as_any()
@@ -686,6 +713,10 @@ fn encode_list_column<T: Queryable>(
                 other => return Err(unexpected_scalar(col, &other)),
             }
         ),
+        E::Duration => build_list!(DurationMicrosecondBuilder::new(), |vals, item| match item {
+            Scalar::Duration(us) => vals.append_value(us),
+            other => return Err(unexpected_scalar(col, &other)),
+        }),
         E::Date => build_list!(Date32Builder::new(), |vals, item| match item {
             Scalar::Date(d) => vals.append_value(d),
             other => return Err(unexpected_scalar(col, &other)),

@@ -668,6 +668,11 @@ impl Cx {
                     let (h, o) = (self.hoist(&x, "__x"), self.operand_named(&x, "__x"));
                     Ok(Tr::Row(quote! { { #h #ops_id::not(#arena_id, #o) } }))
                 }
+                UnOp::Neg(_) => {
+                    let x = self.tr(&u.expr)?;
+                    let (h, o) = (self.hoist(&x, "__x"), self.operand_named(&x, "__x"));
+                    Ok(Tr::Row(quote! { { #h #ops_id::neg(#arena_id, #o) } }))
+                }
                 _ => self.unsupported(&u.op, "this unary operator"),
             },
 

@@ -280,6 +280,36 @@ impl Cx<'_> {
                     ValueKind::I64 => fold::checked_i64_arith(*op, a, b),
                     ValueKind::U64 => fold::checked_u64_arith(*op, a, b),
                     ValueKind::F64 => fold::checked_f64_arith(*op, a, b),
+                    ValueKind::Duration => {
+                        if !self.dialect.sub_ms_timestamps
+                            && self.ty(*l).kind == ValueKind::Timestamp
+                            && self.ty(*r).kind == ValueKind::Timestamp
+                        {
+                            // MongoDB `DateTime` values are milliseconds; multiply difference by 1000.
+                            let ms = fold::checked_i64_arith(
+                                ArithOp::Sub,
+                                d([("$toLong", a)]),
+                                d([("$toLong", b)]),
+                            );
+                            fold::checked_i64_arith(ArithOp::Mul, ms, lit_i64(1_000))
+                        } else {
+                            fold::checked_i64_arith(*op, a, b)
+                        }
+                    }
+                    ValueKind::Timestamp => {
+                        if self.dialect.sub_ms_timestamps {
+                            fold::checked_i64_arith(*op, a, b)
+                        } else {
+                            let (ts, dur) = if self.ty(*l).kind == ValueKind::Duration
+                                && self.ty(*r).kind == ValueKind::Timestamp
+                            {
+                                (b, a)
+                            } else {
+                                (a, b)
+                            };
+                            fold::checked_mongo_timestamp_arith(*op, ts, dur)
+                        }
+                    }
                     ValueKind::Null => null(),
                     other => unreachable!("unsupported arithmetic kind `{other:?}`"),
                 }

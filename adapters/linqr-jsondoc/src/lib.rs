@@ -191,7 +191,7 @@ fn bind(p: &Scalar) -> Value {
         Scalar::Sym(v) => json!(v.name()),
         Scalar::Bytes(b) => json!({ BYTES_KEY: to_hex(b) }),
         Scalar::F64(v) => json!(if v.0 == 0.0 { 0.0 } else { v.0 }),
-        Scalar::Timestamp(micros) => json!(micros),
+        Scalar::Timestamp(micros) | Scalar::Duration(micros) => json!(micros),
         Scalar::Date(days) => json!(days),
         Scalar::Uuid(v) => json!(linqr::Uuid::from_u128(*v).to_string()),
         Scalar::Decimal(d) => json!({ DECIMAL_KEY: d.to_string() }),
@@ -300,6 +300,7 @@ fn decode(ty: ValueType, raw: Value) -> Result<Scalar, StorageError> {
         (ValueKind::F64, Scalar::I64(v)) => linqr_store::exact_int_to_f64(v)?,
         (ValueKind::F64, Scalar::U64(v)) => linqr_store::exact_int_to_f64(v)?,
         (ValueKind::Timestamp, Scalar::I64(v)) => Scalar::Timestamp(v),
+        (ValueKind::Duration, Scalar::I64(v)) => Scalar::Duration(v),
         (ValueKind::Date, Scalar::I64(v)) if i32::try_from(v).is_ok() => Scalar::Date(v as i32),
         (ValueKind::Uuid, Scalar::Str(text)) => match linqr::Uuid::parse_str(&text) {
             Some(uuid) => Scalar::Uuid(uuid.as_u128()),

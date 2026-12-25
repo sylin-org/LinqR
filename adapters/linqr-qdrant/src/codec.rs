@@ -141,7 +141,7 @@ pub(crate) fn encode_point<T: Queryable>(row: &T) -> Result<Value, StorageError>
             Scalar::Date(d) => {
                 payload.insert(key, json!(d));
             }
-            Scalar::Timestamp(ts) => {
+            Scalar::Timestamp(ts) | Scalar::Duration(ts) => {
                 payload.insert(key, json!(ts));
             }
             Scalar::Uuid(u) => {
@@ -209,7 +209,7 @@ fn encode_array_elem_json(scalar: Scalar) -> Result<Value, StorageError> {
         Scalar::Str(s) => Value::String(s),
         Scalar::Sym(sym) => Value::String(sym.name().to_owned()),
         Scalar::Date(d) => json!(d),
-        Scalar::Timestamp(ts) => json!(ts),
+        Scalar::Timestamp(ts) | Scalar::Duration(ts) => json!(ts),
         Scalar::Uuid(u) => Value::String(format!("{u:032x}")),
         Scalar::Invalid(e) => return Err(StorageError::value(e)),
         other => {
@@ -292,6 +292,10 @@ fn decode_array_elem_json(
         E::Timestamp => Scalar::Timestamp(
             val.as_i64()
                 .ok_or_else(|| StorageError::engine("expected timestamp int in Qdrant array"))?,
+        ),
+        E::Duration => Scalar::Duration(
+            val.as_i64()
+                .ok_or_else(|| StorageError::engine("expected duration int in Qdrant array"))?,
         ),
         E::Uuid => {
             let s = val
@@ -441,6 +445,10 @@ pub(crate) fn decode_field<'a>(
         ColType::Timestamp => Scalar::Timestamp(
             val.as_i64()
                 .ok_or_else(|| StorageError::engine("expected timestamp int in Qdrant payload"))?,
+        ),
+        ColType::Duration => Scalar::Duration(
+            val.as_i64()
+                .ok_or_else(|| StorageError::engine("expected duration int in Qdrant payload"))?,
         ),
         ColType::Uuid => {
             let s = val

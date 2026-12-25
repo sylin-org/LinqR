@@ -86,6 +86,8 @@ pub enum AggregateAcc {
     SumF64(f64),
     /// Checked exact [`Decimal`](crate::value::Decimal) sum accumulator.
     SumDecimal(crate::value::Decimal),
+    /// Associative signed-microsecond [`Duration`](crate::value::Duration) sum accumulator.
+    SumDuration(i128),
     /// Minimum non-null scalar seen so far.
     Min(Option<Scalar>),
     /// Maximum non-null scalar seen so far.
@@ -163,6 +165,10 @@ impl AggregateAcc {
                 total: ValueKind::Decimal,
                 ..
             } => Self::SumDecimal(crate::value::Decimal::ZERO),
+            AggregateOp::Sum {
+                total: ValueKind::Duration,
+                ..
+            } => Self::SumDuration(0),
             AggregateOp::Sum { total, .. } => Self::Invalid(EvalError::InvalidValue(
                 crate::entity::EncodeError::new(format!("unsupported sum total kind: {total:?}")),
             )),
@@ -231,6 +237,12 @@ impl AggregateAcc {
                     *acc = acc.checked_add(v).ok_or(EvalError::ArithmeticOverflow)?;
                 }
             }
+            Self::SumDuration(acc) => {
+                let Scalar::Duration(v) = value else {
+                    panic!("expected duration scalar, got {:?}", value.kind());
+                };
+                *acc = add_copies(*acc, i128::from(v), copies)?;
+            }
             Self::Min(best) => {
                 if best.as_ref().is_none_or(|b| value < *b) {
                     *best = Some(value);
@@ -259,6 +271,9 @@ impl AggregateAcc {
             }
             Self::SumF64(v) => Scalar::F64(Real(v)),
             Self::SumDecimal(d) => Scalar::Decimal(d),
+            Self::SumDuration(n) => {
+                Scalar::Duration(i64::try_from(n).map_err(|_| EvalError::ArithmeticOverflow)?)
+            }
             Self::Min(best) | Self::Max(best) => best.unwrap_or(Scalar::Null),
             Self::Avg(mean) => mean.finish().map_or(Scalar::Null, |v| Scalar::F64(Real(v))),
         })

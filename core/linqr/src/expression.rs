@@ -316,7 +316,13 @@ macro_rules! for_all_column_types {
         );
     };
     (value_types => $mac:ident) => {
-        $mac!(crate::Date, crate::Timestamp, crate::Uuid, crate::Decimal);
+        $mac!(
+            crate::Date,
+            crate::Timestamp,
+            crate::Duration,
+            crate::Uuid,
+            crate::Decimal
+        );
     };
 }
 pub(crate) use for_all_column_types;
@@ -342,6 +348,53 @@ macro_rules! numeric {
     ($($t:ty),+) => { $(impl NumSem for $t {})+ };
 }
 for_all_column_types!(numeric => numeric);
+
+/// Types supporting checked `+` with right-hand operand `R` in query expressions.
+pub trait AddSem<R: ColumnType>: ColumnType {
+    /// Result column type of `Self + R`.
+    type Out: ColumnType;
+}
+impl<T: NumSem> AddSem<T> for T {
+    type Out = T;
+}
+impl AddSem<crate::value::Duration> for crate::value::Duration {
+    type Out = crate::value::Duration;
+}
+impl AddSem<crate::value::Duration> for crate::value::Timestamp {
+    type Out = crate::value::Timestamp;
+}
+impl AddSem<crate::value::Timestamp> for crate::value::Duration {
+    type Out = crate::value::Timestamp;
+}
+
+/// Types supporting checked `-` with right-hand operand `R` in query expressions.
+pub trait SubSem<R: ColumnType>: ColumnType {
+    /// Result column type of `Self - R`.
+    type Out: ColumnType;
+}
+impl<T: NumSem> SubSem<T> for T {
+    type Out = T;
+}
+impl SubSem<crate::value::Duration> for crate::value::Duration {
+    type Out = crate::value::Duration;
+}
+impl SubSem<crate::value::Duration> for crate::value::Timestamp {
+    type Out = crate::value::Timestamp;
+}
+impl SubSem<crate::value::Timestamp> for crate::value::Timestamp {
+    type Out = crate::value::Duration;
+}
+
+/// Types supporting checked unary `-x` in query expressions (`0 - x`).
+pub trait NegSem: ColumnType {
+    /// Zero scalar for this type.
+    fn zero_scalar() -> Scalar;
+}
+impl NegSem for crate::value::Duration {
+    fn zero_scalar() -> Scalar {
+        Scalar::Duration(0)
+    }
+}
 
 pub(crate) fn in_set(arena: &mut PlanArena, id: ExprId, values: Vec<Scalar>) -> ExprId {
     if let Some(error) = arena.capture_error() {
@@ -465,11 +518,26 @@ pub mod ops {
         let (l, r) = (l.into_ex(a).resolve(a), r.into_ex(a).resolve(a));
         Ex::new(a.intern(ExprNode::Arith(op, l, r)))
     }
-    pub fn add<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> {
-        arith(a, ArithOp::Add, l, r)
+    pub fn add<L, R>(a: &mut PlanArena, l: impl Operand<L>, r: impl Operand<R>) -> Ex<L::Out>
+    where
+        L: AddSem<R>,
+        R: ColumnType,
+    {
+        let (l, r) = (l.into_ex(a).resolve(a), r.into_ex(a).resolve(a));
+        Ex::new(a.intern(ExprNode::Arith(ArithOp::Add, l, r)))
     }
-    pub fn sub<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> {
-        arith(a, ArithOp::Sub, l, r)
+    pub fn sub<L, R>(a: &mut PlanArena, l: impl Operand<L>, r: impl Operand<R>) -> Ex<L::Out>
+    where
+        L: SubSem<R>,
+        R: ColumnType,
+    {
+        let (l, r) = (l.into_ex(a).resolve(a), r.into_ex(a).resolve(a));
+        Ex::new(a.intern(ExprNode::Arith(ArithOp::Sub, l, r)))
+    }
+    pub fn neg<T: NegSem>(a: &mut PlanArena, x: impl Operand<T>) -> Ex<T> {
+        let zero = a.bind_param(T::zero_scalar());
+        let x = x.into_ex(a).resolve(a);
+        Ex::new(a.intern(ExprNode::Arith(ArithOp::Sub, zero, x)))
     }
     pub fn mul<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> {
         arith(a, ArithOp::Mul, l, r)

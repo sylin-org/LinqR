@@ -22,6 +22,121 @@ arithmetic!(Sub, sub);
 arithmetic!(Mul, mul);
 arithmetic!(Div, div);
 
+impl std::ops::Add<Val<crate::value::Duration>> for Val<crate::value::Duration> {
+    type Output = Val<crate::value::Duration>;
+    fn add(self, rhs: Val<crate::value::Duration>) -> Self::Output {
+        build(|a| ops::add(a, self, rhs))
+    }
+}
+impl std::ops::Add<crate::value::Duration> for Val<crate::value::Duration> {
+    type Output = Val<crate::value::Duration>;
+    fn add(self, rhs: crate::value::Duration) -> Self::Output {
+        build(|a| ops::add(a, self, Cap(&rhs)))
+    }
+}
+impl std::ops::Add<Val<crate::value::Duration>> for crate::value::Duration {
+    type Output = Val<crate::value::Duration>;
+    fn add(self, rhs: Val<crate::value::Duration>) -> Self::Output {
+        build(|a| ops::add(a, Cap(&self), rhs))
+    }
+}
+impl std::ops::Sub<Val<crate::value::Duration>> for Val<crate::value::Duration> {
+    type Output = Val<crate::value::Duration>;
+    fn sub(self, rhs: Val<crate::value::Duration>) -> Self::Output {
+        build(|a| ops::sub(a, self, rhs))
+    }
+}
+impl std::ops::Sub<crate::value::Duration> for Val<crate::value::Duration> {
+    type Output = Val<crate::value::Duration>;
+    fn sub(self, rhs: crate::value::Duration) -> Self::Output {
+        build(|a| ops::sub(a, self, Cap(&rhs)))
+    }
+}
+impl std::ops::Sub<Val<crate::value::Duration>> for crate::value::Duration {
+    type Output = Val<crate::value::Duration>;
+    fn sub(self, rhs: Val<crate::value::Duration>) -> Self::Output {
+        build(|a| ops::sub(a, Cap(&self), rhs))
+    }
+}
+impl std::ops::Neg for Val<crate::value::Duration> {
+    type Output = Val<crate::value::Duration>;
+    fn neg(self) -> Self::Output {
+        build(|a| ops::neg(a, self))
+    }
+}
+impl std::ops::Add<Val<crate::value::Duration>> for Val<crate::value::Timestamp> {
+    type Output = Val<crate::value::Timestamp>;
+    fn add(self, rhs: Val<crate::value::Duration>) -> Self::Output {
+        build(|a| ops::add(a, self, rhs))
+    }
+}
+impl std::ops::Add<crate::value::Duration> for Val<crate::value::Timestamp> {
+    type Output = Val<crate::value::Timestamp>;
+    fn add(self, rhs: crate::value::Duration) -> Self::Output {
+        build(|a| ops::add(a, self, Cap(&rhs)))
+    }
+}
+impl std::ops::Add<Val<crate::value::Duration>> for crate::value::Timestamp {
+    type Output = Val<crate::value::Timestamp>;
+    fn add(self, rhs: Val<crate::value::Duration>) -> Self::Output {
+        build(|a| ops::add(a, Cap(&self), rhs))
+    }
+}
+impl std::ops::Add<Val<crate::value::Timestamp>> for Val<crate::value::Duration> {
+    type Output = Val<crate::value::Timestamp>;
+    fn add(self, rhs: Val<crate::value::Timestamp>) -> Self::Output {
+        build(|a| ops::add(a, self, rhs))
+    }
+}
+impl std::ops::Add<crate::value::Timestamp> for Val<crate::value::Duration> {
+    type Output = Val<crate::value::Timestamp>;
+    fn add(self, rhs: crate::value::Timestamp) -> Self::Output {
+        build(|a| ops::add(a, self, Cap(&rhs)))
+    }
+}
+impl std::ops::Add<Val<crate::value::Timestamp>> for crate::value::Duration {
+    type Output = Val<crate::value::Timestamp>;
+    fn add(self, rhs: Val<crate::value::Timestamp>) -> Self::Output {
+        build(|a| ops::add(a, Cap(&self), rhs))
+    }
+}
+impl std::ops::Sub<Val<crate::value::Duration>> for Val<crate::value::Timestamp> {
+    type Output = Val<crate::value::Timestamp>;
+    fn sub(self, rhs: Val<crate::value::Duration>) -> Self::Output {
+        build(|a| ops::sub(a, self, rhs))
+    }
+}
+impl std::ops::Sub<crate::value::Duration> for Val<crate::value::Timestamp> {
+    type Output = Val<crate::value::Timestamp>;
+    fn sub(self, rhs: crate::value::Duration) -> Self::Output {
+        build(|a| ops::sub(a, self, Cap(&rhs)))
+    }
+}
+impl std::ops::Sub<Val<crate::value::Duration>> for crate::value::Timestamp {
+    type Output = Val<crate::value::Timestamp>;
+    fn sub(self, rhs: Val<crate::value::Duration>) -> Self::Output {
+        build(|a| ops::sub(a, Cap(&self), rhs))
+    }
+}
+impl std::ops::Sub<Val<crate::value::Timestamp>> for Val<crate::value::Timestamp> {
+    type Output = Val<crate::value::Duration>;
+    fn sub(self, rhs: Val<crate::value::Timestamp>) -> Self::Output {
+        build(|a| ops::sub(a, self, rhs))
+    }
+}
+impl std::ops::Sub<crate::value::Timestamp> for Val<crate::value::Timestamp> {
+    type Output = Val<crate::value::Duration>;
+    fn sub(self, rhs: crate::value::Timestamp) -> Self::Output {
+        build(|a| ops::sub(a, self, Cap(&rhs)))
+    }
+}
+impl std::ops::Sub<Val<crate::value::Timestamp>> for crate::value::Timestamp {
+    type Output = Val<crate::value::Duration>;
+    fn sub(self, rhs: Val<crate::value::Timestamp>) -> Self::Output {
+        build(|a| ops::sub(a, Cap(&self), rhs))
+    }
+}
+
 // A foreign operator with the literal on the left needs a concrete Rust type.
 #[doc(hidden)]
 pub fn literal_add<T: NumSem>(lhs: T, rhs: Val<T>) -> Val<T> {

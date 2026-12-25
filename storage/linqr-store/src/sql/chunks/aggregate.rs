@@ -271,7 +271,7 @@ fn render_sum_input(
 ) -> Result<ChunkList, RelationalShapeRefusal> {
     if ctx.ty(expr).kind == ValueKind::Null {
         let cast_ty = match (dialect, total) {
-            (_, ValueKind::I64 | ValueKind::U64) => "BIGINT",
+            (_, ValueKind::I64 | ValueKind::U64 | ValueKind::Duration) => "BIGINT",
             (_, ValueKind::F64) => "DOUBLE PRECISION",
             (_, ValueKind::Decimal) => "NUMERIC",
             _ => unreachable!("validated sum total kind"),
@@ -436,7 +436,11 @@ pub(super) fn render_aggregate_op(
             let input_kind = ctx.ty(expr).kind;
             if !matches!(
                 total,
-                ValueKind::I64 | ValueKind::U64 | ValueKind::F64 | ValueKind::Decimal
+                ValueKind::I64
+                    | ValueKind::U64
+                    | ValueKind::F64
+                    | ValueKind::Decimal
+                    | ValueKind::Duration
             ) || (input_kind != total && input_kind != ValueKind::Null)
             {
                 return Err(RelationalShapeRefusal::SummaryShape);
@@ -447,7 +451,7 @@ pub(super) fn render_aggregate_op(
                 }
                 RelationalDialect::SqliteChecked => {
                     let agg_fn = match total {
-                        ValueKind::I64 => sqlite_udf::SUM_I64,
+                        ValueKind::I64 | ValueKind::Duration => sqlite_udf::SUM_I64,
                         ValueKind::U64 => sqlite_udf::SUM_U64,
                         ValueKind::F64 => sqlite_udf::SUM_F64,
                         ValueKind::Decimal => sqlite_udf::SUM_DEC,
@@ -486,7 +490,7 @@ pub(super) fn render_aggregate_op(
                     }
                     let val = render_sum_input(ctx, dialect, expr, total, alias, binds)?;
                     match total {
-                        ValueKind::I64 => {
+                        ValueKind::I64 | ValueKind::Duration => {
                             let mut c = ChunkList::from_raw("CAST(COALESCE(SUM(");
                             c.append(val);
                             c.push_raw("), 0) AS BIGINT)");

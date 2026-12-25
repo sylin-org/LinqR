@@ -680,6 +680,11 @@ fn extract_typed_bounds(
                 (None, None, false)
             }
         }
+        (ColType::Duration, Statistics::Int64(s)) => (
+            s.min_opt().copied().map(Scalar::Duration),
+            s.max_opt().copied().map(Scalar::Duration),
+            exact_both,
+        ),
         (ColType::Date, Statistics::Int32(s)) => (
             s.min_opt().copied().map(Scalar::Date),
             s.max_opt().copied().map(Scalar::Date),

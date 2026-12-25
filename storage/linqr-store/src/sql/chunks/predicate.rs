@@ -135,7 +135,9 @@ pub(super) fn emit_in_set(
             }
             ValueKind::Bool => ("", "", "(_e)::boolean", "boolean"),
             ValueKind::F64 => ("", "", "(_e)::double precision", "number"),
-            ValueKind::I64 | ValueKind::U64 => ("", "", "(_e)::bigint", "number"),
+            ValueKind::I64 | ValueKind::U64 | ValueKind::Duration => {
+                ("", "", "(_e)::bigint", "number")
+            }
             ValueKind::Decimal | ValueKind::Vector(_) => ("", "", "", ""),
             _ => unreachable!("membership requires a scalar operand"),
         };

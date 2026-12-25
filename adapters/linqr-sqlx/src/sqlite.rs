@@ -124,6 +124,10 @@ fn decode_sqlite_cell(row: &SqliteRow, idx: usize, ty: ValueType) -> Result<Scal
             let v: Option<i64> = row.try_get(idx).map_err(map_sqlx_error)?;
             Ok(v.map_or(Scalar::Null, Scalar::Timestamp))
         }
+        ValueKind::Duration => {
+            let v: Option<i64> = row.try_get(idx).map_err(map_sqlx_error)?;
+            Ok(v.map_or(Scalar::Null, Scalar::Duration))
+        }
         ValueKind::Date => {
             let v: Option<i64> = row.try_get(idx).map_err(map_sqlx_error)?;
             match v {

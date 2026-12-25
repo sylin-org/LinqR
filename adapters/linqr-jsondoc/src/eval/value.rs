@@ -188,7 +188,7 @@ pub(super) fn scalar_to_jval(s: &Scalar) -> Result<JVal, StorageError> {
             return Err(StorageError::value(JsonDocRefusal::NonFiniteFloat));
         }
         Scalar::F64(v) => JVal::F64(v.0),
-        Scalar::Timestamp(micros) => JVal::I64(*micros),
+        Scalar::Timestamp(micros) | Scalar::Duration(micros) => JVal::I64(*micros),
         Scalar::Date(days) => JVal::I64(i64::from(*days)),
         Scalar::Uuid(v) => JVal::Str(linqr::Uuid::from_u128(*v).to_string()),
         Scalar::Decimal(d) => JVal::Decimal(*d),

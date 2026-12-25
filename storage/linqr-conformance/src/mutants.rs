@@ -615,6 +615,7 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
             OptionOrder,
             CompositeAndLeftJoin,
             NonEquiOuterJoin,
+            DurationColumn,
         ],
         false,
     )?;
@@ -858,7 +859,7 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
                 }
             }
         },
-        &[ArrayColumn],
+        &[ArrayColumn, DurationColumn],
         true,
     )?;
     caught(
@@ -882,6 +883,11 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
         "Mutant::NonFiniteCoercingDriver",
         coerce_non_finite_floats,
         &[NonFiniteFloatGuard],
+    )?;
+    caught_corrupting(
+        "Mutant::DurationSignFlippingDriver",
+        flip_duration_sign,
+        &[DurationColumn],
     )?;
     Ok(report)
 }

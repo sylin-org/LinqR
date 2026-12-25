@@ -425,6 +425,8 @@ pub enum ArrayElemKind {
     F64,
     /// UTC microsecond timestamp element.
     Timestamp,
+    /// Signed microsecond duration element.
+    Duration,
     /// Calendar date element.
     Date,
     /// 128-bit UUID element.
@@ -453,6 +455,7 @@ impl ArrayElemKind {
             }),
             E::F64 => Self::F64,
             E::Timestamp => Self::Timestamp,
+            E::Duration => Self::Duration,
             E::Date => Self::Date,
             E::Uuid => Self::Uuid,
             E::Decimal => Self::Decimal,
@@ -470,6 +473,7 @@ impl ArrayElemKind {
             Self::Enum(m) => ValueKind::Enum(m),
             Self::F64 => ValueKind::F64,
             Self::Timestamp => ValueKind::Timestamp,
+            Self::Duration => ValueKind::Duration,
             Self::Date => ValueKind::Date,
             Self::Uuid => ValueKind::Uuid,
             Self::Decimal => ValueKind::Decimal,
@@ -488,6 +492,7 @@ impl ArrayElemKind {
             Self::Enum(_) => Some(E::Sym),
             Self::F64 => Some(E::F64),
             Self::Timestamp => Some(E::Timestamp),
+            Self::Duration => Some(E::Duration),
             Self::Date => Some(E::Date),
             Self::Uuid => Some(E::Uuid),
             Self::Decimal => Some(E::Decimal),
@@ -519,6 +524,8 @@ pub enum ValueKind {
     F64,
     /// UTC timestamp in microseconds since the Unix epoch.
     Timestamp,
+    /// Signed duration in microseconds.
+    Duration,
     /// Calendar date in days since 1970-01-01.
     Date,
     /// 128-bit UUID.

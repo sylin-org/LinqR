@@ -18,6 +18,8 @@ pub enum ArrayElemType {
     F64,
     /// UTC microsecond timestamp element.
     Timestamp,
+    /// Signed microsecond duration element.
+    Duration,
     /// Calendar date element.
     Date,
     /// 128-bit UUID element.
@@ -37,6 +39,7 @@ impl ArrayElemType {
             Self::Sym => ColType::Sym,
             Self::F64 => ColType::F64,
             Self::Timestamp => ColType::Timestamp,
+            Self::Duration => ColType::Duration,
             Self::Date => ColType::Date,
             Self::Uuid => ColType::Uuid,
             Self::Decimal => ColType::Decimal,
@@ -64,6 +67,8 @@ pub enum ColType {
     F64,
     /// An instant: microseconds since the Unix epoch, UTC.
     Timestamp,
+    /// A signed span of time: microseconds.
+    Duration,
     /// A calendar day: days since 1970-01-01.
     Date,
     /// A UUID: 16 bytes.
@@ -142,6 +147,13 @@ pub enum ScalarDomain {
         /// Maximum representable microsecond offset.
         max: i64,
     },
+    /// Signed duration bounded inclusively by `min..=max` microseconds.
+    Duration {
+        /// Minimum representable microsecond duration.
+        min: i64,
+        /// Maximum representable microsecond duration.
+        max: i64,
+    },
     /// 128-bit UUID.
     Uuid,
     /// Unit enum whose declared variant names match the slice.
@@ -174,6 +186,7 @@ impl ScalarDomain {
             (Self::Bytes, Scalar::Bytes(_)) => true,
             (Self::Date { min, max }, Scalar::Date(d)) => *d >= min && *d <= max,
             (Self::Timestamp { min, max }, Scalar::Timestamp(us)) => *us >= min && *us <= max,
+            (Self::Duration { min, max }, Scalar::Duration(us)) => *us >= min && *us <= max,
             (Self::Uuid, Scalar::Uuid(_)) => true,
             (Self::Enum(variants), Scalar::Sym(sym)) => {
                 (std::ptr::eq(sym.variants, variants) || sym.variants == variants)
@@ -190,6 +203,7 @@ impl ScalarDomain {
                     | (ArrayElemType::Text, Scalar::Str(_))
                     | (ArrayElemType::Sym, Scalar::Sym(_))
                     | (ArrayElemType::Timestamp, Scalar::Timestamp(_))
+                    | (ArrayElemType::Duration, Scalar::Duration(_))
                     | (ArrayElemType::Date, Scalar::Date(_))
                     | (ArrayElemType::Uuid, Scalar::Uuid(_))
                     | (ArrayElemType::Decimal, Scalar::Decimal(_)) => true,
@@ -275,6 +289,10 @@ impl ColumnDef {
                 min: i64::MIN,
                 max: i64::MAX,
             },
+            ArrayElemType::Duration => ScalarDomain::Duration {
+                min: i64::MIN,
+                max: i64::MAX,
+            },
             ArrayElemType::Uuid => ScalarDomain::Uuid,
             ArrayElemType::Decimal => ScalarDomain::Decimal,
         };
@@ -305,6 +323,7 @@ impl ColType {
             ColType::Bytes => ValueKind::Bytes,
             ColType::F64 => ValueKind::F64,
             ColType::Timestamp => ValueKind::Timestamp,
+            ColType::Duration => ValueKind::Duration,
             ColType::Date => ValueKind::Date,
             ColType::Uuid => ValueKind::Uuid,
             ColType::Decimal => ValueKind::Decimal,

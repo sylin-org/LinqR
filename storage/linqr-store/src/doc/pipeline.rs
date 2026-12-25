@@ -11,6 +11,7 @@ pub(super) fn validate_join_key(ty: ColType) -> Result<(), DocShapeRefusal> {
         | ColType::Uuid
         | ColType::Date
         | ColType::Timestamp
+        | ColType::Duration
         | ColType::Bytes
         | ColType::F64 => Ok(()),
         _ => Err(DocShapeRefusal::UnsupportedJoinKey(ty)),

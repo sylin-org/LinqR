@@ -18,7 +18,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 use std::str::FromStr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 mod decimal;
 mod temporal;
@@ -157,6 +157,7 @@ pub(crate) use impl_value_type;
 
 impl_value_type!(
     Timestamp => Scalar::Timestamp(0) => crate::entity::ArrayElemType::Timestamp,
+    Duration => Scalar::Duration(0) => crate::entity::ArrayElemType::Duration,
     Date => Scalar::Date(0) => crate::entity::ArrayElemType::Date,
     Uuid => Scalar::Uuid(0) => crate::entity::ArrayElemType::Uuid,
     Decimal => Scalar::Decimal(Decimal::ZERO) => crate::entity::ArrayElemType::Decimal,

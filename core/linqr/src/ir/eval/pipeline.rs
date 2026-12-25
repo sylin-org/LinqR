@@ -10,6 +10,7 @@ pub(super) fn cmp_non_null(a: &Scalar, b: &Scalar) -> Option<Ordering> {
         (Scalar::Bytes(x), Scalar::Bytes(y)) => x.partial_cmp(y),
         (Scalar::F64(x), Scalar::F64(y)) => x.partial_cmp(y),
         (Scalar::Timestamp(x), Scalar::Timestamp(y)) => x.partial_cmp(y),
+        (Scalar::Duration(x), Scalar::Duration(y)) => x.partial_cmp(y),
         (Scalar::Date(x), Scalar::Date(y)) => x.partial_cmp(y),
         (Scalar::Uuid(x), Scalar::Uuid(y)) => x.partial_cmp(y),
         (Scalar::Decimal(x), Scalar::Decimal(y)) => x.partial_cmp(y),

@@ -801,6 +801,7 @@ pub mod protobuf {
             ColType::Text
             | ColType::Sym
             | ColType::Timestamp
+            | ColType::Duration
             | ColType::Date
             | ColType::Uuid
             | ColType::Decimal => {
@@ -919,6 +920,7 @@ pub mod protobuf {
             ColType::Text
             | ColType::Sym
             | ColType::Timestamp
+            | ColType::Duration
             | ColType::Date
             | ColType::Uuid
             | ColType::Decimal => ("optional", "string"),

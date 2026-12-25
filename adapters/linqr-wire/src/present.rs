@@ -27,6 +27,7 @@ pub(crate) fn scalar_to_json(scalar: &Scalar) -> Value {
         Scalar::Sym(sym) => Value::String(sym.name().to_owned()),
         Scalar::Bytes(b) => Value::String(bytes_to_hex(b)),
         Scalar::Timestamp(us) => Value::String(Timestamp::from_micros(*us).to_string()),
+        Scalar::Duration(us) => Value::String(linqr::Duration::from_micros(*us).to_string()),
         Scalar::Date(days) => Value::String(Date::from_days(*days).to_string()),
         Scalar::Uuid(u) => Value::String(Uuid::from_u128(*u).to_string()),
         Scalar::Decimal(d) => Value::String(d.to_string()),

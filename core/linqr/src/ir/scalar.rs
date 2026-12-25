@@ -157,6 +157,8 @@ pub enum ScalarKind {
     F64,
     /// UTC microsecond timestamp (`Scalar::Timestamp`).
     Timestamp,
+    /// Signed microsecond duration (`Scalar::Duration`).
+    Duration,
     /// Calendar day offset (`Scalar::Date`).
     Date,
     /// 128-bit UUID (`Scalar::Uuid`).
@@ -300,6 +302,8 @@ pub enum Scalar {
     F64(Real),
     /// An instant: microseconds since 1970-01-01T00:00:00Z.
     Timestamp(i64),
+    /// A signed span of time: microseconds.
+    Duration(i64),
     /// A calendar day: days since 1970-01-01.
     Date(i32),
     /// A UUID, as the big-endian value of its 16 bytes.
@@ -328,6 +332,7 @@ impl Scalar {
             Scalar::Bytes(_) => ScalarKind::Bytes,
             Scalar::F64(_) => ScalarKind::F64,
             Scalar::Timestamp(_) => ScalarKind::Timestamp,
+            Scalar::Duration(_) => ScalarKind::Duration,
             Scalar::Date(_) => ScalarKind::Date,
             Scalar::Uuid(_) => ScalarKind::Uuid,
             Scalar::Decimal(_) => ScalarKind::Decimal,
@@ -404,6 +409,7 @@ impl Scalar {
                 hex
             }
             Scalar::Timestamp(us) => crate::value::Timestamp::from_micros(*us).to_string(),
+            Scalar::Duration(us) => crate::value::Duration::from_micros(*us).to_string(),
             Scalar::Date(days) => crate::value::Date::from_days(*days).to_string(),
             Scalar::Uuid(u) => crate::value::Uuid::from_u128(*u).to_string(),
             Scalar::Decimal(d) => d.to_string(),

@@ -120,6 +120,7 @@ impl PlanArena {
             ScalarKind::Bytes => ValueType::of(ValueKind::Bytes, false),
             ScalarKind::F64 => ValueType::of(ValueKind::F64, false),
             ScalarKind::Timestamp => ValueType::of(ValueKind::Timestamp, false),
+            ScalarKind::Duration => ValueType::of(ValueKind::Duration, false),
             ScalarKind::Date => ValueType::of(ValueKind::Date, false),
             ScalarKind::Uuid => ValueType::of(ValueKind::Uuid, false),
             ScalarKind::Decimal => ValueType::of(ValueKind::Decimal, false),
@@ -136,6 +137,7 @@ impl PlanArena {
                             ScalarKind::Sym(variants) => ArrayElemKind::Enum(EnumMeta { variants }),
                             ScalarKind::F64 => ArrayElemKind::F64,
                             ScalarKind::Timestamp => ArrayElemKind::Timestamp,
+                            ScalarKind::Duration => ArrayElemKind::Duration,
                             ScalarKind::Date => ArrayElemKind::Date,
                             ScalarKind::Uuid => ArrayElemKind::Uuid,
                             ScalarKind::Decimal => ArrayElemKind::Decimal,
@@ -177,12 +179,31 @@ impl PlanArena {
                 }
                 ty
             }
-            Arith(_, l, r) => {
-                let ty = merge(self.ty(*l), self.ty(*r))?;
-                if !matches!(ty.kind, K::I64 | K::U64 | K::F64 | K::Decimal | K::Null) {
-                    return None;
+            Arith(op, l, r) => {
+                let (lt, rt) = (self.ty(*l), self.ty(*r));
+                let nullable = lt.nullable || rt.nullable;
+                match (op, lt.kind, rt.kind) {
+                    (ArithOp::Add | ArithOp::Sub, K::Duration, K::Duration)
+                    | (ArithOp::Add | ArithOp::Sub, K::Duration, K::Null)
+                    | (ArithOp::Add | ArithOp::Sub, K::Null, K::Duration) => {
+                        ValueType::of(K::Duration, nullable)
+                    }
+                    (ArithOp::Add | ArithOp::Sub, K::Timestamp, K::Duration)
+                    | (ArithOp::Add | ArithOp::Sub, K::Timestamp, K::Null)
+                    | (ArithOp::Add, K::Duration, K::Timestamp) => {
+                        ValueType::of(K::Timestamp, nullable)
+                    }
+                    (ArithOp::Sub, K::Timestamp, K::Timestamp) => {
+                        ValueType::of(K::Duration, nullable)
+                    }
+                    _ => {
+                        let ty = merge(lt, rt)?;
+                        if !matches!(ty.kind, K::I64 | K::U64 | K::F64 | K::Decimal | K::Null) {
+                            return None;
+                        }
+                        ty
+                    }
                 }
-                ty
             }
             VectorDistance { lhs, rhs, .. } => {
                 let ty = merge(self.ty(*lhs), self.ty(*rhs))?;

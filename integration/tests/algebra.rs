@@ -2577,3 +2577,108 @@ fn proptest_non_equi_outer_join_oracles_agree() {
         );
     });
 }
+
+#[test]
+fn proptest_duration_oracles_agree() {
+    use linqr::Duration;
+    use linqr_conformance::fixture::SlaEvent;
+
+    let sqlite = Sqlite::in_memory().unwrap().blocking();
+    let sq_owned = sqlite.create_table_named::<SlaEvent>("sla_events").unwrap();
+    let sq = &sq_owned;
+
+    let jsondoc = JsonDoc::new();
+    let jd_owned = jsondoc.collection_named::<SlaEvent>("sla_events");
+    let jd = &jd_owned;
+
+    let parquet = linqr_parquet::Parquet::with_row_group_size(3);
+    let pq_owned = parquet.dataset_named::<SlaEvent>("sla_events");
+    let pq = &pq_owned;
+
+    let redb = linqr_redb::Redb::in_memory().unwrap();
+    let rb_owned = redb.table_named::<SlaEvent>("sla_events");
+    let rb = &rb_owned;
+
+    let base_ts = 1_700_000_000_000_000i64;
+    let row_strat = (
+        0i64..=5_000,
+        -2_000i64..=5_000,
+        prop_oneof![Just(60_000_000i64), Just(120_000_000), Just(180_000_000)],
+        -5_000_000i64..=5_000_000,
+        prop::option::of(-5_000_000i64..=5_000_000),
+    );
+
+    proptest!(algebra_config(), |(
+        raw_rows in prop::collection::vec(row_strat, 0..=8),
+        grace_secs in -60i64..=60,
+    )| {
+        let rows: Vec<SlaEvent> = raw_rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, (open_ms, delta_ms, sla_us, adj_us, slack_us))| {
+                let opened_at = Timestamp::from_micros(base_ts + open_ms * 1_000);
+                let resolved_at = Timestamp::from_micros(base_ts + (open_ms + delta_ms) * 1_000);
+                SlaEvent {
+                    id: (i + 1) as u64,
+                    opened_at,
+                    resolved_at,
+                    sla: Duration::from_micros(sla_us),
+                    adjustment: Duration::from_micros(adj_us),
+                    slack: slack_us.map(Duration::from_micros),
+                    milestones: vec![Duration::from_micros(adj_us)],
+                }
+            })
+            .collect();
+
+        sqlite.replace_rows_named("sla_events", &rows).unwrap();
+        jsondoc.replace_named("sla_events", &rows).unwrap();
+        parquet.replace_named("sla_events", &rows).unwrap();
+        redb.replace_named("sla_events", &rows).unwrap();
+
+        let grace = Duration::from_secs(grace_secs).unwrap();
+        let p_c = SlaEvent::plan()
+            .query(move |e| {
+                (e.resolved_at - e.opened_at > e.sla + grace)
+                    || (-e.adjustment > Duration::ZERO && e.opened_at + e.sla >= e.resolved_at)
+            })
+            .order_by(|e| (e.adjustment, e.id))
+            .select(move |e| {
+                (
+                    e.id,
+                    e.resolved_at - e.opened_at,
+                    e.sla + e.adjustment,
+                    e.opened_at + grace,
+                )
+            });
+        let p_q = SlaEvent::plan()
+            .query(q!(|e| {
+                (e.resolved_at - e.opened_at > e.sla + grace)
+                    || (-e.adjustment > Duration::ZERO && e.opened_at + e.sla >= e.resolved_at)
+            }))
+            .order_by(q!(|e| (e.adjustment, e.id)))
+            .select(q!(|e| (
+                e.id,
+                e.resolved_at - e.opened_at,
+                e.sla + e.adjustment,
+                e.opened_at + grace,
+            )));
+
+        let expected = p_c.on(&rows).all().unwrap();
+        prop_assert_eq!(p_q.on(&rows).all().unwrap(), expected.clone());
+        prop_assert_eq!(p_c.on(sq).all().unwrap(), expected.clone());
+        prop_assert_eq!(p_q.on(sq).all().unwrap(), expected.clone());
+        prop_assert_eq!(p_c.on(jd).all().unwrap(), expected.clone());
+        prop_assert_eq!(p_c.on(pq).all().unwrap(), expected.clone());
+        prop_assert_eq!(p_c.on(rb).all().unwrap(), expected);
+
+        let grouped = SlaEvent::plan()
+            .group_by(|e| e.sla)
+            .select(|g| (g.key(), g.adjustment.sum(), g.adjustment.min(), g.adjustment.max()))
+            .order_by(|r| r.0);
+        let expected_g = grouped.on(&rows).all().unwrap();
+        prop_assert_eq!(grouped.on(sq).all().unwrap(), expected_g.clone());
+        prop_assert_eq!(grouped.on(jd).all().unwrap(), expected_g.clone());
+        prop_assert_eq!(grouped.on(pq).all().unwrap(), expected_g.clone());
+        prop_assert_eq!(grouped.on(rb).all().unwrap(), expected_g);
+    });
+}

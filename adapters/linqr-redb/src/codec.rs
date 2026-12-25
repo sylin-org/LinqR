@@ -19,6 +19,7 @@ const TAG_DATE: u8 = 10;
 const TAG_UUID: u8 = 11;
 const TAG_VECTOR: u8 = 12;
 const TAG_ARRAY: u8 = 13;
+const TAG_DURATION: u8 = 14;
 
 fn encode_scalar_into(
     scalar: Scalar,
@@ -85,6 +86,10 @@ fn encode_scalar_into(
         }
         Scalar::Timestamp(us) => {
             out.push(TAG_TIMESTAMP);
+            out.extend_from_slice(&us.to_le_bytes());
+        }
+        Scalar::Duration(us) => {
+            out.push(TAG_DURATION);
             out.extend_from_slice(&us.to_le_bytes());
         }
         Scalar::Date(days) => {
@@ -238,6 +243,7 @@ impl InputRow for Entry {
             }
             ColType::Bytes => return Ok(FieldValue::Bytes(raw.into())),
             ColType::Timestamp => Scalar::Timestamp(i64::from_le_bytes(read(&mut raw)?)),
+            ColType::Duration => Scalar::Duration(i64::from_le_bytes(read(&mut raw)?)),
             ColType::Date => Scalar::Date(i32::from_le_bytes(read(&mut raw)?)),
             ColType::Uuid => Scalar::Uuid(u128::from_le_bytes(read(&mut raw)?)),
             ColType::Vector(dim) => {
@@ -312,6 +318,7 @@ fn decode_raw_scalar(
             })?
         }
         ColType::Timestamp => Scalar::Timestamp(i64::from_le_bytes(read(&mut raw)?)),
+        ColType::Duration => Scalar::Duration(i64::from_le_bytes(read(&mut raw)?)),
         ColType::Date => Scalar::Date(i32::from_le_bytes(read(&mut raw)?)),
         ColType::Uuid => Scalar::Uuid(u128::from_le_bytes(read(&mut raw)?)),
         _ => {
@@ -343,7 +350,8 @@ fn frame<'a>(bytes: &mut &'a [u8], col: &ColumnDef) -> Result<Option<&'a [u8]>, 
         (ColType::I64, TAG_I64)
         | (ColType::U64, TAG_U64)
         | (ColType::F64, TAG_F64)
-        | (ColType::Timestamp, TAG_TIMESTAMP) => 8,
+        | (ColType::Timestamp, TAG_TIMESTAMP)
+        | (ColType::Duration, TAG_DURATION) => 8,
         (ColType::Date, TAG_DATE) => 4,
         (ColType::Uuid, TAG_UUID) => 16,
         (ColType::Decimal, TAG_DECIMAL) => 24,

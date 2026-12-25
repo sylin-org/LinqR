@@ -116,6 +116,10 @@ fn column_type_schema(col: &ColumnDef, include_nullable: bool) -> Value {
             map.insert("format".into(), Value::String("date-time".into()));
             "string"
         }
+        ColType::Duration => {
+            map.insert("format".into(), Value::String("duration".into()));
+            "string"
+        }
         ColType::Uuid => {
             map.insert("format".into(), Value::String("uuid".into()));
             "string"
@@ -192,6 +196,15 @@ fn scalar_value_schema_for_column(col: &ColumnDef, include_nullable: bool) -> Va
     if col.ty == ColType::Timestamp {
         let mut branches = vec![
             json!({ "type": "string", "format": "date-time" }),
+            json!({ "type": "integer", "format": "int64" }),
+        ];
+        if include_nullable && col.nullable {
+            branches.push(json!({ "type": "null" }));
+        }
+        json!({ "oneOf": branches })
+    } else if col.ty == ColType::Duration {
+        let mut branches = vec![
+            json!({ "type": "string", "format": "duration" }),
             json!({ "type": "integer", "format": "int64" }),
         ];
         if include_nullable && col.nullable {

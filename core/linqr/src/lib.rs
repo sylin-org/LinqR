@@ -143,7 +143,7 @@ pub mod prelude {
     pub use crate::scoped::{ScopeExt, Scoped, Under};
     pub use crate::seam::{SeamError, locally};
     pub use crate::seek::{Cursor, SeekError, SeekPage};
-    pub use crate::value::{Date, Decimal, Timestamp, Uuid, Vector};
+    pub use crate::value::{Date, Decimal, Duration, Timestamp, Uuid, Vector};
     #[cfg(feature = "verify")]
     #[cfg_attr(docsrs, doc(cfg(feature = "verify")))]
     pub use crate::verify::{Proof, Satisfiability};
@@ -186,4 +186,4 @@ pub use rows::{
 };
 pub use scoped::{ScopeExt, Scoped, Under};
 pub use seek::{Cursor, SeekError, SeekPage};
-pub use value::{Date, Decimal, Timestamp, Uuid, Vector};
+pub use value::{Date, Decimal, Duration, Timestamp, Uuid, Vector};

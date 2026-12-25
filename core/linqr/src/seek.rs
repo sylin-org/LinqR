@@ -36,6 +36,7 @@ const TAG_TIMESTAMP: u8 = 8;
 const TAG_DATE: u8 = 9;
 const TAG_UUID: u8 = 10;
 const TAG_DECIMAL: u8 = 11;
+const TAG_DURATION: u8 = 12;
 
 const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
@@ -269,6 +270,10 @@ fn encode_scalar(buf: &mut Vec<u8>, scalar: &Scalar) -> Result<(), String> {
             buf.push(TAG_TIMESTAMP);
             buf.extend_from_slice(&us.to_be_bytes());
         }
+        Scalar::Duration(us) => {
+            buf.push(TAG_DURATION);
+            buf.extend_from_slice(&us.to_be_bytes());
+        }
         Scalar::Date(days) => {
             buf.push(TAG_DATE);
             buf.extend_from_slice(&days.to_be_bytes());
@@ -366,6 +371,12 @@ fn decode_token(bytes: &[u8], pos: &mut usize) -> Result<DecodedToken, String> {
         TAG_TIMESTAMP => {
             let raw = take_bytes(bytes, pos, 8)?;
             Ok(DecodedToken::Scalar(Scalar::Timestamp(i64::from_be_bytes(
+                raw.try_into().unwrap(),
+            ))))
+        }
+        TAG_DURATION => {
+            let raw = take_bytes(bytes, pos, 8)?;
+            Ok(DecodedToken::Scalar(Scalar::Duration(i64::from_be_bytes(
                 raw.try_into().unwrap(),
             ))))
         }
@@ -671,6 +682,7 @@ fn validate_cursor_token(
                     | (Scalar::Bytes(_), ValueKind::Bytes)
                     | (Scalar::F64(_), ValueKind::F64)
                     | (Scalar::Timestamp(_), ValueKind::Timestamp)
+                    | (Scalar::Duration(_), ValueKind::Duration)
                     | (Scalar::Date(_), ValueKind::Date)
                     | (Scalar::Uuid(_), ValueKind::Uuid)
                     | (Scalar::Decimal(_), ValueKind::Decimal)

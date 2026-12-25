@@ -162,7 +162,7 @@ fn scalar_to_sql(s: Scalar) -> Result<SqlValue, StorageError> {
         Scalar::F64(v) => SqlValue::Real(if v.0 == 0.0 { 0.0 } else { v.0 }),
         // Microseconds and days as integers; a UUID as its 16 bytes, which `memcmp` orders as
         // the query does.
-        Scalar::Timestamp(micros) => SqlValue::Integer(micros),
+        Scalar::Timestamp(micros) | Scalar::Duration(micros) => SqlValue::Integer(micros),
         Scalar::Date(days) => SqlValue::Integer(i64::from(days)),
         Scalar::Uuid(v) => SqlValue::Blob(v.to_be_bytes().to_vec()),
         Scalar::Decimal(d) => SqlValue::Blob(d.to_ordered_bytes().to_vec()),
@@ -237,6 +237,7 @@ pub(super) fn decode_cell_ref(
             .ok_or_else(|| StorageError::value(SqliteRefusal::NonFiniteFloat))?,
         (ValueKind::F64, ValueRef::Integer(v)) => exact_int_to_f64(v)?,
         (ValueKind::Timestamp, ValueRef::Integer(v)) => Scalar::Timestamp(v),
+        (ValueKind::Duration, ValueRef::Integer(v)) => Scalar::Duration(v),
         (ValueKind::Date, ValueRef::Integer(v)) if i32::try_from(v).is_ok() => {
             Scalar::Date(v as i32)
         }
@@ -345,6 +346,7 @@ pub(super) fn create_table_on_conn<T: Queryable>(
                 | ColType::I64
                 | ColType::Bool
                 | ColType::Timestamp
+                | ColType::Duration
                 | ColType::Date => "INTEGER",
                 ColType::Text | ColType::Sym | ColType::Array(_) => "TEXT",
                 ColType::Bytes | ColType::Uuid | ColType::Decimal | ColType::Vector(_) => "BLOB",
@@ -626,6 +628,12 @@ fn decode_sqlite_json_array(
                 let tok = parse_token(&mut pos)?;
                 Scalar::Timestamp(tok.parse::<i64>().map_err(|_| {
                     StorageError::engine(format!("invalid timestamp `{tok}` in JSON array"))
+                })?)
+            }
+            linqr::ir::ArrayElemKind::Duration => {
+                let tok = parse_token(&mut pos)?;
+                Scalar::Duration(tok.parse::<i64>().map_err(|_| {
+                    StorageError::engine(format!("invalid duration `{tok}` in JSON array"))
                 })?)
             }
             linqr::ir::ArrayElemKind::F64 => {

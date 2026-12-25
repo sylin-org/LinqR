@@ -30,6 +30,156 @@ impl Timestamp {
     pub fn date(self) -> Date {
         Date(self.0.div_euclid(MICROS_PER_DAY) as i32)
     }
+    /// Adds `delta` to this instant, returning `None` on signed 64-bit microsecond overflow.
+    pub fn checked_add(self, delta: Duration) -> Option<Self> {
+        self.0.checked_add(delta.0).map(Timestamp)
+    }
+    /// Subtracts `delta` from this instant, returning `None` on signed 64-bit microsecond overflow.
+    pub fn checked_sub(self, delta: Duration) -> Option<Self> {
+        self.0.checked_sub(delta.0).map(Timestamp)
+    }
+    /// Returns the signed elapsed [`Duration`] `self - earlier`, or `None` on overflow.
+    pub fn checked_diff(self, earlier: Timestamp) -> Option<Duration> {
+        self.0.checked_sub(earlier.0).map(Duration)
+    }
+}
+
+/// A signed span of time: microseconds as a signed 64-bit integer, matching [`Timestamp`]
+/// precision.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Duration(i64);
+
+impl Duration {
+    /// A zero-length duration.
+    pub const ZERO: Duration = Duration(0);
+
+    /// Constructs a [`Duration`] from signed microseconds.
+    pub const fn from_micros(micros: i64) -> Self {
+        Duration(micros)
+    }
+    /// `None` if the duration exceeds the signed 64-bit microsecond range.
+    pub fn from_millis(millis: i64) -> Option<Self> {
+        millis.checked_mul(1_000).map(Duration)
+    }
+    /// `None` if the duration exceeds the signed 64-bit microsecond range.
+    pub fn from_secs(secs: i64) -> Option<Self> {
+        secs.checked_mul(1_000_000).map(Duration)
+    }
+    /// `None` if the duration exceeds the signed 64-bit microsecond range.
+    pub fn from_mins(mins: i64) -> Option<Self> {
+        mins.checked_mul(60_000_000).map(Duration)
+    }
+    /// `None` if the duration exceeds the signed 64-bit microsecond range.
+    pub fn from_hours(hours: i64) -> Option<Self> {
+        hours.checked_mul(3_600_000_000).map(Duration)
+    }
+    /// `None` if the duration exceeds the signed 64-bit microsecond range.
+    pub fn from_days(days: i64) -> Option<Self> {
+        days.checked_mul(MICROS_PER_DAY).map(Duration)
+    }
+    /// Returns signed microseconds.
+    pub const fn micros(self) -> i64 {
+        self.0
+    }
+    /// Returns `true` if this duration is zero.
+    pub const fn is_zero(self) -> bool {
+        self.0 == 0
+    }
+    /// Returns `true` if this duration is strictly negative.
+    pub const fn is_negative(self) -> bool {
+        self.0 < 0
+    }
+    /// Checked addition (`self + other`), returning `None` on signed 64-bit microsecond overflow.
+    pub fn checked_add(self, other: Self) -> Option<Self> {
+        self.0.checked_add(other.0).map(Duration)
+    }
+    /// Checked subtraction (`self - other`), returning `None` on signed 64-bit microsecond overflow.
+    pub fn checked_sub(self, other: Self) -> Option<Self> {
+        self.0.checked_sub(other.0).map(Duration)
+    }
+    /// Checked negation (`-self`), returning `None` for `Duration::from_micros(i64::MIN)`.
+    pub fn checked_neg(self) -> Option<Self> {
+        self.0.checked_neg().map(Duration)
+    }
+    /// Checked integer scaling (`self * factor`), returning `None` on overflow.
+    pub fn checked_mul(self, factor: i64) -> Option<Self> {
+        self.0.checked_mul(factor).map(Duration)
+    }
+    /// Checked absolute value, returning `None` for `Duration::from_micros(i64::MIN)`.
+    pub fn checked_abs(self) -> Option<Self> {
+        self.0.checked_abs().map(Duration)
+    }
+    /// Parses canonical ISO-8601 seconds form (`PT1.500000S`, `-PT0.000001S`, `PT10S`).
+    pub fn parse_str(text: &str) -> Option<Self> {
+        let (neg, rest) = match text.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, text),
+        };
+        let body = rest.strip_prefix("PT")?.strip_suffix('S')?;
+        let (secs_str, frac_str) = match body.split_once('.') {
+            Some((s, f)) => (s, Some(f)),
+            None => (body, None),
+        };
+        if secs_str.is_empty() || !secs_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let secs: u64 = secs_str.parse().ok()?;
+        let micros: u64 = match frac_str {
+            None => 0,
+            Some(f) => {
+                if f.is_empty() || f.len() > 6 || !f.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let mut val: u64 = f.parse().ok()?;
+                for _ in f.len()..6 {
+                    val *= 10;
+                }
+                val
+            }
+        };
+        let total = secs.checked_mul(1_000_000)?.checked_add(micros)?;
+        if neg {
+            if total == i64::MIN.unsigned_abs() {
+                Some(Duration(i64::MIN))
+            } else {
+                i64::try_from(total).ok().map(|v| Duration(-v))
+            }
+        } else {
+            i64::try_from(total).ok().map(Duration)
+        }
+    }
+}
+
+/// `Err` if `d` is finer than a microsecond or exceeds `i64::MAX` microseconds.
+impl TryFrom<std::time::Duration> for Duration {
+    type Error = ();
+    fn try_from(d: std::time::Duration) -> Result<Self, ()> {
+        if !d.subsec_nanos().is_multiple_of(1_000) {
+            return Err(());
+        }
+        i64::try_from(d.as_micros()).map(Duration).map_err(|_| ())
+    }
+}
+
+/// `Err` if `d` is negative.
+impl TryFrom<Duration> for std::time::Duration {
+    type Error = ();
+    fn try_from(d: Duration) -> Result<Self, ()> {
+        u64::try_from(d.0)
+            .map(std::time::Duration::from_micros)
+            .map_err(|_| ())
+    }
+}
+
+/// Canonical ISO-8601 seconds form: `PT0.000000S`, `PT1.500000S`, `-PT0.000001S`.
+impl fmt::Display for Duration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sign = if self.0 < 0 { "-" } else { "" };
+        let abs = self.0.unsigned_abs();
+        let secs = abs / 1_000_000;
+        let micros = abs % 1_000_000;
+        write!(f, "{sign}PT{secs}.{micros:06}S")
+    }
 }
 
 /// `Err` if the time is outside the representable range or finer than a microsecond.
@@ -50,7 +200,7 @@ impl TryFrom<SystemTime> for Timestamp {
 }
 impl From<Timestamp> for SystemTime {
     fn from(t: Timestamp) -> SystemTime {
-        let span = Duration::from_micros(t.0.unsigned_abs());
+        let span = std::time::Duration::from_micros(t.0.unsigned_abs());
         if t.0 >= 0 {
             UNIX_EPOCH + span
         } else {
@@ -228,6 +378,31 @@ impl ColumnType for Timestamp {
             Scalar::Timestamp(v) => Ok(Timestamp(v)),
             other => Err(DecodeError(format!(
                 "expected a timestamp scalar, got {:?}",
+                other.kind()
+            ))),
+        }
+    }
+}
+impl ColumnType for Duration {
+    const SCAN_READ: Option<crate::collections::prepared::NativeRead<Self>> =
+        Some(crate::collections::prepared::NativeRead::Duration(|v| v.0));
+    const VALIDATES: bool = false;
+    const COL: ColType = ColType::Duration;
+    const DOMAIN: ScalarDomain = ScalarDomain::Duration {
+        min: i64::MIN,
+        max: i64::MAX,
+    };
+    fn to_scalar(&self) -> Scalar {
+        Scalar::Duration(self.0)
+    }
+    fn dup(&self) -> Self {
+        *self
+    }
+    fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
+        match s {
+            Scalar::Duration(v) => Ok(Duration(v)),
+            other => Err(DecodeError(format!(
+                "expected a duration scalar, got {:?}",
                 other.kind()
             ))),
         }

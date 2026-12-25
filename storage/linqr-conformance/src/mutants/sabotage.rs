@@ -487,3 +487,16 @@ pub(super) fn drop_join_residual(t: &mut PhysicalTemplate) {
         }
     }
 }
+
+/// Flips the sign of every `Scalar::Duration` cell/parameter to test duration fidelity.
+pub(super) fn flip_duration_sign(scalar: &mut Scalar) {
+    match scalar {
+        Scalar::Duration(us) => *us = us.saturating_neg(),
+        Scalar::List(items) | Scalar::Array(items) => {
+            for item in items {
+                flip_duration_sign(item);
+            }
+        }
+        _ => {}
+    }
+}

@@ -205,7 +205,7 @@ pub(crate) fn map_sqlx_error(err: sqlx::Error) -> StorageError {
     if let sqlx::Error::Database(ref db_err) = err {
         match db_err.code().as_deref() {
             Some("22012") => return EvalError::DivisionByZero.into(),
-            Some("22003") => return EvalError::ArithmeticOverflow.into(),
+            Some("22003") | Some("22008") => return EvalError::ArithmeticOverflow.into(),
             Some("2201E") => return EvalError::NonFiniteFloat.into(),
             _ => {}
         }

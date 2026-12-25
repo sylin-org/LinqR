@@ -1083,6 +1083,7 @@ fn col_type_label(ty: ColType) -> String {
         ColType::Bytes => "bytes".into(),
         ColType::Date => "date".into(),
         ColType::Timestamp => "timestamp".into(),
+        ColType::Duration => "duration".into(),
         ColType::Uuid => "uuid".into(),
         ColType::Decimal => "decimal".into(),
         ColType::Vector(dim) => format!("vector({dim})"),

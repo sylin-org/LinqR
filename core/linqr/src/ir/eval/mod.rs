@@ -270,6 +270,16 @@ fn eval_row_with_elems<'a, E: From<EvalError>>(
                 (Scalar::Decimal(a), Scalar::Decimal(b)) => {
                     Scalar::Decimal(op.checked_decimal(*a, *b)?)
                 }
+                (Scalar::Duration(a), Scalar::Duration(b)) => Scalar::Duration(op.checked(*a, *b)?),
+                (Scalar::Timestamp(a), Scalar::Duration(b)) => {
+                    Scalar::Timestamp(op.checked(*a, *b)?)
+                }
+                (Scalar::Duration(a), Scalar::Timestamp(b)) => {
+                    Scalar::Timestamp(op.checked(*a, *b)?)
+                }
+                (Scalar::Timestamp(a), Scalar::Timestamp(b)) => {
+                    Scalar::Duration(op.checked(*a, *b)?)
+                }
                 _ => unreachable!(),
             }
         }

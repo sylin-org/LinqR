@@ -63,6 +63,9 @@ fn column(col: &ColumnDef) -> BoxedStrategy<Scalar> {
         ColType::Timestamp => (-62_135_596_800_000..=253_402_300_799_999i64)
             .prop_map(|millis| Scalar::Timestamp(millis * 1_000))
             .boxed(),
+        ColType::Duration => (-86_400_000_000i64..=86_400_000_000i64)
+            .prop_map(Scalar::Duration)
+            .boxed(),
         ColType::Date => (-719_162..=2_932_896).prop_map(Scalar::Date).boxed(),
         ColType::Uuid => any::<u128>().prop_map(Scalar::Uuid).boxed(),
         ColType::Decimal => (-1_000_000_000_000i64..=1_000_000_000_000i64, 0..=6u8)

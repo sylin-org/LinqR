@@ -507,6 +507,36 @@ pub(crate) fn parse_non_null_scalar(
             Ok(Scalar::Date(days))
         }
         ColType::Timestamp => parse_timestamp(field, col, value),
+        ColType::Duration => {
+            let us = if let Some(s) = value.as_str() {
+                linqr::Duration::parse_str(s)
+                    .ok_or_else(|| WireError::TypeMismatch {
+                        field: field.to_owned(),
+                        expected:
+                            "ISO-8601 duration string (e.g. PT1.500000S) or int64 microseconds"
+                                .into(),
+                        detail: format!("invalid duration `{s}`"),
+                    })?
+                    .micros()
+            } else if let Some(n) = value.as_i64() {
+                n
+            } else {
+                return Err(WireError::TypeMismatch {
+                    field: field.to_owned(),
+                    expected: "ISO-8601 duration string or int64 microseconds".into(),
+                    detail: format!("got {value}"),
+                });
+            };
+            if let ScalarDomain::Duration { min, max } = col.domain
+                && (us < min || us > max)
+            {
+                return Err(WireError::ValueOutOfRange {
+                    field: field.to_owned(),
+                    detail: format!("duration `{value}` is outside column domain"),
+                });
+            }
+            Ok(Scalar::Duration(us))
+        }
         ColType::Uuid => {
             let Some(s) = value.as_str() else {
                 return Err(WireError::TypeMismatch {

@@ -109,6 +109,45 @@ fn checked_long(x: DocVal) -> DocVal {
     )])
 }
 
+/// Checked MongoDB `Timestamp +/- Duration -> Timestamp` arithmetic.
+/// Converts `Bson::DateTime` via `$toLong` (ms), verifies `dur` is millisecond-aligned
+/// (refusing sub-millisecond deltas rather than truncating), checks `i64` microsecond range,
+/// and converts back via `$toDate`.
+pub(crate) fn checked_mongo_timestamp_arith(kind: ArithOp, ts: DocVal, dur: DocVal) -> DocVal {
+    let ts_v = lit_str("$$ts");
+    let dur_v = lit_str("$$dur");
+    let rem = op("$mod", dur_v.clone(), lit_i64(1_000));
+    let dur_ms = d([("$trunc", op("$divide", dur_v.clone(), lit_i64(1_000)))]);
+    let ts_ms = d([("$toLong", ts_v.clone())]);
+    // Also verify microsecond-scale overflow (`ts_ms * 1000 +/- dur` fits in i64).
+    let ts_us = op("$multiply", to_decimal(ts_ms.clone()), decimal_lit("1000"));
+    let dur_dec = to_decimal(dur_v.clone());
+    let us_expr = match kind {
+        ArithOp::Add => op("$add", ts_us, dur_dec),
+        ArithOp::Sub => op("$subtract", ts_us, dur_dec),
+        _ => unreachable!("timestamp arithmetic supports only add/sub"),
+    };
+    let checked_us = checked_long(us_expr);
+    let res_ms = checked_i64_arith(kind, ts_ms, dur_ms);
+    let as_date = cond(
+        op("$ne", d([("$type", checked_us)]), lit_str("")),
+        d([("$toDate", res_ms)]),
+        null(),
+    );
+    let body = cond(
+        op("$eq", rem, lit_i64(0)),
+        as_date,
+        fail(INVALID_COLUMN_TAG),
+    );
+    d([(
+        "$let",
+        d([
+            ("vars", d([("ts", ts), ("dur", dur)])),
+            ("in", cond(any_null(ts_v, dur_v), null(), body)),
+        ]),
+    )])
+}
+
 /// Checked signed 64-bit integer arithmetic via Decimal128 intermediates and `$convert { to: "long" }`.
 pub(crate) fn checked_i64_arith(kind: ArithOp, a: DocVal, b: DocVal) -> DocVal {
     let (l, r) = (lit_str("$$l"), lit_str("$$r"));
@@ -536,7 +575,7 @@ fn sum_step(element: DocVal, total: ValueKind) -> (DocVal, DocVal) {
 /// Final completion range check for `I64` (`[i64::MIN, i64::MAX]`) and `U64` (`[0, u64::MAX]`).
 fn finish_sum(val: DocVal, total: ValueKind) -> DocVal {
     match total {
-        ValueKind::I64 => checked_long(val),
+        ValueKind::I64 | ValueKind::Duration => checked_long(val),
         ValueKind::U64 => cond(
             between(val.clone(), decimal_lit("0"), max_unsigned()),
             val,
@@ -904,6 +943,7 @@ impl Cx<'_> {
                                     | ValueKind::U64
                                     | ValueKind::F64
                                     | ValueKind::Decimal
+                                    | ValueKind::Duration
                             )
                         {
                             return Err(DocShapeRefusal::Operator(

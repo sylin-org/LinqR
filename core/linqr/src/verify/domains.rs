@@ -30,6 +30,7 @@ impl<T: Queryable> ColumnVisitor<T> for DefaultColumnScalar<'_> {
             }
             ColType::Bytes => vec![Scalar::Bytes(Vec::new())],
             ColType::Timestamp => vec![Scalar::Timestamp(0)],
+            ColType::Duration => vec![Scalar::Duration(0)],
             ColType::Date => vec![Scalar::Date(0)],
             ColType::Uuid => vec![Scalar::Uuid(0)],
             ColType::Decimal => vec![Scalar::Decimal(Decimal::ZERO)],
@@ -57,6 +58,7 @@ pub(super) fn default_domain_scalar(col: &crate::entity::ColumnDef) -> Option<Sc
         ScalarDomain::Bytes => Some(Scalar::Bytes(Vec::new())),
         ScalarDomain::Date { min, max } => Some(Scalar::Date(0i32.clamp(min, max))),
         ScalarDomain::Timestamp { min, max } => Some(Scalar::Timestamp(0i64.clamp(min, max))),
+        ScalarDomain::Duration { min, max } => Some(Scalar::Duration(0i64.clamp(min, max))),
         ScalarDomain::Uuid => Some(Scalar::Uuid(0)),
         ScalarDomain::Enum(variants) => {
             (!variants.is_empty()).then_some(Scalar::Sym(SymVal { ord: 0, variants }))
@@ -188,6 +190,19 @@ pub(super) fn sample_for_domain(
             }
             for n in sample_integers(min, max, cuts, k) {
                 push_valid(Scalar::Timestamp(n), &mut values, &mut complete);
+            }
+        }
+        ScalarDomain::Duration { min, max } => {
+            let mut cuts = Vec::new();
+            for s in &constraints.cuts {
+                match s {
+                    Scalar::Null => {}
+                    Scalar::Duration(n) => cuts.push(*n),
+                    _ => return None,
+                }
+            }
+            for n in sample_integers(min, max, cuts, k) {
+                push_valid(Scalar::Duration(n), &mut values, &mut complete);
             }
         }
         ScalarDomain::Uuid => {

@@ -145,7 +145,7 @@ pub(crate) fn bind_scalar(s: &Scalar) -> Result<Bson, StorageError> {
     Ok(match s {
         Scalar::Null => Bson::Null,
         Scalar::Bool(b) => Bson::Boolean(*b),
-        Scalar::I64(n) => Bson::Int64(*n),
+        Scalar::I64(n) | Scalar::Duration(n) => Bson::Int64(*n),
         Scalar::U64(u) => Bson::Int64(
             i64::try_from(*u)
                 .map_err(|_| StorageError::value(MongoRefusal::UnsignedOverflow { value: *u }))?,
@@ -510,6 +510,7 @@ pub(crate) fn decode(ty: ValueType, v: Option<&Bson>) -> Result<Scalar, StorageE
             .ok_or_else(|| StorageError::value(MongoRefusal::NonFiniteFloat))?,
         (ValueKind::F64, Scalar::I64(v)) => linqr_store::exact_int_to_f64(v)?,
         (ValueKind::Timestamp, Scalar::Timestamp(v)) => Scalar::Timestamp(v),
+        (ValueKind::Duration, Scalar::I64(v)) => Scalar::Duration(v),
         (ValueKind::Date, Scalar::Timestamp(v))
             if v % MICROS_PER_DAY == 0 && i32::try_from(v / MICROS_PER_DAY).is_ok() =>
         {

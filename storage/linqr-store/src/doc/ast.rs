@@ -37,6 +37,9 @@ pub struct DocDialect {
     pub bytes_order: bool,
     /// Engine evaluates `ExprNode::VectorDistance` operators (`$vecL2`, `$vecCosine`, `$vecInner`).
     pub vector_distance: bool,
+    /// Engine stores timestamps as microsecond 64-bit integers (`linqr-jsondoc`) rather than
+    /// millisecond BSON `DateTime` values (`linqr-mongodb`).
+    pub sub_ms_timestamps: bool,
 }
 
 impl DocDialect {
@@ -47,6 +50,7 @@ impl DocDialect {
         unicode_case_fold: true,
         bytes_order: true,
         vector_distance: true,
+        sub_ms_timestamps: true,
     };
 
     /// MongoDB server aggregation pipeline dialect (`linqr-mongodb`).
@@ -56,6 +60,7 @@ impl DocDialect {
         unicode_case_fold: false,
         bytes_order: false,
         vector_distance: false,
+        sub_ms_timestamps: false,
     };
 }
 

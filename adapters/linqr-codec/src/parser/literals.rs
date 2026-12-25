@@ -213,7 +213,7 @@ pub(super) fn parse_literal(
                 span,
             })
         }
-        ColType::Timestamp => {
+        ColType::Timestamp | ColType::Duration => {
             if !quoted && let Ok(ts) = raw.parse::<i64>() {
                 return Ok(Value::from(ts));
             }

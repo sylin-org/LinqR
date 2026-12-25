@@ -43,7 +43,7 @@ pub(crate) fn filter_comparison(
 
 pub use linqr::join::*;
 pub use linqr::query::{AsyncExecutor, BoxFuture, Collect, Executor, Fetch, LinqSource, Query};
-pub use linqr::value::{Date, Decimal, Timestamp, Uuid};
+pub use linqr::value::{Date, Decimal, Duration, Timestamp, Uuid};
 
 use std::collections::HashSet;
 use std::sync::Arc;

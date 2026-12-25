@@ -254,6 +254,18 @@ pub(crate) fn push_postgres_array(
                     .collect::<Vec<_>>(),
             );
         }
+        ColType::Duration => {
+            builder.push_bind(
+                values
+                    .iter()
+                    .map(|value| match value {
+                        Scalar::Duration(micros) => Some(*micros),
+                        Scalar::Null => None,
+                        _ => unreachable!("duration array item"),
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
         _ => unreachable!("unsupported PostgreSQL array element type"),
     }
 }

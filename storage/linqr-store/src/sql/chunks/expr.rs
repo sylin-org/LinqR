@@ -130,6 +130,68 @@ fn emit_arith_expr(
         };
     }
 
+    if kind == ValueKind::Duration || kind == ValueKind::Timestamp {
+        if dialect == RelationalDialect::SqliteHeadless {
+            return Err(RelationalShapeRefusal::UncheckedIntegerArithmetic);
+        }
+        if dialect == RelationalDialect::SqliteChecked {
+            let udf = match op {
+                ArithOp::Add => sqlite_udf::ADD,
+                ArithOp::Sub => sqlite_udf::SUB,
+                ArithOp::Mul => sqlite_udf::MUL,
+                ArithOp::Div => sqlite_udf::DIV,
+            };
+            out.push_raw(udf);
+            out.push_raw("(");
+            emit_expr(ctx, dialect, l, col_prefix, binds, out)?;
+            out.push_raw(", ");
+            emit_expr(ctx, dialect, r, col_prefix, binds, out)?;
+            out.push_raw(")");
+            return Ok(());
+        }
+        // PostgreSQL: `Duration` is `BIGINT` microseconds; `Timestamp` is `TIMESTAMPTZ`.
+        let (lk, rk) = (ctx.ty(l).kind, ctx.ty(r).kind);
+        match (kind, lk, rk) {
+            (ValueKind::Duration, ValueKind::Timestamp, ValueKind::Timestamp) => {
+                // `Timestamp - Timestamp -> Duration` (exact NUMERIC epoch micros cast to checked BIGINT).
+                out.push_raw("((CAST(EXTRACT(EPOCH FROM (");
+                emit_expr(ctx, dialect, l, col_prefix, binds, out)?;
+                out.push_raw(")) * 1000000 AS BIGINT)) - (CAST(EXTRACT(EPOCH FROM (");
+                emit_expr(ctx, dialect, r, col_prefix, binds, out)?;
+                out.push_raw(")) * 1000000 AS BIGINT)))");
+                return Ok(());
+            }
+            (ValueKind::Duration, _, _) => {
+                out.push_raw("(CAST(");
+                emit_expr(ctx, dialect, l, col_prefix, binds, out)?;
+                out.push_raw(&format!(" AS BIGINT) {sym} CAST("));
+                emit_expr(ctx, dialect, r, col_prefix, binds, out)?;
+                out.push_raw(" AS BIGINT))");
+                return Ok(());
+            }
+            (ValueKind::Timestamp, _, _) => {
+                // `Timestamp +/- Duration -> Timestamp` (or `Duration + Timestamp -> Timestamp`).
+                // Evaluate both operands once into checked BIGINT microseconds `_us`, then reconstruct
+                // `TIMESTAMPTZ` via exact integer hours/seconds/microseconds (zero float loss).
+                let (ts_expr, dur_expr) = if lk == ValueKind::Duration && rk == ValueKind::Timestamp
+                {
+                    (r, l)
+                } else {
+                    (l, r)
+                };
+                out.push_raw(
+                    "(SELECT ('1970-01-01 00:00:00+00'::timestamptz + ((_us / 3600000000) * INTERVAL '1 hour') + (((_us % 3600000000) / 1000000) * INTERVAL '1 second') + ((_us % 1000000) * INTERVAL '1 microsecond')) FROM (SELECT ((CAST(EXTRACT(EPOCH FROM (",
+                );
+                emit_expr(ctx, dialect, ts_expr, col_prefix, binds, out)?;
+                out.push_raw(&format!(")) * 1000000 AS BIGINT)) {sym} CAST("));
+                emit_expr(ctx, dialect, dur_expr, col_prefix, binds, out)?;
+                out.push_raw(" AS BIGINT)) AS _us) AS _t)");
+                return Ok(());
+            }
+            _ => unreachable!(),
+        }
+    }
+
     if kind == ValueKind::I64 {
         if dialect == RelationalDialect::SqliteHeadless {
             return Err(RelationalShapeRefusal::UncheckedIntegerArithmetic);

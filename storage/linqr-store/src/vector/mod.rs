@@ -318,6 +318,7 @@ fn is_filterable_payload_col(ty: ColType) -> bool {
             | ColType::Sym
             | ColType::Date
             | ColType::Timestamp
+            | ColType::Duration
             | ColType::Uuid
     )
 }
@@ -325,7 +326,12 @@ fn is_filterable_payload_col(ty: ColType) -> bool {
 fn is_range_payload_col(ty: ColType) -> bool {
     matches!(
         ty,
-        ColType::I64 | ColType::U64 | ColType::F64 | ColType::Date | ColType::Timestamp
+        ColType::I64
+            | ColType::U64
+            | ColType::F64
+            | ColType::Date
+            | ColType::Timestamp
+            | ColType::Duration
     )
 }
 

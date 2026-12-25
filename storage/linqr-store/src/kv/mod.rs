@@ -101,7 +101,7 @@ pub fn encode_scalar_key(scalar: &Scalar, out: &mut Vec<u8>) -> bool {
             out.extend_from_slice(&ordered.to_be_bytes());
             true
         }
-        Scalar::Timestamp(us) => {
+        Scalar::Timestamp(us) | Scalar::Duration(us) => {
             out.push(0x01);
             let ordered = (*us as u64) ^ (1u64 << 63);
             out.extend_from_slice(&ordered.to_be_bytes());

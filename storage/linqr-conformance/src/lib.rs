@@ -160,6 +160,9 @@ pub enum CapabilityTag {
     /// Non-equijoin inner and left outer joins (`on` predicates with inequalities, ranges, or mixed
     /// equijoin + residual predicates evaluated before `LEFT JOIN` null-padding).
     NonEquiOuterJoin,
+    /// Signed microsecond [`Duration`](linqr::Duration) columns, ordering, checked `Duration` and
+    /// `Timestamp` arithmetic, aggregates, and `Vec<Duration>`.
+    DurationColumn,
 }
 
 impl CapabilityTag {
@@ -210,6 +213,7 @@ impl CapabilityTag {
         CapabilityTag::GroupWindow,
         CapabilityTag::ArrayColumn,
         CapabilityTag::NonEquiOuterJoin,
+        CapabilityTag::DurationColumn,
     ];
 }
 
@@ -410,6 +414,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     suites::vector(driver, &mut outcomes);
     suites::group_window(driver, &mut outcomes, &seed);
     suites::array(driver, &mut outcomes);
+    suites::duration(driver, &mut outcomes);
 
     // Compute the verified capability matrix and check the mandatory baseline.
     let mut cap_states: BTreeMap<CapabilityTag, bool> = BTreeMap::new();

@@ -183,6 +183,9 @@ impl Summable for f32 {
 impl Summable for crate::value::Decimal {
     type Total = crate::value::Decimal;
 }
+impl Summable for crate::value::Duration {
+    type Total = crate::value::Duration;
+}
 
 /// The type a sum is held in.
 pub trait SumTotal: ColumnType + Copy {
@@ -213,6 +216,25 @@ impl SumTotal for i64 {
     #[inline]
     fn finish_acc(acc: Self::Acc) -> Result<Self, EvalError> {
         i64::try_from(acc).map_err(|_| EvalError::ArithmeticOverflow)
+    }
+}
+impl SumTotal for crate::value::Duration {
+    type Acc = i128;
+    const ZERO_ACC: Self::Acc = 0;
+    const KIND: ValueKind = ValueKind::Duration;
+    #[inline]
+    fn add_acc(acc: Self::Acc, value: &Scalar) -> Option<Self::Acc> {
+        match value {
+            Scalar::Null => Some(acc),
+            Scalar::Duration(v) => acc.checked_add(i128::from(*v)),
+            other => panic!("expected a duration, got {:?}", other.kind()),
+        }
+    }
+    #[inline]
+    fn finish_acc(acc: Self::Acc) -> Result<Self, EvalError> {
+        i64::try_from(acc)
+            .map(crate::value::Duration::from_micros)
+            .map_err(|_| EvalError::ArithmeticOverflow)
     }
 }
 impl SumTotal for f64 {
