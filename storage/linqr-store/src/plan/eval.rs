@@ -106,12 +106,10 @@ pub fn restore_output_enums(template: &PhysicalTemplate, rows: &mut [Vec<Scalar>
                 continue;
             };
             match cell {
-                Scalar::Sym(s)
-                    if !std::ptr::eq(s.variants, variants)
-                        && s.variants != variants
-                        && let Some(restored) = enum_value(EnumMeta { variants }, s.name()) =>
-                {
-                    *cell = restored;
+                Scalar::Sym(s) if !std::ptr::eq(s.variants, variants) && s.variants != variants => {
+                    if let Some(restored) = enum_value(EnumMeta { variants }, s.name()) {
+                        *cell = restored;
+                    }
                 }
                 Scalar::Array(items) => {
                     for item in items.iter_mut() {
