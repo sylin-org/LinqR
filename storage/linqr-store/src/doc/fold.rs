@@ -6,8 +6,9 @@ use super::{
     lit_i64, lit_str, null, present,
 };
 use crate::plan::{
-    AggregateOp, ArithOp, ExprId, ExprNode, GroupSlot, GroupSpec, PhysicalOrdering, PhysicalWindow,
-    ProjectionShape, QueryBlock, SortSpec, ValueKind, ValueType, expression_is_fallible,
+    AggregateOp, AnalyticSlot, AnalyticSpec, ArithOp, ExprId, ExprNode, FrameBound, GroupSegment,
+    GroupSlot, GroupSpec, PhysicalOrdering, PhysicalWindow, ProjectionShape, QueryBlock, SortDir,
+    SortSpec, ValueKind, ValueType, WindowFrame, WindowOp, expression_is_fallible,
 };
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -660,6 +661,276 @@ impl Cx<'_> {
         self.compile_fold_pipeline(&spec.keys, &spec.slots, &out_names, true, order, out)
     }
 
+    pub(crate) fn compile_analytic_stage(
+        &self,
+        spec: &AnalyticSpec,
+        out: &mut Vec<DocVal>,
+    ) -> Result<(), DocShapeRefusal> {
+        let has_rank = spec.slots.iter().any(|s| {
+            matches!(
+                s,
+                AnalyticSlot::Window(WindowOp::Rank | WindowOp::DenseRank)
+            )
+        });
+        if !self.dialect.sub_ms_timestamps && has_rank && spec.order_by.len() > 1 {
+            return Err(DocShapeRefusal::Operator(
+                "multi-key rank/dense_rank in MongoDB $setWindowFields",
+            ));
+        }
+        if spec
+            .order_by
+            .iter()
+            .any(|k| self.ty(k.expr).kind == ValueKind::Bytes)
+        {
+            self.record_bytes_order("analytic window order by a byte string");
+        }
+
+        // Pre-compute temporary sort keys and row slots before `$setWindowFields`.
+        let mut pre_set: Vec<(Cow<'static, str>, DocVal)> = Vec::new();
+        let mut sort_doc: Vec<(Cow<'static, str>, DocVal)> = Vec::new();
+        for (i, k) in spec.order_by.iter().enumerate() {
+            let fname = format!("{}ws{i}", self.syn);
+            let dir = match k.dir {
+                SortDir::Asc => lit_i32(1),
+                SortDir::Desc => lit_i32(-1),
+            };
+            pre_set.push((Cow::Owned(fname.clone()), self.ranked(k.expr)));
+            sort_doc.push((Cow::Owned(fname), dir));
+        }
+        if sort_doc.is_empty() {
+            sort_doc.push((Cow::Borrowed("_id"), lit_i32(1)));
+        }
+
+        let part_expr = if spec.partition_by.is_empty() {
+            None
+        } else if spec.partition_by.len() == 1 {
+            Some(self.group_key_expr(spec.partition_by[0]))
+        } else {
+            Some(DocVal::Doc(
+                spec.partition_by
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &k)| (Cow::Owned(format!("k{i}")), self.group_key_expr(k)))
+                    .collect(),
+            ))
+        };
+
+        let gen_id = spec.generation;
+        let doc_bound = |b: FrameBound| match b {
+            FrameBound::UnboundedPreceding | FrameBound::UnboundedFollowing => lit_str("unbounded"),
+            FrameBound::Preceding(0) | FrameBound::Following(0) | FrameBound::CurrentRow => {
+                lit_str("current")
+            }
+            FrameBound::Preceding(n) => lit_i64(-(n as i64)),
+            FrameBound::Following(n) => lit_i64(n as i64),
+        };
+        let win_doc = |frame: WindowFrame| {
+            d([(
+                "documents",
+                arr([doc_bound(frame.start), doc_bound(frame.end)]),
+            )])
+        };
+
+        let mut win_outputs: Vec<(Cow<'static, str>, DocVal)> = Vec::new();
+        let mut post_project: Vec<(Cow<'static, str>, DocVal)> =
+            vec![(Cow::Borrowed("_id"), lit_i32(1))];
+
+        for (i, slot) in spec.slots.iter().enumerate() {
+            let out_name = format!("{}g{gen_id}_{i}", self.syn);
+            let raw_name = format!("{}wa{gen_id}_{i}", self.syn);
+            match *slot {
+                AnalyticSlot::Row(e) => {
+                    pre_set.push((Cow::Owned(raw_name.clone()), self.agg(e)));
+                    post_project.push((Cow::Owned(out_name), lit_str(format!("${raw_name}"))));
+                }
+                AnalyticSlot::Window(WindowOp::RowNumber) => {
+                    // MongoDB's `$documentNumber` rejects multi-key `sortBy`, whereas a
+                    // running `$count` over `documents: ["unbounded", "current"]` equals
+                    // `1..=N` for any number of sort keys.
+                    let op = if sort_doc.len() == 1 {
+                        d([("$documentNumber", d([]))])
+                    } else {
+                        d([("$count", d([])), ("window", win_doc(WindowFrame::RUNNING))])
+                    };
+                    win_outputs.push((Cow::Owned(raw_name.clone()), op));
+                    post_project.push((Cow::Owned(out_name), lit_str(format!("${raw_name}"))));
+                }
+                AnalyticSlot::Window(WindowOp::Rank) => {
+                    if spec.order_by.is_empty() {
+                        post_project.push((Cow::Owned(out_name), lit_i64(1)));
+                    } else {
+                        win_outputs.push((Cow::Owned(raw_name.clone()), d([("$rank", d([]))])));
+                        post_project.push((Cow::Owned(out_name), lit_str(format!("${raw_name}"))));
+                    }
+                }
+                AnalyticSlot::Window(WindowOp::DenseRank) => {
+                    if spec.order_by.is_empty() {
+                        post_project.push((Cow::Owned(out_name), lit_i64(1)));
+                    } else {
+                        win_outputs
+                            .push((Cow::Owned(raw_name.clone()), d([("$denseRank", d([]))])));
+                        post_project.push((Cow::Owned(out_name), lit_str(format!("${raw_name}"))));
+                    }
+                }
+                AnalyticSlot::Window(WindowOp::Lag { expr, offset }) => {
+                    let by = -(i64::try_from(offset)
+                        .map_err(|_| DocShapeRefusal::Operator("window lag offset exceeds i64"))?);
+                    win_outputs.push((
+                        Cow::Owned(raw_name.clone()),
+                        d([(
+                            "$shift",
+                            d([
+                                ("output", self.agg(expr)),
+                                ("by", lit_i64(by)),
+                                ("default", null()),
+                            ]),
+                        )]),
+                    ));
+                    post_project.push((Cow::Owned(out_name), lit_str(format!("${raw_name}"))));
+                }
+                AnalyticSlot::Window(WindowOp::Lead { expr, offset }) => {
+                    let by = i64::try_from(offset)
+                        .map_err(|_| DocShapeRefusal::Operator("window lead offset exceeds i64"))?;
+                    win_outputs.push((
+                        Cow::Owned(raw_name.clone()),
+                        d([(
+                            "$shift",
+                            d([
+                                ("output", self.agg(expr)),
+                                ("by", lit_i64(by)),
+                                ("default", null()),
+                            ]),
+                        )]),
+                    ));
+                    post_project.push((Cow::Owned(out_name), lit_str(format!("${raw_name}"))));
+                }
+                AnalyticSlot::Window(WindowOp::Count(frame)) => {
+                    win_outputs.push((
+                        Cow::Owned(raw_name.clone()),
+                        d([("$count", d([])), ("window", win_doc(frame))]),
+                    ));
+                    post_project.push((
+                        Cow::Owned(out_name),
+                        d([(
+                            "$ifNull",
+                            arr([lit_str(format!("${raw_name}")), lit_i64(0)]),
+                        )]),
+                    ));
+                }
+                AnalyticSlot::Window(WindowOp::Sum { expr, total, frame }) => {
+                    let input = self.ty(expr);
+                    if (input.kind != total && input.kind != ValueKind::Null)
+                        || !matches!(
+                            total,
+                            ValueKind::I64
+                                | ValueKind::U64
+                                | ValueKind::F64
+                                | ValueKind::Decimal
+                                | ValueKind::Duration
+                        )
+                    {
+                        return Err(DocShapeRefusal::Operator("sum of a non-numeric expression"));
+                    }
+                    let elem = self.numeric(expr);
+                    win_outputs.push((
+                        Cow::Owned(raw_name.clone()),
+                        d([("$sum", elem), ("window", win_doc(frame))]),
+                    ));
+                    let raw_ref = lit_str(format!("${raw_name}"));
+                    let default_zero = match total {
+                        ValueKind::F64 => lit_f64(0.0),
+                        _ => decimal_lit("0"),
+                    };
+                    let non_null = d([("$ifNull", arr([raw_ref, default_zero]))]);
+                    let checked = match total {
+                        ValueKind::F64 => finite(non_null, OVERFLOW_TAG),
+                        ValueKind::Decimal => with_vars(
+                            d([("dec_r", non_null)]),
+                            check_decimal_domain(lit_bool(true)),
+                        ),
+                        _ => finish_sum(non_null, total),
+                    };
+                    post_project.push((Cow::Owned(out_name), checked));
+                }
+                AnalyticSlot::Window(
+                    op @ (WindowOp::Min { expr, frame } | WindowOp::Max { expr, frame }),
+                ) => {
+                    if self.ty(expr).kind == ValueKind::Bytes {
+                        self.record_bytes_order("min or max over a byte string");
+                    }
+                    let mop = if matches!(op, WindowOp::Max { .. }) {
+                        "$max"
+                    } else {
+                        "$min"
+                    };
+                    if let Some(meta) = self.ty(expr).enum_meta() {
+                        let names =
+                            DocVal::Arr(meta.variants.iter().map(|v| lit_str(*v)).collect());
+                        let e = self.agg(expr);
+                        let ranked = cond(
+                            present(e.clone()),
+                            d([("$indexOfArray", arr([names.clone(), e]))]),
+                            null(),
+                        );
+                        win_outputs.push((
+                            Cow::Owned(raw_name.clone()),
+                            d([(mop, ranked), ("window", win_doc(frame))]),
+                        ));
+                        let r_ref = lit_str(format!("${raw_name}"));
+                        post_project.push((
+                            Cow::Owned(out_name),
+                            cond(
+                                present(r_ref.clone()),
+                                d([("$arrayElemAt", arr([names, r_ref]))]),
+                                null(),
+                            ),
+                        ));
+                    } else {
+                        win_outputs.push((
+                            Cow::Owned(raw_name.clone()),
+                            d([(mop, self.agg(expr)), ("window", win_doc(frame))]),
+                        ));
+                        post_project.push((Cow::Owned(out_name), lit_str(format!("${raw_name}"))));
+                    }
+                }
+                AnalyticSlot::Window(WindowOp::Avg { expr, frame }) => {
+                    let elem = self.numeric(expr);
+                    win_outputs.push((
+                        Cow::Owned(raw_name.clone()),
+                        d([("$avg", elem), ("window", win_doc(frame))]),
+                    ));
+                    let raw_ref = lit_str(format!("${raw_name}"));
+                    post_project.push((
+                        Cow::Owned(out_name),
+                        cond(
+                            present(raw_ref.clone()),
+                            finite(d([("$toDouble", raw_ref)]), OVERFLOW_TAG),
+                            null(),
+                        ),
+                    ));
+                }
+                AnalyticSlot::Window(_) => {
+                    return Err(DocShapeRefusal::Operator("unsupported analytic window op"));
+                }
+            }
+        }
+
+        if !pre_set.is_empty() {
+            out.push(d([("$set", DocVal::Doc(pre_set))]));
+        }
+        if !win_outputs.is_empty() {
+            let mut swf_doc: Vec<(Cow<'static, str>, DocVal)> = Vec::new();
+            if let Some(part) = part_expr {
+                swf_doc.push((Cow::Borrowed("partitionBy"), part));
+            }
+            swf_doc.push((Cow::Borrowed("sortBy"), DocVal::Doc(sort_doc)));
+            swf_doc.push((Cow::Borrowed("output"), DocVal::Doc(win_outputs)));
+            out.push(d([("$setWindowFields", DocVal::Doc(swf_doc))]));
+        }
+        out.push(d([("$project", DocVal::Doc(post_project))]));
+        Ok(())
+    }
+
     fn capture_items(&self, cap: FoldCaptures) -> DocVal {
         let mut items = Vec::with_capacity(cap.fields.len() + cap.group_slots.len());
         for f in cap.fields {
@@ -1132,7 +1403,7 @@ impl Cx<'_> {
 
     pub(crate) fn counted_projection(
         &self,
-        last_group: Option<&GroupSpec>,
+        last_group: Option<&GroupSegment>,
         shape: &ProjectionShape,
         order: &[SortSpec],
         out: &mut Vec<DocVal>,
@@ -1140,8 +1411,8 @@ impl Cx<'_> {
         let (row, projected) = match shape {
             ProjectionShape::AllEntityColumns => {
                 if let Some(last_seg) = last_group {
-                    let g = last_seg.generation;
-                    let width = last_seg.slots.len();
+                    let g = last_seg.generation();
+                    let width = last_seg.slot_count();
                     let doc_fields: Vec<(Cow<'static, str>, DocVal)> = (0..width)
                         .map(|i| {
                             (

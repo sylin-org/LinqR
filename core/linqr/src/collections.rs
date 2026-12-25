@@ -404,37 +404,70 @@ pub(crate) fn grouped_population<S: MemSource>(
 ) -> Result<(u16, Vec<Vec<Scalar>>), EvalError> {
     source.validate_input()?;
     plan.validate()?;
-    use crate::ir::{GroupFold, LogicalStage, select_scalar_rows};
+    use crate::ir::{GroupFold, LogicalStage, eval_analytic_by, eval_expr, select_scalar_rows};
     let group_pos = plan
         .stages()
         .iter()
-        .position(|s| matches!(s, LogicalStage::Group(_)))
-        .expect("grouped plan");
-    let LogicalStage::Group(spec) = &plan.stages()[group_pos] else {
-        unreachable!()
-    };
+        .position(|s| matches!(s, LogicalStage::Group(_) | LogicalStage::Analytic(_)))
+        .expect("grouped or analytic plan");
     let arena = plan.arena();
-    let mut fold = GroupFold::new(&arena.nodes, &arena.params, spec);
-    if let Some(observe) = on_scanned {
-        let prefix = prefix_before_group(plan, group_pos);
-        prepared::observe(source, &prefix, |event| {
-            match event {
-                prepared::ScanEvent::Scanned(n) => observe(n),
-                prepared::ScanEvent::Selected(item) => fold.observe_entity(item.borrow())?,
+    let (first_gen, first_rows) = match &plan.stages()[group_pos] {
+        LogicalStage::Group(spec) => {
+            let mut fold = GroupFold::new(&arena.nodes, &arena.params, spec);
+            if let Some(observe) = on_scanned {
+                let prefix = prefix_before_group(plan, group_pos);
+                prepared::observe(source, &prefix, |event| {
+                    match event {
+                        prepared::ScanEvent::Scanned(n) => observe(n),
+                        prepared::ScanEvent::Selected(item) => {
+                            fold.observe_entity(item.borrow())?
+                        }
+                    }
+                    Ok(())
+                })?;
+            } else if group_pos == 0 {
+                source.try_for_each_item(|item| fold.observe_entity(item.borrow()))?;
+            } else {
+                let prefix = prefix_before_group(plan, group_pos);
+                visit_selected(source, &prefix, |item| fold.observe_entity(item.borrow()))?;
             }
-            Ok(())
-        })?;
-    } else if group_pos == 0 {
-        source.try_for_each_item(|item| fold.observe_entity(item.borrow()))?;
-    } else {
-        let prefix = prefix_before_group(plan, group_pos);
-        visit_selected(source, &prefix, |item| fold.observe_entity(item.borrow()))?;
-    }
+            (spec.generation, fold.finish()?)
+        }
+        LogicalStage::Analytic(spec) => {
+            let mut items = Vec::new();
+            if let Some(observe) = on_scanned {
+                let prefix = prefix_before_group(plan, group_pos);
+                prepared::observe(source, &prefix, |event| {
+                    match event {
+                        prepared::ScanEvent::Scanned(n) => observe(n),
+                        prepared::ScanEvent::Selected(item) => items.push(item),
+                    }
+                    Ok(())
+                })?;
+            } else if group_pos == 0 {
+                source.try_for_each_item(|item| {
+                    items.push(item);
+                    Ok(())
+                })?;
+            } else {
+                let prefix = prefix_before_group(plan, group_pos);
+                visit_selected(source, &prefix, |item| {
+                    items.push(item);
+                    Ok(())
+                })?;
+            }
+            let rows = eval_analytic_by(items, spec, |id, item| {
+                eval_expr(&arena.nodes, &arena.params, id, item.borrow())
+            })?;
+            (spec.generation, rows)
+        }
+        _ => unreachable!(),
+    };
     let (generation, rows) = select_scalar_rows(
         arena,
         &plan.stages()[group_pos + 1..],
-        Some(spec.generation),
-        fold.finish()?,
+        Some(first_gen),
+        first_rows,
         limit,
     )?;
     Ok((generation.expect("grouped input"), rows))
@@ -584,7 +617,7 @@ pub(crate) fn mem_facts<S: MemSource>(source: &S, plan: &LogicalPlan<S::Entity>)
                         upper = Some(0);
                     }
                 }
-                LogicalStage::Sort(_) => {}
+                LogicalStage::Sort(_) | LogicalStage::Analytic(_) => {}
                 LogicalStage::Skip(n) => upper = upper.map(|limit| limit.saturating_sub(*n)),
                 LogicalStage::Take(n) => upper = Some(upper.map_or(*n, |limit| limit.min(*n))),
             }

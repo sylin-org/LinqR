@@ -43,6 +43,8 @@ pub enum LogicalStage {
     Group(GroupSpec),
     /// Partitions rows by key, optionally sorts each partition, and slices a per-group window.
     GroupWindow(GroupWindowSpec),
+    /// Enriches every surviving row with partition/order-based analytic window functions.
+    Analytic(AnalyticSpec),
 }
 
 impl LogicalStage {
@@ -66,6 +68,7 @@ impl LogicalStage {
             Self::Take(n) => Self::Take(*n),
             Self::Group(spec) => Self::Group(spec.remap(offset, map)),
             Self::GroupWindow(spec) => Self::GroupWindow(spec.remap(map)),
+            Self::Analytic(spec) => Self::Analytic(spec.remap(offset, map)),
         }
     }
 
@@ -76,6 +79,7 @@ impl LogicalStage {
             Self::Sort(keys) => keys.iter().any(|k| arena.can_error(k.expr)),
             Self::Group(group) => group.can_error(arena),
             Self::GroupWindow(window) => window.can_error(arena),
+            Self::Analytic(analytic) => analytic.can_error(arena),
             Self::Skip(_) | Self::Take(_) => false,
         }
     }
@@ -94,7 +98,7 @@ impl LogicalStage {
             if stage.checked(arena)
                 || matches!(
                     stage,
-                    Self::Skip(1..) | Self::Take(_) | Self::GroupWindow(_)
+                    Self::Skip(1..) | Self::Take(_) | Self::GroupWindow(_) | Self::Analytic(_)
                 )
                 || (pending_check && matches!(stage, Self::Sort(_)))
             {
@@ -102,7 +106,9 @@ impl LogicalStage {
             }
             match stage {
                 Self::Filter(_) => pending_check |= stage.checked(arena),
-                Self::Sort(_) | Self::Group(_) | Self::GroupWindow(_) => pending_check = false,
+                Self::Sort(_) | Self::Group(_) | Self::GroupWindow(_) | Self::Analytic(_) => {
+                    pending_check = false
+                }
                 _ => {}
             }
         }
@@ -347,6 +353,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
                 .iter()
                 .filter_map(|s| match s {
                     LogicalStage::Group(spec) => Some(spec.generation + 1),
+                    LogicalStage::Analytic(spec) => Some(spec.generation + 1),
                     _ => None,
                 })
                 .max()
@@ -987,6 +994,19 @@ impl<T: Queryable> LogicalPlan<T> {
                         read(key.expr, ColumnUsage::Sort);
                     }
                 }
+                LogicalStage::Analytic(spec) => {
+                    for &key in &spec.partition_by {
+                        read(key, ColumnUsage::Sort);
+                    }
+                    for key in &spec.order_by {
+                        read(key.expr, ColumnUsage::Sort);
+                    }
+                    for slot in &spec.slots {
+                        if let Some(expr) = slot.expr() {
+                            read(expr, ColumnUsage::Project);
+                        }
+                    }
+                }
                 LogicalStage::Skip(_) | LogicalStage::Take(_) => {}
             }
         }
@@ -1023,17 +1043,19 @@ impl<T: Queryable> LogicalPlan<T> {
             ExprNode::GroupSlot {
                 generation, slot, ..
             } => {
-                let Some(group) = self.stages().iter().rev().find_map(|stage| match stage {
-                    LogicalStage::Group(g) if g.generation == *generation => Some(g),
+                let operand = self.stages().iter().rev().find_map(|stage| match stage {
+                    LogicalStage::Group(g) if g.generation == *generation => {
+                        match g.slots.get(usize::from(*slot)) {
+                            Some(GroupSlot::Key(k)) => g.keys.get(*k).copied(),
+                            Some(GroupSlot::Aggregate(op)) => op.expr(),
+                            None => None,
+                        }
+                    }
+                    LogicalStage::Analytic(a) if a.generation == *generation => {
+                        a.slots.get(usize::from(*slot)).and_then(|s| s.expr())
+                    }
                     _ => None,
-                }) else {
-                    return;
-                };
-                let operand = match group.slots.get(usize::from(*slot)) {
-                    Some(GroupSlot::Key(k)) => group.keys.get(*k).copied(),
-                    Some(GroupSlot::Aggregate(op)) => op.expr(),
-                    None => None,
-                };
+                });
                 if let Some(id) = operand {
                     self.visit_column_expr(id, usage, visit);
                 }
@@ -1072,14 +1094,14 @@ impl<T: Queryable> LogicalPlan<T> {
             .any(|s| matches!(s, LogicalStage::Skip(_) | LogicalStage::Take(_)))
     }
 
-    /// True if any stage in this plan performs a `group_by` fold.
+    /// True if any stage in this plan performs a `group_by` fold or analytic window.
     pub fn has_group(&self) -> bool {
         match &self.snapshot {
             Snapshot::Inline { .. } => false,
             Snapshot::Built(data) => data
                 .stages
                 .iter()
-                .any(|s| matches!(s, LogicalStage::Group(_))),
+                .any(|s| matches!(s, LogicalStage::Group(_) | LogicalStage::Analytic(_))),
         }
     }
 
@@ -1262,6 +1284,17 @@ impl<T: Queryable> LogicalPlan<T> {
                     {
                         has_nondeterministic_window = true;
                     }
+                    keys.clear();
+                    keys_unique = false;
+                    state = if initial == OrderState::TotalOrder && state == OrderState::TotalOrder
+                    {
+                        OrderState::TotalOrder
+                    } else {
+                        OrderState::UnorderedBag
+                    };
+                }
+                LogicalStage::Analytic(_) => {
+                    domain = UniqueDomain::Entity(&[]);
                     keys.clear();
                     keys_unique = false;
                     state = if initial == OrderState::TotalOrder && state == OrderState::TotalOrder

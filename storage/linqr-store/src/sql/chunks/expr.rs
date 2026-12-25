@@ -1138,7 +1138,7 @@ fn emit_expr_at(
     Ok(())
 }
 
-fn emit_binary(
+pub(super) fn emit_binary(
     ctx: &ExprCtx<'_>,
     dialect: RelationalDialect,
     id: ExprId,
@@ -1216,7 +1216,7 @@ pub(super) fn render_binary(
     Ok(out)
 }
 
-fn emit_ranked(
+pub(super) fn emit_ranked(
     ctx: &ExprCtx<'_>,
     dialect: RelationalDialect,
     id: ExprId,

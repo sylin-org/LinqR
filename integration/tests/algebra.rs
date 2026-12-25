@@ -2682,3 +2682,141 @@ fn proptest_duration_oracles_agree() {
         prop_assert_eq!(grouped.on(rb).all().unwrap(), expected_g);
     });
 }
+
+#[test]
+fn proptest_analytic_window_oracles_agree() {
+    use linqr::FrameBound;
+
+    let sqlite = Sqlite::in_memory().unwrap().blocking();
+    let sq_owned = sqlite.create_table_named::<Product>("products").unwrap();
+    let sq = &sq_owned;
+
+    let jsondoc = JsonDoc::new();
+    let jd_owned = jsondoc.collection_named::<Product>("products");
+    let jd = &jd_owned;
+
+    let parquet = linqr_parquet::Parquet::with_row_group_size(3);
+    let pq_owned = parquet.dataset_named::<Product>("products");
+    let pq = &pq_owned;
+
+    let redb = linqr_redb::Redb::in_memory().unwrap();
+    let rb_owned = redb.table_named::<Product>("products");
+    let rb = &rb_owned;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mongo = mongo_database().map(|db| live::Fixture::new(&db));
+    let pg = linqr_live::postgres::discover_uri().map(|uri| {
+        linqr_live::postgres::Fixture::connect(&rt, &uri)
+            .expect("reachable PostgreSQL must open a test pool")
+    });
+    assert!(
+        pg.is_some() || std::env::var_os("LINQR_REQUIRE_LIVE_DATABASES").is_none(),
+        "the live property gate requires PostgreSQL"
+    );
+
+    let row_strat = (prop_oneof![Just("A"), Just("B"), Just("C")], -500i64..=500);
+
+    proptest!(algebra_config(), |(
+        raw_rows in prop::collection::vec(row_strat, 0..=10),
+        max_rn in 1u64..=4,
+    )| {
+        let rows: Vec<Product> = raw_rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, (cat, price))| Product {
+                id: (i + 1) as u64,
+                tenant_id: 1,
+                name: format!("item-{i}"),
+                category: cat.to_owned(),
+                available: i % 2 == 0,
+                featured: false,
+                adult_only: false,
+                tier: Tier::Standard,
+                price,
+                discount: None,
+                tag: None,
+            })
+            .collect();
+
+        sqlite.replace_rows_named("products", &rows).unwrap();
+        jsondoc.replace_named("products", &rows).unwrap();
+        parquet.replace_named("products", &rows).unwrap();
+        redb.replace_named("products", &rows).unwrap();
+
+        let p_c = Product::plan()
+            .window_by(|p| p.category)
+            .order_by(|p| (p.price, p.id))
+            .select(|w| {
+                let win = w.rows(FrameBound::Preceding(1), FrameBound::CurrentRow);
+                (
+                    w.id,
+                    w.row_number(),
+                    w.lag(w.price, 1),
+                    w.lead(w.price, 1),
+                    w.running_sum(w.price),
+                    win.sum(w.price),
+                    w.partition().count(),
+                )
+            })
+            .query(move |r| r.1 <= max_rn)
+            .order_by(|r| r.0);
+
+        let p_q = Product::plan()
+            .window_by(q!(|p| p.category))
+            .order_by(q!(|p| (p.price, p.id)))
+            .select(|w| {
+                let price = w.value(q!(|p| p.price));
+                let win = w.rows(FrameBound::Preceding(1), FrameBound::CurrentRow);
+                (
+                    w.value(q!(|p| p.id)),
+                    w.row_number(),
+                    w.lag(price, 1),
+                    w.lead(price, 1),
+                    w.running_sum(price),
+                    win.sum(price),
+                    w.partition().count(),
+                )
+            })
+            .query(q!(|r| r.1 <= max_rn))
+            .order_by(q!(|r| r.0));
+
+        let expected = p_c.on(&rows).all().unwrap();
+        prop_assert_eq!(p_q.on(&rows).all().unwrap(), expected.clone());
+        prop_assert_eq!(p_c.on(sq).all().unwrap(), expected.clone());
+        prop_assert_eq!(p_q.on(sq).all().unwrap(), expected.clone());
+        prop_assert_eq!(p_c.on(jd).all().unwrap(), expected.clone());
+        prop_assert_eq!(p_c.on(pq).all().unwrap(), expected.clone());
+        prop_assert_eq!(p_c.on(rb).all().unwrap(), expected.clone());
+
+        let rank_plan = Product::plan()
+            .window_by(|p| p.category)
+            .order_by(|p| p.price)
+            .select(|w| (w.id, w.rank(), w.dense_rank()))
+            .order_by(|r| r.0);
+        let expected_rank = rank_plan.on(&rows).all().unwrap();
+        prop_assert_eq!(rank_plan.on(sq).all().unwrap(), expected_rank.clone());
+        prop_assert_eq!(rank_plan.on(jd).all().unwrap(), expected_rank.clone());
+        prop_assert_eq!(rank_plan.on(pq).all().unwrap(), expected_rank.clone());
+        prop_assert_eq!(rank_plan.on(rb).all().unwrap(), expected_rank.clone());
+
+        if let Some(pg_fix) = &pg {
+            let ds = pg_fix.load(0, &rows).unwrap();
+            let (pg_win, pg_rank) = rt.block_on(async {
+                let a = p_c.on(&ds).all().await.unwrap();
+                let b = rank_plan.on(&ds).all().await.unwrap();
+                (a, b)
+            });
+            prop_assert_eq!(pg_win, expected.clone());
+            prop_assert_eq!(pg_rank, expected_rank.clone());
+        }
+
+        if let Some(m_fix) = &mongo {
+            let ds = m_fix.load(&rows).unwrap();
+            prop_assert_eq!(p_c.on(&ds).all().unwrap(), expected);
+            prop_assert_eq!(rank_plan.on(&ds).all().unwrap(), expected_rank);
+        }
+    });
+}

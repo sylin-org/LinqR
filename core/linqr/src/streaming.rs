@@ -31,7 +31,9 @@ impl<T: Queryable> StreamingStages<T> {
                 LogicalStage::Filter(_) | LogicalStage::Skip(_) | LogicalStage::Take(_) => {}
                 LogicalStage::Sort(_) => return Err(StreamBarrier::Sort),
                 LogicalStage::Group(spec) if spec.distinct => return Err(StreamBarrier::Distinct),
-                LogicalStage::Group(_) | LogicalStage::GroupWindow(_) => {
+                LogicalStage::Group(_)
+                | LogicalStage::GroupWindow(_)
+                | LogicalStage::Analytic(_) => {
                     return Err(StreamBarrier::Group);
                 }
             }

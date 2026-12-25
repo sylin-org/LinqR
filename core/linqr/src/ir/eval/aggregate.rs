@@ -460,15 +460,212 @@ pub(crate) fn select_scalar_rows(
             LogicalStage::GroupWindow(spec) => {
                 rows = window_by_group(rows, spec, value)?;
             }
+            LogicalStage::Analytic(spec) => {
+                rows = eval_analytic_by(rows, spec, value)?;
+                generation = Some(spec.generation);
+            }
             _ => unreachable!(),
         }
         stages = &stages[end + 1..];
     }
 }
 
+/// Evaluates an [`AnalyticSpec`] over arbitrary input rows `items` using `eval` to read expressions.
+pub fn eval_analytic_by<I, E: From<EvalError>>(
+    items: Vec<I>,
+    spec: &AnalyticSpec,
+    eval: impl Fn(ExprId, &I) -> Result<Scalar, E>,
+) -> Result<Vec<Vec<Scalar>>, E> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut index: HashMap<Vec<Scalar>, usize> = HashMap::new();
+    let mut buckets: Vec<Vec<I>> = Vec::new();
+    if spec.partition_by.is_empty() {
+        buckets.push(items);
+    } else {
+        for item in items {
+            let mut key = Vec::with_capacity(spec.partition_by.len());
+            for &k in &spec.partition_by {
+                key.push(eval(k, &item)?.checked()?);
+            }
+            let slot = if let Some(&slot) = index.get(&key) {
+                slot
+            } else {
+                let slot = buckets.len();
+                index.insert(key, slot);
+                buckets.push(Vec::new());
+                slot
+            };
+            buckets[slot].push(item);
+        }
+    }
+
+    let needs_rank = spec.slots.iter().any(|s| {
+        matches!(
+            s,
+            AnalyticSlot::Window(WindowOp::Rank | WindowOp::DenseRank)
+        )
+    });
+
+    let mut out = Vec::new();
+    for mut bucket in buckets {
+        if !spec.order_by.is_empty() {
+            sort_by_keys(&mut bucket, &spec.order_by, &eval)?;
+        }
+        let len = bucket.len();
+
+        let (ranks, dense_ranks) = if needs_rank {
+            let mut keys: Vec<Vec<Scalar>> = Vec::with_capacity(len);
+            for item in &bucket {
+                let mut k = Vec::with_capacity(spec.order_by.len());
+                for s in &spec.order_by {
+                    k.push(eval(s.expr, item)?.checked()?);
+                }
+                keys.push(k);
+            }
+            let mut r = vec![1u64; len];
+            let mut dr = vec![1u64; len];
+            for i in 1..len {
+                let tied = keys[i]
+                    .iter()
+                    .zip(&keys[i - 1])
+                    .all(|(a, b)| cmp_for_sort(a, b) == Ordering::Equal);
+                if tied {
+                    r[i] = r[i - 1];
+                    dr[i] = dr[i - 1];
+                } else {
+                    r[i] = (i + 1) as u64;
+                    dr[i] = dr[i - 1] + 1;
+                }
+            }
+            (r, dr)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        // Pre-evaluate every slot operand across the ordered partition once.
+        let mut slot_inputs: Vec<Vec<Scalar>> = Vec::with_capacity(spec.slots.len());
+        for slot in &spec.slots {
+            if let Some(expr) = slot.expr() {
+                let mut col = Vec::with_capacity(len);
+                for item in &bucket {
+                    col.push(eval(expr, item)?.checked()?);
+                }
+                slot_inputs.push(col);
+            } else {
+                slot_inputs.push(Vec::new());
+            }
+        }
+
+        let mut part_rows: Vec<Vec<Scalar>> = (0..len)
+            .map(|_| Vec::with_capacity(spec.slots.len()))
+            .collect();
+
+        for (slot_idx, slot) in spec.slots.iter().enumerate() {
+            let col = &slot_inputs[slot_idx];
+            match *slot {
+                AnalyticSlot::Row(_) => {
+                    for (i, row) in part_rows.iter_mut().enumerate() {
+                        row.push(col[i].clone());
+                    }
+                }
+                AnalyticSlot::Window(WindowOp::RowNumber) => {
+                    for (i, row) in part_rows.iter_mut().enumerate() {
+                        row.push(Scalar::U64((i + 1) as u64));
+                    }
+                }
+                AnalyticSlot::Window(WindowOp::Rank) => {
+                    for (i, row) in part_rows.iter_mut().enumerate() {
+                        row.push(Scalar::U64(ranks[i]));
+                    }
+                }
+                AnalyticSlot::Window(WindowOp::DenseRank) => {
+                    for (i, row) in part_rows.iter_mut().enumerate() {
+                        row.push(Scalar::U64(dense_ranks[i]));
+                    }
+                }
+                AnalyticSlot::Window(WindowOp::Lag { offset, .. }) => {
+                    for (i, row) in part_rows.iter_mut().enumerate() {
+                        let off = usize::try_from(offset).unwrap_or(usize::MAX);
+                        let val = i
+                            .checked_sub(off)
+                            .and_then(|src| col.get(src))
+                            .cloned()
+                            .unwrap_or(Scalar::Null);
+                        row.push(val);
+                    }
+                }
+                AnalyticSlot::Window(WindowOp::Lead { offset, .. }) => {
+                    for (i, row) in part_rows.iter_mut().enumerate() {
+                        let off = usize::try_from(offset).unwrap_or(usize::MAX);
+                        let val = i
+                            .checked_add(off)
+                            .and_then(|src| col.get(src))
+                            .cloned()
+                            .unwrap_or(Scalar::Null);
+                        row.push(val);
+                    }
+                }
+                AnalyticSlot::Window(
+                    op @ (WindowOp::Count(frame)
+                    | WindowOp::Sum { frame, .. }
+                    | WindowOp::Min { frame, .. }
+                    | WindowOp::Max { frame, .. }
+                    | WindowOp::Avg { frame, .. }),
+                ) => {
+                    let agg_op = match op {
+                        WindowOp::Count(_) => AggregateOp::Count,
+                        WindowOp::Sum { expr, total, .. } => AggregateOp::Sum { expr, total },
+                        WindowOp::Min { expr, .. } => AggregateOp::Min { expr },
+                        WindowOp::Max { expr, .. } => AggregateOp::Max { expr },
+                        WindowOp::Avg { expr, .. } => AggregateOp::Avg { expr },
+                        _ => unreachable!(),
+                    };
+                    for (i, row) in part_rows.iter_mut().enumerate() {
+                        let mut acc = AggregateAcc::from_op(agg_op);
+                        if let Some((lo, hi)) = frame_range(i, len, frame) {
+                            if matches!(agg_op, AggregateOp::Count) {
+                                for _ in lo..=hi {
+                                    acc.step_scalar(Scalar::Null)?;
+                                }
+                            } else {
+                                for item in &col[lo..=hi] {
+                                    acc.step_scalar(item.clone())?;
+                                }
+                            }
+                        }
+                        row.push(acc.finish()?);
+                    }
+                }
+            }
+        }
+        out.extend(part_rows);
+    }
+    Ok(out)
+}
+
+fn frame_range(i: usize, len: usize, frame: WindowFrame) -> Option<(usize, usize)> {
+    let ii = i as i128;
+    let max_i = (len as i128) - 1;
+    let resolve = |bound: FrameBound| match bound {
+        FrameBound::UnboundedPreceding => 0i128,
+        FrameBound::Preceding(n) => ii - i128::from(n),
+        FrameBound::CurrentRow => ii,
+        FrameBound::Following(n) => ii + i128::from(n),
+        FrameBound::UnboundedFollowing => max_i,
+    };
+    let lo = resolve(frame.start).max(0);
+    let hi = resolve(frame.end).min(max_i);
+    (lo <= hi).then_some((lo as usize, hi as usize))
+}
+
 impl LogicalStage {
     pub(crate) fn is_barrier(&self) -> bool {
-        matches!(self, Self::Sort(_) | Self::Group(_) | Self::GroupWindow(_))
+        matches!(
+            self,
+            Self::Sort(_) | Self::Group(_) | Self::GroupWindow(_) | Self::Analytic(_)
+        )
     }
 }
 

@@ -111,6 +111,7 @@ pub mod value;
 #[cfg(feature = "verify")]
 #[cfg_attr(docsrs, doc(cfg(feature = "verify")))]
 pub mod verify;
+pub mod window;
 
 /// Import the row derives, query operators, execution handles, and monitors with `use linqr::prelude::*;`.
 pub mod prelude {
@@ -126,8 +127,8 @@ pub mod prelude {
     pub use crate::guard::{Guard, Permit};
     pub use crate::inspect::ExplainSource;
     pub use crate::ir::{
-        CaptureError, Delta, EvalError, OrderState, Plan, Predicate, Projected, Rule, Scalar,
-        ScalarRow, SortDir, WholeRow,
+        CaptureError, Delta, EvalError, FrameBound, OrderState, Plan, Predicate, Projected, Rule,
+        Scalar, ScalarRow, SortDir, WholeRow, WindowFrame,
     };
     pub use crate::join::{AskInputs, IndexRelationships, Join, LeftJoin, On, Rel, With};
     pub use crate::monitor::{Monitor, Observe, Progress, RunFacts, RunReport};
@@ -147,6 +148,7 @@ pub mod prelude {
     #[cfg(feature = "verify")]
     #[cfg_attr(docsrs, doc(cfg(feature = "verify")))]
     pub use crate::verify::{Proof, Satisfiability};
+    pub use crate::window::{Window, WindowBy};
     #[cfg(feature = "guard")]
     #[cfg_attr(docsrs, doc(cfg(feature = "guard")))]
     pub use linqr_macros::guard;
@@ -163,8 +165,9 @@ pub use entity::{
 };
 pub use exec::{AsyncAdapter, ExecAsync, ExecSync, InMemory, SyncAdapter};
 pub use ir::{
-    AggregateOp, CaptureError, Delta, EvalError, GroupSlot, GroupSpec, Plan, Predicate, Projected,
-    Rule, ScalarRow, SortDir, VectorData, VectorMetric, WholeRow,
+    AggregateOp, AnalyticSlot, AnalyticSpec, CaptureError, Delta, EvalError, FrameBound, GroupSlot,
+    GroupSpec, Plan, Predicate, Projected, Rule, ScalarRow, SortDir, VectorData, VectorMetric,
+    WholeRow, WindowFrame, WindowOp,
 };
 pub use join::{Join, LeftJoin, On, Rel, With};
 #[cfg(feature = "guard")]
@@ -187,3 +190,4 @@ pub use rows::{
 pub use scoped::{ScopeExt, Scoped, Under};
 pub use seek::{Cursor, SeekError, SeekPage};
 pub use value::{Date, Decimal, Duration, Timestamp, Uuid, Vector};
+pub use window::{Window, WindowBy};

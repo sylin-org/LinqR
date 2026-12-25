@@ -159,6 +159,20 @@ impl IndexAdvisor {
                     }
                     seen_group = true;
                 }
+                LogicalStage::Analytic(spec) => {
+                    for &key_expr in &spec.partition_by {
+                        collector.visit_sort_expr(key_expr, SortDir::Asc);
+                    }
+                    for sort in &spec.order_by {
+                        collector.visit_sort_expr(sort.expr, sort.dir);
+                    }
+                    for slot in &spec.slots {
+                        if let Some(expr) = slot.expr() {
+                            collector.collect_fields(expr);
+                        }
+                    }
+                    seen_group = true;
+                }
                 LogicalStage::Skip(_) | LogicalStage::Take(_) => {}
             }
         }

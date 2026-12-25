@@ -1,4 +1,6 @@
 use super::*;
+use crate::SegmentOp;
+use linqr::ir::{AnalyticSlot, AnalyticSpec, FrameBound, WindowFrame, WindowOp};
 
 /// True when the block reading group `index` filters it with a predicate that can fail.
 pub(super) fn fails_after_group(
@@ -25,8 +27,9 @@ pub(super) fn compile_group_segment(
     alias_seq: &mut usize,
     binds: &mut Vec<BindRecipe>,
 ) -> Result<(), RelationalShapeRefusal> {
+    let saved_cols = current_cols.clone();
     let ctx = &ExprCtx {
-        base_cols: current_cols,
+        base_cols: &saved_cols,
         ..*ctx
     };
     let cols_sql = current_cols.join(", ");
@@ -81,7 +84,7 @@ pub(super) fn compile_group_segment(
         render_block_where(ctx, dialect, last_block, current_alias, alias_seq, binds)?
     };
 
-    let generation = seg.group.generation;
+    let generation = seg.generation();
 
     // A window over the whole result prevents a later predicate, LIMIT or scalar
     // terminal from skipping a checked group. A non-null marker consumes each
@@ -112,17 +115,36 @@ pub(super) fn compile_group_segment(
         source
     };
 
+    let group = match &seg.op {
+        SegmentOp::Group(g) => g,
+        SegmentOp::Analytic(spec) => {
+            return compile_analytic_segment(
+                ctx,
+                dialect,
+                spec,
+                fenced,
+                seg.must_evaluate,
+                current_from,
+                current_alias,
+                current_cols,
+                inline_where,
+                alias_seq,
+                binds,
+            );
+        }
+    };
+
     // Fast path for `.distinct()`: emit `SELECT DISTINCT` across all key expressions.
-    if seg.group.distinct && !seg.group.keys.is_empty() {
-        let mut select_slots = Vec::with_capacity(seg.group.slots.len());
-        let mut out_cols = Vec::with_capacity(seg.group.slots.len());
-        for (slot_idx, &slot) in seg.group.slots.iter().enumerate() {
+    if group.distinct && !group.keys.is_empty() {
+        let mut select_slots = Vec::with_capacity(group.slots.len());
+        let mut out_cols = Vec::with_capacity(group.slots.len());
+        for (slot_idx, &slot) in group.slots.iter().enumerate() {
             let GroupSlot::Key(k_idx) = slot else {
                 unreachable!("distinct GroupSpec contains only key slots");
             };
             let col_alias = format!("{}g{generation}_{slot_idx}", ctx.syn);
             let mut expr_chunks =
-                render_binary(ctx, dialect, seg.group.keys[k_idx], current_alias, binds)?;
+                render_binary(ctx, dialect, group.keys[k_idx], current_alias, binds)?;
             expr_chunks.push_raw(&format!(" AS {col_alias}"));
             select_slots.push(expr_chunks);
             out_cols.push(col_alias);
@@ -145,17 +167,16 @@ pub(super) fn compile_group_segment(
 
     // Pre-project any non-column group key expressions once so bound parameter placeholders are
     // never duplicated between SELECT and GROUP BY (required by PostgreSQL's GROUP BY validator).
-    let has_computed_key = seg
-        .group
+    let has_computed_key = group
         .keys
         .iter()
         .any(|&k| !matches!(ctx.node(k), ExprNode::Field(_) | ExprNode::GroupSlot { .. }));
     if has_computed_key {
-        let mut pre_select = Vec::with_capacity(current_cols.len() + seg.group.keys.len());
+        let mut pre_select = Vec::with_capacity(current_cols.len() + group.keys.len());
         for c in current_cols.iter() {
             pre_select.push(ChunkList::from_raw(format!("{current_alias}.{c}")));
         }
-        for (i, &k) in seg.group.keys.iter().enumerate() {
+        for (i, &k) in group.keys.iter().enumerate() {
             let mut kc = render_binary(ctx, dialect, k, current_alias, binds)?;
             kc.push_raw(&format!(" AS {}gk{i}", ctx.syn));
             pre_select.push(kc);
@@ -180,16 +201,16 @@ pub(super) fn compile_group_segment(
     let pg_checked = prepare_pg_nonassoc_sums(
         ctx,
         dialect,
-        seg.group
+        group
             .slots
             .iter()
             .enumerate()
-            .filter_map(|(i, s)| match s {
-                GroupSlot::Aggregate(op) => Some((i, *op)),
+            .filter_map(|(i, s)| match *s {
+                GroupSlot::Aggregate(op) => Some((i, op)),
                 GroupSlot::Key(_) => None,
             }),
         current_cols,
-        Some((&seg.group.keys, has_computed_key)),
+        Some((&group.keys, has_computed_key)),
         &last_block.ordering,
         current_from,
         current_alias,
@@ -198,16 +219,16 @@ pub(super) fn compile_group_segment(
         binds,
     )?;
 
-    let mut select_slots = Vec::with_capacity(seg.group.slots.len());
-    let mut out_cols = Vec::with_capacity(seg.group.slots.len());
-    for (slot_idx, &slot) in seg.group.slots.iter().enumerate() {
+    let mut select_slots = Vec::with_capacity(group.slots.len());
+    let mut out_cols = Vec::with_capacity(group.slots.len());
+    for (slot_idx, &slot) in group.slots.iter().enumerate() {
         let col_alias = format!("{}g{generation}_{slot_idx}", ctx.syn);
         let mut expr_chunks = match slot {
             GroupSlot::Key(k_idx) => {
                 if has_computed_key {
                     ChunkList::from_raw(format!("{current_alias}.{}gk{k_idx}", ctx.syn))
                 } else {
-                    render_binary(ctx, dialect, seg.group.keys[k_idx], current_alias, binds)?
+                    render_binary(ctx, dialect, group.keys[k_idx], current_alias, binds)?
                 }
             }
             GroupSlot::Aggregate(op) => render_aggregate_op(
@@ -226,8 +247,8 @@ pub(super) fn compile_group_segment(
         out_cols.push(col_alias);
     }
 
-    let mut group_keys = Vec::with_capacity(seg.group.keys.len());
-    for (k_idx, &k_expr) in seg.group.keys.iter().enumerate() {
+    let mut group_keys = Vec::with_capacity(group.keys.len());
+    for (k_idx, &k_expr) in group.keys.iter().enumerate() {
         if has_computed_key {
             group_keys.push(ChunkList::from_raw(format!(
                 "{current_alias}.{}gk{k_idx}",
@@ -256,6 +277,343 @@ pub(super) fn compile_group_segment(
     let next_alias = format!("_q{}", *alias_seq);
     *alias_seq += 1;
     *current_from = group_source(group_sql, &out_cols, &next_alias);
+    *current_alias = next_alias;
+    *current_cols = out_cols;
+    Ok(())
+}
+
+fn render_frame_bound(bound: FrameBound) -> String {
+    match bound {
+        FrameBound::UnboundedPreceding => "UNBOUNDED PRECEDING".to_owned(),
+        FrameBound::Preceding(0) | FrameBound::Following(0) | FrameBound::CurrentRow => {
+            "CURRENT ROW".to_owned()
+        }
+        FrameBound::Preceding(n) => format!("{n} PRECEDING"),
+        FrameBound::Following(n) => format!("{n} FOLLOWING"),
+        FrameBound::UnboundedFollowing => "UNBOUNDED FOLLOWING".to_owned(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_analytic_segment(
+    ctx: &ExprCtx<'_>,
+    dialect: RelationalDialect,
+    spec: &AnalyticSpec,
+    fenced: bool,
+    must_evaluate: bool,
+    current_from: &mut ChunkList,
+    current_alias: &mut String,
+    current_cols: &mut Vec<String>,
+    inline_where: Option<ChunkList>,
+    alias_seq: &mut usize,
+    binds: &mut Vec<BindRecipe>,
+) -> Result<(), RelationalShapeRefusal> {
+    let generation = spec.generation;
+    let render_over = |frame: Option<WindowFrame>,
+                       binds: &mut Vec<BindRecipe>|
+     -> Result<ChunkList, RelationalShapeRefusal> {
+        let mut over = ChunkList::from_raw(" OVER (");
+        let mut has_part = false;
+        if !spec.partition_by.is_empty() {
+            let mut pkeys = Vec::with_capacity(spec.partition_by.len());
+            for &k in &spec.partition_by {
+                pkeys.push(render_binary(ctx, dialect, k, current_alias, binds)?);
+            }
+            over.push_raw("PARTITION BY ");
+            over.append(ChunkList::join(pkeys, ", "));
+            has_part = true;
+        }
+        if !spec.order_by.is_empty() {
+            if has_part {
+                over.push_raw(" ");
+            }
+            let ord = PhysicalOrdering::By(spec.order_by.clone());
+            let mut order_chunks = ChunkList::new();
+            emit_order(ctx, dialect, &ord, current_alias, binds, &mut order_chunks)?;
+            over.push_raw("ORDER BY ");
+            over.append(order_chunks);
+            has_part = true;
+        }
+        if let Some(frame) = frame {
+            if has_part {
+                over.push_raw(" ");
+            }
+            over.push_raw(&format!(
+                "ROWS BETWEEN {} AND {}",
+                render_frame_bound(frame.start),
+                render_frame_bound(frame.end)
+            ));
+        }
+        over.push_raw(")");
+        Ok(over)
+    };
+
+    let mut select_slots = Vec::with_capacity(spec.slots.len());
+    let mut out_cols = Vec::with_capacity(spec.slots.len());
+    for (slot_idx, &slot) in spec.slots.iter().enumerate() {
+        let col_alias = format!("{}g{generation}_{slot_idx}", ctx.syn);
+        let mut expr_chunks = match slot {
+            AnalyticSlot::Row(e) => render_expr(ctx, dialect, e, current_alias, binds)?,
+            AnalyticSlot::Window(WindowOp::RowNumber) => {
+                let mut c = ChunkList::from_raw("ROW_NUMBER()");
+                c.append(render_over(None, binds)?);
+                c
+            }
+            AnalyticSlot::Window(WindowOp::Rank) => {
+                let mut c = ChunkList::from_raw("RANK()");
+                c.append(render_over(None, binds)?);
+                c
+            }
+            AnalyticSlot::Window(WindowOp::DenseRank) => {
+                let mut c = ChunkList::from_raw("DENSE_RANK()");
+                c.append(render_over(None, binds)?);
+                c
+            }
+            AnalyticSlot::Window(WindowOp::Lag { expr, offset }) => {
+                let mut c = ChunkList::from_raw("LAG(");
+                emit_expr(ctx, dialect, expr, current_alias, binds, &mut c)?;
+                c.push_raw(&format!(", {offset})"));
+                c.append(render_over(None, binds)?);
+                c
+            }
+            AnalyticSlot::Window(WindowOp::Lead { expr, offset }) => {
+                let mut c = ChunkList::from_raw("LEAD(");
+                emit_expr(ctx, dialect, expr, current_alias, binds, &mut c)?;
+                c.push_raw(&format!(", {offset})"));
+                c.append(render_over(None, binds)?);
+                c
+            }
+            AnalyticSlot::Window(WindowOp::Count(frame)) => {
+                let mut c = ChunkList::from_raw("COUNT(*)");
+                c.append(render_over(Some(frame), binds)?);
+                c
+            }
+            AnalyticSlot::Window(WindowOp::Sum { expr, total, frame }) => {
+                let input_kind = ctx.ty(expr).kind;
+                if !matches!(
+                    total,
+                    ValueKind::I64
+                        | ValueKind::U64
+                        | ValueKind::F64
+                        | ValueKind::Decimal
+                        | ValueKind::Duration
+                ) || (input_kind != total && input_kind != ValueKind::Null)
+                {
+                    return Err(RelationalShapeRefusal::SummaryShape);
+                }
+                match dialect {
+                    RelationalDialect::SqliteHeadless => {
+                        return Err(RelationalShapeRefusal::UncheckedStandaloneSum);
+                    }
+                    RelationalDialect::SqliteChecked => {
+                        let agg_fn = match total {
+                            ValueKind::I64 | ValueKind::Duration => sqlite_udf::SUM_I64,
+                            ValueKind::U64 => sqlite_udf::SUM_U64,
+                            ValueKind::F64 => sqlite_udf::SUM_F64,
+                            ValueKind::Decimal => sqlite_udf::SUM_DEC,
+                            _ => unreachable!(),
+                        };
+                        let mut c = ChunkList::from_raw(format!("{agg_fn}("));
+                        emit_expr(ctx, dialect, expr, current_alias, binds, &mut c)?;
+                        c.push_raw(")");
+                        c.append(render_over(Some(frame), binds)?);
+                        c
+                    }
+                    RelationalDialect::Postgres | RelationalDialect::PostgresPgVector => {
+                        let val =
+                            render_sum_input(ctx, dialect, expr, total, current_alias, binds)?;
+                        let over = render_over(Some(frame), binds)?;
+                        match total {
+                            ValueKind::I64 | ValueKind::Duration => {
+                                let mut c = ChunkList::from_raw("CAST(COALESCE(SUM(");
+                                c.append(val);
+                                c.push_raw(")");
+                                c.append(over);
+                                c.push_raw(", 0) AS BIGINT)");
+                                c
+                            }
+                            ValueKind::U64 => {
+                                let mut sum_expr = ChunkList::from_raw("COALESCE(SUM(");
+                                sum_expr.append(val);
+                                sum_expr.push_raw(")");
+                                sum_expr.append(over);
+                                sum_expr.push_raw(", 0::numeric)");
+                                pg_check_u64(sum_expr)
+                            }
+                            ValueKind::F64 => {
+                                let mut sum_expr = ChunkList::from_raw("COALESCE(SUM(CAST(");
+                                sum_expr.append(val);
+                                sum_expr.push_raw(" AS DOUBLE PRECISION))");
+                                sum_expr.append(over);
+                                sum_expr.push_raw(", 0::double precision)");
+                                pg_check_f64(sum_expr)
+                            }
+                            ValueKind::Decimal => {
+                                let mut sum_expr = ChunkList::from_raw("COALESCE(SUM(");
+                                sum_expr.append(val);
+                                sum_expr.push_raw(")");
+                                sum_expr.append(over);
+                                sum_expr.push_raw(", 0::numeric)");
+                                pg_check_decimal(sum_expr)
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+            }
+            AnalyticSlot::Window(WindowOp::Avg { expr, frame }) => {
+                let is_dec = ctx.ty(expr).kind == ValueKind::Decimal;
+                let val = render_expr(ctx, dialect, expr, current_alias, binds)?;
+                let over = render_over(Some(frame), binds)?;
+                match dialect {
+                    RelationalDialect::SqliteChecked => {
+                        let fn_name = if is_dec {
+                            sqlite_udf::AVG_DEC
+                        } else {
+                            sqlite_udf::AVG
+                        };
+                        let mut c = ChunkList::from_raw(format!("{fn_name}("));
+                        c.append(val);
+                        c.push_raw(")");
+                        c.append(over);
+                        c
+                    }
+                    RelationalDialect::Postgres | RelationalDialect::PostgresPgVector => {
+                        let ty = ctx.ty(expr);
+                        if matches!(ty.kind, ValueKind::I64 | ValueKind::U64) {
+                            let over2 = render_over(Some(frame), binds)?;
+                            let mut c = ChunkList::from_raw("(SUM(CAST(");
+                            c.append(val.clone());
+                            c.push_raw(" AS NUMERIC))");
+                            c.append(over);
+                            c.push_raw("::double precision / NULLIF(COUNT(");
+                            if ty.nullable {
+                                c.append(val);
+                            } else {
+                                c.push_raw("*");
+                            }
+                            c.push_raw(")");
+                            c.append(over2);
+                            c.push_raw(", 0))");
+                            c
+                        } else {
+                            let mut c = ChunkList::from_raw("AVG(CAST(");
+                            c.append(val);
+                            c.push_raw(if ty.kind == ValueKind::F64 {
+                                " AS TEXT)::numeric)"
+                            } else {
+                                " AS NUMERIC))"
+                            });
+                            c.append(over);
+                            c.push_raw("::double precision");
+                            c
+                        }
+                    }
+                    RelationalDialect::SqliteHeadless => {
+                        if is_dec {
+                            return Err(RelationalShapeRefusal::UncheckedDecimalArithmetic);
+                        }
+                        if matches!(ctx.ty(expr).kind, ValueKind::I64 | ValueKind::U64) {
+                            return Err(RelationalShapeRefusal::UncheckedIntegerArithmetic);
+                        }
+                        let mut c = ChunkList::from_raw("AVG(CAST(");
+                        c.append(val);
+                        c.push_raw(" AS REAL))");
+                        c.append(over);
+                        c
+                    }
+                }
+            }
+            AnalyticSlot::Window(
+                op @ (WindowOp::Min { expr, frame } | WindowOp::Max { expr, frame }),
+            ) => {
+                let fn_name = if matches!(op, WindowOp::Max { .. }) {
+                    "MAX"
+                } else {
+                    "MIN"
+                };
+                let over = render_over(Some(frame), binds)?;
+                match ctx.ty(expr).kind {
+                    ValueKind::Bool if dialect.is_pg() => {
+                        let mut c = ChunkList::from_raw(format!("({fn_name}(CASE WHEN "));
+                        emit_expr(ctx, dialect, expr, current_alias, binds, &mut c)?;
+                        c.push_raw(" THEN 1 ELSE 0 END)");
+                        c.append(over);
+                        c.push_raw(" = 1)");
+                        c
+                    }
+                    ValueKind::Enum(meta) => {
+                        let mut c = ChunkList::from_raw(format!("CASE {fn_name}("));
+                        emit_ranked(ctx, dialect, expr, current_alias, binds, &mut c)?;
+                        c.push_raw(")");
+                        c.append(over);
+                        for (i, v) in meta.variants.iter().enumerate() {
+                            let value = v.replace('\'', "''");
+                            c.push_raw(&format!(" WHEN {i} THEN '{value}'"));
+                        }
+                        c.push_raw(" END");
+                        c
+                    }
+                    ValueKind::Uuid if dialect.is_pg() => {
+                        let mut c = ChunkList::from_raw(format!("CAST({fn_name}(CAST("));
+                        emit_expr(ctx, dialect, expr, current_alias, binds, &mut c)?;
+                        c.push_raw(" AS TEXT))");
+                        c.append(over);
+                        c.push_raw(" AS UUID)");
+                        c
+                    }
+                    _ => {
+                        let mut c = ChunkList::from_raw(format!("{fn_name}("));
+                        emit_binary(ctx, dialect, expr, current_alias, binds, &mut c)?;
+                        c.push_raw(")");
+                        c.append(over);
+                        c
+                    }
+                }
+            }
+            AnalyticSlot::Window(_) => {
+                return Err(RelationalShapeRefusal::UnsupportedOperator(
+                    "analytic window op",
+                ));
+            }
+        };
+        expr_chunks.push_raw(&format!(" AS {col_alias}"));
+        select_slots.push(expr_chunks);
+        out_cols.push(col_alias);
+    }
+
+    let mut win_sql = ChunkList::from_raw("SELECT ");
+    win_sql.append(ChunkList::join(select_slots, ", "));
+    win_sql.push_raw(" FROM ");
+    win_sql.append(std::mem::take(current_from));
+    if let Some(where_clause) = inline_where {
+        win_sql.push_raw(" WHERE ");
+        win_sql.append(where_clause);
+    }
+    if fenced {
+        win_sql.push_raw(dialect.fence());
+    }
+    let next_alias = format!("_q{}", *alias_seq);
+    *alias_seq += 1;
+    let mut source = ChunkList::from_raw("(");
+    let pfx = ctx.syn;
+    if must_evaluate {
+        let columns = out_cols.join(", ");
+        let marker = out_cols
+            .iter()
+            .map(|c| format!("CASE WHEN {c} IS NULL THEN 0 ELSE 1 END"))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        source.push_raw(&format!(
+            "SELECT {columns} FROM (SELECT {columns}, COUNT(NULLIF({marker}, -1)) OVER () AS {pfx}checked FROM ("
+        ));
+    }
+    source.append(win_sql);
+    if must_evaluate {
+        source.push_raw(&format!(") AS _awin) AS _awins WHERE {pfx}checked > 0"));
+    }
+    source.push_raw(&format!(") AS {next_alias}"));
+    *current_from = source;
     *current_alias = next_alias;
     *current_cols = out_cols;
     Ok(())

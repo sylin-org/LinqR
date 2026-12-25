@@ -18,7 +18,7 @@ unsafe_code = "deny"
 [dependencies]
 linqr.workspace = true
 linqr-store = { workspace = true, default-features = false, features = ["sql"] }
-rusqlite = { workspace = true, features = ["hooks", "functions"] }
+rusqlite = { workspace = true, features = ["hooks", "functions", "window"] }
 
 [dev-dependencies]
 linqr = { workspace = true, features = ["guard", "policy"] }

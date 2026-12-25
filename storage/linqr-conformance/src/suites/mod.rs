@@ -26,6 +26,8 @@ mod array;
 pub(super) use array::array;
 mod duration;
 pub(super) use duration::duration;
+mod analytic;
+pub(super) use analytic::analytic;
 
 fn check_projected<D: ConformanceTarget, T: TckEntity>(
     driver: &D,

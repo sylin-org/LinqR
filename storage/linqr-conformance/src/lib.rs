@@ -163,6 +163,9 @@ pub enum CapabilityTag {
     /// Signed microsecond [`Duration`](linqr::Duration) columns, ordering, checked `Duration` and
     /// `Timestamp` arithmetic, aggregates, and `Vec<Duration>`.
     DurationColumn,
+    /// Row-preserving analytic window functions (`.window()` / `.window_by(..)` with `row_number`,
+    /// `rank`, `dense_rank`, `lag`, `lead`, and running or row-framed aggregates).
+    AnalyticWindow,
 }
 
 impl CapabilityTag {
@@ -214,6 +217,7 @@ impl CapabilityTag {
         CapabilityTag::ArrayColumn,
         CapabilityTag::NonEquiOuterJoin,
         CapabilityTag::DurationColumn,
+        CapabilityTag::AnalyticWindow,
     ];
 }
 
@@ -415,6 +419,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     suites::group_window(driver, &mut outcomes, &seed);
     suites::array(driver, &mut outcomes);
     suites::duration(driver, &mut outcomes);
+    suites::analytic(driver, &mut outcomes, &seed);
 
     // Compute the verified capability matrix and check the mandatory baseline.
     let mut cap_states: BTreeMap<CapabilityTag, bool> = BTreeMap::new();

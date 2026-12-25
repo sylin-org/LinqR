@@ -583,7 +583,7 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
     caught(
         "Mutant::HavingDroppingDriver",
         drop_having,
-        &[GroupByAggregate, InnerJoinProjectAndGroup],
+        &[GroupByAggregate, InnerJoinProjectAndGroup, AnalyticWindow],
         true,
     )?;
     caught(
@@ -616,6 +616,7 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
             CompositeAndLeftJoin,
             NonEquiOuterJoin,
             DurationColumn,
+            AnalyticWindow,
         ],
         false,
     )?;
@@ -872,6 +873,12 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
         "Mutant::JoinResidualDroppingDriver",
         drop_join_residual,
         &[NonEquiOuterJoin],
+        true,
+    )?;
+    caught(
+        "Mutant::AnalyticWindowSabotageDriver",
+        sabotage_analytic_window,
+        &[AnalyticWindow],
         true,
     )?;
     caught_corrupting(

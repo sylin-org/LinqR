@@ -224,8 +224,8 @@ impl<T: Queryable> Recipe<T> {
                 }
                 LogicalStage::Skip(n) => segment.skip(*n),
                 LogicalStage::Take(n) => segment.take(*n),
-                LogicalStage::Group(_) => {
-                    unreachable!("grouped plans execute via try_eval_grouped_scalars")
+                LogicalStage::Group(_) | LogicalStage::Analytic(_) => {
+                    unreachable!("grouped and analytic plans execute via try_eval_grouped_scalars")
                 }
             };
         }

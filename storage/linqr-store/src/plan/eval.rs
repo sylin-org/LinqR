@@ -371,17 +371,35 @@ impl<'a, E: From<EvalError>> Scan<'a, E> {
             }
             return Ok((None, Vec::new()));
         };
-        let mut fold = GroupFold::new(self.nodes, self.params, &first.group);
-        while let Some(row) = selection.try_next(&mut rows, test)? {
-            fold.observe_run(row.copies(), |id| self.eval(&row, id))?;
-        }
-        drop(rows);
+        let mut current_rows: Vec<Vec<Scalar>> = match &first.op {
+            SegmentOp::Group(spec) => {
+                let mut fold = GroupFold::new(self.nodes, self.params, spec);
+                while let Some(row) = selection.try_next(&mut rows, test)? {
+                    fold.observe_run(row.copies(), |id| self.eval(&row, id))?;
+                }
+                drop(rows);
+                fold.finish()?
+            }
+            SegmentOp::Analytic(spec) => {
+                let mut buffered: Vec<Row<T>> = Vec::new();
+                let mut indices: Vec<usize> = Vec::new();
+                while let Some(row) = selection.try_next(&mut rows, test)? {
+                    let copies = usize::try_from(row.copies())
+                        .map_err(|_| E::from(EvalError::ArithmeticOverflow))?;
+                    let idx = buffered.len();
+                    buffered.push(row);
+                    indices.extend(std::iter::repeat_n(idx, copies));
+                }
+                drop(rows);
+                eval_analytic_by(indices, spec, |id, &idx| self.eval(&buffered[idx], id))?
+            }
+        };
 
-        // Group slots stay in their own vectors, independent of the native row
-        // width. Finish filtering before the next fold or projection can fail.
-        let mut generation = first.group.generation;
+        // Group and analytic slots stay in their own vectors, independent of the native row
+        // width. Finish filtering before the next barrier or projection can fail.
+        let mut generation = first.generation();
         loop {
-            let mut rows = fold.finish()?;
+            let mut rows = current_rows;
             let next = groups.next();
             let blocks = next.map_or(self.blocks, |seg| &seg.blocks);
             let value = |id, row: &Vec<Scalar>| {
@@ -413,11 +431,17 @@ impl<'a, E: From<EvalError>> Scan<'a, E> {
             let Some(seg) = next else {
                 return Ok((Some(generation), rows));
             };
-            fold = GroupFold::new(self.nodes, self.params, &seg.group);
-            for row in rows {
-                fold.observe_by(|id| value(id, &row))?;
-            }
-            generation = seg.group.generation;
+            current_rows = match &seg.op {
+                SegmentOp::Group(spec) => {
+                    let mut fold = GroupFold::new(self.nodes, self.params, spec);
+                    for row in rows {
+                        fold.observe_by(|id| value(id, &row))?;
+                    }
+                    fold.finish()?
+                }
+                SegmentOp::Analytic(spec) => eval_analytic_by(rows, spec, value)?,
+            };
+            generation = seg.generation();
         }
     }
 

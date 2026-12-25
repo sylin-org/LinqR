@@ -135,8 +135,8 @@ pub(super) fn ignore_contains(t: &mut PhysicalTemplate) {
 
 /// Drops unwindowed, unsorted `.distinct()` stages into duplicate-preserving projections or counts.
 pub(super) fn drop_distinct(t: &mut PhysicalTemplate) {
-    if t.groups.len() == 1
-        && t.groups[0].group.distinct
+    let is_distinct = matches!(t.groups.as_slice(), [seg] if matches!(&seg.op, SegmentOp::Group(g) if g.distinct));
+    if is_distinct
         && t.blocks.iter().all(|b| {
             b.filter.is_none()
                 && matches!(b.ordering, PhysicalOrdering::Unordered)
@@ -145,8 +145,11 @@ pub(super) fn drop_distinct(t: &mut PhysicalTemplate) {
     {
         match t.demand {
             TerminalDemand::Rows(_) => {
-                t.demand =
-                    TerminalDemand::Rows(ProjectionShape::Exprs(t.groups[0].group.keys.clone()));
+                let keys = match &t.groups[0].op {
+                    SegmentOp::Group(g) => g.keys.clone(),
+                    SegmentOp::Analytic(_) => unreachable!(),
+                };
+                t.demand = TerminalDemand::Rows(ProjectionShape::Exprs(keys));
                 t.blocks = std::mem::take(&mut t.groups[0].blocks);
                 t.groups.clear();
             }
@@ -279,7 +282,9 @@ pub(super) fn sink_group_key_filter(t: &mut PhysicalTemplate) {
     if !expression_is_fallible(&t.nodes, above) {
         return;
     }
-    let group = &seg.group;
+    let SegmentOp::Group(group) = &seg.op else {
+        return;
+    };
     let key = |node: &ExprNode| match node {
         ExprNode::GroupSlot {
             generation, slot, ..
@@ -498,5 +503,30 @@ pub(super) fn flip_duration_sign(scalar: &mut Scalar) {
             }
         }
         _ => {}
+    }
+}
+
+/// Drops partition keys and widens sliding frames on analytic window segments.
+pub(super) fn sabotage_analytic_window(t: &mut PhysicalTemplate) {
+    for seg in &mut t.groups {
+        if let SegmentOp::Analytic(spec) = &mut seg.op {
+            spec.partition_by.clear();
+            for slot in &mut spec.slots {
+                if let linqr::ir::AnalyticSlot::Window(op) = slot {
+                    match op {
+                        linqr::ir::WindowOp::Rank => *op = linqr::ir::WindowOp::RowNumber,
+                        linqr::ir::WindowOp::DenseRank => *op = linqr::ir::WindowOp::Rank,
+                        linqr::ir::WindowOp::Sum { frame, .. }
+                        | linqr::ir::WindowOp::Avg { frame, .. }
+                        | linqr::ir::WindowOp::Min { frame, .. }
+                        | linqr::ir::WindowOp::Max { frame, .. }
+                        | linqr::ir::WindowOp::Count(frame) => {
+                            *frame = linqr::ir::WindowFrame::PARTITION;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 }

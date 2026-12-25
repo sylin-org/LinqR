@@ -79,7 +79,7 @@ impl<S: LinqSource, Out, M, I: QueryInput<S>> Query<S, Out, M, I> {
     {
         Query::from_input(
             self.source,
-            self.plan.window(n.into().map(LogicalStage::Skip)),
+            self.plan.slice_window(n.into().map(LogicalStage::Skip)),
         )
     }
 
@@ -90,7 +90,7 @@ impl<S: LinqSource, Out, M, I: QueryInput<S>> Query<S, Out, M, I> {
     {
         Query::from_input(
             self.source,
-            self.plan.window(n.into().map(LogicalStage::Take)),
+            self.plan.slice_window(n.into().map(LogicalStage::Take)),
         )
     }
 }

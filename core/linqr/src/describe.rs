@@ -160,6 +160,62 @@ impl<T: Queryable> LogicalPlan<T> {
                         write!(result, " take {take}").unwrap();
                     }
                 }
+                LogicalStage::Analytic(spec) => {
+                    result.push_str(" | window [");
+                    for (index, key) in spec.partition_by.iter().enumerate() {
+                        if index > 0 {
+                            result.push_str(", ");
+                        }
+                        result.push_str(&expr(*key));
+                    }
+                    result.push(']');
+                    if !spec.order_by.is_empty() {
+                        result.push_str(" order ");
+                        for (index, key) in spec.order_by.iter().enumerate() {
+                            if index > 0 {
+                                result.push_str(", ");
+                            }
+                            result.push_str(&expr(key.expr));
+                            if key.dir == crate::ir::SortDir::Desc {
+                                result.push_str(" desc");
+                            }
+                        }
+                    }
+                    result.push_str(" => (");
+                    for (index, slot) in spec.slots.iter().enumerate() {
+                        if index > 0 {
+                            result.push_str(", ");
+                        }
+                        match slot {
+                            crate::ir::AnalyticSlot::Row(e) => result.push_str(&expr(*e)),
+                            crate::ir::AnalyticSlot::Window(op) => match op {
+                                crate::ir::WindowOp::RowNumber => result.push_str("row_number()"),
+                                crate::ir::WindowOp::Rank => result.push_str("rank()"),
+                                crate::ir::WindowOp::DenseRank => result.push_str("dense_rank()"),
+                                crate::ir::WindowOp::Lag { expr: e, offset } => {
+                                    write!(result, "lag({}, {offset})", expr(*e)).unwrap();
+                                }
+                                crate::ir::WindowOp::Lead { expr: e, offset } => {
+                                    write!(result, "lead({}, {offset})", expr(*e)).unwrap();
+                                }
+                                crate::ir::WindowOp::Count(_) => result.push_str("wcount()"),
+                                crate::ir::WindowOp::Sum { expr: e, .. } => {
+                                    write!(result, "wsum({})", expr(*e)).unwrap();
+                                }
+                                crate::ir::WindowOp::Min { expr: e, .. } => {
+                                    write!(result, "wmin({})", expr(*e)).unwrap();
+                                }
+                                crate::ir::WindowOp::Max { expr: e, .. } => {
+                                    write!(result, "wmax({})", expr(*e)).unwrap();
+                                }
+                                crate::ir::WindowOp::Avg { expr: e, .. } => {
+                                    write!(result, "wavg({})", expr(*e)).unwrap();
+                                }
+                            },
+                        }
+                    }
+                    result.push(')');
+                }
                 LogicalStage::Group(spec) => {
                     if spec.distinct {
                         result.push_str(" | distinct [");

@@ -164,7 +164,7 @@ impl PhysicalTemplate {
             }
         }
         for seg in groups {
-            seg.inputs().for_each(&mut mark);
+            seg.inputs().into_iter().for_each(&mut mark);
         }
         if local.is_none() {
             if let Some(join) = &self.join {

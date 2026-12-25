@@ -308,32 +308,254 @@ pub(super) fn run_stages(
                     }
                 }
 
+                let parse_win_bounds = |win_pairs: &[(Cow<'static, str>, DocVal)]|
+                 -> Result<(Option<isize>, Option<isize>), StorageError> {
+                    let Some((_, win_val)) = win_pairs.iter().find(|(k, _)| k.as_ref() == "window")
+                    else {
+                        return Ok((None, None));
+                    };
+                    let wdoc = as_doc(win_val)?;
+                    let bounds = as_arr(doc_get(wdoc, "documents")?)?;
+                    if bounds.len() != 2 {
+                        return Err(StorageError::engine(
+                            "$setWindowFields window.documents must have 2 bounds",
+                        ));
+                    }
+                    let parse_b = |v: &DocVal| -> Result<Option<isize>, StorageError> {
+                        match v {
+                            DocVal::Str(s) if s == "unbounded" => Ok(None),
+                            DocVal::Str(s) if s == "current" => Ok(Some(0)),
+                            DocVal::I32(n) => Ok(Some(*n as isize)),
+                            DocVal::I64(n) => Ok(Some(isize::try_from(*n).map_err(|_| {
+                                StorageError::engine("window bound out of range")
+                            })?)),
+                            _ => Err(StorageError::engine(
+                                "invalid $setWindowFields window bound",
+                            )),
+                        }
+                    };
+                    Ok((parse_b(&bounds[0])?, parse_b(&bounds[1])?))
+                };
+
+                let frame_slice = |idx: usize,
+                                   len: usize,
+                                   start_b: Option<isize>,
+                                   end_b: Option<isize>|
+                 -> std::ops::Range<usize> {
+                    let i = idx as isize;
+                    let lo = match start_b {
+                        None => 0isize,
+                        Some(off) => i + off,
+                    };
+                    let hi = match end_b {
+                        None => (len as isize) - 1,
+                        Some(off) => i + off,
+                    };
+                    if lo > hi || hi < 0 || lo >= len as isize {
+                        return 0..0;
+                    }
+                    let s = lo.max(0) as usize;
+                    let e = (hi.min((len as isize) - 1) as usize) + 1;
+                    s..e
+                };
+
                 let mut next = Vec::new();
                 for (_, mut members) in partitions {
                     if let Some(ss) = sort_spec {
                         sort_docs(&mut members, ss)?;
                     }
-                    let part_len = members.len() as i64;
+                    let n = members.len();
+                    let sort_keys: Vec<&str> = sort_spec
+                        .map(|ss| ss.iter().map(|(k, _)| k.as_ref()).collect())
+                        .unwrap_or_default();
+                    let peers = |a: &JVal, b: &JVal| -> bool {
+                        sort_keys.iter().all(|&p| {
+                            sort_cmp(lookup_path(a, p), lookup_path(b, p)) == Ordering::Equal
+                        })
+                    };
+
+                    // Compute all outputs from the pre-output snapshot of `members`.
+                    let mut computed: Vec<(&str, Vec<JVal>)> = Vec::with_capacity(outputs.len());
                     for (out_name, win_def) in outputs {
                         let win_pairs = as_doc(win_def)?;
-                        if let Some((_, sum_expr)) =
-                            win_pairs.iter().find(|(k, _)| k.as_ref() == "$sum")
+                        let (start_b, end_b) = parse_win_bounds(win_pairs)?;
+                        let mut vals = Vec::with_capacity(n);
+
+                        if win_pairs
+                            .iter()
+                            .any(|(k, _)| k.as_ref() == "$documentNumber")
                         {
-                            let mut running: Option<JVal> = None;
-                            for doc in &mut members {
-                                let v = eval_agg(sum_expr, doc, env)?;
-                                sum_add(&mut running, v)?;
-                                let val = running.clone().unwrap_or(JVal::I64(0));
-                                doc.set_field(out_name.as_ref().to_owned(), val);
+                            for i in 0..n {
+                                vals.push(JVal::I64((i + 1) as i64));
+                            }
+                        } else if win_pairs.iter().any(|(k, _)| k.as_ref() == "$rank") {
+                            let mut cur_rank = 1i64;
+                            for i in 0..n {
+                                if i > 0 && !peers(&members[i - 1], &members[i]) {
+                                    cur_rank = (i + 1) as i64;
+                                }
+                                vals.push(JVal::I64(cur_rank));
+                            }
+                        } else if win_pairs.iter().any(|(k, _)| k.as_ref() == "$denseRank") {
+                            let mut cur_rank = 1i64;
+                            for i in 0..n {
+                                if i > 0 && !peers(&members[i - 1], &members[i]) {
+                                    cur_rank += 1;
+                                }
+                                vals.push(JVal::I64(cur_rank));
+                            }
+                        } else if let Some((_, shift_val)) =
+                            win_pairs.iter().find(|(k, _)| k.as_ref() == "$shift")
+                        {
+                            let sdoc = as_doc(shift_val)?;
+                            let out_expr = doc_get(sdoc, "output")?;
+                            let by = match doc_get(sdoc, "by")? {
+                                DocVal::I32(v) => *v as isize,
+                                DocVal::I64(v) => isize::try_from(*v).map_err(|_| {
+                                    StorageError::engine("$shift `by` out of range")
+                                })?,
+                                _ => {
+                                    return Err(StorageError::engine(
+                                        "$shift `by` must be an integer",
+                                    ));
+                                }
+                            };
+                            let default_expr = sdoc
+                                .iter()
+                                .find(|(k, _)| k.as_ref() == "default")
+                                .map(|(_, v)| v);
+                            let mut evald = Vec::with_capacity(n);
+                            for doc in &members {
+                                evald.push(eval_agg(out_expr, doc, env)?);
+                            }
+                            for (i, doc) in members.iter().enumerate() {
+                                let target = (i as isize).checked_add(by);
+                                if let Some(t) = target
+                                    && t >= 0
+                                    && (t as usize) < n
+                                {
+                                    vals.push(evald[t as usize].clone());
+                                } else if let Some(de) = default_expr {
+                                    vals.push(eval_agg(de, doc, env)?);
+                                } else {
+                                    vals.push(JVal::Null);
+                                }
                             }
                         } else if win_pairs.iter().any(|(k, _)| k.as_ref() == "$count") {
-                            for doc in &mut members {
-                                doc.set_field(out_name.as_ref().to_owned(), JVal::I64(part_len));
+                            for i in 0..n {
+                                let range = frame_slice(i, n, start_b, end_b);
+                                vals.push(JVal::I64(range.len() as i64));
+                            }
+                        } else if let Some((_, sum_expr)) =
+                            win_pairs.iter().find(|(k, _)| k.as_ref() == "$sum")
+                        {
+                            let mut evald = Vec::with_capacity(n);
+                            for doc in &members {
+                                evald.push(eval_agg(sum_expr, doc, env)?);
+                            }
+                            for i in 0..n {
+                                let range = frame_slice(i, n, start_b, end_b);
+                                let mut acc: Option<JVal> = None;
+                                for v in &evald[range] {
+                                    sum_add(&mut acc, v.clone())?;
+                                }
+                                vals.push(acc.unwrap_or(JVal::I64(0)));
+                            }
+                        } else if let Some((_, min_expr)) =
+                            win_pairs.iter().find(|(k, _)| k.as_ref() == "$min")
+                        {
+                            let mut evald = Vec::with_capacity(n);
+                            for doc in &members {
+                                evald.push(eval_agg(min_expr, doc, env)?);
+                            }
+                            for i in 0..n {
+                                let range = frame_slice(i, n, start_b, end_b);
+                                let mut best: Option<JVal> = None;
+                                for v in &evald[range] {
+                                    if !v.is_null_or_missing()
+                                        && best
+                                            .as_ref()
+                                            .is_none_or(|b| expr_cmp(v, b) == Some(Ordering::Less))
+                                    {
+                                        best = Some(v.clone());
+                                    }
+                                }
+                                vals.push(best.unwrap_or(JVal::Null));
+                            }
+                        } else if let Some((_, max_expr)) =
+                            win_pairs.iter().find(|(k, _)| k.as_ref() == "$max")
+                        {
+                            let mut evald = Vec::with_capacity(n);
+                            for doc in &members {
+                                evald.push(eval_agg(max_expr, doc, env)?);
+                            }
+                            for i in 0..n {
+                                let range = frame_slice(i, n, start_b, end_b);
+                                let mut best: Option<JVal> = None;
+                                for v in &evald[range] {
+                                    if !v.is_null_or_missing()
+                                        && best.as_ref().is_none_or(|b| {
+                                            expr_cmp(v, b) == Some(Ordering::Greater)
+                                        })
+                                    {
+                                        best = Some(v.clone());
+                                    }
+                                }
+                                vals.push(best.unwrap_or(JVal::Null));
+                            }
+                        } else if let Some((_, avg_expr)) =
+                            win_pairs.iter().find(|(k, _)| k.as_ref() == "$avg")
+                        {
+                            let mut evald = Vec::with_capacity(n);
+                            for doc in &members {
+                                evald.push(eval_agg(avg_expr, doc, env)?);
+                            }
+                            for i in 0..n {
+                                let range = frame_slice(i, n, start_b, end_b);
+                                let mut count = 0u64;
+                                let mut acc_f64 = 0.0f64;
+                                let mut mean_f64 = 0.0f64;
+                                let mut acc_dec: Option<JVal> = None;
+                                let mut is_float = false;
+                                for v in &evald[range] {
+                                    if v.is_null_or_missing() {
+                                        continue;
+                                    }
+                                    count += 1;
+                                    if matches!(v, JVal::F64(_)) {
+                                        is_float = true;
+                                    }
+                                    if let Some(x) = v.as_f64() {
+                                        acc_f64 += x;
+                                        mean_f64 += (x - mean_f64) / (count as f64);
+                                    }
+                                    if !is_float {
+                                        sum_add(&mut acc_dec, v.clone())?;
+                                    }
+                                }
+                                if count == 0 {
+                                    vals.push(JVal::Null);
+                                } else if !is_float
+                                    && let Some(sum_val) = acc_dec
+                                    && let Some(sum_f) = sum_val.as_f64()
+                                {
+                                    vals.push(JVal::F64(sum_f / (count as f64)));
+                                } else if acc_f64.is_finite() {
+                                    vals.push(JVal::F64(acc_f64 / (count as f64)));
+                                } else {
+                                    vals.push(JVal::F64(mean_f64));
+                                }
                             }
                         } else {
                             return Err(StorageError::engine(format!(
                                 "unsupported $setWindowFields output `{out_name}`"
                             )));
+                        }
+                        computed.push((out_name.as_ref(), vals));
+                    }
+                    for (out_name, vals) in computed {
+                        for (doc, val) in members.iter_mut().zip(vals) {
+                            doc.set_field(out_name.to_owned(), val);
                         }
                     }
                     next.extend(members);

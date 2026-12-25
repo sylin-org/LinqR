@@ -373,24 +373,79 @@ impl QueryBlock {
     }
 }
 
-/// A pipeline of fused [`QueryBlock`]s feeding a [`GroupSpec`] partition-and-fold barrier.
+/// Barrier operation applied at the end of a [`GroupSegment`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SegmentOp {
+    /// Row-collapsing `GROUP BY` / `DISTINCT` barrier.
+    Group(GroupSpec),
+    /// Row-preserving analytic window (`OVER (...)` / `$setWindowFields`) barrier.
+    Analytic(AnalyticSpec),
+}
+
+/// A pipeline of fused [`QueryBlock`]s feeding a [`GroupSpec`] or [`AnalyticSpec`] barrier.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct GroupSegment {
-    /// Query blocks executed before partitioning into groups.
+    /// Query blocks executed before the barrier.
     pub blocks: Vec<QueryBlock>,
-    /// Partition keys and aggregate definitions applied at the group barrier.
-    pub group: GroupSpec,
-    /// Consume the entire partition and fold before a later stage can discard results.
+    /// Partition-and-fold or analytic window operation applied at the barrier.
+    pub op: SegmentOp,
+    /// Consume the entire barrier input before a later stage can discard results.
     pub must_evaluate: bool,
 }
 
 impl GroupSegment {
-    fn inputs(&self) -> impl Iterator<Item = ExprId> + '_ {
-        self.group
-            .keys
-            .iter()
-            .copied()
-            .chain(self.group.aggregates().filter_map(|op| op.expr()))
+    /// Returns the monotonic generation number emitted by this barrier.
+    pub fn generation(&self) -> u16 {
+        match &self.op {
+            SegmentOp::Group(g) => g.generation,
+            SegmentOp::Analytic(a) => a.generation,
+        }
+    }
+
+    /// Returns the number of output slots emitted by this barrier.
+    pub fn slot_count(&self) -> usize {
+        match &self.op {
+            SegmentOp::Group(g) => g.slots.len(),
+            SegmentOp::Analytic(a) => a.slots.len(),
+        }
+    }
+
+    /// Returns the static output types of this barrier's emitted slots.
+    pub fn output_types(&self, nodes: &[TypedNode]) -> Vec<ValueType> {
+        match &self.op {
+            SegmentOp::Group(g) => g
+                .slots
+                .iter()
+                .map(|s| s.output_type_nodes(nodes, &g.keys))
+                .collect(),
+            SegmentOp::Analytic(a) => a.slots.iter().map(|s| s.output_type_nodes(nodes)).collect(),
+        }
+    }
+
+    /// Returns the underlying [`GroupSpec`] if this segment is a row-collapsing group barrier.
+    pub fn as_group(&self) -> Option<&GroupSpec> {
+        match &self.op {
+            SegmentOp::Group(g) => Some(g),
+            SegmentOp::Analytic(_) => None,
+        }
+    }
+
+    fn inputs(&self) -> Vec<ExprId> {
+        match &self.op {
+            SegmentOp::Group(g) => g
+                .keys
+                .iter()
+                .copied()
+                .chain(g.aggregates().filter_map(|op| op.expr()))
+                .collect(),
+            SegmentOp::Analytic(a) => a
+                .partition_by
+                .iter()
+                .copied()
+                .chain(a.order_by.iter().map(|s| s.expr))
+                .chain(a.slots.iter().filter_map(|s| s.expr()))
+                .collect(),
+        }
     }
 }
 
@@ -483,12 +538,7 @@ impl PhysicalTemplate {
         match &self.demand {
             TerminalDemand::Rows(shape) | TerminalDemand::First(shape) => match shape {
                 ProjectionShape::AllEntityColumns => match self.groups.last() {
-                    Some(seg) => seg
-                        .group
-                        .slots
-                        .iter()
-                        .map(|s| s.output_type_nodes(&self.nodes, &seg.group.keys))
-                        .collect(),
+                    Some(seg) => seg.output_types(&self.nodes),
                     None => self
                         .schema
                         .columns

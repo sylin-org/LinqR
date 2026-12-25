@@ -297,7 +297,7 @@ pub(crate) fn append_slots<T: Queryable>(
     let generation = data
         .stages
         .iter()
-        .filter(|s| matches!(s, LogicalStage::Group(_)))
+        .filter(|s| matches!(s, LogicalStage::Group(_) | LogicalStage::Analytic(_)))
         .count() as u16;
     let projections: Vec<ExprId> = slots
         .iter()

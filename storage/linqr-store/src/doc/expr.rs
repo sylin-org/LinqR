@@ -1,4 +1,5 @@
 use super::*;
+use crate::SegmentOp;
 
 #[derive(Default)]
 pub(crate) struct FoldCaptures {
@@ -626,7 +627,7 @@ impl Cx<'_> {
             let left_path = self.path(left_key);
             let right_path = match sj.right.groups.last() {
                 Some(segment) => {
-                    format!("{}g{}_{}", self.syn, segment.group.generation, right_slot)
+                    format!("{}g{}_{}", self.syn, segment.generation(), right_slot)
                 }
                 None => right_col.path.join("."),
             };
@@ -709,7 +710,10 @@ impl Cx<'_> {
     ) -> Result<(), DocShapeRefusal> {
         for seg in groups {
             let order = self.compile_block_slice(&seg.blocks, out)?;
-            self.compile_group_stage(&seg.group, &order, out)?;
+            match &seg.op {
+                SegmentOp::Group(group) => self.compile_group_stage(group, &order, out)?,
+                SegmentOp::Analytic(spec) => self.compile_analytic_stage(spec, out)?,
+            }
             if seg.must_evaluate {
                 self.consume_stage(&[], false, out);
             }

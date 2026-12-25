@@ -391,6 +391,260 @@ impl GroupWindowSpec {
     }
 }
 
+/// Inclusive row boundary for an analytic [`WindowFrame`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FrameBound {
+    /// Start of the partition (`UNBOUNDED PRECEDING`).
+    UnboundedPreceding,
+    /// Fixed number of rows before the current row (`N PRECEDING`).
+    Preceding(u64),
+    /// The current row (`CURRENT ROW`).
+    CurrentRow,
+    /// Fixed number of rows after the current row (`N FOLLOWING`).
+    Following(u64),
+    /// End of the partition (`UNBOUNDED FOLLOWING`).
+    UnboundedFollowing,
+}
+
+/// Explicit row-based window frame (`ROWS BETWEEN start AND end`) for analytic aggregates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WindowFrame {
+    /// Inclusive lower bound of the frame relative to the current row.
+    pub start: FrameBound,
+    /// Inclusive upper bound of the frame relative to the current row.
+    pub end: FrameBound,
+}
+
+impl WindowFrame {
+    /// Running frame from the start of the partition through the current row.
+    pub const RUNNING: Self = Self {
+        start: FrameBound::UnboundedPreceding,
+        end: FrameBound::CurrentRow,
+    };
+
+    /// Full partition frame from the first row through the last row.
+    pub const PARTITION: Self = Self {
+        start: FrameBound::UnboundedPreceding,
+        end: FrameBound::UnboundedFollowing,
+    };
+
+    /// Constructs a row-based window frame between `start` and `end` (inclusive).
+    pub const fn rows(start: FrameBound, end: FrameBound) -> Self {
+        Self { start, end }
+    }
+}
+
+/// Analytic window function evaluated per row over its ordered partition.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WindowOp {
+    /// 1-based ordinal row number within the partition (`u64`).
+    RowNumber,
+    /// 1-based rank with gaps on equal sort keys (`u64`).
+    Rank,
+    /// 1-based rank without gaps on equal sort keys (`u64`).
+    DenseRank,
+    /// Value of `expr` from `offset` rows earlier in the partition (`Option<T>`).
+    Lag {
+        /// Expression evaluated on the earlier row.
+        expr: ExprId,
+        /// Number of rows to look back.
+        offset: u64,
+    },
+    /// Value of `expr` from `offset` rows later in the partition (`Option<T>`).
+    Lead {
+        /// Expression evaluated on the later row.
+        expr: ExprId,
+        /// Number of rows to look ahead.
+        offset: u64,
+    },
+    /// Number of rows inside `frame` (`u64`).
+    Count(WindowFrame),
+    /// Checked sum of non-null `expr` values inside `frame`.
+    Sum {
+        /// Numeric or duration operand expression.
+        expr: ExprId,
+        /// Widened total kind (`I64`, `U64`, `F64`, `Decimal`, or `Duration`).
+        total: ValueKind,
+        /// Row frame bounds.
+        frame: WindowFrame,
+    },
+    /// Minimum non-null `expr` value inside `frame` (`Option<T>`).
+    Min {
+        /// Ordered operand expression.
+        expr: ExprId,
+        /// Row frame bounds.
+        frame: WindowFrame,
+    },
+    /// Maximum non-null `expr` value inside `frame` (`Option<T>`).
+    Max {
+        /// Ordered operand expression.
+        expr: ExprId,
+        /// Row frame bounds.
+        frame: WindowFrame,
+    },
+    /// Arithmetic mean of non-null `expr` values inside `frame` (`Option<f64>`).
+    Avg {
+        /// Numeric operand expression.
+        expr: ExprId,
+        /// Row frame bounds.
+        frame: WindowFrame,
+    },
+}
+
+impl WindowOp {
+    /// Returns the operand expression referenced by this window function, if any.
+    pub const fn expr(self) -> Option<ExprId> {
+        match self {
+            Self::RowNumber | Self::Rank | Self::DenseRank | Self::Count(_) => None,
+            Self::Lag { expr, .. }
+            | Self::Lead { expr, .. }
+            | Self::Sum { expr, .. }
+            | Self::Min { expr, .. }
+            | Self::Max { expr, .. }
+            | Self::Avg { expr, .. } => Some(expr),
+        }
+    }
+
+    /// Computes the static output [`ValueType`] of this window function using `nodes`.
+    pub fn output_type_nodes(self, nodes: &[TypedNode]) -> ValueType {
+        match self {
+            Self::RowNumber | Self::Rank | Self::DenseRank | Self::Count(_) => {
+                ValueType::of(ValueKind::U64, false)
+            }
+            Self::Lag { expr, .. }
+            | Self::Lead { expr, .. }
+            | Self::Min { expr, .. }
+            | Self::Max { expr, .. } => ValueType::of(nodes[expr.0 as usize].ty.kind, true),
+            Self::Sum { total, .. } => ValueType::of(total, false),
+            Self::Avg { .. } => ValueType::of(ValueKind::F64, true),
+        }
+    }
+
+    /// Returns `true` if evaluating this window function can produce an [`EvalError`].
+    pub fn can_error(self, arena: &PlanArena) -> bool {
+        matches!(self, Self::Sum { .. } | Self::Avg { .. })
+            || self.expr().is_some_and(|e| arena.can_error(e))
+    }
+
+    pub(crate) fn remap(self, map: &mut impl FnMut(ExprId) -> ExprId) -> Self {
+        match self {
+            Self::RowNumber => Self::RowNumber,
+            Self::Rank => Self::Rank,
+            Self::DenseRank => Self::DenseRank,
+            Self::Lag { expr, offset } => Self::Lag {
+                expr: map(expr),
+                offset,
+            },
+            Self::Lead { expr, offset } => Self::Lead {
+                expr: map(expr),
+                offset,
+            },
+            Self::Count(frame) => Self::Count(frame),
+            Self::Sum { expr, total, frame } => Self::Sum {
+                expr: map(expr),
+                total,
+                frame,
+            },
+            Self::Min { expr, frame } => Self::Min {
+                expr: map(expr),
+                frame,
+            },
+            Self::Max { expr, frame } => Self::Max {
+                expr: map(expr),
+                frame,
+            },
+            Self::Avg { expr, frame } => Self::Avg {
+                expr: map(expr),
+                frame,
+            },
+        }
+    }
+}
+
+/// One output column of an [`AnalyticSpec`]: either a per-row expression or a [`WindowOp`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AnalyticSlot {
+    /// Ordinary per-row expression evaluated on the current row.
+    Row(ExprId),
+    /// Analytic window function evaluated over the current row's partition and frame.
+    Window(WindowOp),
+}
+
+impl AnalyticSlot {
+    /// Returns the operand expression referenced by this slot, if any.
+    pub const fn expr(self) -> Option<ExprId> {
+        match self {
+            Self::Row(e) => Some(e),
+            Self::Window(op) => op.expr(),
+        }
+    }
+
+    /// Computes the static output [`ValueType`] of this slot using `nodes`.
+    pub fn output_type_nodes(self, nodes: &[TypedNode]) -> ValueType {
+        match self {
+            Self::Row(e) => nodes[e.0 as usize].ty,
+            Self::Window(op) => op.output_type_nodes(nodes),
+        }
+    }
+
+    /// Computes the static output [`ValueType`] of this slot in `arena`.
+    pub fn output_type(self, arena: &PlanArena) -> ValueType {
+        self.output_type_nodes(&arena.nodes)
+    }
+
+    pub(crate) fn remap(self, map: &mut impl FnMut(ExprId) -> ExprId) -> Self {
+        match self {
+            Self::Row(e) => Self::Row(map(e)),
+            Self::Window(op) => Self::Window(op.remap(map)),
+        }
+    }
+}
+
+/// Stage descriptor enriching every surviving row with analytic window outputs (`OVER (...)`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AnalyticSpec {
+    /// Monotonic slot generation referenced by downstream [`ExprNode::GroupSlot`] nodes.
+    pub generation: u16,
+    /// Partition key expressions (empty for unpartitioned `.window()`).
+    pub partition_by: Vec<ExprId>,
+    /// Intra-partition ordering keys.
+    pub order_by: Vec<SortSpec>,
+    /// Output columns produced for each surviving row.
+    pub slots: Vec<AnalyticSlot>,
+}
+
+impl AnalyticSpec {
+    /// Returns `true` if any partition key, order key, or slot evaluation can return an error.
+    pub fn can_error(&self, arena: &PlanArena) -> bool {
+        self.partition_by.iter().any(|&k| arena.can_error(k))
+            || self.order_by.iter().any(|s| arena.can_error(s.expr))
+            || self.slots.iter().any(|slot| match *slot {
+                AnalyticSlot::Row(e) => arena.can_error(e),
+                AnalyticSlot::Window(op) => op.can_error(arena),
+            })
+    }
+
+    pub(super) fn remap(&self, offset: u16, map: &mut impl FnMut(ExprId) -> ExprId) -> Self {
+        let partition_by = self.partition_by.iter().copied().map(&mut *map).collect();
+        let order_by = self
+            .order_by
+            .iter()
+            .map(|k| SortSpec {
+                expr: map(k.expr),
+                dir: k.dir,
+            })
+            .collect();
+        let slots = self.slots.iter().map(|s| s.remap(map)).collect();
+        Self {
+            generation: self.generation + offset,
+            partition_by,
+            order_by,
+            slots,
+        }
+    }
+}
+
 /// The variant table of a unit enum, in declaration order. Type information, never a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct EnumMeta {

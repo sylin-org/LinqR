@@ -282,18 +282,13 @@ impl DocumentCompiler {
                 }
                 let mut projected = None;
                 if exact_output_total {
-                    projected = cx.counted_projection(
-                        last_group.map(|g| &g.group),
-                        shape,
-                        &established,
-                        &mut out,
-                    );
+                    projected = cx.counted_projection(last_group, shape, &established, &mut out);
                 } else {
                     match shape {
                         ProjectionShape::AllEntityColumns => {
                             if let Some(last_seg) = last_group {
-                                let g = last_seg.group.generation;
-                                let width = last_seg.group.slots.len();
+                                let g = last_seg.generation();
+                                let width = last_seg.slot_count();
                                 let mut fields = vec![(Cow::Borrowed("_id"), lit_i32(0))];
                                 for i in 0..width {
                                     fields.push((

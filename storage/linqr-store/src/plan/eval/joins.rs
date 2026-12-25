@@ -464,7 +464,7 @@ impl<T> Topology<'_, T> {
         let required = if scan.start != blocks.len() {
             self.layers.len()
         } else if let Some(group) = scan.groups.first() {
-            through(self.sources(scan.nodes, group.inputs()).max())
+            through(self.sources(scan.nodes, group.inputs().into_iter()).max())
         } else if matches!(
             tpl.demand,
             TerminalDemand::Rows(_) | TerminalDemand::First(_)

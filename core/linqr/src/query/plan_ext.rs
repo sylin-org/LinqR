@@ -17,7 +17,7 @@ impl StagedMode for Projected {
 }
 
 impl<T: Queryable, Out, M: StagedMode> Plan<T, Out, M> {
-    pub(super) fn window(mut self, stage: Option<LogicalStage>) -> Plan<T, Out, M::Staged> {
+    pub(super) fn slice_window(mut self, stage: Option<LogicalStage>) -> Plan<T, Out, M::Staged> {
         if let Some(stage) = stage {
             self.logical.data_mut().stages.push(stage);
         }
@@ -26,12 +26,12 @@ impl<T: Queryable, Out, M: StagedMode> Plan<T, Out, M> {
 
     /// Skip this many rows. An absent count leaves the plan unchanged.
     pub fn skip(&self, n: impl Into<Option<usize>>) -> Plan<T, Out, M::Staged> {
-        self.clone().window(n.into().map(LogicalStage::Skip))
+        self.clone().slice_window(n.into().map(LogicalStage::Skip))
     }
 
     /// Limit the result. `None` leaves the plan unchanged. Zero selects no rows.
     pub fn take(&self, n: impl Into<Option<usize>>) -> Plan<T, Out, M::Staged> {
-        self.clone().window(n.into().map(LogicalStage::Take))
+        self.clone().slice_window(n.into().map(LogicalStage::Take))
     }
 }
 

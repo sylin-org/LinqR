@@ -153,7 +153,7 @@ pub fn eval_unfused_projected<T: Queryable>(
     if let Some(group_pos) = plan
         .stages()
         .iter()
-        .position(|s| matches!(s, LogicalStage::Group(_)))
+        .position(|s| matches!(s, LogicalStage::Group(_) | LogicalStage::Analytic(_)))
     {
         let mut prefix = Plan::<T>::new();
         {
@@ -166,18 +166,27 @@ pub fn eval_unfused_projected<T: Queryable>(
             &prefix,
             dataset.iter().collect::<Vec<&T>>(),
         )?;
-        let LogicalStage::Group(spec) = &plan.stages()[group_pos] else {
-            unreachable!()
+        let (first_gen, first_rows) = match &plan.stages()[group_pos] {
+            LogicalStage::Group(spec) => {
+                let mut fold = GroupFold::new(&arena.nodes, &arena.params, spec);
+                for item in items {
+                    fold.observe_entity(item)?;
+                }
+                (spec.generation, fold.finish()?)
+            }
+            LogicalStage::Analytic(spec) => {
+                let rows = eval_analytic_by(items, spec, |id, item| {
+                    eval_expr(&arena.nodes, &arena.params, id, *item)
+                })?;
+                (spec.generation, rows)
+            }
+            _ => unreachable!(),
         };
-        let mut fold = GroupFold::new(&arena.nodes, &arena.params, spec);
-        for item in items {
-            fold.observe_entity(item)?;
-        }
         let (generation, grouped) = select_scalar_rows(
             arena,
             &plan.stages()[group_pos + 1..],
-            Some(spec.generation),
-            fold.finish()?,
+            Some(first_gen),
+            first_rows,
             usize::MAX,
         )?;
         project_group_rows(
@@ -225,7 +234,7 @@ pub fn eval_unfused_aggregate<T: Queryable>(
     if let Some(group_pos) = plan
         .stages()
         .iter()
-        .position(|s| matches!(s, LogicalStage::Group(_)))
+        .position(|s| matches!(s, LogicalStage::Group(_) | LogicalStage::Analytic(_)))
     {
         let mut prefix = Plan::<T>::new();
         {
@@ -238,18 +247,27 @@ pub fn eval_unfused_aggregate<T: Queryable>(
             &prefix,
             dataset.iter().collect::<Vec<&T>>(),
         )?;
-        let LogicalStage::Group(spec) = &plan.stages()[group_pos] else {
-            unreachable!()
+        let (first_gen, first_rows) = match &plan.stages()[group_pos] {
+            LogicalStage::Group(spec) => {
+                let mut fold = GroupFold::new(&arena.nodes, &arena.params, spec);
+                for item in items {
+                    fold.observe_entity(item)?;
+                }
+                (spec.generation, fold.finish()?)
+            }
+            LogicalStage::Analytic(spec) => {
+                let rows = eval_analytic_by(items, spec, |id, item| {
+                    eval_expr(&arena.nodes, &arena.params, id, *item)
+                })?;
+                (spec.generation, rows)
+            }
+            _ => unreachable!(),
         };
-        let mut fold = GroupFold::new(&arena.nodes, &arena.params, spec);
-        for item in items {
-            fold.observe_entity(item)?;
-        }
         let (generation, grouped) = select_scalar_rows(
             arena,
             &plan.stages()[group_pos + 1..],
-            Some(spec.generation),
-            fold.finish()?,
+            Some(first_gen),
+            first_rows,
             usize::MAX,
         )?;
         for row in &grouped {

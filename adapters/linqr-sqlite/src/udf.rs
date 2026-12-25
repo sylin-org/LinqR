@@ -119,7 +119,7 @@ fn decode_decimal_arg(v: ValueRef<'_>) -> rusqlite::Result<Option<linqr::Decimal
 }
 
 /// Accumulates signed 64-bit integers in `i128` across all rows so associative cancellations
-/// like `[i64::MAX, 1, -1]` succeed, and range-checks `i64::try_from` in `finalize`.
+/// like `[i64::MAX, 1, -1]` succeed, and range-checks `i64::try_from` in `value`/`finalize`.
 struct CheckedSumI64;
 impl rusqlite::functions::Aggregate<i128, i64> for CheckedSumI64 {
     fn init(&self, _: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<i128> {
@@ -154,6 +154,31 @@ impl rusqlite::functions::Aggregate<i128, i64> for CheckedSumI64 {
             .map_err(|_| rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into()))
     }
 }
+impl rusqlite::functions::WindowAggregate<i128, i64> for CheckedSumI64 {
+    fn value(&self, acc: Option<&mut i128>) -> rusqlite::Result<i64> {
+        i64::try_from(acc.map_or(0, |v| *v))
+            .map_err(|_| rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into()))
+    }
+
+    fn inverse(
+        &self,
+        ctx: &mut rusqlite::functions::Context<'_>,
+        acc: &mut i128,
+    ) -> rusqlite::Result<()> {
+        match ctx.get_raw(0) {
+            ValueRef::Null => Ok(()),
+            ValueRef::Integer(n) => {
+                *acc = acc.checked_sub(i128::from(n)).ok_or_else(|| {
+                    rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into())
+                })?;
+                Ok(())
+            }
+            other => Err(rusqlite::Error::UserFunctionError(
+                format!("expected integer in _linqr_sum_i64, got {other:?}").into(),
+            )),
+        }
+    }
+}
 
 struct CheckedSumU64;
 impl rusqlite::functions::Aggregate<u128, SqlValue> for CheckedSumU64 {
@@ -185,92 +210,198 @@ impl rusqlite::functions::Aggregate<u128, SqlValue> for CheckedSumU64 {
         Ok(encode_u64_value(total))
     }
 }
+impl rusqlite::functions::WindowAggregate<u128, SqlValue> for CheckedSumU64 {
+    fn value(&self, acc: Option<&mut u128>) -> rusqlite::Result<SqlValue> {
+        let total = u64::try_from(acc.map_or(0, |v| *v))
+            .map_err(|_| rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into()))?;
+        Ok(encode_u64_value(total))
+    }
+
+    fn inverse(
+        &self,
+        ctx: &mut rusqlite::functions::Context<'_>,
+        acc: &mut u128,
+    ) -> rusqlite::Result<()> {
+        let Some(value) = decode_u64_arg(ctx.get_raw(0))? else {
+            return Ok(());
+        };
+        *acc = acc
+            .checked_sub(u128::from(value))
+            .ok_or_else(|| rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into()))?;
+        Ok(())
+    }
+}
 
 struct CheckedSumF64;
-impl rusqlite::functions::Aggregate<f64, f64> for CheckedSumF64 {
-    fn init(&self, _: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<f64> {
-        Ok(0.0)
+impl rusqlite::functions::Aggregate<std::collections::VecDeque<Option<f64>>, f64>
+    for CheckedSumF64
+{
+    fn init(
+        &self,
+        _: &mut rusqlite::functions::Context<'_>,
+    ) -> rusqlite::Result<std::collections::VecDeque<Option<f64>>> {
+        Ok(std::collections::VecDeque::new())
     }
 
     fn step(
         &self,
         ctx: &mut rusqlite::functions::Context<'_>,
-        acc: &mut f64,
+        acc: &mut std::collections::VecDeque<Option<f64>>,
     ) -> rusqlite::Result<()> {
-        let Some(x) = decode_f64_arg(ctx.get_raw(0))? else {
-            return Ok(());
-        };
-        let next = *acc + x;
-        if !next.is_finite() {
-            return Err(rusqlite::Error::UserFunctionError(
-                SQLITE_OVERFLOW_MARKER.into(),
-            ));
-        }
-        *acc = next;
+        acc.push_back(decode_f64_arg(ctx.get_raw(0))?);
         Ok(())
     }
 
     fn finalize(
         &self,
         _: &mut rusqlite::functions::Context<'_>,
-        acc: Option<f64>,
+        acc: Option<std::collections::VecDeque<Option<f64>>>,
     ) -> rusqlite::Result<f64> {
-        Ok(acc.unwrap_or(0.0))
+        let Some(items) = acc else {
+            return Ok(0.0);
+        };
+        let mut total = 0.0f64;
+        for x in items.into_iter().flatten() {
+            total += x;
+            if !total.is_finite() {
+                return Err(rusqlite::Error::UserFunctionError(
+                    SQLITE_OVERFLOW_MARKER.into(),
+                ));
+            }
+        }
+        Ok(total)
+    }
+}
+impl rusqlite::functions::WindowAggregate<std::collections::VecDeque<Option<f64>>, f64>
+    for CheckedSumF64
+{
+    fn value(
+        &self,
+        acc: Option<&mut std::collections::VecDeque<Option<f64>>>,
+    ) -> rusqlite::Result<f64> {
+        let Some(items) = acc else {
+            return Ok(0.0);
+        };
+        let mut total = 0.0f64;
+        for &x in items.iter().flatten() {
+            total += x;
+            if !total.is_finite() {
+                return Err(rusqlite::Error::UserFunctionError(
+                    SQLITE_OVERFLOW_MARKER.into(),
+                ));
+            }
+        }
+        Ok(total)
+    }
+
+    fn inverse(
+        &self,
+        _: &mut rusqlite::functions::Context<'_>,
+        acc: &mut std::collections::VecDeque<Option<f64>>,
+    ) -> rusqlite::Result<()> {
+        let _ = acc.pop_front();
+        Ok(())
     }
 }
 
 struct CheckedSumDecimal;
-impl rusqlite::functions::Aggregate<linqr::Decimal, SqlValue> for CheckedSumDecimal {
-    fn init(&self, _: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<linqr::Decimal> {
-        Ok(linqr::Decimal::ZERO)
+impl rusqlite::functions::Aggregate<std::collections::VecDeque<Option<linqr::Decimal>>, SqlValue>
+    for CheckedSumDecimal
+{
+    fn init(
+        &self,
+        _: &mut rusqlite::functions::Context<'_>,
+    ) -> rusqlite::Result<std::collections::VecDeque<Option<linqr::Decimal>>> {
+        Ok(std::collections::VecDeque::new())
     }
 
     fn step(
         &self,
         ctx: &mut rusqlite::functions::Context<'_>,
-        acc: &mut linqr::Decimal,
+        acc: &mut std::collections::VecDeque<Option<linqr::Decimal>>,
     ) -> rusqlite::Result<()> {
-        if let Some(d) = decode_decimal_arg(ctx.get_raw(0))? {
-            *acc = acc
-                .checked_add(d)
-                .ok_or_else(|| rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into()))?;
-        }
+        acc.push_back(decode_decimal_arg(ctx.get_raw(0))?);
         Ok(())
     }
 
     fn finalize(
         &self,
         _: &mut rusqlite::functions::Context<'_>,
-        acc: Option<linqr::Decimal>,
+        acc: Option<std::collections::VecDeque<Option<linqr::Decimal>>>,
     ) -> rusqlite::Result<SqlValue> {
-        Ok(SqlValue::Blob(
-            acc.unwrap_or(linqr::Decimal::ZERO)
-                .to_ordered_bytes()
-                .to_vec(),
-        ))
+        let mut total = linqr::Decimal::ZERO;
+        if let Some(items) = acc {
+            for d in items.into_iter().flatten() {
+                total = total.checked_add(d).ok_or_else(|| {
+                    rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into())
+                })?;
+            }
+        }
+        Ok(SqlValue::Blob(total.to_ordered_bytes().to_vec()))
+    }
+}
+impl
+    rusqlite::functions::WindowAggregate<
+        std::collections::VecDeque<Option<linqr::Decimal>>,
+        SqlValue,
+    > for CheckedSumDecimal
+{
+    fn value(
+        &self,
+        acc: Option<&mut std::collections::VecDeque<Option<linqr::Decimal>>>,
+    ) -> rusqlite::Result<SqlValue> {
+        let mut total = linqr::Decimal::ZERO;
+        if let Some(items) = acc {
+            for &d in items.iter().flatten() {
+                total = total.checked_add(d).ok_or_else(|| {
+                    rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into())
+                })?;
+            }
+        }
+        Ok(SqlValue::Blob(total.to_ordered_bytes().to_vec()))
+    }
+
+    fn inverse(
+        &self,
+        _: &mut rusqlite::functions::Context<'_>,
+        acc: &mut std::collections::VecDeque<Option<linqr::Decimal>>,
+    ) -> rusqlite::Result<()> {
+        let _ = acc.pop_front();
+        Ok(())
     }
 }
 
-fn finalize_avg(acc: Option<AggregateAcc>) -> rusqlite::Result<SqlValue> {
-    match acc.map(AggregateAcc::finish) {
-        None => Ok(SqlValue::Null),
-        Some(Ok(Scalar::Null)) => Ok(SqlValue::Null),
-        Some(Ok(Scalar::F64(v))) => Ok(SqlValue::Real(v.0)),
-        Some(Err(err)) => Err(eval_err_to_sqlite(err)),
+fn finalize_avg_queue(
+    items: Option<&std::collections::VecDeque<Scalar>>,
+) -> rusqlite::Result<SqlValue> {
+    let Some(items) = items else {
+        return Ok(SqlValue::Null);
+    };
+    let mut acc = AggregateAcc::from_op(AggregateOp::Avg { expr: ExprId(0) });
+    for s in items {
+        acc.step_scalar(s.clone()).map_err(eval_err_to_sqlite)?;
+    }
+    match acc.finish() {
+        Ok(Scalar::Null) => Ok(SqlValue::Null),
+        Ok(Scalar::F64(v)) => Ok(SqlValue::Real(v.0)),
+        Err(err) => Err(eval_err_to_sqlite(err)),
         other => unreachable!("unexpected avg output: {other:?}"),
     }
 }
 
 struct CheckedAvg;
-impl rusqlite::functions::Aggregate<AggregateAcc, SqlValue> for CheckedAvg {
-    fn init(&self, _: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<AggregateAcc> {
-        Ok(AggregateAcc::from_op(AggregateOp::Avg { expr: ExprId(0) }))
+impl rusqlite::functions::Aggregate<std::collections::VecDeque<Scalar>, SqlValue> for CheckedAvg {
+    fn init(
+        &self,
+        _: &mut rusqlite::functions::Context<'_>,
+    ) -> rusqlite::Result<std::collections::VecDeque<Scalar>> {
+        Ok(std::collections::VecDeque::new())
     }
 
     fn step(
         &self,
         ctx: &mut rusqlite::functions::Context<'_>,
-        acc: &mut AggregateAcc,
+        acc: &mut std::collections::VecDeque<Scalar>,
     ) -> rusqlite::Result<()> {
         let scalar = match ctx.get_raw(0) {
             ValueRef::Null => Scalar::Null,
@@ -290,42 +421,87 @@ impl rusqlite::functions::Aggregate<AggregateAcc, SqlValue> for CheckedAvg {
                 ));
             }
         };
-        acc.step_scalar(scalar).map_err(eval_err_to_sqlite)
-    }
-
-    fn finalize(
-        &self,
-        _: &mut rusqlite::functions::Context<'_>,
-        acc: Option<AggregateAcc>,
-    ) -> rusqlite::Result<SqlValue> {
-        finalize_avg(acc)
-    }
-}
-
-struct CheckedAvgDecimal;
-impl rusqlite::functions::Aggregate<AggregateAcc, SqlValue> for CheckedAvgDecimal {
-    fn init(&self, _: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<AggregateAcc> {
-        Ok(AggregateAcc::from_op(AggregateOp::Avg { expr: ExprId(0) }))
-    }
-
-    fn step(
-        &self,
-        ctx: &mut rusqlite::functions::Context<'_>,
-        acc: &mut AggregateAcc,
-    ) -> rusqlite::Result<()> {
-        if let Some(d) = decode_decimal_arg(ctx.get_raw(0))? {
-            acc.step_scalar(Scalar::Decimal(d))
-                .map_err(eval_err_to_sqlite)?;
-        }
+        acc.push_back(scalar);
         Ok(())
     }
 
     fn finalize(
         &self,
         _: &mut rusqlite::functions::Context<'_>,
-        acc: Option<AggregateAcc>,
+        acc: Option<std::collections::VecDeque<Scalar>>,
     ) -> rusqlite::Result<SqlValue> {
-        finalize_avg(acc)
+        finalize_avg_queue(acc.as_ref())
+    }
+}
+impl rusqlite::functions::WindowAggregate<std::collections::VecDeque<Scalar>, SqlValue>
+    for CheckedAvg
+{
+    fn value(
+        &self,
+        acc: Option<&mut std::collections::VecDeque<Scalar>>,
+    ) -> rusqlite::Result<SqlValue> {
+        finalize_avg_queue(acc.as_deref())
+    }
+
+    fn inverse(
+        &self,
+        _: &mut rusqlite::functions::Context<'_>,
+        acc: &mut std::collections::VecDeque<Scalar>,
+    ) -> rusqlite::Result<()> {
+        let _ = acc.pop_front();
+        Ok(())
+    }
+}
+
+struct CheckedAvgDecimal;
+impl rusqlite::functions::Aggregate<std::collections::VecDeque<Scalar>, SqlValue>
+    for CheckedAvgDecimal
+{
+    fn init(
+        &self,
+        _: &mut rusqlite::functions::Context<'_>,
+    ) -> rusqlite::Result<std::collections::VecDeque<Scalar>> {
+        Ok(std::collections::VecDeque::new())
+    }
+
+    fn step(
+        &self,
+        ctx: &mut rusqlite::functions::Context<'_>,
+        acc: &mut std::collections::VecDeque<Scalar>,
+    ) -> rusqlite::Result<()> {
+        let scalar = match decode_decimal_arg(ctx.get_raw(0))? {
+            Some(d) => Scalar::Decimal(d),
+            None => Scalar::Null,
+        };
+        acc.push_back(scalar);
+        Ok(())
+    }
+
+    fn finalize(
+        &self,
+        _: &mut rusqlite::functions::Context<'_>,
+        acc: Option<std::collections::VecDeque<Scalar>>,
+    ) -> rusqlite::Result<SqlValue> {
+        finalize_avg_queue(acc.as_ref())
+    }
+}
+impl rusqlite::functions::WindowAggregate<std::collections::VecDeque<Scalar>, SqlValue>
+    for CheckedAvgDecimal
+{
+    fn value(
+        &self,
+        acc: Option<&mut std::collections::VecDeque<Scalar>>,
+    ) -> rusqlite::Result<SqlValue> {
+        finalize_avg_queue(acc.as_deref())
+    }
+
+    fn inverse(
+        &self,
+        _: &mut rusqlite::functions::Context<'_>,
+        acc: &mut std::collections::VecDeque<Scalar>,
+    ) -> rusqlite::Result<()> {
+        let _ = acc.pop_front();
+        Ok(())
     }
 }
 
@@ -534,17 +710,17 @@ pub(crate) fn register_checked_functions(conn: &Connection) -> Result<(), Storag
         .map_err(engine)?;
     }
 
-    conn.create_aggregate_function(sqlite_udf::SUM_I64, 1, flags, CheckedSumI64)
+    conn.create_window_function(sqlite_udf::SUM_I64, 1, flags, CheckedSumI64)
         .map_err(engine)?;
-    conn.create_aggregate_function(sqlite_udf::SUM_U64, 1, flags, CheckedSumU64)
+    conn.create_window_function(sqlite_udf::SUM_U64, 1, flags, CheckedSumU64)
         .map_err(engine)?;
-    conn.create_aggregate_function(sqlite_udf::SUM_F64, 1, flags, CheckedSumF64)
+    conn.create_window_function(sqlite_udf::SUM_F64, 1, flags, CheckedSumF64)
         .map_err(engine)?;
-    conn.create_aggregate_function(sqlite_udf::SUM_DEC, 1, flags, CheckedSumDecimal)
+    conn.create_window_function(sqlite_udf::SUM_DEC, 1, flags, CheckedSumDecimal)
         .map_err(engine)?;
-    conn.create_aggregate_function(sqlite_udf::AVG, 1, flags, CheckedAvg)
+    conn.create_window_function(sqlite_udf::AVG, 1, flags, CheckedAvg)
         .map_err(engine)?;
-    conn.create_aggregate_function(sqlite_udf::AVG_DEC, 1, flags, CheckedAvgDecimal)
+    conn.create_window_function(sqlite_udf::AVG_DEC, 1, flags, CheckedAvgDecimal)
         .map_err(engine)?;
     Ok(())
 }

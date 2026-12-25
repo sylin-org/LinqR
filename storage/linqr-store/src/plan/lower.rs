@@ -196,8 +196,8 @@ fn fuse_stage_slice(
                     }),
                 });
             }
-            LoweredStage::Logical(LogicalStage::Group(_)) => {
-                unreachable!("Group barriers split stage slices beforehand")
+            LoweredStage::Logical(LogicalStage::Group(_) | LogicalStage::Analytic(_)) => {
+                unreachable!("Group/Analytic barriers split stage slices beforehand")
             }
         }
     }
@@ -338,11 +338,13 @@ fn partition_and_fuse_stages(
     final_order_sens: bool,
 ) -> Result<(Vec<GroupSegment>, Vec<QueryBlock>), EvalError> {
     let fuse = |arena: &mut PlanArena, stages, groups: &[GroupSegment], ordered| {
-        let domain = groups
-            .last()
-            .map_or(UniqueDomain::Entity(unique_key), |prev| {
-                UniqueDomain::Group(&prev.group)
-            });
+        let domain = match groups.last() {
+            None => UniqueDomain::Entity(unique_key),
+            Some(prev) => match &prev.op {
+                SegmentOp::Group(g) => UniqueDomain::Group(g),
+                SegmentOp::Analytic(_) => UniqueDomain::Entity(&[]),
+            },
+        };
         let mut blocks = fuse_stage_slice(arena, stages, domain, ordered)?;
         // A later filter may reject everything, including when its predicate is
         // constant only after parameters are bound. Carry the obligation across
@@ -357,18 +359,30 @@ fn partition_and_fuse_stages(
     let mut groups = Vec::new();
     let mut pending = Vec::new();
     for stage in ordered_stages {
-        if let LoweredStage::Logical(LogicalStage::Group(spec)) = stage {
-            let checked = spec.can_error(arena);
-            let (seg_blocks, required) =
-                fuse(arena, std::mem::take(&mut pending), &groups, checked)?;
-            let must_evaluate = checked || required;
-            groups.push(GroupSegment {
-                must_evaluate,
-                blocks: seg_blocks,
-                group: spec,
-            });
-        } else {
-            pending.push(stage);
+        match stage {
+            LoweredStage::Logical(LogicalStage::Group(spec)) => {
+                let checked = spec.can_error(arena);
+                let (seg_blocks, required) =
+                    fuse(arena, std::mem::take(&mut pending), &groups, checked)?;
+                let must_evaluate = checked || required;
+                groups.push(GroupSegment {
+                    must_evaluate,
+                    blocks: seg_blocks,
+                    op: SegmentOp::Group(spec),
+                });
+            }
+            LoweredStage::Logical(LogicalStage::Analytic(spec)) => {
+                let checked = spec.can_error(arena);
+                let (seg_blocks, required) =
+                    fuse(arena, std::mem::take(&mut pending), &groups, true)?;
+                let must_evaluate = checked || required;
+                groups.push(GroupSegment {
+                    must_evaluate,
+                    blocks: seg_blocks,
+                    op: SegmentOp::Analytic(spec),
+                });
+            }
+            other => pending.push(other),
         }
     }
 
@@ -427,7 +441,10 @@ fn push_logical<Meta>(
             if matches!(
                 last,
                 LoweredStage::Logical(
-                    LogicalStage::Sort(_) | LogicalStage::Group(_) | LogicalStage::GroupWindow(_)
+                    LogicalStage::Sort(_)
+                        | LogicalStage::Group(_)
+                        | LogicalStage::GroupWindow(_)
+                        | LogicalStage::Analytic(_),
                 )
             ) {
                 break;

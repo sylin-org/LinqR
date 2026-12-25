@@ -639,6 +639,7 @@ fn validate_keyed_plan<T: Queryable>(plan: &linqr::ir::LogicalPlan<T>) -> Result
             LogicalStage::Take(_) => return Err("take"),
             LogicalStage::Group(_) => return Err("group_by"),
             LogicalStage::GroupWindow(_) => return Err("group_window"),
+            LogicalStage::Analytic(_) => return Err("window"),
         }
     }
     Ok(())
