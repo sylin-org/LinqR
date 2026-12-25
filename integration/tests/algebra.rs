@@ -2412,3 +2412,168 @@ fn proptest_array_column_oracles_agree_across_engines_and_frontends() {
         prop_assert_eq!(p2_c.on(rb).all().unwrap(), expected2);
     });
 }
+
+#[test]
+fn proptest_non_equi_outer_join_oracles_agree() {
+    #[derive(Queryable, Clone, Debug, PartialEq, Eq)]
+    struct LeftRow {
+        id: u64,
+        group_id: i64,
+        limit: i64,
+    }
+    #[derive(Queryable, Clone, Debug, PartialEq, Eq)]
+    struct RightRow {
+        id: u64,
+        group_id: i64,
+        score: i64,
+    }
+
+    let sqlite = Sqlite::in_memory().unwrap().blocking();
+    let sq_l_owned = sqlite.create_table_named::<LeftRow>("theta_left").unwrap();
+    let sq_r_owned = sqlite
+        .create_table_named::<RightRow>("theta_right")
+        .unwrap();
+    let (sq_l, sq_r) = (&sq_l_owned, &sq_r_owned);
+
+    let jsondoc = JsonDoc::new();
+    let jd_l_owned = jsondoc.collection_named::<LeftRow>("theta_left");
+    let jd_r_owned = jsondoc.collection_named::<RightRow>("theta_right");
+    let (jd_l, jd_r) = (&jd_l_owned, &jd_r_owned);
+
+    let parquet = linqr_parquet::Parquet::with_row_group_size(3);
+    let pq_l_owned = parquet.dataset_named::<LeftRow>("theta_left");
+    let pq_r_owned = parquet.dataset_named::<RightRow>("theta_right");
+    let (pq_l, pq_r) = (&pq_l_owned, &pq_r_owned);
+
+    let redb = linqr_redb::Redb::in_memory().unwrap();
+    let rb_l_owned = redb.table_named::<LeftRow>("theta_left");
+    let rb_r_owned = redb.table_named::<RightRow>("theta_right");
+    let (rb_l, rb_r) = (&rb_l_owned, &rb_r_owned);
+
+    proptest!(algebra_config(), |(
+        raw_l in prop::collection::vec((0i64..=3, -5i64..=5), 0..=6),
+        raw_r in prop::collection::vec((0i64..=3, -5i64..=5), 0..=6),
+        bonus in -2i64..=2,
+    )| {
+        let left: Vec<LeftRow> = raw_l
+            .into_iter()
+            .enumerate()
+            .map(|(i, (group_id, limit))| LeftRow {
+                id: (i + 1) as u64,
+                group_id,
+                limit,
+            })
+            .collect();
+        let right: Vec<RightRow> = raw_r
+            .into_iter()
+            .enumerate()
+            .map(|(i, (group_id, score))| RightRow {
+                id: (i + 1) as u64,
+                group_id,
+                score,
+            })
+            .collect();
+
+        sqlite.replace_rows_named("theta_left", &left).unwrap();
+        sqlite.replace_rows_named("theta_right", &right).unwrap();
+        jsondoc.replace_named("theta_left", &left).unwrap();
+        jsondoc.replace_named("theta_right", &right).unwrap();
+        parquet.replace_named("theta_left", &left).unwrap();
+        parquet.replace_named("theta_right", &right).unwrap();
+        redb.replace_named("theta_left", &left).unwrap();
+        redb.replace_named("theta_right", &right).unwrap();
+
+        // 1. Mixed equijoin + inequality residual on `left_join` (both frontends)
+        let mixed_rel = linqr::Rel::<LeftRow, RightRow>::new(move |l, r| {
+            l.group_id == r.group_id && r.score + bonus >= l.limit
+        });
+        let mixed_rel_q = linqr::Rel::<LeftRow, RightRow>::new(q!(|l, r| {
+            l.group_id == r.group_id && r.score + bonus >= l.limit
+        }));
+        let expected_mixed: Vec<(u64, Option<u64>, Option<i64>)> = (&left)
+            .left_join(mixed_rel.on(&right))
+            .select(|l, r| (l.id, r.id, r.score))
+            .order_by(|x| (x.0, x.1))
+            .all()
+            .unwrap();
+        let expected_mixed_q: Vec<(u64, Option<u64>, Option<i64>)> = (&left)
+            .left_join(mixed_rel_q.on(&right))
+            .select(q!(|l, r| (l.id, r.id, r.score)))
+            .order_by(|x| (x.0, x.1))
+            .all()
+            .unwrap();
+        prop_assert_eq!(&expected_mixed_q, &expected_mixed);
+        prop_assert_eq!(
+            sq_l.left_join(mixed_rel.on(sq_r))
+                .select(|l, r| (l.id, r.id, r.score))
+                .order_by(|x| (x.0, x.1))
+                .all()
+                .unwrap(),
+            expected_mixed.clone()
+        );
+        prop_assert_eq!(
+            jd_l.left_join(mixed_rel_q.on(jd_r))
+                .select(q!(|l, r| (l.id, r.id, r.score)))
+                .order_by(|x| (x.0, x.1))
+                .all()
+                .unwrap(),
+            expected_mixed.clone()
+        );
+        prop_assert_eq!(
+            pq_l.left_join(mixed_rel.on(pq_r))
+                .select(|l, r| (l.id, r.id, r.score))
+                .order_by(|x| (x.0, x.1))
+                .all()
+                .unwrap(),
+            expected_mixed.clone()
+        );
+        prop_assert_eq!(
+            rb_l.left_join(mixed_rel.on(rb_r))
+                .select(|l, r| (l.id, r.id, r.score))
+                .order_by(|x| (x.0, x.1))
+                .all()
+                .unwrap(),
+            expected_mixed
+        );
+
+        // 2. Pure non-equijoin theta `left_join` (no equijoin keys at all)
+        let expected_theta: Vec<(u64, Option<u64>)> = (&left)
+            .left_join(right.on(|l, r| r.score > l.limit && r.group_id != l.group_id))
+            .select(|l, r| (l.id, r.id))
+            .order_by(|x| (x.0, x.1))
+            .all()
+            .unwrap();
+        prop_assert_eq!(
+            sq_l.left_join(sq_r.on(|l, r| r.score > l.limit && r.group_id != l.group_id))
+                .select(|l, r| (l.id, r.id))
+                .order_by(|x| (x.0, x.1))
+                .all()
+                .unwrap(),
+            expected_theta.clone()
+        );
+        prop_assert_eq!(
+            jd_l.left_join(jd_r.on(|l, r| r.score > l.limit && r.group_id != l.group_id))
+                .select(|l, r| (l.id, r.id))
+                .order_by(|x| (x.0, x.1))
+                .all()
+                .unwrap(),
+            expected_theta.clone()
+        );
+        prop_assert_eq!(
+            pq_l.left_join(pq_r.on(|l, r| r.score > l.limit && r.group_id != l.group_id))
+                .select(|l, r| (l.id, r.id))
+                .order_by(|x| (x.0, x.1))
+                .all()
+                .unwrap(),
+            expected_theta.clone()
+        );
+        prop_assert_eq!(
+            rb_l.left_join(rb_r.on(|l, r| r.score > l.limit && r.group_id != l.group_id))
+                .select(|l, r| (l.id, r.id))
+                .order_by(|x| (x.0, x.1))
+                .all()
+                .unwrap(),
+            expected_theta
+        );
+    });
+}

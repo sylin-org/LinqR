@@ -290,14 +290,11 @@ async fn live_pg_database_supports_row_scopes_joins_semi_joins_grouping_rows_and
         .await?;
     assert_eq!(joined_gross, Decimal::new(300, 0));
 
-    let invalid = (&tenant_orders)
+    let theta_gross: Decimal = (&tenant_orders)
         .join(lines.on(|o, l| o.id < l.order_id))
         .sum(|_, l| l.qty * l.unit_price)
-        .await;
-    assert!(matches!(
-        invalid,
-        Err(StorageError::Eval(EvalError::UnsupportedJoin(_)))
-    ));
+        .await?;
+    assert_eq!(theta_gross, Decimal::new(200, 0));
 
     // The same selected total is available to callbacks and pages.
     let mut seen_total = None;

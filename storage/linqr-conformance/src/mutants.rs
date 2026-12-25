@@ -614,6 +614,7 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
             InnerJoinProjectAndGroup,
             OptionOrder,
             CompositeAndLeftJoin,
+            NonEquiOuterJoin,
         ],
         false,
     )?;
@@ -806,7 +807,7 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
     caught(
         "Mutant::LeftJoinToInnerDriver",
         left_join_to_inner,
-        &[CompositeAndLeftJoin],
+        &[CompositeAndLeftJoin, NonEquiOuterJoin],
         true,
     )?;
     caught(
@@ -864,6 +865,12 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
         "Mutant::SemiJoinResidualDroppingDriver",
         drop_semi_join_residual,
         &[SemiJoinWithWithout, InnerJoinProjectAndGroup],
+        true,
+    )?;
+    caught(
+        "Mutant::JoinResidualDroppingDriver",
+        drop_join_residual,
+        &[NonEquiOuterJoin],
         true,
     )?;
     caught_corrupting(

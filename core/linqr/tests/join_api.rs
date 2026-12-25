@@ -115,10 +115,25 @@ fn checked_sum_follows_left_then_right_order() {
     assert_eq!(total([i64::MAX, 1, -1]), Ok(i64::MAX));
     assert_eq!(total([i64::MAX, -1, 1]), Ok(i64::MAX));
     assert_eq!(total([i64::MAX, 1, 1]), Err(EvalError::ArithmeticOverflow));
-    assert!(matches!(
-        orders.join(orders.on(|o, r| o.id < r.id)).sum(|o, _| o.id),
-        Err(EvalError::UnsupportedJoin(_))
-    ));
+    // Non-equijoin theta predicate (`o.id < r.id`) evaluates cleanly across pairs.
+    let multi = vec![
+        Order {
+            id: 1,
+            status: Status::Paid,
+        },
+        Order {
+            id: 2,
+            status: Status::Paid,
+        },
+        Order {
+            id: 3,
+            status: Status::Paid,
+        },
+    ];
+    assert_eq!(
+        multi.join(multi.on(|o, r| o.id < r.id)).sum(|o, _| o.id),
+        Ok(4)
+    );
 }
 
 #[test]

@@ -478,3 +478,12 @@ pub(super) fn drop_semi_join_residual(t: &mut PhysicalTemplate) {
     }
     clear_blocks(&mut t.blocks);
 }
+
+/// Drops non-equijoin residual `ON` predicates from `INNER JOIN` / `LEFT JOIN` steps.
+pub(super) fn drop_join_residual(t: &mut PhysicalTemplate) {
+    if let Some(join) = &mut t.join {
+        for step in &mut join.steps {
+            step.residual = None;
+        }
+    }
+}

@@ -72,6 +72,13 @@ pub fn align_enum_params<'a>(
             }
         }
     });
+    if let Some(join) = &template.join {
+        for step in &join.steps {
+            if let Some(res) = &step.residual {
+                align(&res.nodes);
+            }
+        }
+    }
     align(&template.nodes);
     for sj in blocks(&template.groups, &template.blocks).flat_map(|b| &b.semi_joins) {
         if let Some(res) = &sj.residual {

@@ -392,14 +392,26 @@ pub fn lower_to_physical<T: Queryable>(
     let (template, values, _) = lower_relation_to_physical(&relation, user_plan, fetch)?;
     Ok((template, values))
 }
-fn checked_join_keys(
-    on: &JoinExpression,
+fn lower_residual(
+    residual: Option<JoinExpression>,
     left_width: usize,
-) -> Result<Vec<(FieldId, FieldId)>, EvalError> {
-    if let Some(error) = on.arena.capture_error() {
-        return Err(EvalError::Capture(error));
+    shared_params: &mut Vec<Scalar>,
+) -> Result<Option<PhysicalResidual>, EvalError> {
+    match residual {
+        Some(res) => {
+            let (mut res_nodes, res_params) = (*res.arena).clone().into_parts();
+            let offset = next_slot(shared_params.len(), res_params.len())?.0;
+            shift_local_params(&mut res_nodes, &mut [], &mut [], offset);
+            shared_params.extend(res_params);
+            Ok(Some(PhysicalResidual {
+                schema: res.schema,
+                left_width: left_width as u16,
+                nodes: res_nodes,
+                root: res.root,
+            }))
+        }
+        None => Ok(None),
     }
-    on.equality_key_pairs(left_width)
 }
 
 // Only a sort or a group can require earlier work before a zero take.
@@ -457,21 +469,7 @@ fn lower_stages<Meta: Clone>(
                 let on = on.as_ref().map_err(Clone::clone)?;
                 let left_width = rel.schema.columns.len();
                 let (key_pairs, residual) = on.split_semi_join_predicate(left_width)?;
-                let residual = match residual {
-                    Some(res) => {
-                        let (mut res_nodes, res_params) = (*res.arena).clone().into_parts();
-                        let offset = next_slot(shared_params.len(), res_params.len())?.0;
-                        shift_local_params(&mut res_nodes, &mut [], &mut [], offset);
-                        shared_params.extend(res_params);
-                        Some(PhysicalResidual {
-                            schema: res.schema,
-                            left_width: left_width as u16,
-                            nodes: res_nodes,
-                            root: res.root,
-                        })
-                    }
-                    None => None,
-                };
+                let residual = lower_residual(residual, left_width, shared_params)?;
                 let (relation_slot, right) =
                     lower_subquery_relation(right, shared_params, relations, false)?;
                 stages.push(LoweredStage::SemiJoin(PhysicalSemiJoin {
@@ -638,7 +636,8 @@ fn lower_join_tree<'a, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
             let (first, base, mut steps) =
                 lower_join_tree(left, relation, check, root_arena, shared_params, relations)?;
             check(first, right)?;
-            let key_pairs = checked_join_keys(on, *left_width)?;
+            let (key_pairs, residual) = on.split_semi_join_predicate(*left_width)?;
+            let residual = lower_residual(residual, *left_width, shared_params)?;
             let (relation_slot, right) =
                 lower_subquery_relation(relation(right), shared_params, relations, true)?;
             steps.push(PhysicalJoinStep {
@@ -650,6 +649,7 @@ fn lower_join_tree<'a, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
                 relation_slot,
                 right,
                 key_pairs,
+                residual,
                 left_width: *left_width as u16,
                 filters: Vec::new(),
             });

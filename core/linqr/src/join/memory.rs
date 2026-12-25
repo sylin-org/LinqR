@@ -576,7 +576,7 @@ fn visit_join_step<'r>(
     pad_right_width: Option<usize>,
     pass: &mut VisitRefs<'r, '_>,
 ) -> Result<(), EvalError> {
-    let pairs = on.equality_key_pairs(left_width)?;
+    let (pairs, residual) = on.split_semi_join_predicate(left_width)?;
     let rows = (right.read)()?;
     let mut combined: Vec<&'r dyn Any> = Vec::with_capacity(4);
     let emit_unmatched = |left: &dyn Fn(FieldId) -> Scalar,
@@ -605,10 +605,11 @@ fn visit_join_step<'r>(
     };
 
     // Keep row offsets in input order so a multi-match bucket expands stably.
-    // Fallible keys are evaluated by the reference loop in encounter order.
-    if pairs
-        .iter()
-        .any(|&(lk, _)| matches!(on.schema.col(lk).ty, ColType::F64))
+    // Pure non-equijoins or float keys are evaluated by the reference loop in encounter order.
+    if pairs.is_empty()
+        || pairs
+            .iter()
+            .any(|&(lk, _)| matches!(on.schema.col(lk).ty, ColType::F64))
     {
         return left.visit_with_refs(&mut |left, left_refs| {
             let mut matched = false;
@@ -643,24 +644,31 @@ fn visit_join_step<'r>(
         }
         return left.visit_with_refs(&mut |left, left_refs| {
             let lkey = left(left_key).checked()?;
+            let mut matched = false;
             if lkey != Scalar::Null
                 && let Some(matches) = index.get(&lkey)
             {
                 for &i in matches {
                     let right = |field| (rows.read)(i, field);
+                    let row = |field| read_pair(left, &right, left_width, field);
+                    if let Some(res) = &residual
+                        && !res.matches(&|f| FieldValue::owned(row(f)))?
+                    {
+                        continue;
+                    }
+                    matched = true;
                     combined.clear();
                     combined.extend_from_slice(left_refs);
                     if let Some(&r_ref) = rows.refs.get(i) {
                         combined.push(r_ref);
                     }
-                    pass(
-                        &|field| read_pair(left, &right, left_width, field),
-                        &combined,
-                    )?;
+                    pass(&row, &combined)?;
                 }
-                return Ok(());
             }
-            emit_unmatched(left, left_refs, &mut combined, pass)
+            if !matched {
+                emit_unmatched(left, left_refs, &mut combined, pass)?;
+            }
+            Ok(())
         });
     }
 
@@ -685,22 +693,29 @@ fn visit_join_step<'r>(
             has_null |= s == Scalar::Null;
             key.push(s);
         }
+        let mut matched = false;
         if !has_null && let Some(matches) = index.get(&key) {
             for &i in matches {
                 let right = |field| (rows.read)(i, field);
+                let row = |field| read_pair(left, &right, left_width, field);
+                if let Some(res) = &residual
+                    && !res.matches(&|f| FieldValue::owned(row(f)))?
+                {
+                    continue;
+                }
+                matched = true;
                 combined.clear();
                 combined.extend_from_slice(left_refs);
                 if let Some(&r_ref) = rows.refs.get(i) {
                     combined.push(r_ref);
                 }
-                pass(
-                    &|field| read_pair(left, &right, left_width, field),
-                    &combined,
-                )?;
+                pass(&row, &combined)?;
             }
-            return Ok(());
         }
-        emit_unmatched(left, left_refs, &mut combined, pass)
+        if !matched {
+            emit_unmatched(left, left_refs, &mut combined, pass)?;
+        }
+        Ok(())
     })
 }
 

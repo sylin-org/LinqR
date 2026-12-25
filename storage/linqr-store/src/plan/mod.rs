@@ -250,6 +250,9 @@ pub struct PhysicalJoinStep {
     pub right: PhysicalSubquery,
     /// Non-null equijoin key pairs `(left_key_in_0..left_width, right_key_in_right_schema)`.
     pub key_pairs: Vec<(FieldId, FieldId)>,
+    /// Optional non-equijoin residual `ON` predicate evaluated alongside `key_pairs` before
+    /// `LEFT JOIN` null-padding.
+    pub residual: Option<PhysicalResidual>,
     /// Leaf column count of the accumulated left shape prior to this join step.
     pub left_width: u16,
     /// Any `.query(..)` predicates attached directly to `Joined` after this join step

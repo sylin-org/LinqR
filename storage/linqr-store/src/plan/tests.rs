@@ -1115,12 +1115,16 @@ fn wrapped_and_plain_leaves_lower_identically() {
             left_width,
         };
         assert_eq!(wrapped, lower_join_to_physical(&plain, &plan, Fetch::All));
+        let (tpl, params, names) = wrapped.unwrap();
+        assert_eq!(params, [Scalar::U64(7)]);
+        assert_eq!(names, ["left", "right"]);
+        let step = &tpl.join.as_ref().unwrap().steps[0];
         if equality {
-            let (_, params, names) = wrapped.unwrap();
-            assert_eq!(params, [Scalar::U64(7)]);
-            assert_eq!(names, ["left", "right"]);
+            assert_eq!(step.key_pairs.len(), 1);
+            assert!(step.residual.is_none());
         } else {
-            assert!(matches!(wrapped, Err(EvalError::UnsupportedJoin(_))));
+            assert!(step.key_pairs.is_empty());
+            assert!(step.residual.is_some());
         }
     }
 }

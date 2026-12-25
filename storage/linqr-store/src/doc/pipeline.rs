@@ -167,6 +167,38 @@ impl DocumentCompiler {
                         d([("$expr", d([("$and", DocVal::Arr(match_preds))]))]),
                     )]));
                 }
+                if let Some(res) = &step.residual {
+                    validate_nodes(&res.nodes, dialect)?;
+                    let left_captures = RefCell::new(BTreeSet::new());
+                    let res_syn = crate::conflict_free_prefix_for_schema(res.schema);
+                    let res_cx = Cx {
+                        schema: res.schema,
+                        nodes: &res.nodes,
+                        strip_left_prefix: 0,
+                        fold: None,
+                        semi_join_left: Some(SemiJoinLeft {
+                            left_width: res.left_width,
+                            right_schema: step.right.schema,
+                            captures: &left_captures,
+                        }),
+                        bytes_order_op: &bytes_order_op,
+                        syn: &res_syn,
+                        dialect,
+                        array_depth: 0,
+                    };
+                    let res_expr = res_cx.test(res.root);
+                    for lf in left_captures.into_inner() {
+                        let left_col = tpl.schema.col(lf);
+                        debug_assert!(left_col.path.len() > strip_left);
+                        debug_assert!(left_col.path[..strip_left].iter().all(|&s| s == "left"));
+                        let left_path = left_col.path[strip_left..].join(".");
+                        let_vars.push((
+                            Cow::Owned(format!("l{}", lf.0)),
+                            lit_str(format!("${left_path}")),
+                        ));
+                    }
+                    foreign.push(d([("$match", d([("$expr", res_expr)]))]));
+                }
 
                 out.push(d([("$replaceWith", d([("left", lit_str("$$ROOT"))]))]));
                 out.push(d([(
@@ -561,6 +593,7 @@ mod tests {
             relation_slot: RelationSlot(1),
             right: right.clone(),
             key_pairs: vec![(FieldId(1), FieldId(0)), (FieldId(2), FieldId(1))],
+            residual: None,
             left_width: Line::LEAVES as u16,
             filters: vec![is_not_null],
         };

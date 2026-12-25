@@ -157,6 +157,9 @@ pub enum CapabilityTag {
     GroupWindow,
     /// Homogeneous array columns (`Vec<T>` and `Option<Vec<T>>`) with equality, `.contains`, `.len`, `.is_empty`, `.any`, and `.all`.
     ArrayColumn,
+    /// Non-equijoin inner and left outer joins (`on` predicates with inequalities, ranges, or mixed
+    /// equijoin + residual predicates evaluated before `LEFT JOIN` null-padding).
+    NonEquiOuterJoin,
 }
 
 impl CapabilityTag {
@@ -206,6 +209,7 @@ impl CapabilityTag {
         CapabilityTag::VectorDistance,
         CapabilityTag::GroupWindow,
         CapabilityTag::ArrayColumn,
+        CapabilityTag::NonEquiOuterJoin,
     ];
 }
 

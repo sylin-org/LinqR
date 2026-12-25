@@ -137,7 +137,12 @@ fn compile_join_source(
             .steps
             .iter()
             .flat_map(|step| &step.filters)
-            .any(|&filter| expression_is_fallible(&tpl.nodes, filter));
+            .any(|&filter| expression_is_fallible(&tpl.nodes, filter))
+        || join.steps.iter().any(|step| {
+            step.residual
+                .as_ref()
+                .is_some_and(|r| expression_is_fallible(&r.nodes, r.root))
+        });
     let base_rel = compile_subquery_as(
         &join.base,
         RelationSlot(0),
@@ -173,7 +178,8 @@ fn compile_join_source(
             alias_seq,
             binds,
         )?;
-        let mut on_parts = Vec::with_capacity(step.key_pairs.len());
+        let mut on_parts =
+            Vec::with_capacity(step.key_pairs.len() + usize::from(step.residual.is_some()));
         for &(left_key, right_key) in &step.key_pairs {
             let left_idx = usize::from(left_key.0);
             let right_idx = usize::from(right_key.0);
@@ -193,6 +199,28 @@ fn compile_join_source(
             eq.push_raw(" = ");
             eq.append(right_key_sql);
             on_parts.push(eq);
+        }
+        if let Some(res) = &step.residual {
+            let mut combined_cols = Vec::with_capacity(accum_refs.len() + right_rel.cols.len());
+            combined_cols.extend(accum_refs.iter().cloned());
+            for c in &right_rel.cols {
+                combined_cols.push(format!("{}.{c}", right_rel.alias));
+            }
+            let syn = crate::conflict_free_prefix_for_schema(res.schema);
+            let res_ctx = ExprCtx {
+                schema: res.schema,
+                nodes: &res.nodes,
+                base_cols: &combined_cols,
+                syn: &syn,
+            };
+            let pred = render_predicate(&res_ctx, dialect, res.root, "", binds)?;
+            let mut wrapped = ChunkList::from_raw("(");
+            wrapped.append(pred);
+            wrapped.push_raw(")");
+            on_parts.push(wrapped);
+        }
+        if on_parts.is_empty() {
+            on_parts.push(ChunkList::from_raw("1 = 1"));
         }
 
         let join_kw = match step.kind {

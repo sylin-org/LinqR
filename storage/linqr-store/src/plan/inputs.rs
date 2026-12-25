@@ -174,6 +174,28 @@ impl PhysicalTemplate {
                         inputs[usize::from(slot.0)].demand(col);
                         inputs[usize::from(step.relation_slot.0)].demand(usize::from(right.0));
                     }
+                    if let Some(res) = &step.residual {
+                        let mut rlive = vec![false; res.nodes.len()];
+                        rlive[usize::from(res.root.0)] = true;
+                        for (f, ty, used) in input_fields(&res.nodes, rlive) {
+                            let (slot, col) = if f.0 < res.left_width {
+                                resolve(f)
+                            } else {
+                                (step.relation_slot, usize::from(f.0 - res.left_width))
+                            };
+                            let input = &mut inputs[usize::from(slot.0)];
+                            if used {
+                                input.demand(col);
+                            }
+                            if let ValueKind::Enum(meta) = ty.kind {
+                                let entries = &mut input.enum_variants;
+                                match entries.binary_search_by_key(&col, |&(i, _)| i) {
+                                    Ok(i) => entries[i].1 = meta.variants,
+                                    Err(i) => entries.insert(i, (col, meta.variants)),
+                                }
+                            }
+                        }
+                    }
                     step.filters.iter().copied().for_each(&mut mark);
                 }
             }

@@ -218,58 +218,168 @@ impl<T> Topology<'_, T> {
     where
         T: InputRow<E>,
     {
-        // Each right row belongs to exactly one bucket. Missing keys share
-        // bucket zero, including the absent row of a left join.
-        let mut index = HashMap::new();
-        let mut buckets = vec![match step.kind {
-            PhysicalJoinKind::Inner => vec![],
-            PhysicalJoinKind::Left => vec![right.len()],
-        }];
-        for (i, row) in right.iter().enumerate() {
-            let key = step
+        if let Some(res) = &step.residual {
+            self.collapse(scan, &[])?;
+            let left_len = self.layers[0].slots;
+            let mut buckets = vec![match step.kind {
+                PhysicalJoinKind::Inner => vec![],
+                PhysicalJoinKind::Left => vec![right.len()],
+            }];
+            let mut links = vec![0; left_len];
+            let has_float_key = step
                 .key_pairs
                 .iter()
-                .map(|&(_, f)| Ok(row.read(f)?.checked()?))
-                .collect::<Result<Vec<_>, E>>()?;
-            if !key.iter().any(FieldValue::is_null) {
-                let bucket = index.entry(key).or_insert_with(|| {
-                    buckets.push(Vec::new());
-                    buckets.len() - 1
-                });
-                buckets[*bucket].push(i);
-            }
-        }
+                .any(|&(lf, _)| matches!(res.schema.col(lf).ty, ColType::F64));
 
-        let sources = step
-            .key_pairs
-            .iter()
-            .map(|&(f, _)| self.owner(self.join.source_column(f).0));
-        let parent = match single(sources) {
-            Some(parent) => parent,
-            None => {
-                self.collapse(scan, &[])?;
-                0
+            if step.key_pairs.is_empty() || has_float_key {
+                let mut r_keys = Vec::with_capacity(step.key_pairs.len());
+                for (i, link) in links.iter_mut().enumerate() {
+                    let mut l_keys = Vec::with_capacity(step.key_pairs.len());
+                    let mut left_null = false;
+                    for &(lf, _) in &step.key_pairs {
+                        let v = self.read(lf, |_| i)?.checked()?;
+                        left_null |= v.is_null();
+                        l_keys.push(v);
+                    }
+                    let mut matched = Vec::new();
+                    if !left_null {
+                        for (ri, rrow) in right.iter().enumerate() {
+                            if !step.key_pairs.is_empty() {
+                                r_keys.clear();
+                                let mut right_null = false;
+                                for &(_, rf) in &step.key_pairs {
+                                    let v = rrow.read(rf)?.checked()?;
+                                    right_null |= v.is_null();
+                                    r_keys.push(v);
+                                }
+                                if right_null || l_keys != r_keys {
+                                    continue;
+                                }
+                            }
+                            let ok = try_eval_fields(&res.nodes, scan.params, res.root, &|f| {
+                                if f.0 < res.left_width {
+                                    self.read(f, |_| i)
+                                } else {
+                                    rrow.read(FieldId(f.0 - res.left_width))
+                                }
+                            })? == Scalar::Bool(true);
+                            if ok {
+                                matched.push(ri);
+                            }
+                        }
+                    }
+                    if !matched.is_empty() {
+                        *link = buckets.len();
+                        buckets.push(matched);
+                    }
+                }
+            } else {
+                let mut index: HashMap<Vec<FieldValue<'_>>, Vec<usize>> = HashMap::new();
+                for (ri, row) in right.iter().enumerate() {
+                    let key = step
+                        .key_pairs
+                        .iter()
+                        .map(|&(_, f)| Ok(row.read(f)?.checked()?))
+                        .collect::<Result<Vec<_>, E>>()?;
+                    if !key.iter().any(FieldValue::is_null) {
+                        index.entry(key).or_default().push(ri);
+                    }
+                }
+                let mut key = Vec::with_capacity(step.key_pairs.len());
+                for (i, link) in links.iter_mut().enumerate() {
+                    key.clear();
+                    let mut left_null = false;
+                    for &(lf, _) in &step.key_pairs {
+                        let v = self.read(lf, |_| i)?.checked()?;
+                        left_null |= v.is_null();
+                        key.push(v);
+                    }
+                    if !left_null && let Some(candidates) = index.get(&key) {
+                        let mut matched = Vec::new();
+                        for &ri in candidates {
+                            let rrow = &right[ri];
+                            let ok = try_eval_fields(&res.nodes, scan.params, res.root, &|f| {
+                                if f.0 < res.left_width {
+                                    self.read(f, |_| i)
+                                } else {
+                                    rrow.read(FieldId(f.0 - res.left_width))
+                                }
+                            })? == Scalar::Bool(true);
+                            if ok {
+                                matched.push(ri);
+                            }
+                        }
+                        if !matched.is_empty() {
+                            *link = buckets.len();
+                            buckets.push(matched);
+                        }
+                    }
+                }
             }
-        };
-        let mut key = Vec::with_capacity(step.key_pairs.len());
-        let mut links = vec![0; self.layers[parent].slots];
-        self.visit(parent, &mut |i| {
-            key.clear();
-            for &(field, _) in &step.key_pairs {
-                key.push(self.read(field, |_| i)?.checked()?);
+
+            self.layers.push(Layer {
+                slots: right.len() + usize::from(step.kind == PhysicalJoinKind::Left),
+                parent: 0,
+                links,
+                buckets,
+                sizes: Vec::new(),
+            });
+            self.inputs.push(right);
+            self.prune(self.layers.len() - 1);
+        } else {
+            // Each right row belongs to exactly one bucket. Missing keys share
+            // bucket zero, including the absent row of a left join.
+            let mut index = HashMap::new();
+            let mut buckets = vec![match step.kind {
+                PhysicalJoinKind::Inner => vec![],
+                PhysicalJoinKind::Left => vec![right.len()],
+            }];
+            for (i, row) in right.iter().enumerate() {
+                let key = step
+                    .key_pairs
+                    .iter()
+                    .map(|&(_, f)| Ok(row.read(f)?.checked()?))
+                    .collect::<Result<Vec<_>, E>>()?;
+                if !key.iter().any(FieldValue::is_null) {
+                    let bucket = index.entry(key).or_insert_with(|| {
+                        buckets.push(Vec::new());
+                        buckets.len() - 1
+                    });
+                    buckets[*bucket].push(i);
+                }
             }
-            links[i] = index.get(&key).copied().unwrap_or(0);
-            Ok::<_, E>(())
-        })?;
-        self.layers.push(Layer {
-            slots: right.len() + usize::from(step.kind == PhysicalJoinKind::Left),
-            parent,
-            links,
-            buckets,
-            sizes: Vec::new(),
-        });
-        self.inputs.push(right);
-        self.prune(self.layers.len() - 1);
+
+            let sources = step
+                .key_pairs
+                .iter()
+                .map(|&(f, _)| self.owner(self.join.source_column(f).0));
+            let parent = match single(sources) {
+                Some(parent) => parent,
+                None => {
+                    self.collapse(scan, &[])?;
+                    0
+                }
+            };
+            let mut key = Vec::with_capacity(step.key_pairs.len());
+            let mut links = vec![0; self.layers[parent].slots];
+            self.visit(parent, &mut |i| {
+                key.clear();
+                for &(field, _) in &step.key_pairs {
+                    key.push(self.read(field, |_| i)?.checked()?);
+                }
+                links[i] = index.get(&key).copied().unwrap_or(0);
+                Ok::<_, E>(())
+            })?;
+            self.layers.push(Layer {
+                slots: right.len() + usize::from(step.kind == PhysicalJoinKind::Left),
+                parent,
+                links,
+                buckets,
+                sizes: Vec::new(),
+            });
+            self.inputs.push(right);
+            self.prune(self.layers.len() - 1);
+        }
 
         let filters = &step.filters;
         if !filters.is_empty() {
