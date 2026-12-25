@@ -16,6 +16,8 @@ pub struct PlanArena {
     schema: Option<&'static Schema>,
     /// Allocated on the first field read. Subsequent references reuse its node without hashing.
     field_ids: Vec<Option<ExprId>>,
+    /// Current nesting depth of enclosing array quantifiers (`ArrayAny` / `ArrayAll`).
+    array_depth: u16,
 }
 
 /// Checked operations must keep their evaluation order even over validated inputs.
@@ -67,11 +69,23 @@ impl PlanArena {
             .is_some_and(|column| column.value_type().kind == T::COL.kind(T::VARIANTS))
     }
 
+    pub(crate) fn enter_array_scope(&mut self) -> u16 {
+        let depth = self.array_depth;
+        self.array_depth = self.array_depth.saturating_add(1);
+        depth
+    }
+
+    pub(crate) fn leave_array_scope(&mut self) {
+        self.array_depth = self.array_depth.saturating_sub(1);
+    }
+
     pub(crate) fn resolve<T: ColumnType>(&mut self, id: ExprId) -> ExprId {
         match self.nodes.get(id.0 as usize) {
             Some(node)
                 if node.ty.kind == T::COL.kind(T::VARIANTS)
-                    || (node.ty.kind == ValueKind::Null && T::NULLABLE) =>
+                    || (node.ty.kind == ValueKind::Null && T::NULLABLE)
+                    || (matches!(node.ty.kind, ValueKind::Array(ArrayElemKind::Empty))
+                        && matches!(T::COL, ColType::Array(_))) =>
             {
                 id
             }
@@ -110,6 +124,28 @@ impl PlanArena {
             ScalarKind::Uuid => ValueType::of(ValueKind::Uuid, false),
             ScalarKind::Decimal => ValueType::of(ValueKind::Decimal, false),
             ScalarKind::Vector(dim) => ValueType::of(ValueKind::Vector(dim), false),
+            ScalarKind::Array => {
+                let elem_kind = match value {
+                    Scalar::Array(items) => match items.first() {
+                        None => ArrayElemKind::Empty,
+                        Some(first) => match first.kind() {
+                            ScalarKind::U64 => ArrayElemKind::U64,
+                            ScalarKind::I64 => ArrayElemKind::I64,
+                            ScalarKind::Bool => ArrayElemKind::Bool,
+                            ScalarKind::Str => ArrayElemKind::Str,
+                            ScalarKind::Sym(variants) => ArrayElemKind::Enum(EnumMeta { variants }),
+                            ScalarKind::F64 => ArrayElemKind::F64,
+                            ScalarKind::Timestamp => ArrayElemKind::Timestamp,
+                            ScalarKind::Date => ArrayElemKind::Date,
+                            ScalarKind::Uuid => ArrayElemKind::Uuid,
+                            ScalarKind::Decimal => ArrayElemKind::Decimal,
+                            _ => ArrayElemKind::Empty,
+                        },
+                    },
+                    _ => ArrayElemKind::Empty,
+                };
+                ValueType::of(ValueKind::Array(elem_kind), false)
+            }
             ScalarKind::Sym(variants) => {
                 ValueType::of(ValueKind::Enum(EnumMeta { variants }), false)
             }
@@ -117,8 +153,16 @@ impl PlanArena {
             ScalarKind::Invalid => ValueType::of(ValueKind::Null, false),
         };
         let merge = |a: ValueType, b: ValueType| {
-            (a.kind == b.kind || a.kind == K::Null || b.kind == K::Null).then_some(ValueType {
-                kind: if a.kind == K::Null { b.kind } else { a.kind },
+            let kind = match (a.kind, b.kind) {
+                (x, y) if x == y => x,
+                (K::Null, y) => y,
+                (x, K::Null) => x,
+                (K::Array(ArrayElemKind::Empty), K::Array(y)) => K::Array(y),
+                (K::Array(x), K::Array(ArrayElemKind::Empty)) => K::Array(x),
+                _ => return None,
+            };
+            Some(ValueType {
+                kind,
                 nullable: a.nullable || b.nullable,
             })
         };
@@ -168,7 +212,29 @@ impl PlanArena {
                 }
                 ty
             }
-            GroupSlot { ty, .. } => *ty,
+            GroupSlot { ty, .. } | ArrayElem { ty, .. } => *ty,
+            ArrayLen(x) => match self.ty(*x).kind {
+                K::Array(_) | K::Null => ValueType::of(K::U64, self.ty(*x).nullable),
+                _ => return None,
+            },
+            ArrayContains(arr, elem) => {
+                let arr_ty = self.ty(*arr);
+                let elem_ty = self.ty(*elem);
+                match arr_ty.kind {
+                    K::Array(ArrayElemKind::Empty) | K::Null => ValueType::BOOL,
+                    K::Array(ek) => {
+                        merge(ValueType::of(ek.to_value_kind(), false), elem_ty)?;
+                        ValueType::BOOL
+                    }
+                    _ => return None,
+                }
+            }
+            ArrayAny { array, pred, .. } | ArrayAll { array, pred, .. } => {
+                if !matches!(self.ty(*array).kind, K::Array(_) | K::Null) || !boolean(*pred) {
+                    return None;
+                }
+                ValueType::BOOL
+            }
             ConstBool(_) | IsNull(_) | IsNotNull(_) => ValueType::BOOL,
             Not(x) if boolean(*x) => ValueType::BOOL,
             And(xs) | Or(xs) if xs.iter().copied().all(boolean) => ValueType::BOOL,
@@ -424,6 +490,11 @@ impl PlanArena {
             ExprNode::Lower(_) => 23,
             ExprNode::Upper(_) => 24,
             ExprNode::VectorDistance { .. } => 25,
+            ExprNode::ArrayContains(..) => 26,
+            ExprNode::ArrayLen(_) => 27,
+            ExprNode::ArrayAny { .. } => 28,
+            ExprNode::ArrayAll { .. } => 29,
+            ExprNode::ArrayElem { .. } => 30,
         }
     }
 
@@ -468,7 +539,8 @@ impl PlanArena {
             | (N::Lower(x), N::Lower(y))
             | (N::Upper(x), N::Upper(y))
             | (N::ByteLen(x), N::ByteLen(y))
-            | (N::CharCount(x), N::CharCount(y)) => compare(*x, *y),
+            | (N::CharCount(x), N::CharCount(y))
+            | (N::ArrayLen(x), N::ArrayLen(y)) => compare(*x, *y),
             (N::And(x), N::And(y)) | (N::Or(x), N::Or(y)) => self.cmp_list(x, other, y),
             (N::Cmp(o1, l1, r1), N::Cmp(o2, l2, r2)) => o1
                 .cmp(o2)
@@ -495,9 +567,35 @@ impl PlanArena {
                 .then_with(|| compare(*r1, *r2)),
             (N::EqNullable(l1, r1), N::EqNullable(l2, r2))
             | (N::NeNullable(l1, r1), N::NeNullable(l2, r2))
-            | (N::Coalesce(l1, r1), N::Coalesce(l2, r2)) => {
+            | (N::Coalesce(l1, r1), N::Coalesce(l2, r2))
+            | (N::ArrayContains(l1, r1), N::ArrayContains(l2, r2)) => {
                 compare(*l1, *l2).then_with(|| compare(*r1, *r2))
             }
+            (
+                N::ArrayAny {
+                    array: a1,
+                    pred: p1,
+                    ..
+                },
+                N::ArrayAny {
+                    array: a2,
+                    pred: p2,
+                    ..
+                },
+            )
+            | (
+                N::ArrayAll {
+                    array: a1,
+                    pred: p1,
+                    ..
+                },
+                N::ArrayAll {
+                    array: a2,
+                    pred: p2,
+                    ..
+                },
+            ) => compare(*a1, *a2).then_with(|| compare(*p1, *p2)),
+            (N::ArrayElem { depth: d1, .. }, N::ArrayElem { depth: d2, .. }) => d1.cmp(d2),
             (N::StartsWith(x, p), N::StartsWith(y, q))
             | (N::EndsWith(x, p), N::EndsWith(y, q))
             | (N::Contains(x, p), N::Contains(y, q)) => {

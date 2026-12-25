@@ -8,10 +8,10 @@ error[E0277]: can't compare `Val<TenantId>` with `Val<UserId>`
    = help: the following other types implement trait `PartialEq<Rhs>`:
              `Val<Option<String>>` implements `PartialEq<&Option<String>>`
              `Val<Option<String>>` implements `PartialEq<Option<&str>>`
+             `Val<Option<Vec<T>>>` implements `PartialEq<Option<Vec<T>>>`
              `Val<Option<linqr::Vector<N>>>` implements `PartialEq<Option<linqr::Vector<N>>>`
              `Val<String>` implements `PartialEq<&str>`
              `Val<String>` implements `PartialEq<String>`
              `Val<T>` implements `PartialEq<T>`
              `Val<T>` implements `PartialEq`
-             `Val<Vec<u8>>` implements `PartialEq<&[u8; N]>`
            and $N others

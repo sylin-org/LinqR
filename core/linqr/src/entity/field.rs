@@ -232,6 +232,7 @@ val_column_field!(
     Vec<u8>
 );
 val_column_field!(@body [<E: QueryableEnum + ColumnType>] E);
+val_column_field!(@body [<T: ArrayElem>] Vec<T>);
 
 /// A field type that can be wrapped in `Option<Self>`: both leaf column types and
 /// `#[derive(Queryable)]` structs.
@@ -373,6 +374,7 @@ leaf_optional_field!(
     Vec<u8>
 );
 leaf_optional_field!(@body [<E: QueryableEnum + ColumnType>] E);
+leaf_optional_field!(@body [<T: ArrayElem>] Vec<T>);
 
 #[doc(hidden)]
 #[inline(always)]

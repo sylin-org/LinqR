@@ -747,7 +747,7 @@ impl Cx {
                 let method_name = m.method.to_string();
                 if matches!(
                     method_name.as_str(),
-                    "is_some_and" | "is_none_or" | "map" | "and_then"
+                    "is_some_and" | "is_none_or" | "map" | "and_then" | "any" | "all"
                 ) && m.args.len() == 1
                     && let Expr::Closure(cl) = &m.args[0]
                 {
@@ -791,8 +791,10 @@ impl Cx {
                         self.operand_named(&body, "__some_body"),
                     );
                     let method_ident = &m.method;
-                    let body_expr = if matches!(method_name.as_str(), "is_some_and" | "is_none_or")
-                    {
+                    let body_expr = if matches!(
+                        method_name.as_str(),
+                        "is_some_and" | "is_none_or" | "any" | "all"
+                    ) {
                         quote! { #ops_id::value::<bool>(#arena_id, #ob) }
                     } else {
                         quote! { #ops_id::value(#arena_id, #ob) }
@@ -807,7 +809,12 @@ impl Cx {
                 }
                 if matches!(
                     method_name.as_str(),
-                    "unwrap_or" | "between" | "l2_distance" | "cosine_distance" | "inner_product"
+                    "unwrap_or"
+                        | "between"
+                        | "contains"
+                        | "l2_distance"
+                        | "cosine_distance"
+                        | "inner_product"
                 ) {
                     let recv = self.tr(&m.receiver)?;
                     let (h, o) = (

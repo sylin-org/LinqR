@@ -1,5 +1,49 @@
 use super::*;
 
+/// Element column type carried inside a [`ColType::Array`] column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ArrayElemType {
+    /// Unsigned 64-bit integer element.
+    U64,
+    /// Signed 64-bit integer element (also shared by narrower signed integers).
+    I64,
+    /// Boolean element.
+    Bool,
+    /// UTF-8 text element (also shared by `char`).
+    Text,
+    /// Unit enum element.
+    Sym,
+    /// 64-bit float element (also shared by `f32`).
+    F64,
+    /// UTC microsecond timestamp element.
+    Timestamp,
+    /// Calendar date element.
+    Date,
+    /// 128-bit UUID element.
+    Uuid,
+    /// Exact base-10 fixed-point decimal element.
+    Decimal,
+}
+
+impl ArrayElemType {
+    /// Returns the corresponding scalar [`ColType`] for elements of this kind.
+    pub const fn col_type(self) -> ColType {
+        match self {
+            Self::U64 => ColType::U64,
+            Self::I64 => ColType::I64,
+            Self::Bool => ColType::Bool,
+            Self::Text => ColType::Text,
+            Self::Sym => ColType::Sym,
+            Self::F64 => ColType::F64,
+            Self::Timestamp => ColType::Timestamp,
+            Self::Date => ColType::Date,
+            Self::Uuid => ColType::Uuid,
+            Self::Decimal => ColType::Decimal,
+        }
+    }
+}
+
 /// The kind of value a column holds. Several Rust types share one where they compare alike.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -28,6 +72,8 @@ pub enum ColType {
     Decimal,
     /// Fixed-dimension `f32` embedding vector (`1..=65535`).
     Vector(u16),
+    /// Homogeneous array (`Vec<T>`) of non-null scalar elements.
+    Array(ArrayElemType),
 }
 
 /// A note attached to an entity or to one of its fields, for the adapter named in `owner`. The
@@ -102,6 +148,8 @@ pub enum ScalarDomain {
     Enum(&'static [&'static str]),
     /// Fixed-dimension `f32` vector with finite coordinates (`1..=65535`).
     Vector(u16),
+    /// Homogeneous array of non-null scalar elements.
+    Array(ArrayElemType),
     /// A custom [`ColumnType`] whose Rust domain is validated by `try_from_scalar` / `try_to_scalar`.
     Custom,
 }
@@ -133,6 +181,21 @@ impl ScalarDomain {
             }
             (Self::Vector(dim), Scalar::Vector(v)) => {
                 v.len() == usize::from(dim) && v.iter().all(|c| c.is_finite())
+            }
+            (Self::Array(elem), Scalar::Array(items)) => {
+                items.iter().all(|item| match (elem, item) {
+                    (ArrayElemType::U64, Scalar::U64(_))
+                    | (ArrayElemType::I64, Scalar::I64(_))
+                    | (ArrayElemType::Bool, Scalar::Bool(_))
+                    | (ArrayElemType::Text, Scalar::Str(_))
+                    | (ArrayElemType::Sym, Scalar::Sym(_))
+                    | (ArrayElemType::Timestamp, Scalar::Timestamp(_))
+                    | (ArrayElemType::Date, Scalar::Date(_))
+                    | (ArrayElemType::Uuid, Scalar::Uuid(_))
+                    | (ArrayElemType::Decimal, Scalar::Decimal(_)) => true,
+                    (ArrayElemType::F64, Scalar::F64(r)) => r.is_finite(),
+                    _ => false,
+                })
             }
             (Self::Custom, other) => {
                 !matches!(other, Scalar::Null | Scalar::Invalid(_) | Scalar::List(_))
@@ -185,6 +248,47 @@ impl ColumnDef {
     pub fn value_type(&self) -> crate::ir::ValueType {
         crate::ir::ValueType::of(self.ty.kind(self.variants), self.nullable)
     }
+    /// Returns a synthetic non-nullable [`ColumnDef`] describing the element of an array column,
+    /// or `None` if this column is not [`ColType::Array`].
+    pub fn array_element(&self) -> Option<Self> {
+        let ColType::Array(elem_ty) = self.ty else {
+            return None;
+        };
+        let domain = match elem_ty {
+            ArrayElemType::Bool => ScalarDomain::Bool,
+            ArrayElemType::I64 => ScalarDomain::Signed {
+                min: i64::MIN,
+                max: i64::MAX,
+            },
+            ArrayElemType::U64 => ScalarDomain::Unsigned {
+                min: 0,
+                max: u64::MAX,
+            },
+            ArrayElemType::F64 => ScalarDomain::F64,
+            ArrayElemType::Text => ScalarDomain::Text,
+            ArrayElemType::Sym => ScalarDomain::Enum(self.variants.unwrap_or(&[])),
+            ArrayElemType::Date => ScalarDomain::Date {
+                min: i32::MIN,
+                max: i32::MAX,
+            },
+            ArrayElemType::Timestamp => ScalarDomain::Timestamp {
+                min: i64::MIN,
+                max: i64::MAX,
+            },
+            ArrayElemType::Uuid => ScalarDomain::Uuid,
+            ArrayElemType::Decimal => ScalarDomain::Decimal,
+        };
+        Some(Self {
+            path: self.path.clone(),
+            ty: elem_ty.col_type(),
+            domain,
+            nullable: false,
+            required_in: None,
+            validates: self.validates,
+            variants: self.variants,
+            notes: &[],
+        })
+    }
 }
 
 impl ColType {
@@ -205,6 +309,9 @@ impl ColType {
             ColType::Uuid => ValueKind::Uuid,
             ColType::Decimal => ValueKind::Decimal,
             ColType::Vector(dim) => ValueKind::Vector(dim),
+            ColType::Array(elem) => {
+                ValueKind::Array(crate::ir::ArrayElemKind::from_col(elem, variants))
+            }
         }
     }
 }

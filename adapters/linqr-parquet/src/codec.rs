@@ -3,15 +3,15 @@
 use crate::ParquetRefusal;
 use arrow_array::builder::{
     BinaryBuilder, BooleanBuilder, Date32Builder, FixedSizeBinaryBuilder, FixedSizeListBuilder,
-    Float32Builder, Float64Builder, Int64Builder, StringBuilder, TimestampMicrosecondBuilder,
-    UInt64Builder,
+    Float32Builder, Float64Builder, Int64Builder, ListBuilder, StringBuilder,
+    TimestampMicrosecondBuilder, UInt64Builder,
 };
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
     FixedSizeListArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
-    LargeBinaryArray, LargeStringArray, RecordBatch, StringArray, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
-    UInt16Array, UInt32Array, UInt64Array,
+    LargeBinaryArray, LargeListArray, LargeStringArray, ListArray, RecordBatch, StringArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit};
 use bytes::Bytes;
@@ -59,6 +59,11 @@ pub fn arrow_type_for(ty: ColType) -> Result<DataType, StorageError> {
             Arc::new(ArrowField::new("item", DataType::Float32, false)),
             i32::from(dim),
         ),
+        ColType::Array(elem) => DataType::List(Arc::new(ArrowField::new(
+            "item",
+            arrow_type_for(elem.col_type())?,
+            false,
+        ))),
         other => {
             return Err(StorageError::unsupported(ParquetRefusal::UnsupportedType(
                 format!("unsupported Arrow column type {other:?}"),
@@ -268,6 +273,7 @@ pub fn entities_to_record_batch<T: Queryable>(rows: &[T]) -> Result<RecordBatch,
                 }
                 Arc::new(b.finish())
             }
+            ColType::Array(elem_ty) => encode_list_column(rows, fid, col, elem_ty)?,
             #[allow(unreachable_patterns)]
             other => {
                 return Err(StorageError::unsupported(ParquetRefusal::UnsupportedType(
@@ -576,6 +582,26 @@ pub(crate) fn decode_cell<'a>(
             }
             Scalar::Vector(linqr::VectorData::from_slice(&coords))
         }
+        ColType::Array(_) => {
+            let child_arr: ArrayRef = if let Some(a) = arr.as_any().downcast_ref::<ListArray>() {
+                a.value(i)
+            } else if let Some(a) = arr.as_any().downcast_ref::<LargeListArray>() {
+                a.value(i)
+            } else {
+                return Err(type_mismatch_err(
+                    col_def,
+                    "List/LargeList",
+                    arr.data_type(),
+                ));
+            };
+            let elem_col = col_def.array_element().expect("array column");
+            let mut items = Vec::with_capacity(child_arr.len());
+            for j in 0..child_arr.len() {
+                let cell = decode_cell(&elem_col, enum_variants, child_arr.as_ref(), j)?;
+                items.push(cell.into_owned());
+            }
+            Scalar::Array(items)
+        }
         #[allow(unreachable_patterns)]
         other => {
             return Err(StorageError::unsupported(ParquetRefusal::UnsupportedType(
@@ -583,6 +609,97 @@ pub(crate) fn decode_cell<'a>(
             )));
         }
     }))
+}
+
+fn encode_list_column<T: Queryable>(
+    rows: &[T],
+    fid: FieldId,
+    col: &ColumnDef,
+    elem_ty: linqr::entity::ArrayElemType,
+) -> Result<ArrayRef, StorageError> {
+    use linqr::entity::ArrayElemType as E;
+    let num_rows = rows.len();
+    let item_field = Arc::new(ArrowField::new(
+        "item",
+        arrow_type_for(elem_ty.col_type())?,
+        false,
+    ));
+    macro_rules! build_list {
+        ($builder:expr, |$vals:ident, $item:ident| $push:expr) => {{
+            let mut b = ListBuilder::with_capacity($builder, num_rows).with_field(item_field);
+            for row in rows {
+                match row.field_scalar(fid) {
+                    Scalar::Null => b.append(false),
+                    Scalar::Array(items) => {
+                        for $item in items {
+                            let $vals = b.values();
+                            $push;
+                        }
+                        b.append(true);
+                    }
+                    other => return Err(unexpected_scalar(col, &other)),
+                }
+            }
+            Ok(Arc::new(b.finish()))
+        }};
+    }
+    match elem_ty {
+        E::Bool => build_list!(BooleanBuilder::new(), |vals, item| match item {
+            Scalar::Bool(v) => vals.append_value(v),
+            other => return Err(unexpected_scalar(col, &other)),
+        }),
+        E::I64 => build_list!(Int64Builder::new(), |vals, item| match item {
+            Scalar::I64(v) => vals.append_value(v),
+            other => return Err(unexpected_scalar(col, &other)),
+        }),
+        E::U64 => build_list!(UInt64Builder::new(), |vals, item| match item {
+            Scalar::U64(v) => vals.append_value(v),
+            other => return Err(unexpected_scalar(col, &other)),
+        }),
+        E::F64 => build_list!(Float64Builder::new(), |vals, item| match item {
+            Scalar::F64(r) => {
+                if !r.0.is_finite() {
+                    return Err(StorageError::value(ParquetRefusal::NonFiniteFloat));
+                }
+                vals.append_value(if r.0 == 0.0 { 0.0 } else { r.0 });
+            }
+            other => return Err(unexpected_scalar(col, &other)),
+        }),
+        E::Decimal => build_list!(FixedSizeBinaryBuilder::new(24), |vals, item| match item {
+            Scalar::Decimal(d) => vals.append_value(d.to_ordered_bytes()).map_err(|e| {
+                StorageError::engine(ParquetRefusal::InvalidParquet(e.to_string()))
+            })?,
+            other => return Err(unexpected_scalar(col, &other)),
+        }),
+        E::Text => build_list!(StringBuilder::new(), |vals, item| match item {
+            Scalar::Str(s) => vals.append_value(&s),
+            other => return Err(unexpected_scalar(col, &other)),
+        }),
+        E::Sym => build_list!(StringBuilder::new(), |vals, item| match item {
+            Scalar::Sym(s) => vals.append_value(s.name()),
+            other => return Err(unexpected_scalar(col, &other)),
+        }),
+        E::Timestamp => build_list!(
+            TimestampMicrosecondBuilder::new().with_timezone("UTC"),
+            |vals, item| match item {
+                Scalar::Timestamp(us) => vals.append_value(us),
+                other => return Err(unexpected_scalar(col, &other)),
+            }
+        ),
+        E::Date => build_list!(Date32Builder::new(), |vals, item| match item {
+            Scalar::Date(d) => vals.append_value(d),
+            other => return Err(unexpected_scalar(col, &other)),
+        }),
+        E::Uuid => build_list!(FixedSizeBinaryBuilder::new(16), |vals, item| match item {
+            Scalar::Uuid(u) => vals.append_value(u.to_be_bytes()).map_err(|e| {
+                StorageError::engine(ParquetRefusal::InvalidParquet(e.to_string()))
+            })?,
+            other => return Err(unexpected_scalar(col, &other)),
+        }),
+        other => Err(StorageError::unsupported(ParquetRefusal::UnsupportedType(
+            format!("unsupported Arrow array element type {other:?}"),
+        ))),
+    }
 }
 
 fn type_mismatch_err(col_def: &ColumnDef, expected: &str, actual: &DataType) -> StorageError {

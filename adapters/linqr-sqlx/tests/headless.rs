@@ -69,6 +69,7 @@ fn sqlx_sqlite_certifies_the_headless_subset() -> anyhow::Result<()> {
             !matches!(
                 tag,
                 CheckedProjection
+                    | ArrayColumn
                     | CaseFold
                     | CheckedSum
                     | CountAndCheckedSum

@@ -281,7 +281,7 @@ fn encode_scalar(buf: &mut Vec<u8>, scalar: &Scalar) -> Result<(), String> {
             buf.push(TAG_DECIMAL);
             buf.extend_from_slice(&d.to_ordered_bytes());
         }
-        Scalar::Vector(_) | Scalar::List(_) | Scalar::Invalid(_) => {
+        Scalar::Vector(_) | Scalar::Array(_) | Scalar::List(_) | Scalar::Invalid(_) => {
             return Err(format!(
                 "unsupported scalar kind {:?} in cursor",
                 scalar.kind()

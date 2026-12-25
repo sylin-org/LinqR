@@ -561,6 +561,28 @@ pub(crate) fn parse_non_null_scalar(
             }
             Ok(Scalar::Vector(linqr::VectorData::from_slice(&coords)))
         }
+        ColType::Array(elem_ty) => {
+            let Some(arr) = value.as_array() else {
+                return Err(WireError::TypeMismatch {
+                    field: field.to_owned(),
+                    expected: "array".into(),
+                    detail: format!("got {value}"),
+                });
+            };
+            let elem_col = array_elem_column_def(col, elem_ty);
+            let mut out = Vec::with_capacity(arr.len());
+            for elem in arr {
+                if elem.is_null() {
+                    return Err(WireError::TypeMismatch {
+                        field: field.to_owned(),
+                        expected: "non-null array element".into(),
+                        detail: "null elements are not allowed in array columns".into(),
+                    });
+                }
+                out.push(parse_non_null_scalar(field, &elem_col, elem)?);
+            }
+            Ok(Scalar::Array(out))
+        }
         ColType::Sym => {
             let variants = col.variants.unwrap_or(&[]);
             let Some(name) = value.as_str() else {
@@ -588,4 +610,11 @@ pub(crate) fn parse_non_null_scalar(
             detail: "unsupported column type".into(),
         }),
     }
+}
+
+pub(crate) fn array_elem_column_def(
+    col: &ColumnDef,
+    _elem_ty: linqr::entity::ArrayElemType,
+) -> ColumnDef {
+    col.array_element().expect("array column")
 }

@@ -178,13 +178,14 @@ read and write through the schema without `serde`. Document field renaming is un
 
 ### Storage types
 
-SQLite uses `INTEGER`, `REAL`, `TEXT`, and `BLOB`: timestamps are microseconds, dates are days, UUIDs are 16 bytes, `Vector<N>` is a `4 * N`-byte `BLOB` of packed little-endian finite `f32` coordinates, and `Decimal` is stored as a 24-byte `BLOB` via `Decimal::to_ordered_bytes()` (decoded with `Decimal::from_ordered_bytes`), preserving numeric order and equality. Managed SQLite registers custom functions for checked integer, float, and decimal arithmetic, Unicode case folding, exact vector distances (`VEC_L2`, `VEC_COSINE`, `VEC_INNER`), and exact float `IN` membership (using compact binary payloads without `serde_json`).
+SQLite uses `INTEGER`, `REAL`, `TEXT`, and `BLOB`: timestamps are microseconds, dates are days, UUIDs are 16 bytes, `Vector<N>` is a `4 * N`-byte `BLOB` of packed little-endian finite `f32` coordinates, `Vec<T>` array columns (for `T: ArrayElem`, keeping `Vec<u8>` as `BLOB`) are stored as canonical JSON `TEXT` queried via `json_each`/`json_array_length`, and `Decimal` is stored as a 24-byte `BLOB` via `Decimal::to_ordered_bytes()` (decoded with `Decimal::from_ordered_bytes`), preserving numeric order and equality. Managed SQLite registers custom functions for checked integer, float, and decimal arithmetic, Unicode case folding, exact vector distances (`VEC_L2`, `VEC_COSINE`, `VEC_INNER`), and exact float `IN` membership (using compact binary payloads without `serde_json`).
 
-Headless SQLite (`compile_sqlite`, `SqliteStatement::predicate`, and `SqlxSqlite`) cannot assume those functions are registered on the connection, so it refuses checked arithmetic, checked sums, floating-point `IN` sets, vector distance operators, and Unicode case conversion (including `ieq` and `icontains`, even for ASCII search terms). Both SQLite modes store signed 64-bit integers; add a unique final sort key for stable paging.
+Headless SQLite (`compile_sqlite`, `SqliteStatement::predicate`, and `SqlxSqlite`) cannot assume those functions are registered on the connection, so it refuses checked arithmetic, checked sums, floating-point `IN` sets, vector distance operators, array columns, and Unicode case conversion (including `ieq` and `icontains`, even for ASCII search terms). Both SQLite modes store signed 64-bit integers; add a unique final sort key for stable paging.
 
 PostgreSQL (`linqr-sqlx`) uses `BOOLEAN`, `BIGINT`, `DOUBLE PRECISION`, `NUMERIC` (for `Decimal`),
-`TEXT COLLATE "C"` (with ICU `"und-x-icu"` for Unicode `LOWER`/`UPPER` case folding) and `BYTEA`
-(for byte strings). Map `Uuid` to `UUID`, `Date` to `DATE` and `Timestamp` to `TIMESTAMPTZ`.
+`TEXT COLLATE "C"` (with ICU `"und-x-icu"` for Unicode `LOWER`/`UPPER` case folding), `BYTEA`
+(for byte strings), and native typed arrays (`TEXT[]`, `BIGINT[]`, `BOOLEAN[]`, `DOUBLE PRECISION[]`,
+`NUMERIC[]`, `UUID[]`, `DATE[]`, `TIMESTAMPTZ[]` with `cardinality`, `= ANY`, and `unnest` pushdown). Map `Uuid` to `UUID`, `Date` to `DATE` and `Timestamp` to `TIMESTAMPTZ`.
 PostgreSQL reads also accept `SMALLINT` and `INTEGER` for integer columns and computed results.
 Stored unsigned fields and bound values must fit `BIGINT`. Unsigned arithmetic and sums
 use `NUMERIC` intermediates and check the full `u64` result range. For example, adding
@@ -379,7 +380,7 @@ Use `reason::<T>()` to inspect a nested cause such as `SqliteRefusal`, `SqlxRefu
 ## Conformance matrix
 
 Each column below represents an execution mode. `certify` checks its results and
-runs 30 deliberately altered implementations to test the suite itself. Each mode
+runs 31 deliberately altered implementations to test the suite itself. Each mode
 must pass all six mandatory capabilities. A refusal means the mode cannot cover
 the entire capability. Individual queries in that category may still work.
 For instance, a simple distinct projection can work on SQLx SQLite even though
@@ -435,3 +436,4 @@ MongoDB (sync and async) and Qdrant measure execution against live servers. (`Te
 | `UuidColumn` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
 | `VectorDistance` |  | verified | refused | refused | verified | verified | refused | verified | verified | verified |
 | `GroupWindow` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `ArrayColumn` |  | verified | refused | verified | verified | verified | verified | verified | verified | verified |

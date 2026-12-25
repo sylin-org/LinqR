@@ -202,7 +202,7 @@ pub(super) fn scalar_to_jval(s: &Scalar) -> Result<JVal, StorageError> {
             }
             JVal::Arr(elems)
         }
-        Scalar::List(items) => {
+        Scalar::List(items) | Scalar::Array(items) => {
             JVal::Arr(items.iter().map(scalar_to_jval).collect::<Result<_, _>>()?)
         }
         Scalar::Invalid(err) => return Err(StorageError::value(err.clone())),

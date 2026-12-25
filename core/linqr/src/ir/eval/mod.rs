@@ -182,7 +182,23 @@ pub(super) fn eval_row<'a, E: From<EvalError>>(
     row: &dyn Fn(FieldId) -> Result<FieldValue<'a>, E>,
     group: Option<(u16, &'a [Scalar])>,
 ) -> Result<FieldValue<'a>, E> {
-    let rec = |child| eval_row(nodes, params, child, row, group);
+    let mut elem_stack = Vec::new();
+    eval_row_with_elems(nodes, params, id, row, group, &mut elem_stack)
+}
+
+fn eval_row_with_elems<'a, E: From<EvalError>>(
+    nodes: &[TypedNode],
+    params: &'a [Scalar],
+    id: ExprId,
+    row: &dyn Fn(FieldId) -> Result<FieldValue<'a>, E>,
+    group: Option<(u16, &'a [Scalar])>,
+    elem_stack: &mut Vec<Scalar>,
+) -> Result<FieldValue<'a>, E> {
+    macro_rules! rec {
+        ($child:expr) => {
+            eval_row_with_elems(nodes, params, $child, row, group, elem_stack)
+        };
+    }
     let param = |pid: ParamId| {
         let value = &params[usize::from(pid.0)];
         value.validate()?;
@@ -199,23 +215,31 @@ pub(super) fn eval_row<'a, E: From<EvalError>>(
             debug_assert_eq!(g, *generation);
             return Ok(FieldValue::borrowed(&slots[usize::from(*slot)]).checked()?);
         }
+        ExprNode::ArrayElem { depth, .. } => {
+            let val = elem_stack
+                .get(usize::from(*depth))
+                .expect("array element referenced outside quantifier")
+                .clone();
+            val.validate()?;
+            val
+        }
         ExprNode::Param(pid) => return Ok(FieldValue::borrowed(param(*pid)?)),
-        ExprNode::Not(x) => match rec(*x)?.scalar() {
+        ExprNode::Not(x) => match rec!(*x)?.scalar() {
             Scalar::Bool(b) => Scalar::Bool(!b),
             _ => unreachable!(),
         },
         ExprNode::And(items) | ExprNode::Or(items) => {
             let stop = matches!(op, ExprNode::Or(_));
             for &c in items {
-                if *rec(c)?.scalar() == Scalar::Bool(stop) {
+                if *rec!(c)?.scalar() == Scalar::Bool(stop) {
                     return Ok(FieldValue::owned(Scalar::Bool(stop)));
                 }
             }
             Scalar::Bool(!stop)
         }
         ExprNode::Cmp(op, l, r) => {
-            let lv = rec(*l)?;
-            let rv = rec(*r)?;
+            let lv = rec!(*l)?;
+            let rv = rec!(*r)?;
             if lv.is_null() || rv.is_null() {
                 return Ok(FieldValue::owned(Scalar::Bool(false)));
             }
@@ -236,8 +260,8 @@ pub(super) fn eval_row<'a, E: From<EvalError>>(
             Scalar::Bool(res)
         }
         ExprNode::Arith(op, l, r) => {
-            let lv = rec(*l)?;
-            let rv = rec(*r)?;
+            let lv = rec!(*l)?;
+            let rv = rec!(*r)?;
             match (lv.scalar(), rv.scalar()) {
                 (Scalar::Null, _) | (_, Scalar::Null) => Scalar::Null,
                 (Scalar::I64(a), Scalar::I64(b)) => Scalar::I64(op.checked(*a, *b)?),
@@ -249,16 +273,16 @@ pub(super) fn eval_row<'a, E: From<EvalError>>(
                 _ => unreachable!(),
             }
         }
-        ExprNode::IsNull(x) => Scalar::Bool(rec(*x)?.is_null()),
-        ExprNode::IsNotNull(x) => Scalar::Bool(!rec(*x)?.is_null()),
-        ExprNode::EqNullable(l, r) => Scalar::Bool(rec(*l)? == rec(*r)?),
-        ExprNode::NeNullable(l, r) => Scalar::Bool(rec(*l)? != rec(*r)?),
+        ExprNode::IsNull(x) => Scalar::Bool(rec!(*x)?.is_null()),
+        ExprNode::IsNotNull(x) => Scalar::Bool(!rec!(*x)?.is_null()),
+        ExprNode::EqNullable(l, r) => Scalar::Bool(rec!(*l)? == rec!(*r)?),
+        ExprNode::NeNullable(l, r) => Scalar::Bool(rec!(*l)? != rec!(*r)?),
         ExprNode::Coalesce(l, r) => {
-            let v = rec(*l)?;
-            return if v.is_null() { rec(*r) } else { Ok(v) };
+            let v = rec!(*l)?;
+            return if v.is_null() { rec!(*r) } else { Ok(v) };
         }
         ExprNode::Trim(x) => {
-            return Ok(match rec(*x)? {
+            return Ok(match rec!(*x)? {
                 FieldValue::Text(Cow::Borrowed(text)) => {
                     FieldValue::Text(Cow::Borrowed(text.trim()))
                 }
@@ -271,7 +295,7 @@ pub(super) fn eval_row<'a, E: From<EvalError>>(
             });
         }
         ExprNode::Lower(x) | ExprNode::Upper(x) | ExprNode::ByteLen(x) | ExprNode::CharCount(x) => {
-            let FieldValue::Text(s) = rec(*x)? else {
+            let FieldValue::Text(s) = rec!(*x)? else {
                 return Ok(FieldValue::owned(Scalar::Null));
             };
             match op {
@@ -287,13 +311,13 @@ pub(super) fn eval_row<'a, E: From<EvalError>>(
         | ExprNode::Contains(t, pid)
         | ExprNode::Matches(t, pid, _) => {
             let pattern = param(*pid)?;
-            Scalar::Bool(match (rec(*t)?, pattern) {
+            Scalar::Bool(match (rec!(*t)?, pattern) {
                 (FieldValue::Text(s), Scalar::Str(p)) => op.matches_text(&s, p),
                 _ => false,
             })
         }
         ExprNode::InSet(value, pid) => {
-            let actual = rec(*value)?;
+            let actual = rec!(*value)?;
             let Scalar::List(items) = param(*pid)? else {
                 unreachable!()
             };
@@ -305,15 +329,15 @@ pub(super) fn eval_row<'a, E: From<EvalError>>(
         }
         ExprNode::CaseWhen { arms, else_expr } => {
             for &(c, v) in arms {
-                if *rec(c)?.scalar() == Scalar::Bool(true) {
-                    return rec(v);
+                if *rec!(c)?.scalar() == Scalar::Bool(true) {
+                    return rec!(v);
                 }
             }
-            return rec(*else_expr);
+            return rec!(*else_expr);
         }
         ExprNode::VectorDistance { metric, lhs, rhs } => {
-            let lv = rec(*lhs)?;
-            let rv = rec(*rhs)?;
+            let lv = rec!(*lhs)?;
+            let rv = rec!(*rhs)?;
             match (lv.scalar(), rv.scalar()) {
                 (Scalar::Null, _) | (_, Scalar::Null) => Scalar::Null,
                 (Scalar::Vector(a), Scalar::Vector(b)) => {
@@ -321,6 +345,66 @@ pub(super) fn eval_row<'a, E: From<EvalError>>(
                     Scalar::F64(Real(if dist == 0.0 { 0.0 } else { dist }))
                 }
                 _ => unreachable!("vector distance expects equal-dimension Vector scalars"),
+            }
+        }
+        ExprNode::ArrayLen(arr) => match rec!(*arr)?.scalar() {
+            Scalar::Null => Scalar::Null,
+            Scalar::Array(items) => Scalar::U64(items.len() as u64),
+            _ => unreachable!("array_len expects an Array scalar"),
+        },
+        ExprNode::ArrayContains(arr, target) => {
+            let av = rec!(*arr)?;
+            let tv = rec!(*target)?;
+            match av.scalar() {
+                Scalar::Null => Scalar::Bool(false),
+                Scalar::Array(items) => {
+                    if tv.is_null() {
+                        Scalar::Bool(false)
+                    } else {
+                        Scalar::Bool(items.iter().any(|item| tv == FieldValue::borrowed(item)))
+                    }
+                }
+                _ => unreachable!("array_contains expects an Array scalar"),
+            }
+        }
+        ExprNode::ArrayAny { array, pred, .. } => {
+            let av = rec!(*array)?;
+            match av.into_owned() {
+                Scalar::Null => Scalar::Bool(false),
+                Scalar::Array(items) => {
+                    let mut found = false;
+                    for item in items {
+                        elem_stack.push(item);
+                        let res = eval_row_with_elems(nodes, params, *pred, row, group, elem_stack);
+                        elem_stack.pop();
+                        if *res?.scalar() == Scalar::Bool(true) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    Scalar::Bool(found)
+                }
+                _ => unreachable!("array_any expects an Array scalar"),
+            }
+        }
+        ExprNode::ArrayAll { array, pred, .. } => {
+            let av = rec!(*array)?;
+            match av.into_owned() {
+                Scalar::Null => Scalar::Bool(false),
+                Scalar::Array(items) => {
+                    let mut all_ok = true;
+                    for item in items {
+                        elem_stack.push(item);
+                        let res = eval_row_with_elems(nodes, params, *pred, row, group, elem_stack);
+                        elem_stack.pop();
+                        if *res?.scalar() != Scalar::Bool(true) {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    Scalar::Bool(all_ok)
+                }
+                _ => unreachable!("array_all expects an Array scalar"),
             }
         }
     }))

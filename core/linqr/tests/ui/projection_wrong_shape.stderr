@@ -30,11 +30,11 @@ error[E0277]: `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, Val<linqr_fi
              Option<T>
              Priority
              String
+             Vec<T>
              Vec<u8>
              bool
              char
              f32
-             f64
            and $N others
    = note: required for `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, Val<linqr_fixture::Tier>, Val<bool>, Val<i64>)` to implement `SelectShape`
 

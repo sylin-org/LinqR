@@ -1086,6 +1086,7 @@ fn col_type_label(ty: ColType) -> String {
         ColType::Uuid => "uuid".into(),
         ColType::Decimal => "decimal".into(),
         ColType::Vector(dim) => format!("vector({dim})"),
+        ColType::Array(elem) => format!("array<{}>", col_type_label(elem.col_type())),
         ColType::Sym => "enum".into(),
         other => format!("{other:?}").to_ascii_lowercase(),
     }

@@ -220,7 +220,10 @@ fn compile_predicate<'id>(
             ))
         }
         WireOp::Lt | WireOp::Le | WireOp::Gt | WireOp::Ge => {
-            if matches!(col.ty, ColType::Bool | ColType::Vector(_)) {
+            if matches!(
+                col.ty,
+                ColType::Bool | ColType::Vector(_) | ColType::Array(_)
+            ) {
                 return Err(WireError::TypeMismatch {
                     field: field.to_owned(),
                     expected: "ordered column".into(),
@@ -286,8 +289,48 @@ fn compile_predicate<'id>(
             let pid = arena.alloc_param_id(Scalar::List(scalars));
             Ok(arena.intern(ExprNode::InSet(field_expr, pid)))
         }
-        WireOp::Contains
-        | WireOp::StartsWith
+        WireOp::Contains => {
+            if let ColType::Array(elem_ty) = col.ty {
+                let v = value.ok_or_else(|| WireError::TypeMismatch {
+                    field: field.to_owned(),
+                    expected: "array element".into(),
+                    detail: "missing `value` for `contains`".into(),
+                })?;
+                if v.is_null() {
+                    return Err(WireError::TypeMismatch {
+                        field: field.to_owned(),
+                        expected: "non-null array element".into(),
+                        detail: "`contains` requires a non-null element".into(),
+                    });
+                }
+                let elem_col = crate::parse::array_elem_column_def(col, elem_ty);
+                let scalar = parse_non_null_scalar(field, &elem_col, v)?;
+                let param = arena.bind_param(scalar);
+                return Ok(arena.intern(ExprNode::ArrayContains(field_expr, param)));
+            }
+            if col.ty != ColType::Text || matches!(col.domain, ScalarDomain::Char) {
+                return Err(WireError::TypeMismatch {
+                    field: field.to_owned(),
+                    expected: "text or array column".into(),
+                    detail: "operator `contains` requires a string or array column".into(),
+                });
+            }
+            let v = value.ok_or_else(|| WireError::TypeMismatch {
+                field: field.to_owned(),
+                expected: "string".into(),
+                detail: "missing `value` for `contains`".into(),
+            })?;
+            let Some(text) = v.as_str() else {
+                return Err(WireError::TypeMismatch {
+                    field: field.to_owned(),
+                    expected: "string".into(),
+                    detail: format!("got {v}"),
+                });
+            };
+            let pid = arena.alloc_param_id(Scalar::Str(text.to_owned()));
+            Ok(arena.intern(ExprNode::Contains(field_expr, pid)))
+        }
+        WireOp::StartsWith
         | WireOp::EndsWith
         | WireOp::Icontains
         | WireOp::IstartsWith
@@ -313,10 +356,6 @@ fn compile_predicate<'id>(
                 });
             };
             Ok(match op {
-                WireOp::Contains => {
-                    let pid = arena.alloc_param_id(Scalar::Str(text.to_owned()));
-                    arena.intern(ExprNode::Contains(field_expr, pid))
-                }
                 WireOp::StartsWith => {
                     let pid = arena.alloc_param_id(Scalar::Str(text.to_owned()));
                     arena.intern(ExprNode::StartsWith(field_expr, pid))
@@ -400,11 +439,11 @@ pub(crate) fn resolve_sort_specs(
     let mut specs: Vec<(FieldId, SortDir)> = Vec::new();
     for item in order_by {
         let (fid, col) = rec.resolve_column(schema, &item.field, ColumnUsage::Sort)?;
-        if matches!(col.ty, ColType::Vector(_)) {
+        if matches!(col.ty, ColType::Vector(_) | ColType::Array(_)) {
             return Err(WireError::TypeMismatch {
                 field: item.field.clone(),
                 expected: "ordered column".into(),
-                detail: "vector columns cannot be sorted directly".into(),
+                detail: "vector and array columns cannot be sorted directly".into(),
             });
         }
         if specs.iter().any(|(seen, _)| *seen == fid) {
@@ -652,11 +691,11 @@ pub(crate) fn resolve_distinct_specs(
     let mut order = Vec::with_capacity(wire.order_by.len());
     for sort in &wire.order_by {
         let (fid, col) = rec.resolve_column(schema, &sort.field, ColumnUsage::Sort)?;
-        if matches!(col.ty, ColType::Vector(_)) {
+        if matches!(col.ty, ColType::Vector(_) | ColType::Array(_)) {
             return Err(WireError::TypeMismatch {
                 field: sort.field.clone(),
                 expected: "ordered column".into(),
-                detail: "vector columns cannot be sorted directly".into(),
+                detail: "vector and array columns cannot be sorted directly".into(),
             });
         }
         let Some(slot_idx) = ids.iter().position(|&id| id == fid) else {
@@ -716,12 +755,15 @@ pub(crate) fn resolve_wire_aggs(
                     )),
                 })?;
                 if matches!(spec.op, WireAggOp::Min | WireAggOp::Max)
-                    && matches!(col.ty, ColType::Vector(_))
+                    && matches!(col.ty, ColType::Vector(_) | ColType::Array(_))
                 {
                     return Err(WireError::TypeMismatch {
                         field: field.to_owned(),
                         expected: "ordered column".into(),
-                        detail: format!("`{:?}` is not supported on vector columns", spec.op),
+                        detail: format!(
+                            "`{:?}` is not supported on vector or array columns",
+                            spec.op
+                        ),
                     });
                 }
                 if matches!(spec.op, WireAggOp::Sum | WireAggOp::Avg)
@@ -787,6 +829,13 @@ pub(crate) fn resolve_group_specs(
                 "veiled columns cannot be used as group_by keys",
             )),
         })?;
+        if matches!(col.ty, ColType::Array(_)) {
+            return Err(WireError::TypeMismatch {
+                field: name.clone(),
+                expected: "groupable column".into(),
+                detail: "array columns cannot be used as group_by keys".into(),
+            });
+        }
         if key_ids.contains(&fid) {
             return Err(WireError::DuplicateProjection(name.clone()));
         }
@@ -811,12 +860,15 @@ pub(crate) fn resolve_group_specs(
             return Err(WireError::UnknownField(sort.field.clone()));
         };
         if slot_idx < key_ids.len()
-            && matches!(schema.col(key_ids[slot_idx]).ty, ColType::Vector(_))
+            && matches!(
+                schema.col(key_ids[slot_idx]).ty,
+                ColType::Vector(_) | ColType::Array(_)
+            )
         {
             return Err(WireError::TypeMismatch {
                 field: sort.field.clone(),
                 expected: "ordered column".into(),
-                detail: "vector columns cannot be sorted directly".into(),
+                detail: "vector and array columns cannot be sorted directly".into(),
             });
         }
         if order.iter().any(|&(slot, _)| slot == slot_idx) {
@@ -876,11 +928,21 @@ pub(crate) fn resolve_group_window(
                 "veiled columns cannot be used as per_group keys",
             )),
         })?;
-        if matches!(col.ty, ColType::F64 | ColType::Vector(_)) {
+        if matches!(
+            col.ty,
+            ColType::F64 | ColType::Vector(_) | ColType::Array(_)
+        ) {
             return Err(WireError::TypeMismatch {
                 field: name.clone(),
-                expected: "groupable non-float, non-vector column".into(),
-                detail: "per_group partition keys cannot be float or vector columns".into(),
+                expected: "groupable non-float, non-vector, non-array column".into(),
+                detail: "per_group partition keys cannot be float, vector, or array columns".into(),
+            });
+        }
+        if matches!(col.ty, ColType::Array(_)) {
+            return Err(WireError::TypeMismatch {
+                field: name.clone(),
+                expected: "groupable column".into(),
+                detail: "array columns cannot be used as group_by keys".into(),
             });
         }
         if key_ids.contains(&fid) {
@@ -900,11 +962,11 @@ pub(crate) fn resolve_group_window(
                 "veiled columns cannot be used to sort per_group windows",
             )),
         })?;
-        if matches!(col.ty, ColType::Vector(_)) {
+        if matches!(col.ty, ColType::Vector(_) | ColType::Array(_)) {
             return Err(WireError::TypeMismatch {
                 field: sort.field.clone(),
                 expected: "ordered column".into(),
-                detail: "vector columns cannot be sorted directly".into(),
+                detail: "vector and array columns cannot be sorted directly".into(),
             });
         }
         if order.iter().any(|&(seen, _)| seen == fid) {

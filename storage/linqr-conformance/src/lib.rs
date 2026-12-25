@@ -14,8 +14,8 @@
 pub use linqr_fixture as fixture;
 
 use fixture::{
-    EmbeddingDoc, Event, LedgerLine, LedgerOrder, Measurement, Priority, Product, Reading, Tier,
-    WorkItem, WorkMeta,
+    EmbeddingDoc, Event, LedgerLine, LedgerOrder, Measurement, Priority, Product, Reading,
+    TaggedRecord, Tier, WorkItem, WorkMeta,
 };
 use linqr::{Date, Decimal, LinqSource, Timestamp, Uuid, Vector};
 use linqr::{Under, q};
@@ -155,6 +155,8 @@ pub enum CapabilityTag {
     VectorDistance,
     /// Per-group top-K / partition-order-slice windows (`group_by(..).top(..)`, `.bottom(..)`, `.order_by(..).skip(..).take(..)`).
     GroupWindow,
+    /// Homogeneous array columns (`Vec<T>` and `Option<Vec<T>>`) with equality, `.contains`, `.len`, `.is_empty`, `.any`, and `.all`.
+    ArrayColumn,
 }
 
 impl CapabilityTag {
@@ -203,6 +205,7 @@ impl CapabilityTag {
         CapabilityTag::CompositeAndLeftJoin,
         CapabilityTag::VectorDistance,
         CapabilityTag::GroupWindow,
+        CapabilityTag::ArrayColumn,
     ];
 }
 
@@ -402,6 +405,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     suites::left_join(driver, &mut outcomes);
     suites::vector(driver, &mut outcomes);
     suites::group_window(driver, &mut outcomes, &seed);
+    suites::array(driver, &mut outcomes);
 
     // Compute the verified capability matrix and check the mandatory baseline.
     let mut cap_states: BTreeMap<CapabilityTag, bool> = BTreeMap::new();

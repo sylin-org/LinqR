@@ -8,12 +8,14 @@ error[E0277]: `linqr::explicit::Cap<'_, &str>` cannot be used as a query value o
   = note: inside `q!`, a captured Rust value must have the same type as the column it meets
   = help: the following other types implement trait `linqr::explicit::Operand<T>`:
             `linqr::explicit::Cap<'_, &T>` implements `linqr::explicit::Operand<T>`
+            `linqr::explicit::Cap<'_, &[&str; N]>` implements `linqr::explicit::Operand<Vec<String>>`
+            `linqr::explicit::Cap<'_, &[&str]>` implements `linqr::explicit::Operand<Vec<String>>`
+            `linqr::explicit::Cap<'_, &[T; N]>` implements `linqr::explicit::Operand<Vec<T>>`
+            `linqr::explicit::Cap<'_, &[T]>` implements `linqr::explicit::Operand<Vec<T>>`
             `linqr::explicit::Cap<'_, &[u8; N]>` implements `linqr::explicit::Operand<Vec<u8>>`
             `linqr::explicit::Cap<'_, &[u8]>` implements `linqr::explicit::Operand<Vec<u8>>`
             `linqr::explicit::Cap<'_, &str>` implements `linqr::explicit::Operand<String>`
-            `linqr::explicit::Cap<'_, Option<&str>>` implements `linqr::explicit::Operand<Option<String>>`
-            `linqr::explicit::Cap<'_, T>` implements `linqr::explicit::Operand<T>`
-            `linqr::explicit::Cap<'_, Val<T>>` implements `linqr::explicit::Operand<T>`
+          and $N others
 note: required by a bound in `linqr::expression::ops::ge`
  --> src/expression.rs
   |

@@ -29,7 +29,13 @@ pub fn align_enum_params<'a>(
                 ExprNode::InSet(lhs, pid) => (pid, nodes[usize::from(lhs.0)].ty),
                 _ => continue,
             };
-            let Some(meta) = ty.enum_meta() else { continue };
+            let meta = match ty.enum_meta() {
+                Some(m) => m,
+                None => match ty.kind {
+                    ValueKind::Array(linqr::ir::ArrayElemKind::Enum(m)) => m,
+                    _ => continue,
+                },
+            };
             let i = usize::from(pid.0);
             let differs = |v: &Scalar| {
                 matches!(v, Scalar::Sym(s)
@@ -45,6 +51,11 @@ pub fn align_enum_params<'a>(
             match params.get(i) {
                 Some(Scalar::List(items)) if items.iter().any(differs) => {
                     if let Scalar::List(items) = &mut aligned.to_mut()[i] {
+                        items.iter_mut().for_each(remap);
+                    }
+                }
+                Some(Scalar::Array(items)) if items.iter().any(differs) => {
+                    if let Scalar::Array(items) = &mut aligned.to_mut()[i] {
                         items.iter_mut().for_each(remap);
                     }
                 }
@@ -91,12 +102,29 @@ pub fn restore_output_enums(template: &PhysicalTemplate, rows: &mut [Vec<Scalar>
     }
     for row in rows {
         for (cell, col) in row.iter_mut().zip(columns) {
-            if let (Scalar::Sym(s), Some(variants)) = (&*cell, col.variants)
-                && !std::ptr::eq(s.variants, variants)
-                && s.variants != variants
-                && let Some(restored) = enum_value(EnumMeta { variants }, s.name())
-            {
-                *cell = restored;
+            let Some(variants) = col.variants else {
+                continue;
+            };
+            match cell {
+                Scalar::Sym(s)
+                    if !std::ptr::eq(s.variants, variants)
+                        && s.variants != variants
+                        && let Some(restored) = enum_value(EnumMeta { variants }, s.name()) =>
+                {
+                    *cell = restored;
+                }
+                Scalar::Array(items) => {
+                    for item in items.iter_mut() {
+                        if let Scalar::Sym(s) = item
+                            && !std::ptr::eq(s.variants, variants)
+                            && s.variants != variants
+                            && let Some(restored) = enum_value(EnumMeta { variants }, s.name())
+                        {
+                            *item = restored;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }

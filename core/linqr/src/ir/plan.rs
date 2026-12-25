@@ -449,11 +449,23 @@ fn validate_field_agg<T: Queryable>(
         FieldAggregate::Min(fid) => {
             check_fid(fid)?;
             let expr = arena.intern(ExprNode::Field(fid));
+            let kind = arena.ty(expr).kind;
+            if matches!(kind, ValueKind::Vector(_) | ValueKind::Array(_)) {
+                return Err(DecodeError::new(format!(
+                    "min requires an ordered column, got {kind:?}"
+                )));
+            }
             AggregateOp::Min { expr }
         }
         FieldAggregate::Max(fid) => {
             check_fid(fid)?;
             let expr = arena.intern(ExprNode::Field(fid));
+            let kind = arena.ty(expr).kind;
+            if matches!(kind, ValueKind::Vector(_) | ValueKind::Array(_)) {
+                return Err(DecodeError::new(format!(
+                    "max requires an ordered column, got {kind:?}"
+                )));
+            }
             AggregateOp::Max { expr }
         }
     })
@@ -530,6 +542,7 @@ impl<T: Queryable, M: WholeRowMode> Plan<T, T, M> {
                 "group_by_fields requires between 1 and 8 key columns",
             ));
         }
+        let schema = T::schema();
         for &fid in keys {
             if usize::from(fid.0) >= T::LEAVES {
                 return Err(DecodeError::new(format!(
@@ -538,6 +551,11 @@ impl<T: Queryable, M: WholeRowMode> Plan<T, T, M> {
                     T::NAME,
                     T::LEAVES
                 )));
+            }
+            if matches!(schema.col(fid).ty, ColType::Array(_)) {
+                return Err(DecodeError::new(
+                    "group_by_fields keys cannot be array columns",
+                ));
             }
         }
         let total_slots = keys.len() + aggs.len();
@@ -609,9 +627,12 @@ impl<T: Queryable, M: WholeRowMode> Plan<T, T, M> {
                     T::LEAVES
                 )));
             }
-            if matches!(schema.col(fid).ty, ColType::F64 | ColType::Vector(_)) {
+            if matches!(
+                schema.col(fid).ty,
+                ColType::F64 | ColType::Vector(_) | ColType::Array(_)
+            ) {
                 return Err(DecodeError::new(
-                    "group_window_fields partition keys cannot be float or vector columns",
+                    "group_window_fields partition keys cannot be float, vector, or array columns",
                 ));
             }
         }
@@ -624,9 +645,9 @@ impl<T: Queryable, M: WholeRowMode> Plan<T, T, M> {
                     T::LEAVES
                 )));
             }
-            if matches!(schema.col(fid).ty, ColType::Vector(_)) {
+            if matches!(schema.col(fid).ty, ColType::Vector(_) | ColType::Array(_)) {
                 return Err(DecodeError::new(
-                    "group_window_fields sort keys cannot be vector columns",
+                    "group_window_fields sort keys cannot be vector or array columns",
                 ));
             }
         }

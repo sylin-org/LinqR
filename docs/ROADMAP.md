@@ -1280,7 +1280,7 @@ row-dependent branching (`capture_direct`).
 During [LinqR:Prelude](../VISION.md#prelude), APIs and storage mappings may change without deprecation periods so misaligned designs can be replaced cleanly. Graduating to `1.0.0` requires:
 
 1. Freezing the surviving query, execution, observation, policy and permission contracts and their errors so downstream crates can upgrade across `1.x` without source breaks.
-2. Stabilizing `linqr-store`'s `PhysicalTemplate`, `DriverBase`/`SyncDriver`/`AsyncDriver`, and five compiler families (`sql`, `doc`, `columnar`, `kv`, `vector`), and deciding how out-of-tree adapters certify against `linqr-conformance`.
+2. Stabilizing `linqr-store`'s `PhysicalTemplate`, `DriverBase`/`SyncDriver`/`AsyncDriver`, and five compiler families (`sql`, `doc`, `columnar`, `kv`, `vector`); `linqr-conformance` and `linqr-fixture` are now publishable for out-of-tree adapter certification.
 3. Closing the live-database and resource-limit verification gaps below across supported PostgreSQL, MongoDB, and Qdrant versions.
 
 ## Core
@@ -1292,7 +1292,7 @@ These open questions will be prioritized as concrete workloads require them:
 | How can capture stay cheap on small inputs? | Measure fresh and saved predicates over nullable fields and text alongside the [native loop](VERIFICATION.md#the-open-tickets-benchmark). A reused closure site must observe current values. |
 | Which combinations of fields establish a unique order after projection and grouping? | Composite `#[linqr(key)]` establishes entity sort and `seek_after` uniqueness; extend proof coverage to projected and grouped shapes across consecutive pages with ties and missing values. |
 | How should queries over group members and related rows compose? | Per-group Top-K windows (`group_by(..).top`/`bottom`/`order_by(..).skip(..).take(..)`) and correlated semi-joins (`on` residuals, `every_with`, `at_most`, `exactly`, `RelatedSum` bounds) are implemented and certified; remaining work covers analytic window frames (`LAG`/`LEAD`/running sums) and non-equijoin outer joins. |
-| Which field types merit a portable representation? | For `Duration`, `SystemTime`, and collection-valued fields, specify representable range, precision, missing values, and membership semantics (including empty-list and nested quantifier cases). |
+| Which field types merit a portable representation? | `#[linqr(transparent)]` newtypes and homogeneous `Vec<T>` (`T: ArrayElem`) array columns (`contains`, `len`, `is_empty`, `any`, `all`) are implemented and certified across SQL, document, columnar, KV, and vector engines; remaining candidates are `Duration` and `SystemTime`. |
 | Which collection queries can yield earlier? | Compare time to first row and retained memory for incremental traversal, owned sets, and maps while preserving the first observable error on short reads. |
 
 ## Live subscriptions

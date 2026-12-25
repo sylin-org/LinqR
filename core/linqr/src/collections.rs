@@ -260,6 +260,16 @@ macro_rules! scalar_vec_elements {
     )+};
 }
 crate::expression::for_all_column_types!(primitives => scalar_vec_elements);
+impl<T: crate::entity::ArrayElem> VecElement for Vec<T> {
+    type Row = Self;
+    type Borrowed<'a> = &'a Self;
+    fn row(&self) -> &Self {
+        self
+    }
+    fn as_rows(items: &[Self]) -> Option<prepared::Rows<'_, Self>> {
+        Some(prepared::Rows::Values(items))
+    }
+}
 impl<C: ColumnType> VecElement for Option<C> {
     type Row = Self;
     fn as_rows(items: &[Self]) -> Option<prepared::Rows<'_, Self>> {

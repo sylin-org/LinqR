@@ -61,6 +61,7 @@ Read each row independently. `open` stands for `tickets.query(|t| t.open)`.
 | `then` / `on` | Compose two detached plans or bind a plan to a source. | `let work = backlog.then(&ranked);` then `work.on(&tickets)` |
 | `contains_at_least` | Require a minimum number of matching search terms. | `tickets.query(\|t\| t.title.contains_at_least(terms, 2))` |
 | `l2_distance` / `cosine_distance` / `inner_product` | Compute exact `f64` similarity or distance on `Vector<N>` columns for pre-filtered Top-K ranking. | `docs.query(\|d\| d.tenant_id == 1).order_by(\|d\| (d.embedding.l2_distance(q), d.id)).take(5)` |
+| `contains` / `len` / `is_empty` / `any` / `all` | Query homogeneous `Vec<T>` array columns (for any `ArrayElem` `T`, keeping `Vec<u8>` as `Bytes`) and `Option<Vec<T>>`. | `tickets.query(\|t\| t.tags.contains("rust") && t.scores.all(\|s\| s > 0))` |
 | `unless` | Exclude rows that satisfy a predicate. | `open.unless(\|t\| t.points == 0)` |
 | `when` / `when_some` | Conditionally add a filter when a flag is true or an `Option` is `Some`. | `tickets.when_some(min, \|t, m\| t.points >= m)` |
 | `order_by` | Sort stably. Ascending is the default. A second `order_by` becomes primary. Use a tuple to keep the first key primary. | `open.order_by(\|t\| (t.points.desc(), t.id))` |

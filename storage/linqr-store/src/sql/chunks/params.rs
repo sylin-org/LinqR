@@ -82,7 +82,7 @@ pub fn check_relational_scalar(
         _ => None,
     };
     let overflow = match value {
-        Scalar::List(items) => items.iter().find_map(unsigned_overflow),
+        Scalar::List(items) | Scalar::Array(items) => items.iter().find_map(unsigned_overflow),
         v => unsigned_overflow(v),
     };
     if let Some(value) = overflow {
@@ -198,6 +198,7 @@ pub fn scalar_to_relational(
                 RelationalValue::Bytes(bytes)
             }
         }
+        Scalar::Array(items) => RelationalValue::Text(format_json_array(items, caps)?),
         Scalar::List(_) => return Err(RelationalValueIssue::UnexpectedList),
         Scalar::Invalid(err) => return Err(RelationalValueIssue::InvalidScalar(err.clone())),
     })
@@ -237,10 +238,13 @@ pub fn bind_relational_params_with<E: RelationalValueEncoder>(
                 let param = params
                     .get(idx)
                     .ok_or_else(|| encoder.invalid_bind_slot(idx))?;
-                let Scalar::List(items) = param else {
-                    return Err(encoder.expected_list(idx));
-                };
-                RelationalValue::Array(*ty, items.clone())
+                match param {
+                    Scalar::Null => RelationalValue::Null,
+                    Scalar::List(items) | Scalar::Array(items) => {
+                        RelationalValue::Array(*ty, items.clone())
+                    }
+                    _ => return Err(encoder.expected_list(idx)),
+                }
             }
         };
         out.push(val);
@@ -332,7 +336,11 @@ pub fn format_json_array(
             // SQLite's JSON decimal parser can round a finite f64 to an adjacent
             // value. An i64 JSON token transports every bit through json_each.
             Scalar::F64(value) if caps.json_f64_as_i64_bits => {
-                write!(out, "{}", value.0.to_bits() as i64).unwrap();
+                let f = if value.0 == 0.0 { 0.0 } else { value.0 };
+                if !f.is_finite() {
+                    return Err(RelationalValueIssue::NonFiniteFloat);
+                }
+                write!(out, "{}", f.to_bits() as i64).unwrap();
             }
             Scalar::F64(value) => {
                 let f = if value.0 == 0.0 { 0.0 } else { value.0 };
@@ -360,6 +368,10 @@ pub fn format_json_array(
                     }
                     out.push('"');
                 }
+            }
+            Scalar::Array(inner) => {
+                let encoded = format_json_array(inner, caps)?;
+                push_json_str(&mut out, &encoded);
             }
             Scalar::List(_) => return Err(RelationalValueIssue::UnexpectedList),
             Scalar::Invalid(err) => return Err(RelationalValueIssue::InvalidScalar(err.clone())),

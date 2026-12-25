@@ -39,7 +39,9 @@ pub(crate) fn scalar_to_json(scalar: &Scalar) -> Value {
                 })
                 .collect(),
         ),
-        Scalar::List(items) => Value::Array(items.iter().map(scalar_to_json).collect()),
+        Scalar::List(items) | Scalar::Array(items) => {
+            Value::Array(items.iter().map(scalar_to_json).collect())
+        }
         Scalar::Invalid(_) => Value::Null,
     }
 }

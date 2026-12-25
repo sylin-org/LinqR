@@ -65,6 +65,7 @@ pub(super) fn compile_subquery(
         bytes_order_op,
         syn: &syn_prefix,
         dialect,
+        array_depth: 0,
     };
     cx.compile_groups(&sub.groups, out)?;
     let _ = cx.compile_block_slice(&sub.blocks, out)?;
@@ -210,6 +211,7 @@ impl DocumentCompiler {
                         bytes_order_op: &bytes_order_op,
                         syn: &syn_prefix,
                         dialect,
+                        array_depth: 0,
                     };
                     for &fid in &step.filters {
                         out.push(d([("$match", step_cx.matcher(fid))]));
@@ -229,6 +231,7 @@ impl DocumentCompiler {
             bytes_order_op: &bytes_order_op,
             syn: &syn_prefix,
             dialect,
+            array_depth: 0,
         };
         cx.compile_groups(&tpl.groups, &mut out)?;
         let established = if matches!(tpl.demand, TerminalDemand::Aggregate(_)) {
@@ -368,6 +371,7 @@ pub fn compile_filter_matcher_with_dialect(
         bytes_order_op: &bytes_order_op,
         syn: &syn_prefix,
         dialect,
+        array_depth: 0,
     };
     let doc = cx.matcher(filter);
     let bytes_op = bytes_order_op.get();

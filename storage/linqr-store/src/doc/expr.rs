@@ -24,9 +24,23 @@ pub(crate) struct Cx<'a> {
     pub(crate) bytes_order_op: &'a Cell<Option<&'static str>>,
     pub(crate) syn: &'a str,
     pub(crate) dialect: DocDialect,
+    pub(crate) array_depth: u16,
 }
 
 impl Cx<'_> {
+    fn with_array_depth(&self, array_depth: u16) -> Self {
+        Self {
+            schema: self.schema,
+            nodes: self.nodes,
+            strip_left_prefix: self.strip_left_prefix,
+            fold: self.fold,
+            semi_join_left: self.semi_join_left,
+            bytes_order_op: self.bytes_order_op,
+            syn: self.syn,
+            dialect: self.dialect,
+            array_depth,
+        }
+    }
     pub(crate) fn node(&self, id: ExprId) -> &ExprNode {
         &self.nodes[id.0 as usize].op
     }
@@ -139,6 +153,76 @@ impl Cx<'_> {
             ExprNode::GroupSlot {
                 generation, slot, ..
             } => self.group_slot(*generation, *slot),
+            ExprNode::ArrayElem { depth, .. } => lit_str(format!("$$el{depth}")),
+            ExprNode::ArrayLen(arr_id) => {
+                let a = self.agg(*arr_id);
+                let len = d([("$size", a.clone())]);
+                if self.guarded(*arr_id) {
+                    fold::cond(present(a), len, null())
+                } else {
+                    len
+                }
+            }
+            ExprNode::ArrayContains(arr_id, elem_id) => {
+                let a = self.agg(*arr_id);
+                let e = self.agg(*elem_id);
+                let mut guards = Vec::new();
+                if self.guarded(*arr_id) {
+                    guards.push(present(a.clone()));
+                }
+                if self.guarded(*elem_id) {
+                    guards.push(present(e.clone()));
+                }
+                let check = d([("$in", arr([e, a]))]);
+                if guards.is_empty() {
+                    check
+                } else {
+                    let cond = if guards.len() == 1 {
+                        guards.pop().unwrap()
+                    } else {
+                        d([("$and", DocVal::Arr(guards))])
+                    };
+                    fold::cond(cond, check, lit_bool(false))
+                }
+            }
+            ExprNode::ArrayAny { array, pred, .. } => {
+                let a = self.agg(*array);
+                let var = format!("el{}", self.array_depth);
+                let inner = self.with_array_depth(self.array_depth + 1);
+                let mapped = d([(
+                    "$map",
+                    d([
+                        ("input", a.clone()),
+                        ("as", lit_str(var)),
+                        ("in", inner.test(*pred)),
+                    ]),
+                )]);
+                let res = d([("$anyElementTrue", arr([mapped]))]);
+                if self.guarded(*array) {
+                    fold::cond(present(a), res, lit_bool(false))
+                } else {
+                    res
+                }
+            }
+            ExprNode::ArrayAll { array, pred, .. } => {
+                let a = self.agg(*array);
+                let var = format!("el{}", self.array_depth);
+                let inner = self.with_array_depth(self.array_depth + 1);
+                let mapped = d([(
+                    "$map",
+                    d([
+                        ("input", a.clone()),
+                        ("as", lit_str(var)),
+                        ("in", inner.test(*pred)),
+                    ]),
+                )]);
+                let res = d([("$allElementsTrue", arr([mapped]))]);
+                if self.guarded(*array) {
+                    fold::cond(present(a), res, lit_bool(false))
+                } else {
+                    res
+                }
+            }
             ExprNode::Param(p) => d([("$literal", DocVal::Param(*p))]),
             ExprNode::Not(x) => d([("$not", arr([self.test(*x)]))]),
             ExprNode::And(v) | ExprNode::Or(v) if expression_is_fallible(self.nodes, id) => {
@@ -375,7 +459,8 @@ impl Cx<'_> {
                 };
                 if let Some((path, op, p, field_id, param_id)) = sides {
                     let null_param = self.ty(param_id).kind == ValueKind::Null;
-                    if !(ordered && self.ty(field_id).is_enum()) && !null_param {
+                    let is_array = matches!(self.ty(field_id).kind, ValueKind::Array(_));
+                    if !is_array && !(ordered && self.ty(field_id).is_enum()) && !null_param {
                         return if op == CmpOp::Ne {
                             on(path, "$nin", arr([DocVal::Param(p), null()]))
                         } else {
@@ -400,15 +485,24 @@ impl Cx<'_> {
                     "$ne"
                 };
                 match (field(*l), param(*r), param(*l), field(*r)) {
-                    (Some(path), Some(p), ..) | (_, _, Some(p), Some(path)) => {
+                    (Some(path), Some(p), ..)
+                        if !matches!(self.ty(*l).kind, ValueKind::Array(_)) =>
+                    {
+                        on(path, op, DocVal::Param(p))
+                    }
+                    (_, _, Some(p), Some(path))
+                        if !matches!(self.ty(*r).kind, ValueKind::Array(_)) =>
+                    {
                         on(path, op, DocVal::Param(p))
                     }
                     _ => d([("$expr", self.agg(id))]),
                 }
             }
             ExprNode::InSet(x, p) => match field(*x) {
-                Some(path) => on(path, "$in", DocVal::Param(*p)),
-                None => d([("$expr", self.agg(id))]),
+                Some(path) if !matches!(self.ty(*x).kind, ValueKind::Array(_)) => {
+                    on(path, "$in", DocVal::Param(*p))
+                }
+                _ => d([("$expr", self.agg(id))]),
             },
             ExprNode::StartsWith(x, p) => match field(*x) {
                 Some(path) => on(path, "$regex", DocVal::PrefixRegex(*p)),
@@ -540,6 +634,7 @@ impl Cx<'_> {
                 bytes_order_op: self.bytes_order_op,
                 syn: self.syn,
                 dialect: self.dialect,
+                array_depth: 0,
             };
             let res_expr = res_cx.test(res.root);
             for lf in left_captures.into_inner() {

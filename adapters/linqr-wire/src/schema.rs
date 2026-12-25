@@ -51,7 +51,7 @@ pub(crate) fn fields(
         let filter = access.allows(col, ColumnUsage::Filter);
         let sort = match delivery {
             None => true,
-            Some(WireDelivery::Answer) => !matches!(col.ty, ColType::Vector(_)),
+            Some(WireDelivery::Answer) => !matches!(col.ty, ColType::Vector(_) | ColType::Array(_)),
             _ => false,
         } && access.allows(col, ColumnUsage::Sort);
         let project =
@@ -128,6 +128,11 @@ fn column_type_schema(col: &ColumnDef, include_nullable: bool) -> Value {
             map.insert("items".into(), json!({ "type": "number" }));
             map.insert("minItems".into(), json!(dim));
             map.insert("maxItems".into(), json!(dim));
+            "array"
+        }
+        ColType::Array(elem_ty) => {
+            let elem_col = crate::parse::array_elem_column_def(col, elem_ty);
+            map.insert("items".into(), column_type_schema(&elem_col, false));
             "array"
         }
         ColType::Sym => {
@@ -222,24 +227,43 @@ fn filter_branches_for_column(col: &ColumnDef, name: &str) -> Vec<Value> {
         })
     };
     branches.push(scalar(&["eq", "ne"], true));
-    if !matches!(col.ty, ColType::Bool | ColType::Vector(_)) {
+    if !matches!(
+        col.ty,
+        ColType::Bool | ColType::Vector(_) | ColType::Array(_)
+    ) {
         branches.push(scalar(&["lt", "le", "gt", "ge"], false));
     }
 
-    branches.push(json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["field", "op", "value"],
-        "properties": {
-            "field": { "const": name },
-            "op": { "const": "in" },
-            "value": {
-                "type": "array",
-                "maxItems": MAX_IN_VALUES,
-                "items": scalar_value_schema_for_column(col, false)
+    if !matches!(col.ty, ColType::Array(_)) {
+        branches.push(json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["field", "op", "value"],
+            "properties": {
+                "field": { "const": name },
+                "op": { "const": "in" },
+                "value": {
+                    "type": "array",
+                    "maxItems": MAX_IN_VALUES,
+                    "items": scalar_value_schema_for_column(col, false)
+                }
             }
-        }
-    }));
+        }));
+    }
+
+    if let ColType::Array(elem_ty) = col.ty {
+        let elem_col = crate::parse::array_elem_column_def(col, elem_ty);
+        branches.push(json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["field", "op", "value"],
+            "properties": {
+                "field": { "const": name },
+                "op": { "const": "contains" },
+                "value": scalar_value_schema_for_column(&elem_col, false)
+            }
+        }));
+    }
 
     if col.ty == ColType::Text && !matches!(col.domain, ScalarDomain::Char) {
         branches.push(json!({
@@ -387,10 +411,15 @@ pub(crate) fn describe_answers(
             if field.filter && !veiled {
                 // Grouping requires the sort grant even for a vector,
                 // which cannot itself be an order_by expression.
-                let ordered = !matches!(col.ty, ColType::Vector(_));
-                if field.sort || (!ordered && access.allows(col, ColumnUsage::Sort)) {
+                let ordered = !matches!(col.ty, ColType::Vector(_) | ColType::Array(_));
+                if !matches!(col.ty, ColType::Array(_))
+                    && (field.sort || (!ordered && access.allows(col, ColumnUsage::Sort)))
+                {
                     group_fields.push(Value::String(name.clone()));
-                    if !matches!(col.ty, ColType::F64 | ColType::Vector(_)) {
+                    if !matches!(
+                        col.ty,
+                        ColType::F64 | ColType::Vector(_) | ColType::Array(_)
+                    ) {
                         per_group_key_fields.push(Value::String(name.clone()));
                     }
                 }

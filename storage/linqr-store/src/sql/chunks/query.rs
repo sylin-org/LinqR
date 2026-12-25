@@ -250,6 +250,19 @@ pub fn compile_relational(
     dialect: RelationalDialect,
     count_output: bool,
 ) -> Result<CompiledRelational, RelationalShapeRefusal> {
+    if dialect == RelationalDialect::SqliteHeadless
+        && (tpl
+            .schema
+            .columns
+            .iter()
+            .any(|c| matches!(c.ty, ColType::Array(_)))
+            || tpl
+                .nodes
+                .iter()
+                .any(|n| matches!(n.ty.kind, ValueKind::Array(_))))
+    {
+        return Err(RelationalShapeRefusal::UnsupportedOperator("array column"));
+    }
     let mut binds = Vec::new();
     let mut alias_seq = 1usize;
 
@@ -395,19 +408,26 @@ pub fn compile_relational(
             let mut select_cols = match proj {
                 ProjectionShape::AllEntityColumns => {
                     if dialect.is_pg()
-                        && outputs
-                            .iter()
-                            .any(|vt| matches!(vt.kind, ValueKind::Decimal | ValueKind::Vector(_)))
+                        && outputs.iter().any(|vt| {
+                            matches!(
+                                vt.kind,
+                                ValueKind::Decimal
+                                    | ValueKind::Vector(_)
+                                    | ValueKind::Array(linqr::ir::ArrayElemKind::Decimal)
+                            )
+                        })
                     {
                         let cols = current_cols
                             .iter()
                             .zip(&outputs)
-                            .map(|(col, vt)| {
-                                if matches!(vt.kind, ValueKind::Decimal | ValueKind::Vector(_)) {
+                            .map(|(col, vt)| match vt.kind {
+                                ValueKind::Decimal | ValueKind::Vector(_) => {
                                     ChunkList::from_raw(format!("({col})::text"))
-                                } else {
-                                    ChunkList::from_raw(col.clone())
                                 }
+                                ValueKind::Array(linqr::ir::ArrayElemKind::Decimal) => {
+                                    ChunkList::from_raw(format!("({col})::text[]"))
+                                }
+                                _ => ChunkList::from_raw(col.clone()),
                             })
                             .collect();
                         ChunkList::join(cols, ", ")
@@ -419,13 +439,19 @@ pub fn compile_relational(
                     let mut cols = Vec::with_capacity(exprs.len());
                     for &e in exprs {
                         let rendered = render_expr(&ctx, dialect, e, &current_alias, &mut binds)?;
-                        if dialect.is_pg()
-                            && matches!(
-                                ctx.ty(e).kind,
-                                ValueKind::Decimal | ValueKind::U64 | ValueKind::Vector(_)
-                            )
-                        {
-                            cols.push(pg_cast_text(rendered));
+                        if dialect.is_pg() {
+                            match ctx.ty(e).kind {
+                                ValueKind::Decimal | ValueKind::U64 | ValueKind::Vector(_) => {
+                                    cols.push(pg_cast_text(rendered));
+                                }
+                                ValueKind::Array(linqr::ir::ArrayElemKind::Decimal) => {
+                                    let mut c = ChunkList::from_raw("(");
+                                    c.append(rendered);
+                                    c.push_raw(")::text[]");
+                                    cols.push(c);
+                                }
+                                _ => cols.push(rendered),
+                            }
                         } else {
                             cols.push(rendered);
                         }

@@ -642,6 +642,53 @@ pub(super) fn eval_agg_op(
             };
             Ok(JVal::I64(list.len() as i64))
         }
+        "$map" => {
+            let pairs = as_doc(arg)?;
+            let input = eval_agg(doc_get(pairs, "input")?, doc, env)?;
+            if input.is_null_or_missing() {
+                return Ok(JVal::Null);
+            }
+            let JVal::Arr(items) = input else {
+                return Err(StorageError::engine("$map input must be an array"));
+            };
+            let var_name = match pairs.iter().find(|(k, _)| k.as_ref() == "as") {
+                Some((_, v)) => match eval_literal(v, env)? {
+                    JVal::Str(s) => s,
+                    _ => return Err(StorageError::engine("$map `as` must be a string")),
+                },
+                None => "this".to_owned(),
+            };
+            let in_expr = doc_get(pairs, "in")?;
+            let mut out = Vec::with_capacity(items.len());
+            for elem in items {
+                let prev_len = env.vars.len();
+                env.vars.push((var_name.clone(), elem));
+                let val = eval_agg(in_expr, doc, env);
+                env.vars.truncate(prev_len);
+                out.push(val?);
+            }
+            Ok(JVal::Arr(out))
+        }
+        "$anyElementTrue" => {
+            let items = as_arr(arg)?;
+            if items.len() != 1 {
+                return Err(StorageError::engine("$anyElementTrue expects 1 operand"));
+            }
+            let JVal::Arr(list) = eval_agg(&items[0], doc, env)? else {
+                return Err(StorageError::engine("$anyElementTrue expects an array"));
+            };
+            Ok(JVal::Bool(list.iter().any(truthy)))
+        }
+        "$allElementsTrue" => {
+            let items = as_arr(arg)?;
+            if items.len() != 1 {
+                return Err(StorageError::engine("$allElementsTrue expects 1 operand"));
+            }
+            let JVal::Arr(list) = eval_agg(&items[0], doc, env)? else {
+                return Err(StorageError::engine("$allElementsTrue expects an array"));
+            };
+            Ok(JVal::Bool(list.iter().all(truthy)))
+        }
         "$slice" => {
             let items = as_arr(arg)?;
             let JVal::Arr(list) = eval_agg(&items[0], doc, env)? else {

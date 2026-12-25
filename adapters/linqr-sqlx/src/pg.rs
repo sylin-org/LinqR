@@ -223,6 +223,7 @@ fn decode_pg_cell(row: &PgRow, idx: usize, ty: ValueType) -> Result<Scalar, Stor
                 Some(text) => parse_pg_vector_text(text, dim),
             }
         }
+        ValueKind::Array(elem_kind) => decode_pg_array_cell(row, idx, elem_kind),
         ValueKind::List => Err(StorageError::engine(
             "a projected relational output is never a list",
         )),
@@ -230,6 +231,157 @@ fn decode_pg_cell(row: &PgRow, idx: usize, ty: ValueType) -> Result<Scalar, Stor
             "unsupported PostgreSQL output column kind",
         )),
     }
+}
+
+fn decode_pg_array_cell(
+    row: &PgRow,
+    idx: usize,
+    elem_kind: linqr::ir::ArrayElemKind,
+) -> Result<Scalar, StorageError> {
+    use linqr::ir::ArrayElemKind as E;
+    Ok(match elem_kind {
+        E::Bool => {
+            let v: Option<Vec<bool>> = row.try_get(idx).map_err(map_sqlx_error)?;
+            v.map_or(Scalar::Null, |items| {
+                Scalar::Array(items.into_iter().map(Scalar::Bool).collect())
+            })
+        }
+        E::I64 => {
+            let v: Option<Vec<i64>> = match row.column(idx).type_info().name() {
+                "_int2" => row
+                    .try_get::<Option<Vec<i16>>, _>(idx)
+                    .map(|opt| opt.map(|xs| xs.into_iter().map(i64::from).collect())),
+                "_int4" => row
+                    .try_get::<Option<Vec<i32>>, _>(idx)
+                    .map(|opt| opt.map(|xs| xs.into_iter().map(i64::from).collect())),
+                _ => row.try_get(idx),
+            }
+            .map_err(map_sqlx_error)?;
+            v.map_or(Scalar::Null, |items| {
+                Scalar::Array(items.into_iter().map(Scalar::I64).collect())
+            })
+        }
+        E::U64 => {
+            let v: Option<Vec<i64>> = row.try_get(idx).map_err(map_sqlx_error)?;
+            match v {
+                None => Scalar::Null,
+                Some(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for n in items {
+                        let u = u64::try_from(n).map_err(|_| {
+                            StorageError::engine(format!(
+                                "negative PostgreSQL integer {n} in unsigned array column"
+                            ))
+                        })?;
+                        out.push(Scalar::U64(u));
+                    }
+                    Scalar::Array(out)
+                }
+            }
+        }
+        E::F64 => {
+            let v: Option<Vec<f64>> = match row.column(idx).type_info().name() {
+                "_float4" => row
+                    .try_get::<Option<Vec<f32>>, _>(idx)
+                    .map(|opt| opt.map(|xs| xs.into_iter().map(f64::from).collect())),
+                _ => row.try_get(idx),
+            }
+            .map_err(map_sqlx_error)?;
+            match v {
+                None => Scalar::Null,
+                Some(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for f in items {
+                        let r = canonical_finite_f64(f)
+                            .ok_or_else(|| StorageError::value(SqlxRefusal::NonFiniteFloat))?;
+                        out.push(Scalar::F64(r));
+                    }
+                    Scalar::Array(out)
+                }
+            }
+        }
+        E::Str => {
+            let v: Option<Vec<String>> = row.try_get(idx).map_err(map_sqlx_error)?;
+            v.map_or(Scalar::Null, |items| {
+                Scalar::Array(items.into_iter().map(Scalar::Str).collect())
+            })
+        }
+        E::Enum(meta) => {
+            let v: Option<Vec<String>> = row.try_get(idx).map_err(map_sqlx_error)?;
+            match v {
+                None => Scalar::Null,
+                Some(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for name in items {
+                        let sym = enum_value(meta, &name).ok_or_else(|| {
+                            StorageError::engine(format!(
+                                "`{name}` is not a variant of the stored enum"
+                            ))
+                        })?;
+                        out.push(sym);
+                    }
+                    Scalar::Array(out)
+                }
+            }
+        }
+        E::Decimal => {
+            let v: Option<Vec<String>> = row.try_get(idx).map_err(map_sqlx_error)?;
+            match v {
+                None => Scalar::Null,
+                Some(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for s in items {
+                        let d = s.parse::<Decimal>().map_err(StorageError::engine)?;
+                        out.push(Scalar::Decimal(d));
+                    }
+                    Scalar::Array(out)
+                }
+            }
+        }
+        E::Uuid => {
+            let v: Option<Vec<sqlx::types::Uuid>> = row.try_get(idx).map_err(map_sqlx_error)?;
+            v.map_or(Scalar::Null, |items| {
+                Scalar::Array(
+                    items
+                        .into_iter()
+                        .map(|u| Scalar::Uuid(u.as_u128()))
+                        .collect(),
+                )
+            })
+        }
+        E::Date => {
+            let v: Option<Vec<PgDate>> = row.try_get(idx).map_err(map_sqlx_error)?;
+            match v {
+                None => Scalar::Null,
+                Some(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for d in items {
+                        out.push(Scalar::Date(d.to_unix().map_err(StorageError::value)?));
+                    }
+                    Scalar::Array(out)
+                }
+            }
+        }
+        E::Timestamp => {
+            let v: Option<Vec<PgTimestamp>> = row.try_get(idx).map_err(map_sqlx_error)?;
+            match v {
+                None => Scalar::Null,
+                Some(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for t in items {
+                        out.push(Scalar::Timestamp(t.to_unix().map_err(StorageError::value)?));
+                    }
+                    Scalar::Array(out)
+                }
+            }
+        }
+        E::Empty => Scalar::Array(Vec::new()),
+        _ => {
+            return Err(StorageError::engine(
+                "unsupported PostgreSQL output array element kind",
+            ));
+        }
+    })
 }
 
 fn parse_pg_vector_text(text: &str, expected_dim: u16) -> Result<Scalar, StorageError> {
@@ -275,7 +427,11 @@ impl NativeRow for PgRow {
     }
 }
 
-fn push_seed_batch(builder: &mut QueryBuilder<sqlx::Postgres>, batch: &[Vec<Scalar>]) {
+fn push_seed_batch(
+    builder: &mut QueryBuilder<sqlx::Postgres>,
+    schema: &'static Schema,
+    batch: &[Vec<Scalar>],
+) {
     for (r_i, vals) in batch.iter().enumerate() {
         if r_i > 0 {
             builder.push(", ");
@@ -328,6 +484,18 @@ fn push_seed_batch(builder: &mut QueryBuilder<sqlx::Postgres>, batch: &[Vec<Scal
                     builder.push("(");
                     builder.push_bind(format_pg_vector(v).expect("validated vector"));
                     builder.push(")::vector");
+                }
+                Scalar::Array(items) => {
+                    let ColType::Array(elem_ty) = schema.columns[c_i].ty else {
+                        unreachable!("array scalar on non-array column");
+                    };
+                    if elem_ty == linqr::entity::ArrayElemType::Decimal {
+                        builder.push("(");
+                        crate::pg_types::push_postgres_array(builder, elem_ty.col_type(), items);
+                        builder.push(")::numeric[]");
+                    } else {
+                        crate::pg_types::push_postgres_array(builder, elem_ty.col_type(), items);
+                    }
                 }
                 Scalar::List(_) | Scalar::Invalid(_) => {
                     unreachable!("validated column scalar")
@@ -557,6 +725,25 @@ impl<'a> PostgresDriver<'a> {
                 ColType::Date => "DATE".into(),
                 ColType::Timestamp => "TIMESTAMPTZ".into(),
                 ColType::Vector(dim) if self.pgvector => format!("vector({dim})").into(),
+                ColType::Array(elem_ty) => match elem_ty {
+                    linqr::entity::ArrayElemType::Bool => "BOOLEAN[]".into(),
+                    linqr::entity::ArrayElemType::I64 | linqr::entity::ArrayElemType::U64 => {
+                        "BIGINT[]".into()
+                    }
+                    linqr::entity::ArrayElemType::Text | linqr::entity::ArrayElemType::Sym => {
+                        "TEXT[]".into()
+                    }
+                    linqr::entity::ArrayElemType::F64 => "DOUBLE PRECISION[]".into(),
+                    linqr::entity::ArrayElemType::Decimal => "NUMERIC[]".into(),
+                    linqr::entity::ArrayElemType::Uuid => "UUID[]".into(),
+                    linqr::entity::ArrayElemType::Date => "DATE[]".into(),
+                    linqr::entity::ArrayElemType::Timestamp => "TIMESTAMPTZ[]".into(),
+                    _ => {
+                        return Err(StorageError::unsupported(SqlxRefusal::UnsupportedOperator(
+                            "unsupported array element type for PostgreSQL DDL",
+                        )));
+                    }
+                },
                 _ => {
                     return Err(StorageError::unsupported(SqlxRefusal::UnsupportedOperator(
                         "unsupported column type for PostgreSQL DDL",
@@ -609,7 +796,7 @@ impl<'a> PostgresDriver<'a> {
         for batch in encoded_rows.chunks(250) {
             on_target!(self.target, |executor| {
                 let mut builder = QueryBuilder::<sqlx::Postgres>::new(&prefix);
-                push_seed_batch(&mut builder, batch);
+                push_seed_batch(&mut builder, schema, batch);
                 builder.build().execute(executor).await
             })
             .map_err(map_sqlx_error)?;
@@ -806,6 +993,21 @@ fn pg_type_matches(col_ty: ColType, typname: &str, formatted: &str) -> bool {
         ColType::Date => typname == "date",
         ColType::Timestamp => typname == "timestamptz",
         ColType::Vector(dim) => typname == "vector" && formatted == format!("vector({dim})"),
+        ColType::Array(elem_ty) => match elem_ty {
+            linqr::entity::ArrayElemType::Bool => typname == "_bool",
+            linqr::entity::ArrayElemType::I64 | linqr::entity::ArrayElemType::U64 => {
+                matches!(typname, "_int2" | "_int4" | "_int8")
+            }
+            linqr::entity::ArrayElemType::F64 => matches!(typname, "_float4" | "_float8"),
+            linqr::entity::ArrayElemType::Decimal => typname == "_numeric",
+            linqr::entity::ArrayElemType::Text | linqr::entity::ArrayElemType::Sym => {
+                matches!(typname, "_text" | "_varchar" | "_bpchar")
+            }
+            linqr::entity::ArrayElemType::Uuid => typname == "_uuid",
+            linqr::entity::ArrayElemType::Date => typname == "_date",
+            linqr::entity::ArrayElemType::Timestamp => typname == "_timestamptz",
+            _ => true,
+        },
         _ => true,
     }
 }
@@ -822,6 +1024,21 @@ fn pg_expected_type(col_ty: ColType) -> String {
         ColType::Date => "DATE".to_owned(),
         ColType::Timestamp => "TIMESTAMPTZ".to_owned(),
         ColType::Vector(dim) => format!("vector({dim})"),
+        ColType::Array(elem_ty) => match elem_ty {
+            linqr::entity::ArrayElemType::Bool => "BOOL[]".to_owned(),
+            linqr::entity::ArrayElemType::I64 | linqr::entity::ArrayElemType::U64 => {
+                "BIGINT[]".to_owned()
+            }
+            linqr::entity::ArrayElemType::F64 => "DOUBLE PRECISION[]".to_owned(),
+            linqr::entity::ArrayElemType::Decimal => "NUMERIC[]".to_owned(),
+            linqr::entity::ArrayElemType::Text | linqr::entity::ArrayElemType::Sym => {
+                "TEXT[]".to_owned()
+            }
+            linqr::entity::ArrayElemType::Uuid => "UUID[]".to_owned(),
+            linqr::entity::ArrayElemType::Date => "DATE[]".to_owned(),
+            linqr::entity::ArrayElemType::Timestamp => "TIMESTAMPTZ[]".to_owned(),
+            _ => "UNKNOWN[]".to_owned(),
+        },
         _ => "UNKNOWN".to_owned(),
     }
 }

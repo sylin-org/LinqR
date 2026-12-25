@@ -131,3 +131,16 @@ pub struct EmbeddingDoc {
     pub embedding: Vector<3>,
     pub backup: Option<Vector<3>>,
 }
+
+/// Ninth fixture entity: homogeneous array columns (`Vec<String>`, `Vec<i64>`, `Vec<Tier>`,
+/// and `Option<Vec<String>>`).
+#[derive(Queryable, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TaggedRecord {
+    pub id: u64,
+    pub primary: String,
+    pub threshold: i64,
+    pub tags: Vec<String>,
+    pub scores: Vec<i64>,
+    pub tiers: Vec<Tier>,
+    pub extra: Option<Vec<String>>,
+}

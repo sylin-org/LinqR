@@ -346,6 +346,35 @@ fn format_expression(
             write_expr(out, *rhs);
             out.push(')');
         }
+        ExprNode::ArrayContains(arr, elem) => {
+            out.push_str("array_contains(");
+            write_expr(out, *arr);
+            out.push_str(", ");
+            write_expr(out, *elem);
+            out.push(')');
+        }
+        ExprNode::ArrayLen(arr) => {
+            out.push_str("array_len(");
+            write_expr(out, *arr);
+            out.push(')');
+        }
+        ExprNode::ArrayAny { array, pred, .. } => {
+            out.push_str("array_any(");
+            write_expr(out, *array);
+            out.push_str(", ");
+            write_expr(out, *pred);
+            out.push(')');
+        }
+        ExprNode::ArrayAll { array, pred, .. } => {
+            out.push_str("array_all(");
+            write_expr(out, *array);
+            out.push_str(", ");
+            write_expr(out, *pred);
+            out.push(')');
+        }
+        ExprNode::ArrayElem { depth, .. } => {
+            write!(out, "$el{depth}").unwrap();
+        }
     }
 }
 

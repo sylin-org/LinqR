@@ -218,7 +218,7 @@ pub fn contains_nul(value: &Scalar) -> bool {
     match value {
         Scalar::Str(s) => s.contains('\0'),
         Scalar::Sym(sym) => sym.name().contains('\0'),
-        Scalar::List(items) => items.iter().any(contains_nul),
+        Scalar::List(items) | Scalar::Array(items) => items.iter().any(contains_nul),
         _ => false,
     }
 }

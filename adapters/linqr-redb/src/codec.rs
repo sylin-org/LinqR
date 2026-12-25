@@ -18,6 +18,129 @@ const TAG_TIMESTAMP: u8 = 9;
 const TAG_DATE: u8 = 10;
 const TAG_UUID: u8 = 11;
 const TAG_VECTOR: u8 = 12;
+const TAG_ARRAY: u8 = 13;
+
+fn encode_scalar_into(
+    scalar: Scalar,
+    col: &ColumnDef,
+    out: &mut Vec<u8>,
+) -> Result<(), StorageError> {
+    match scalar {
+        Scalar::Null => out.push(TAG_NULL),
+        Scalar::Bool(v) => {
+            out.push(TAG_BOOL);
+            out.push(u8::from(v));
+        }
+        Scalar::I64(v) => {
+            out.push(TAG_I64);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Scalar::U64(v) => {
+            out.push(TAG_U64);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Scalar::F64(r) => {
+            if !r.is_finite() {
+                return Err(StorageError::value(RedbRefusal::NonFiniteFloat));
+            }
+            out.push(TAG_F64);
+            let v = if r.0 == 0.0 { 0.0 } else { r.0 };
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Scalar::Decimal(d) => {
+            out.push(TAG_DECIMAL);
+            out.extend_from_slice(&d.to_ordered_bytes());
+        }
+        Scalar::Str(s) => {
+            out.push(TAG_STR);
+            let bytes = s.as_bytes();
+            let len = u32::try_from(bytes.len()).map_err(|_| {
+                StorageError::value(RedbRefusal::UnsupportedType(
+                    "string exceeds u32 length".into(),
+                ))
+            })?;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        Scalar::Sym(sym) => {
+            out.push(TAG_SYM);
+            let bytes = sym.name().as_bytes();
+            let len = u32::try_from(bytes.len()).map_err(|_| {
+                StorageError::value(RedbRefusal::UnsupportedType(
+                    "symbol exceeds u32 length".into(),
+                ))
+            })?;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        Scalar::Bytes(b) => {
+            out.push(TAG_BYTES);
+            let len = u32::try_from(b.len()).map_err(|_| {
+                StorageError::value(RedbRefusal::UnsupportedType(
+                    "bytes exceed u32 length".into(),
+                ))
+            })?;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&b);
+        }
+        Scalar::Timestamp(us) => {
+            out.push(TAG_TIMESTAMP);
+            out.extend_from_slice(&us.to_le_bytes());
+        }
+        Scalar::Date(days) => {
+            out.push(TAG_DATE);
+            out.extend_from_slice(&days.to_le_bytes());
+        }
+        Scalar::Uuid(u) => {
+            out.push(TAG_UUID);
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        Scalar::Vector(v) => {
+            out.push(TAG_VECTOR);
+            let len = u32::try_from(v.len()).map_err(|_| {
+                StorageError::value(RedbRefusal::UnsupportedType(
+                    "vector exceeds u32 length".into(),
+                ))
+            })?;
+            out.extend_from_slice(&len.to_le_bytes());
+            for &c in v.iter() {
+                if !c.is_finite() {
+                    return Err(StorageError::value(RedbRefusal::NonFiniteFloat));
+                }
+                let f = if c == 0.0 { 0.0f32 } else { c };
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        Scalar::Array(items) => {
+            out.push(TAG_ARRAY);
+            let mut body = Vec::new();
+            let count = u32::try_from(items.len()).map_err(|_| {
+                StorageError::value(RedbRefusal::UnsupportedType(
+                    "array exceeds u32 length".into(),
+                ))
+            })?;
+            body.extend_from_slice(&count.to_le_bytes());
+            for item in items {
+                encode_scalar_into(item, col, &mut body)?;
+            }
+            let byte_len = u32::try_from(body.len()).map_err(|_| {
+                StorageError::value(RedbRefusal::UnsupportedType(
+                    "array exceeds u32 byte length".into(),
+                ))
+            })?;
+            out.extend_from_slice(&byte_len.to_le_bytes());
+            out.extend_from_slice(&body);
+        }
+        Scalar::Invalid(e) => return Err(StorageError::value(e)),
+        Scalar::List(_) => {
+            return Err(StorageError::value(RedbRefusal::UnsupportedType(format!(
+                "unexpected list scalar for column `{}`",
+                col.path.join(".")
+            ))));
+        }
+    }
+    Ok(())
+}
 
 /// Encodes an entity's leaf columns into compact binary bytes, validating every cell.
 pub fn encode_entity<T: Queryable>(row: &T) -> Result<Vec<u8>, StorageError> {
@@ -27,101 +150,7 @@ pub fn encode_entity<T: Queryable>(row: &T) -> Result<Vec<u8>, StorageError> {
 
     for (col_idx, col) in schema.columns.iter().enumerate() {
         let fid = FieldId(col_idx as u16);
-        let scalar = row.field_scalar(fid);
-        match scalar {
-            Scalar::Null => out.push(TAG_NULL),
-            Scalar::Bool(v) => {
-                out.push(TAG_BOOL);
-                out.push(u8::from(v));
-            }
-            Scalar::I64(v) => {
-                out.push(TAG_I64);
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            Scalar::U64(v) => {
-                out.push(TAG_U64);
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            Scalar::F64(r) => {
-                if !r.is_finite() {
-                    return Err(StorageError::value(RedbRefusal::NonFiniteFloat));
-                }
-                out.push(TAG_F64);
-                let v = if r.0 == 0.0 { 0.0 } else { r.0 };
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            Scalar::Decimal(d) => {
-                out.push(TAG_DECIMAL);
-                out.extend_from_slice(&d.to_ordered_bytes());
-            }
-            Scalar::Str(s) => {
-                out.push(TAG_STR);
-                let bytes = s.as_bytes();
-                let len = u32::try_from(bytes.len()).map_err(|_| {
-                    StorageError::value(RedbRefusal::UnsupportedType(
-                        "string exceeds u32 length".into(),
-                    ))
-                })?;
-                out.extend_from_slice(&len.to_le_bytes());
-                out.extend_from_slice(bytes);
-            }
-            Scalar::Sym(sym) => {
-                out.push(TAG_SYM);
-                let bytes = sym.name().as_bytes();
-                let len = u32::try_from(bytes.len()).map_err(|_| {
-                    StorageError::value(RedbRefusal::UnsupportedType(
-                        "symbol exceeds u32 length".into(),
-                    ))
-                })?;
-                out.extend_from_slice(&len.to_le_bytes());
-                out.extend_from_slice(bytes);
-            }
-            Scalar::Bytes(b) => {
-                out.push(TAG_BYTES);
-                let len = u32::try_from(b.len()).map_err(|_| {
-                    StorageError::value(RedbRefusal::UnsupportedType(
-                        "bytes exceed u32 length".into(),
-                    ))
-                })?;
-                out.extend_from_slice(&len.to_le_bytes());
-                out.extend_from_slice(&b);
-            }
-            Scalar::Timestamp(us) => {
-                out.push(TAG_TIMESTAMP);
-                out.extend_from_slice(&us.to_le_bytes());
-            }
-            Scalar::Date(days) => {
-                out.push(TAG_DATE);
-                out.extend_from_slice(&days.to_le_bytes());
-            }
-            Scalar::Uuid(u) => {
-                out.push(TAG_UUID);
-                out.extend_from_slice(&u.to_le_bytes());
-            }
-            Scalar::Vector(v) => {
-                out.push(TAG_VECTOR);
-                let len = u32::try_from(v.len()).map_err(|_| {
-                    StorageError::value(RedbRefusal::UnsupportedType(
-                        "vector exceeds u32 length".into(),
-                    ))
-                })?;
-                out.extend_from_slice(&len.to_le_bytes());
-                for &c in v.iter() {
-                    if !c.is_finite() {
-                        return Err(StorageError::value(RedbRefusal::NonFiniteFloat));
-                    }
-                    let f = if c == 0.0 { 0.0f32 } else { c };
-                    out.extend_from_slice(&f.to_le_bytes());
-                }
-            }
-            Scalar::Invalid(e) => return Err(StorageError::value(e)),
-            Scalar::List(_) => {
-                return Err(StorageError::value(RedbRefusal::UnsupportedType(format!(
-                    "unexpected list scalar for column `{}`",
-                    col.path.join(".")
-                ))));
-            }
-        }
+        encode_scalar_into(row.field_scalar(fid), col, &mut out)?;
     }
     Ok(out)
 }
@@ -222,9 +251,75 @@ impl InputRow for Entry {
                 }
                 Scalar::Vector(linqr::VectorData::from_slice(&coords))
             }
+            ColType::Array(elem_ty) => {
+                let elem_col = col.array_element().expect("array column");
+                let count = u32::from_le_bytes(read(&mut raw)?) as usize;
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let elem_raw = frame(&mut raw, &elem_col)?.ok_or_else(|| {
+                        StorageError::engine(DecodeError(
+                            "unexpected NULL element in redb array".into(),
+                        ))
+                    })?;
+                    items.push(decode_raw_scalar(
+                        elem_ty.col_type(),
+                        elem_raw,
+                        col,
+                        plan.variants_for(idx),
+                    )?);
+                }
+                Scalar::Array(items)
+            }
             _ => unreachable!("frame rejected unsupported types"),
         }))
     }
+}
+
+fn decode_raw_scalar(
+    ty: ColType,
+    mut raw: &[u8],
+    col: &ColumnDef,
+    variants: &'static [&'static str],
+) -> Result<Scalar, StorageError> {
+    Ok(match ty {
+        ColType::Bool => Scalar::Bool(raw[0] != 0),
+        ColType::I64 => Scalar::I64(i64::from_le_bytes(read(&mut raw)?)),
+        ColType::U64 => Scalar::U64(u64::from_le_bytes(read(&mut raw)?)),
+        ColType::F64 => {
+            let v = f64::from_le_bytes(read(&mut raw)?);
+            if !v.is_finite() {
+                return Err(StorageError::value(RedbRefusal::NonFiniteFloat));
+            }
+            Scalar::F64(Real(if v == 0.0 { 0.0 } else { v }))
+        }
+        ColType::Decimal => Scalar::Decimal(
+            Decimal::from_ordered_bytes(read(&mut raw)?)
+                .ok_or_else(|| StorageError::engine(DecodeError("corrupt redb Decimal".into())))?,
+        ),
+        ColType::Text => {
+            let text = std::str::from_utf8(raw)
+                .map_err(|e| StorageError::engine(DecodeError(format!("invalid UTF-8: {e}"))))?;
+            Scalar::Str(text.to_owned())
+        }
+        ColType::Sym => {
+            let text = std::str::from_utf8(raw)
+                .map_err(|e| StorageError::engine(DecodeError(format!("invalid UTF-8: {e}"))))?;
+            enum_value(linqr::ir::EnumMeta { variants }, text).ok_or_else(|| {
+                StorageError::engine(DecodeError(format!(
+                    "unknown enum variant '{text}' in redb column '{}'",
+                    col.path.join(".")
+                )))
+            })?
+        }
+        ColType::Timestamp => Scalar::Timestamp(i64::from_le_bytes(read(&mut raw)?)),
+        ColType::Date => Scalar::Date(i32::from_le_bytes(read(&mut raw)?)),
+        ColType::Uuid => Scalar::Uuid(u128::from_le_bytes(read(&mut raw)?)),
+        _ => {
+            return Err(StorageError::engine(DecodeError(format!(
+                "unsupported redb array element type {ty:?}"
+            ))));
+        }
+    })
 }
 
 fn eof() -> StorageError {
@@ -252,9 +347,10 @@ fn frame<'a>(bytes: &mut &'a [u8], col: &ColumnDef) -> Result<Option<&'a [u8]>, 
         (ColType::Date, TAG_DATE) => 4,
         (ColType::Uuid, TAG_UUID) => 16,
         (ColType::Decimal, TAG_DECIMAL) => 24,
-        (ColType::Text, TAG_STR) | (ColType::Sym, TAG_SYM) | (ColType::Bytes, TAG_BYTES) => {
-            u32::from_le_bytes(read(bytes)?) as usize
-        }
+        (ColType::Text, TAG_STR)
+        | (ColType::Sym, TAG_SYM)
+        | (ColType::Bytes, TAG_BYTES)
+        | (ColType::Array(_), TAG_ARRAY) => u32::from_le_bytes(read(bytes)?) as usize,
         (ColType::Vector(dim), TAG_VECTOR) => {
             let n = u32::from_le_bytes(read(bytes)?);
             if n != u32::from(dim) {

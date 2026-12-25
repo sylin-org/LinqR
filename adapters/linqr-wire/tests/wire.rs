@@ -3971,3 +3971,65 @@ fn per_group_top_k_respects_bounds_veils_and_tool_schema() {
         Err(WireError::AccessDenied(_))
     ));
 }
+
+#[test]
+fn array_columns_schema_contains_filter_and_presentation() {
+    #[derive(Queryable, Clone, Debug)]
+    struct Tagged {
+        id: u64,
+        tags: Vec<String>,
+        scores: Vec<i64>,
+    }
+
+    let rows = vec![
+        Tagged {
+            id: 1,
+            tags: vec!["rust".into(), "sql".into()],
+            scores: vec![10, 20],
+        },
+        Tagged {
+            id: 2,
+            tags: vec!["docs".into()],
+            scores: vec![5],
+        },
+    ];
+    let answers = Permit::<Tagged>::unrestricted().answers(WireLimits::default());
+    let tool = answers.describe_tool("search_tagged");
+    let props = &tool["inputSchema"]["x-linqr-entity"]["properties"];
+    assert_eq!(props["tags"]["type"], json!("array"));
+    assert_eq!(props["tags"]["items"]["type"], json!("string"));
+    assert_eq!(props["scores"]["items"]["format"], json!("int64"));
+
+    // Filter with `contains` on an array column and project array columns as JSON arrays.
+    let q = answers
+        .json(json!({
+            "filter": { "field": "tags", "op": "contains", "value": "rust" },
+            "select": ["id", "tags", "scores"]
+        }))
+        .unwrap();
+    assert_eq!(
+        items(rows.ask(&q).unwrap()),
+        vec![json!({"id": 1, "tags": ["rust", "sql"], "scores": [10, 20]})]
+    );
+
+    // Whole-array equality works, while sort/group/ordered-cmp on arrays are refused.
+    let q_eq = answers
+        .json(json!({
+            "filter": { "field": "tags", "op": "eq", "value": ["docs"] },
+            "select": ["id"]
+        }))
+        .unwrap();
+    assert_eq!(items(rows.ask(&q_eq).unwrap()), vec![json!({"id": 2})]);
+
+    assert!(
+        answers
+            .json(json!({ "order_by": [{ "field": "tags", "dir": "asc" }] }))
+            .is_err()
+    );
+    assert!(answers.json(json!({ "group_by": ["tags"] })).is_err());
+    assert!(
+        answers
+            .json(json!({ "filter": { "field": "scores", "op": "gt", "value": [1] } }))
+            .is_err()
+    );
+}

@@ -266,9 +266,45 @@ pub(super) fn emit_expr(
     binds: &mut Vec<BindRecipe>,
     out: &mut ChunkList,
 ) -> Result<(), RelationalShapeRefusal> {
+    emit_expr_at(ctx, dialect, id, col_prefix, 0, None, binds, out)
+}
+
+fn pg_array_elem_col_type(
+    kind: ValueKind,
+    hint: Option<linqr::ir::ArrayElemKind>,
+) -> Option<ColType> {
+    let ek = match kind {
+        ValueKind::Array(linqr::ir::ArrayElemKind::Empty) => {
+            hint.unwrap_or(linqr::ir::ArrayElemKind::Str)
+        }
+        ValueKind::Array(ek) => ek,
+        _ => return None,
+    };
+    Some(match ek.elem_type() {
+        Some(et) => et.col_type(),
+        None => ColType::Text,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_expr_at(
+    ctx: &ExprCtx<'_>,
+    dialect: RelationalDialect,
+    id: ExprId,
+    col_prefix: &str,
+    array_depth: u16,
+    array_hint: Option<linqr::ir::ArrayElemKind>,
+    binds: &mut Vec<BindRecipe>,
+    out: &mut ChunkList,
+) -> Result<(), RelationalShapeRefusal> {
     let is_pg = dialect.is_pg();
     let bool_int = dialect.bool_as_integer();
     let false_lit = if bool_int { "0" } else { "FALSE" };
+    if dialect == RelationalDialect::SqliteHeadless
+        && matches!(ctx.ty(id).kind, ValueKind::Array(_))
+    {
+        return Err(RelationalShapeRefusal::UnsupportedOperator("array column"));
+    }
     match ctx.node(id) {
         ExprNode::ConstBool(true) => out.push_raw(if bool_int { "1 = 1" } else { "TRUE" }),
         ExprNode::ConstBool(false) => out.push_raw(if bool_int { "1 = 0" } else { "FALSE" }),
@@ -283,6 +319,18 @@ pub(super) fn emit_expr(
         ExprNode::Param(pid) => {
             if !bool_int && ctx.ty(id).kind == ValueKind::Null {
                 out.push_raw("NULL");
+                return Ok(());
+            }
+            if is_pg && let Some(elem_ty) = pg_array_elem_col_type(ctx.ty(id).kind, array_hint) {
+                let slot = binds.len();
+                binds.push(BindRecipe::Array(*pid, elem_ty));
+                if elem_ty == ColType::Decimal {
+                    out.push_raw("(");
+                    out.push_bind(slot);
+                    out.push_raw(")::numeric[]");
+                } else {
+                    out.push_bind(slot);
+                }
                 return Ok(());
             }
             let slot = binds.len();
@@ -303,7 +351,7 @@ pub(super) fn emit_expr(
         }
         ExprNode::Not(x) => {
             out.push_raw("(NOT (");
-            emit_expr(ctx, dialect, *x, col_prefix, binds, out)?;
+            emit_expr_at(ctx, dialect, *x, col_prefix, array_depth, None, binds, out)?;
             out.push_raw("))");
         }
         ExprNode::And(items) | ExprNode::Or(items) => {
@@ -320,7 +368,16 @@ pub(super) fn emit_expr(
                 out.push_raw("CASE");
                 for &child in items {
                     out.push_raw(" WHEN (");
-                    emit_expr(ctx, dialect, child, col_prefix, binds, out)?;
+                    emit_expr_at(
+                        ctx,
+                        dialect,
+                        child,
+                        col_prefix,
+                        array_depth,
+                        None,
+                        binds,
+                        out,
+                    )?;
                     out.push_raw(when);
                 }
                 out.push_raw(otherwise);
@@ -332,7 +389,20 @@ pub(super) fn emit_expr(
                         out.push_raw(sep);
                     }
                     out.push_raw("(");
-                    emit_predicate(ctx, dialect, child, col_prefix, binds, out)?;
+                    if array_depth == 0 {
+                        emit_predicate(ctx, dialect, child, col_prefix, binds, out)?;
+                    } else {
+                        emit_expr_at(
+                            ctx,
+                            dialect,
+                            child,
+                            col_prefix,
+                            array_depth,
+                            None,
+                            binds,
+                            out,
+                        )?;
+                    }
                     out.push_raw(")");
                 }
                 out.push_raw(")");
@@ -349,19 +419,24 @@ pub(super) fn emit_expr(
             };
             let ordered = op.is_ordered();
             let nullable = ctx.ty(*l).nullable || ctx.ty(*r).nullable;
+            let hint = match (ctx.ty(*l).kind, ctx.ty(*r).kind) {
+                (ValueKind::Array(ek), _) if ek != linqr::ir::ArrayElemKind::Empty => Some(ek),
+                (_, ValueKind::Array(ek)) if ek != linqr::ir::ArrayElemKind::Empty => Some(ek),
+                _ => None,
+            };
             if nullable {
                 out.push_raw("COALESCE((");
             } else {
                 out.push_raw("(");
             }
             if ordered {
-                emit_ranked(ctx, dialect, *l, col_prefix, binds, out)?;
+                emit_ranked_at(ctx, dialect, *l, col_prefix, array_depth, binds, out)?;
                 out.push_raw(sym);
-                emit_ranked(ctx, dialect, *r, col_prefix, binds, out)?;
+                emit_ranked_at(ctx, dialect, *r, col_prefix, array_depth, binds, out)?;
             } else {
-                emit_binary(ctx, dialect, *l, col_prefix, binds, out)?;
+                emit_binary_at(ctx, dialect, *l, col_prefix, array_depth, hint, binds, out)?;
                 out.push_raw(sym);
-                emit_expr(ctx, dialect, *r, col_prefix, binds, out)?;
+                emit_expr_at(ctx, dialect, *r, col_prefix, array_depth, hint, binds, out)?;
             }
             if nullable {
                 out.push_raw("), ");
@@ -434,10 +509,15 @@ pub(super) fn emit_expr(
             } else {
                 " IS NOT DISTINCT FROM "
             };
+            let hint = match (ctx.ty(*l).kind, ctx.ty(*r).kind) {
+                (ValueKind::Array(ek), _) if ek != linqr::ir::ArrayElemKind::Empty => Some(ek),
+                (_, ValueKind::Array(ek)) if ek != linqr::ir::ArrayElemKind::Empty => Some(ek),
+                _ => None,
+            };
             out.push_raw("(");
-            emit_binary(ctx, dialect, *l, col_prefix, binds, out)?;
+            emit_binary_at(ctx, dialect, *l, col_prefix, array_depth, hint, binds, out)?;
             out.push_raw(op_sql);
-            emit_expr(ctx, dialect, *r, col_prefix, binds, out)?;
+            emit_expr_at(ctx, dialect, *r, col_prefix, array_depth, hint, binds, out)?;
             out.push_raw(")");
         }
         ExprNode::NeNullable(l, r) => {
@@ -446,10 +526,15 @@ pub(super) fn emit_expr(
             } else {
                 " IS DISTINCT FROM "
             };
+            let hint = match (ctx.ty(*l).kind, ctx.ty(*r).kind) {
+                (ValueKind::Array(ek), _) if ek != linqr::ir::ArrayElemKind::Empty => Some(ek),
+                (_, ValueKind::Array(ek)) if ek != linqr::ir::ArrayElemKind::Empty => Some(ek),
+                _ => None,
+            };
             out.push_raw("(");
-            emit_binary(ctx, dialect, *l, col_prefix, binds, out)?;
+            emit_binary_at(ctx, dialect, *l, col_prefix, array_depth, hint, binds, out)?;
             out.push_raw(op_sql);
-            emit_expr(ctx, dialect, *r, col_prefix, binds, out)?;
+            emit_expr_at(ctx, dialect, *r, col_prefix, array_depth, hint, binds, out)?;
             out.push_raw(")");
         }
         ExprNode::Coalesce(l, r) => {
@@ -611,6 +696,11 @@ pub(super) fn emit_expr(
         }
         ExprNode::InSet(value, pid) => {
             let ty = ctx.ty(*value);
+            if matches!(ty.kind, ValueKind::Array(_)) {
+                return Err(RelationalShapeRefusal::UnsupportedOperator(
+                    "array membership list",
+                ));
+            }
             if dialect == RelationalDialect::SqliteHeadless && ty.kind == ValueKind::F64 {
                 return Err(RelationalShapeRefusal::FloatMembership);
             }
@@ -651,6 +741,332 @@ pub(super) fn emit_expr(
             }
             out.push_raw(&format!("{}g{generation}_{slot}", ctx.syn));
         }
+        ExprNode::ArrayElem { depth, ty } => {
+            let alias = format!("{}el{depth}", ctx.syn);
+            if is_pg {
+                out.push_raw(&format!("{alias}.__v"));
+            } else if dialect == RelationalDialect::SqliteChecked {
+                match ty.kind {
+                    ValueKind::F64 => {
+                        out.push_raw(sqlite_udf::F64);
+                        out.push_raw(&format!("({alias}.value)"));
+                    }
+                    ValueKind::Uuid | ValueKind::Decimal => {
+                        out.push_raw(&format!("UNHEX({alias}.value)"));
+                    }
+                    _ => out.push_raw(&format!("{alias}.value")),
+                }
+            } else {
+                return Err(RelationalShapeRefusal::UnsupportedOperator("array column"));
+            }
+        }
+        ExprNode::ArrayLen(arr) => {
+            if is_pg {
+                out.push_raw("(cardinality(");
+                emit_expr_at(
+                    ctx,
+                    dialect,
+                    *arr,
+                    col_prefix,
+                    array_depth,
+                    None,
+                    binds,
+                    out,
+                )?;
+                out.push_raw("))::bigint");
+            } else if dialect == RelationalDialect::SqliteChecked {
+                out.push_raw("json_array_length(");
+                emit_expr_at(
+                    ctx,
+                    dialect,
+                    *arr,
+                    col_prefix,
+                    array_depth,
+                    None,
+                    binds,
+                    out,
+                )?;
+                out.push_raw(")");
+            } else {
+                return Err(RelationalShapeRefusal::UnsupportedOperator("array length"));
+            }
+        }
+        ExprNode::ArrayContains(arr, elem) => {
+            if is_pg {
+                out.push_raw("COALESCE((");
+                emit_expr_at(
+                    ctx,
+                    dialect,
+                    *elem,
+                    col_prefix,
+                    array_depth,
+                    None,
+                    binds,
+                    out,
+                )?;
+                out.push_raw(") = ANY(");
+                emit_expr_at(
+                    ctx,
+                    dialect,
+                    *arr,
+                    col_prefix,
+                    array_depth,
+                    None,
+                    binds,
+                    out,
+                )?;
+                out.push_raw("), FALSE)");
+            } else if dialect == RelationalDialect::SqliteChecked {
+                let alias = format!("{}ac{array_depth}", ctx.syn);
+                let elem_kind = ctx.ty(*elem).kind;
+                out.push_raw("EXISTS (SELECT 1 FROM json_each(");
+                emit_expr_at(
+                    ctx,
+                    dialect,
+                    *arr,
+                    col_prefix,
+                    array_depth,
+                    None,
+                    binds,
+                    out,
+                )?;
+                out.push_raw(&format!(") AS {alias} WHERE "));
+                match elem_kind {
+                    ValueKind::Uuid | ValueKind::Decimal => {
+                        out.push_raw(&format!("{alias}.value = HEX("));
+                        emit_expr_at(
+                            ctx,
+                            dialect,
+                            *elem,
+                            col_prefix,
+                            array_depth,
+                            None,
+                            binds,
+                            out,
+                        )?;
+                        out.push_raw(")");
+                    }
+                    ValueKind::F64 => {
+                        out.push_raw(sqlite_udf::F64);
+                        out.push_raw(&format!("({alias}.value) = ("));
+                        emit_expr_at(
+                            ctx,
+                            dialect,
+                            *elem,
+                            col_prefix,
+                            array_depth,
+                            None,
+                            binds,
+                            out,
+                        )?;
+                        out.push_raw(")");
+                    }
+                    ValueKind::Str | ValueKind::Enum(_) => {
+                        out.push_raw(&format!("({alias}.value COLLATE BINARY) = ("));
+                        emit_expr_at(
+                            ctx,
+                            dialect,
+                            *elem,
+                            col_prefix,
+                            array_depth,
+                            None,
+                            binds,
+                            out,
+                        )?;
+                        out.push_raw(")");
+                    }
+                    _ => {
+                        out.push_raw(&format!("{alias}.value = ("));
+                        emit_expr_at(
+                            ctx,
+                            dialect,
+                            *elem,
+                            col_prefix,
+                            array_depth,
+                            None,
+                            binds,
+                            out,
+                        )?;
+                        out.push_raw(")");
+                    }
+                }
+                out.push_raw(")");
+            } else {
+                return Err(RelationalShapeRefusal::UnsupportedOperator(
+                    "array contains",
+                ));
+            }
+        }
+        ExprNode::ArrayAny { array, pred, .. } => {
+            let alias = format!("{}el{array_depth}", ctx.syn);
+            if is_pg {
+                out.push_raw("EXISTS (SELECT 1 FROM unnest(");
+                emit_expr_at(
+                    ctx,
+                    dialect,
+                    *array,
+                    col_prefix,
+                    array_depth,
+                    None,
+                    binds,
+                    out,
+                )?;
+                out.push_raw(&format!(") AS {alias}(__v) WHERE ("));
+                emit_expr_at(
+                    ctx,
+                    dialect,
+                    *pred,
+                    col_prefix,
+                    array_depth + 1,
+                    None,
+                    binds,
+                    out,
+                )?;
+                out.push_raw("))");
+            } else if dialect == RelationalDialect::SqliteChecked {
+                out.push_raw("EXISTS (SELECT 1 FROM json_each(");
+                emit_expr_at(
+                    ctx,
+                    dialect,
+                    *array,
+                    col_prefix,
+                    array_depth,
+                    None,
+                    binds,
+                    out,
+                )?;
+                out.push_raw(&format!(") AS {alias} WHERE ("));
+                emit_expr_at(
+                    ctx,
+                    dialect,
+                    *pred,
+                    col_prefix,
+                    array_depth + 1,
+                    None,
+                    binds,
+                    out,
+                )?;
+                out.push_raw("))");
+            } else {
+                return Err(RelationalShapeRefusal::UnsupportedOperator(
+                    "array quantifier",
+                ));
+            }
+        }
+        ExprNode::ArrayAll { array, pred, .. } => {
+            let alias = format!("{}el{array_depth}", ctx.syn);
+            let arr_alias = format!("{}arr{array_depth}", ctx.syn);
+            let nullable = ctx.ty(*array).nullable;
+            if is_pg {
+                if nullable {
+                    out.push_raw("EXISTS (SELECT 1 FROM (SELECT (");
+                    emit_expr_at(
+                        ctx,
+                        dialect,
+                        *array,
+                        col_prefix,
+                        array_depth,
+                        None,
+                        binds,
+                        out,
+                    )?;
+                    out.push_raw(&format!(
+                        ") AS __a) AS {arr_alias} WHERE {arr_alias}.__a IS NOT NULL AND NOT EXISTS (SELECT 1 FROM unnest({arr_alias}.__a) AS {alias}(__v) WHERE NOT COALESCE(("
+                    ));
+                    emit_expr_at(
+                        ctx,
+                        dialect,
+                        *pred,
+                        col_prefix,
+                        array_depth + 1,
+                        None,
+                        binds,
+                        out,
+                    )?;
+                    out.push_raw("), FALSE)))");
+                } else {
+                    out.push_raw("NOT EXISTS (SELECT 1 FROM unnest(");
+                    emit_expr_at(
+                        ctx,
+                        dialect,
+                        *array,
+                        col_prefix,
+                        array_depth,
+                        None,
+                        binds,
+                        out,
+                    )?;
+                    out.push_raw(&format!(") AS {alias}(__v) WHERE NOT COALESCE(("));
+                    emit_expr_at(
+                        ctx,
+                        dialect,
+                        *pred,
+                        col_prefix,
+                        array_depth + 1,
+                        None,
+                        binds,
+                        out,
+                    )?;
+                    out.push_raw("), FALSE))");
+                }
+            } else if dialect == RelationalDialect::SqliteChecked {
+                if nullable {
+                    out.push_raw("EXISTS (SELECT 1 FROM (SELECT (");
+                    emit_expr_at(
+                        ctx,
+                        dialect,
+                        *array,
+                        col_prefix,
+                        array_depth,
+                        None,
+                        binds,
+                        out,
+                    )?;
+                    out.push_raw(&format!(
+                        ") AS __a) AS {arr_alias} WHERE {arr_alias}.__a IS NOT NULL AND NOT EXISTS (SELECT 1 FROM json_each({arr_alias}.__a) AS {alias} WHERE NOT COALESCE(("
+                    ));
+                    emit_expr_at(
+                        ctx,
+                        dialect,
+                        *pred,
+                        col_prefix,
+                        array_depth + 1,
+                        None,
+                        binds,
+                        out,
+                    )?;
+                    out.push_raw("), 0)))");
+                } else {
+                    out.push_raw("NOT EXISTS (SELECT 1 FROM json_each(");
+                    emit_expr_at(
+                        ctx,
+                        dialect,
+                        *array,
+                        col_prefix,
+                        array_depth,
+                        None,
+                        binds,
+                        out,
+                    )?;
+                    out.push_raw(&format!(") AS {alias} WHERE NOT COALESCE(("));
+                    emit_expr_at(
+                        ctx,
+                        dialect,
+                        *pred,
+                        col_prefix,
+                        array_depth + 1,
+                        None,
+                        binds,
+                        out,
+                    )?;
+                    out.push_raw("), 0))");
+                }
+            } else {
+                return Err(RelationalShapeRefusal::UnsupportedOperator(
+                    "array quantifier",
+                ));
+            }
+        }
         _ => {
             return Err(RelationalShapeRefusal::UnsupportedOperator(
                 "unhandled expression node",
@@ -668,21 +1084,62 @@ fn emit_binary(
     binds: &mut Vec<BindRecipe>,
     out: &mut ChunkList,
 ) -> Result<(), RelationalShapeRefusal> {
+    emit_binary_at(ctx, dialect, id, col_prefix, 0, None, binds, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_binary_at(
+    ctx: &ExprCtx<'_>,
+    dialect: RelationalDialect,
+    id: ExprId,
+    col_prefix: &str,
+    array_depth: u16,
+    array_hint: Option<linqr::ir::ArrayElemKind>,
+    binds: &mut Vec<BindRecipe>,
+    out: &mut ChunkList,
+) -> Result<(), RelationalShapeRefusal> {
     if matches!(ctx.ty(id).kind, ValueKind::Str | ValueKind::Enum(_)) {
         match dialect {
             RelationalDialect::Postgres | RelationalDialect::PostgresPgVector => {
                 out.push_raw("(");
-                emit_expr(ctx, dialect, id, col_prefix, binds, out)?;
+                emit_expr_at(
+                    ctx,
+                    dialect,
+                    id,
+                    col_prefix,
+                    array_depth,
+                    array_hint,
+                    binds,
+                    out,
+                )?;
                 out.push_raw(" COLLATE \"C\")");
             }
             RelationalDialect::SqliteHeadless | RelationalDialect::SqliteChecked => {
-                emit_expr(ctx, dialect, id, col_prefix, binds, out)?;
+                emit_expr_at(
+                    ctx,
+                    dialect,
+                    id,
+                    col_prefix,
+                    array_depth,
+                    array_hint,
+                    binds,
+                    out,
+                )?;
                 out.push_raw(" COLLATE BINARY");
             }
         }
         return Ok(());
     }
-    emit_expr(ctx, dialect, id, col_prefix, binds, out)
+    emit_expr_at(
+        ctx,
+        dialect,
+        id,
+        col_prefix,
+        array_depth,
+        array_hint,
+        binds,
+        out,
+    )
 }
 
 pub(super) fn render_binary(
@@ -705,11 +1162,23 @@ fn emit_ranked(
     binds: &mut Vec<BindRecipe>,
     out: &mut ChunkList,
 ) -> Result<(), RelationalShapeRefusal> {
+    emit_ranked_at(ctx, dialect, id, col_prefix, 0, binds, out)
+}
+
+fn emit_ranked_at(
+    ctx: &ExprCtx<'_>,
+    dialect: RelationalDialect,
+    id: ExprId,
+    col_prefix: &str,
+    array_depth: u16,
+    binds: &mut Vec<BindRecipe>,
+    out: &mut ChunkList,
+) -> Result<(), RelationalShapeRefusal> {
     match ctx.ty(id).enum_meta().map(|m| m.variants) {
-        None => emit_binary(ctx, dialect, id, col_prefix, binds, out),
+        None => emit_binary_at(ctx, dialect, id, col_prefix, array_depth, None, binds, out),
         Some(variants) => {
             out.push_raw("CASE ");
-            emit_binary(ctx, dialect, id, col_prefix, binds, out)?;
+            emit_binary_at(ctx, dialect, id, col_prefix, array_depth, None, binds, out)?;
             for (i, v) in variants.iter().enumerate() {
                 let value = v.replace('\'', "''");
                 out.push_raw(&format!(" WHEN '{value}' THEN {i}"));

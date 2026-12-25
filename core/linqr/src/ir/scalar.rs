@@ -165,6 +165,8 @@ pub enum ScalarKind {
     Decimal,
     /// Fixed-dimension `f32` embedding vector (`Scalar::Vector`).
     Vector(u16),
+    /// Homogeneous array column value (`Scalar::Array`).
+    Array,
     /// Deferred encoding refusal (`Scalar::Invalid`).
     Invalid,
 }
@@ -306,6 +308,8 @@ pub enum Scalar {
     Decimal(crate::value::Decimal),
     /// A fixed-dimension finite `f32` embedding vector.
     Vector(VectorData),
+    /// A homogeneous array column value (`Vec<T>`).
+    Array(Vec<Scalar>),
     /// Deferred encoding refusal captured from a value outside the column's domain.
     Invalid(EncodeError),
 }
@@ -328,6 +332,7 @@ impl Scalar {
             Scalar::Uuid(_) => ScalarKind::Uuid,
             Scalar::Decimal(_) => ScalarKind::Decimal,
             Scalar::Vector(v) => ScalarKind::Vector(v.len().min(u16::MAX as usize) as u16),
+            Scalar::Array(_) => ScalarKind::Array,
             Scalar::Invalid(_) => ScalarKind::Invalid,
         }
     }
@@ -338,7 +343,7 @@ impl Scalar {
         match self {
             Scalar::F64(v) => !v.is_finite(),
             Scalar::Vector(v) => !v.is_finite(),
-            Scalar::List(items) => items.iter().any(|x| x.non_finite()),
+            Scalar::List(items) | Scalar::Array(items) => items.iter().any(|x| x.non_finite()),
             _ => false,
         }
     }
@@ -348,7 +353,9 @@ impl Scalar {
     pub fn invalid_reason(&self) -> Option<&EncodeError> {
         match self {
             Scalar::Invalid(e) => Some(e),
-            Scalar::List(items) => items.iter().find_map(Scalar::invalid_reason),
+            Scalar::List(items) | Scalar::Array(items) => {
+                items.iter().find_map(Scalar::invalid_reason)
+            }
             _ => None,
         }
     }
@@ -407,7 +414,7 @@ impl Scalar {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            Scalar::List(items) => format!(
+            Scalar::List(items) | Scalar::Array(items) => format!(
                 "[{}]",
                 items
                     .iter()

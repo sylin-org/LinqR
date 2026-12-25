@@ -154,6 +154,41 @@ impl Operand<Option<String>> for Cap<'_, Option<&str>> {
         Ex::new(a.bind_param(self.0.map_or(Scalar::Null, |s| Scalar::Str(s.to_owned()))))
     }
 }
+impl<T: crate::entity::ArrayElem> Operand<Vec<T>> for Cap<'_, &[T]> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<Vec<T>> {
+        let mut out = Vec::with_capacity(self.0.len());
+        for item in *self.0 {
+            let s = item.to_scalar();
+            if let Scalar::Invalid(err) = s {
+                return Ex::new(a.bind_param(Scalar::Invalid(err)));
+            }
+            out.push(s);
+        }
+        Ex::new(a.bind_param(Scalar::Array(out)))
+    }
+}
+impl<T: crate::entity::ArrayElem, const N: usize> Operand<Vec<T>> for Cap<'_, &[T; N]> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<Vec<T>> {
+        let slice: &[T] = &self.0[..];
+        Cap(&slice).into_ex(a)
+    }
+}
+impl Operand<Vec<String>> for Cap<'_, &[&str]> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<Vec<String>> {
+        let out = self
+            .0
+            .iter()
+            .map(|s| Scalar::Str((*s).to_owned()))
+            .collect();
+        Ex::new(a.bind_param(Scalar::Array(out)))
+    }
+}
+impl<const N: usize> Operand<Vec<String>> for Cap<'_, &[&str; N]> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<Vec<String>> {
+        let slice: &[&str] = &self.0[..];
+        Cap(&slice).into_ex(a)
+    }
+}
 
 impl PlanArena {
     pub(crate) fn ieq(&mut self, text: ExprId, value: &str) -> ExprId {
@@ -467,6 +502,37 @@ pub mod ops {
     }
 }
 
+/// A static string needle accepted by [`Ex::<String>::contains`] in both frontends.
+#[doc(hidden)]
+pub trait TextNeedle {
+    fn as_needle(&self) -> &str;
+}
+impl TextNeedle for str {
+    fn as_needle(&self) -> &str {
+        self
+    }
+}
+impl TextNeedle for &str {
+    fn as_needle(&self) -> &str {
+        self
+    }
+}
+impl TextNeedle for String {
+    fn as_needle(&self) -> &str {
+        self.as_str()
+    }
+}
+impl TextNeedle for &String {
+    fn as_needle(&self) -> &str {
+        self.as_str()
+    }
+}
+impl<N: TextNeedle + ?Sized> TextNeedle for Cap<'_, N> {
+    fn as_needle(&self) -> &str {
+        self.0.as_needle()
+    }
+}
+
 // Both the macro and the proxy adapters pass text operations through these handles.
 impl Ex<String> {
     pub fn matches_pattern(
@@ -489,8 +555,8 @@ impl Ex<String> {
         let id = self.resolve(a);
         Ex::new(a.intern(ExprNode::EndsWith(id, pid)))
     }
-    pub fn contains(self, a: &mut PlanArena, needle: &str) -> Ex<bool> {
-        let pid = a.alloc_param_id(Scalar::Str(needle.to_owned()));
+    pub fn contains(self, a: &mut PlanArena, needle: impl TextNeedle) -> Ex<bool> {
+        let pid = a.alloc_param_id(Scalar::Str(needle.as_needle().to_owned()));
         let id = self.resolve(a);
         Ex::new(a.intern(ExprNode::Contains(id, pid)))
     }
@@ -678,6 +744,65 @@ macro_rules! argument {
     )+ };
 }
 for_all_column_types!(primitives => argument);
+
+impl<T: crate::entity::ArrayElem> Argument for Vec<T> {
+    fn placeholder() -> Scalar {
+        Scalar::Array(Vec::new())
+    }
+}
+
+impl<T: crate::entity::ArrayElem> Ex<Vec<T>> {
+    /// Tests whether this array contains `elem`.
+    pub fn contains(self, a: &mut PlanArena, elem: impl Operand<T>) -> Ex<bool> {
+        let arr = self.resolve(a);
+        let el = elem.into_ex(a).resolve(a);
+        Ex::new(a.intern(ExprNode::ArrayContains(arr, el)))
+    }
+
+    /// Returns the number of elements in this array.
+    pub fn len(self, a: &mut PlanArena) -> Ex<usize> {
+        let arr = self.resolve(a);
+        Ex::new(a.intern(ExprNode::ArrayLen(arr)))
+    }
+
+    /// Returns `true` when this array has zero elements (`self.len() == 0`).
+    pub fn is_empty(self, a: &mut PlanArena) -> Ex<bool> {
+        let len = self.len(a);
+        ops::eq(a, len, Cap(&0usize))
+    }
+
+    /// Existential quantifier: `true` if at least one element satisfies `f`.
+    #[doc(hidden)]
+    pub fn any<F: FnOnce(&mut PlanArena, Ex<T>) -> Ex<bool>>(
+        self,
+        a: &mut PlanArena,
+        f: F,
+    ) -> Ex<bool> {
+        let array = self.resolve(a);
+        let elem = ValueType::of(T::COL.kind(T::VARIANTS), false);
+        let depth = a.enter_array_scope();
+        let elem_id = a.intern(ExprNode::ArrayElem { depth, ty: elem });
+        let pred = f(a, Ex::new(elem_id)).resolve(a);
+        a.leave_array_scope();
+        Ex::new(a.intern(ExprNode::ArrayAny { array, elem, pred }))
+    }
+
+    /// Universal quantifier: `true` if every element satisfies `f` (vacuously `true` on `[]`).
+    #[doc(hidden)]
+    pub fn all<F: FnOnce(&mut PlanArena, Ex<T>) -> Ex<bool>>(
+        self,
+        a: &mut PlanArena,
+        f: F,
+    ) -> Ex<bool> {
+        let array = self.resolve(a);
+        let elem = ValueType::of(T::COL.kind(T::VARIANTS), false);
+        let depth = a.enter_array_scope();
+        let elem_id = a.intern(ExprNode::ArrayElem { depth, ty: elem });
+        let pred = f(a, Ex::new(elem_id)).resolve(a);
+        a.leave_array_scope();
+        Ex::new(a.intern(ExprNode::ArrayAll { array, elem, pred }))
+    }
+}
 
 /// Called only by the typed q! factory. Never mutate a previously issued plan.
 #[doc(hidden)]

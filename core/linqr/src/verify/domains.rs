@@ -37,6 +37,7 @@ impl<T: Queryable> ColumnVisitor<T> for DefaultColumnScalar<'_> {
                 0.0f32;
                 usize::from(dim)
             ]))],
+            ColType::Array(_) => vec![Scalar::Array(Vec::new())],
         };
         candidates
             .into_iter()
@@ -66,6 +67,7 @@ pub(super) fn default_domain_scalar(col: &crate::entity::ColumnDef) -> Option<Sc
             usize::from(dim)
         ])))
         }
+        ScalarDomain::Array(_) => Some(Scalar::Array(Vec::new())),
         ScalarDomain::Custom => None,
     }
 }
@@ -339,7 +341,7 @@ pub(super) fn sample_for_domain(
                 _ => return None,
             }
         }
-        ScalarDomain::Vector(_) => return None,
+        ScalarDomain::Vector(_) | ScalarDomain::Array(_) => return None,
     }
 
     Some(DomainSamples {

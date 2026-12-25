@@ -2294,3 +2294,121 @@ fn proptest_group_window_and_correlated_semi_join_oracles_agree() {
         prop_assert_eq!(rb_p.with(rel.on(rb_c).sum(|c| c.value).at_most(sum_bound)).order_by(|p| p.id).select(|p| p.id).all().unwrap(), expected_sum);
     });
 }
+
+#[test]
+fn proptest_array_column_oracles_agree_across_engines_and_frontends() {
+    use linqr_conformance::fixture::TaggedRecord;
+
+    let sqlite = Sqlite::in_memory().unwrap().blocking();
+    let sq_owned = sqlite
+        .create_table_named::<TaggedRecord>("arr_records")
+        .unwrap();
+    let sq = &sq_owned;
+
+    let jsondoc = JsonDoc::new();
+    let jd_owned = jsondoc.collection_named::<TaggedRecord>("arr_records");
+    let jd = &jd_owned;
+
+    let parquet = linqr_parquet::Parquet::with_row_group_size(3);
+    let pq_owned = parquet.dataset_named::<TaggedRecord>("arr_records");
+    let pq = &pq_owned;
+
+    let redb = linqr_redb::Redb::in_memory().unwrap();
+    let rb_owned = redb.table_named::<TaggedRecord>("arr_records");
+    let rb = &rb_owned;
+
+    let tag_strat = prop_oneof![
+        Just("rust".to_owned()),
+        Just("sql".to_owned()),
+        Just("urg".to_owned()),
+        Just("urgent".to_owned()),
+        Just("docs".to_owned()),
+    ];
+    let tier_strat = prop_oneof![Just(Tier::Clearance), Just(Tier::Standard), Just(Tier::Vip)];
+    let row_strat = (
+        tag_strat.clone(),
+        -10i64..=10,
+        prop::collection::vec(tag_strat.clone(), 0..=4),
+        prop::collection::vec(-15i64..=15, 0..=4),
+        prop::collection::vec(tier_strat.clone(), 0..=3),
+        prop::option::of(prop::collection::vec(tag_strat.clone(), 0..=3)),
+    );
+
+    proptest!(algebra_config(), |(
+        raw_rows in prop::collection::vec(row_strat, 0..=8),
+        needle in tag_strat,
+        needle_tier in tier_strat,
+        min_len in 0usize..=4,
+    )| {
+        let rows: Vec<TaggedRecord> = raw_rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, (primary, threshold, tags, scores, tiers, extra))| TaggedRecord {
+                id: (i + 1) as u64,
+                primary,
+                threshold,
+                tags,
+                scores,
+                tiers,
+                extra,
+            })
+            .collect();
+
+        sqlite.replace_rows_named("arr_records", &rows).unwrap();
+        jsondoc.replace_named("arr_records", &rows).unwrap();
+        parquet.replace_named("arr_records", &rows).unwrap();
+        redb.replace_named("arr_records", &rows).unwrap();
+
+        // 1. `.contains(literal)` + `.contains(column)` + `.len()` + `.is_empty()` across both frontends
+        let n1 = needle.clone();
+        let p1_c = TaggedRecord::plan()
+            .query(move |r| {
+                r.tags.contains(n1.clone())
+                    || r.tags.contains(r.primary)
+                    || (r.tags.is_empty() && r.scores.len() >= min_len)
+            })
+            .order_by(|r| r.id);
+        let n2 = needle.clone();
+        let p1_q = TaggedRecord::plan()
+            .query(q!(|r| {
+                r.tags.contains(n2)
+                    || r.tags.contains(r.primary)
+                    || (r.tags.is_empty() && r.scores.len() >= min_len)
+            }))
+            .order_by(|r| r.id);
+
+        let expected1: Vec<TaggedRecord> = eval_unfused_rows(None, &p1_c, &rows).unwrap();
+        prop_assert_eq!(eval_unfused_rows(None, &p1_q, &rows).unwrap(), expected1.clone());
+        prop_assert_eq!(p1_c.on(sq).all().unwrap(), expected1.clone());
+        prop_assert_eq!(p1_q.on(sq).all().unwrap(), expected1.clone());
+        prop_assert_eq!(p1_c.on(jd).all().unwrap(), expected1.clone());
+        prop_assert_eq!(p1_c.on(pq).all().unwrap(), expected1.clone());
+        prop_assert_eq!(p1_c.on(rb).all().unwrap(), expected1);
+
+        // 2. `.any(...)` + `.all(...)` + enum array + `Option<Vec<T>>` across both frontends
+        let p2_c = TaggedRecord::plan()
+            .query(move |r| {
+                (r.tags.any(|t| t.starts_with("urg")) && r.scores.all(|s| s > r.threshold))
+                    || r.tiers.contains(needle_tier)
+                    || r.extra.is_some_and(|xs| xs.any(|e| e == r.primary))
+            })
+            .order_by(|r| r.id)
+            .select(|r| (r.id, r.tags, r.scores.len(), r.extra));
+        let p2_q = TaggedRecord::plan()
+            .query(q!(|r| {
+                (r.tags.any(|t| t.starts_with("urg")) && r.scores.all(|s| s > r.threshold))
+                    || r.tiers.contains(needle_tier)
+                    || r.extra.is_some_and(|xs| xs.any(|e| e == r.primary))
+            }))
+            .order_by(|r| r.id)
+            .select(|r| (r.id, r.tags, r.scores.len(), r.extra));
+
+        let expected2 = p2_c.on(&rows).all().unwrap();
+        prop_assert_eq!(p2_q.on(&rows).all().unwrap(), expected2.clone());
+        prop_assert_eq!(p2_c.on(sq).all().unwrap(), expected2.clone());
+        prop_assert_eq!(p2_q.on(sq).all().unwrap(), expected2.clone());
+        prop_assert_eq!(p2_c.on(jd).all().unwrap(), expected2.clone());
+        prop_assert_eq!(p2_c.on(pq).all().unwrap(), expected2.clone());
+        prop_assert_eq!(p2_c.on(rb).all().unwrap(), expected2);
+    });
+}

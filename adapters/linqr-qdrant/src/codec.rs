@@ -169,6 +169,13 @@ pub(crate) fn encode_point<T: Queryable>(row: &T) -> Result<Value, StorageError>
                     vectors.insert(vector_slot_name(col, metric), arr_val.clone());
                 }
             }
+            Scalar::Array(items) => {
+                let mut arr = Vec::with_capacity(items.len());
+                for item in items {
+                    arr.push(encode_array_elem_json(item)?);
+                }
+                payload.insert(key, Value::Array(arr));
+            }
             Scalar::List(_) => {
                 return Err(StorageError::value(
                     "list scalar cannot be stored as a column",
@@ -185,6 +192,122 @@ pub(crate) fn encode_point<T: Queryable>(row: &T) -> Result<Value, StorageError>
         "vector": vectors,
         "payload": payload,
     }))
+}
+
+fn encode_array_elem_json(scalar: Scalar) -> Result<Value, StorageError> {
+    Ok(match scalar {
+        Scalar::Bool(b) => Value::Bool(b),
+        Scalar::I64(n) => json!(n),
+        Scalar::U64(n) => Value::String(n.to_string()),
+        Scalar::F64(Real(f)) => {
+            if !f.is_finite() {
+                return Err(StorageError::value(EvalError::NonFiniteFloat));
+            }
+            exact_f64_value(f)
+        }
+        Scalar::Decimal(d) => Value::String(d.to_string()),
+        Scalar::Str(s) => Value::String(s),
+        Scalar::Sym(sym) => Value::String(sym.name().to_owned()),
+        Scalar::Date(d) => json!(d),
+        Scalar::Timestamp(ts) => json!(ts),
+        Scalar::Uuid(u) => Value::String(format!("{u:032x}")),
+        Scalar::Invalid(e) => return Err(StorageError::value(e)),
+        other => {
+            return Err(StorageError::value(format!(
+                "unsupported array element {:?} in Qdrant payload",
+                other.kind()
+            )));
+        }
+    })
+}
+
+fn decode_array_elem_json(
+    elem_ty: linqr::entity::ArrayElemType,
+    val: &Value,
+    variants: &'static [&'static str],
+) -> Result<Scalar, StorageError> {
+    use linqr::entity::ArrayElemType as E;
+    Ok(match elem_ty {
+        E::Bool => Scalar::Bool(
+            val.as_bool()
+                .ok_or_else(|| StorageError::engine("expected bool in Qdrant array"))?,
+        ),
+        E::I64 => Scalar::I64(
+            val.as_i64()
+                .ok_or_else(|| StorageError::engine("expected i64 in Qdrant array"))?,
+        ),
+        E::U64 => {
+            let s = val
+                .as_str()
+                .ok_or_else(|| StorageError::engine("expected u64 string in Qdrant array"))?;
+            Scalar::U64(
+                s.parse::<u64>()
+                    .map_err(|_| StorageError::engine(format!("invalid u64 `{s}` in Qdrant")))?,
+            )
+        }
+        E::F64 => {
+            let s = val
+                .as_str()
+                .ok_or_else(|| StorageError::engine("expected f64 bits in Qdrant array"))?;
+            let bits = s
+                .parse::<u64>()
+                .map_err(|_| StorageError::engine("invalid f64 bits in Qdrant array"))?;
+            let f = f64::from_bits(bits);
+            if !f.is_finite() {
+                return Err(StorageError::engine("non-finite f64 in Qdrant array"));
+            }
+            Scalar::F64(Real(if f == 0.0 { 0.0 } else { f }))
+        }
+        E::Decimal => {
+            let s = val
+                .as_str()
+                .ok_or_else(|| StorageError::engine("expected decimal string in Qdrant array"))?;
+            Scalar::Decimal(
+                Decimal::from_str(s)
+                    .map_err(|_| StorageError::engine(format!("invalid decimal `{s}`")))?,
+            )
+        }
+        E::Text => Scalar::Str(
+            val.as_str()
+                .ok_or_else(|| StorageError::engine("expected string in Qdrant array"))?
+                .to_owned(),
+        ),
+        E::Sym => {
+            let name = val
+                .as_str()
+                .ok_or_else(|| StorageError::engine("expected enum string in Qdrant array"))?;
+            enum_value(linqr::ir::EnumMeta { variants }, name).ok_or_else(|| {
+                StorageError::engine(format!("unknown enum variant {name} in Qdrant array"))
+            })?
+        }
+        E::Date => {
+            let n = val
+                .as_i64()
+                .ok_or_else(|| StorageError::engine("expected date int in Qdrant array"))?;
+            Scalar::Date(
+                i32::try_from(n)
+                    .map_err(|_| StorageError::engine("date out of i32 range in Qdrant array"))?,
+            )
+        }
+        E::Timestamp => Scalar::Timestamp(
+            val.as_i64()
+                .ok_or_else(|| StorageError::engine("expected timestamp int in Qdrant array"))?,
+        ),
+        E::Uuid => {
+            let s = val
+                .as_str()
+                .ok_or_else(|| StorageError::engine("expected uuid hex in Qdrant array"))?;
+            Scalar::Uuid(
+                u128::from_str_radix(s, 16)
+                    .map_err(|_| StorageError::engine(format!("invalid uuid `{s}`")))?,
+            )
+        }
+        _ => {
+            return Err(StorageError::engine(
+                "unsupported array element type in Qdrant payload",
+            ));
+        }
+    })
 }
 
 pub(crate) fn map_input_err(err: EvalError) -> StorageError {
@@ -349,6 +472,17 @@ pub(crate) fn decode_field<'a>(
                 coords.push(if f == 0.0 { 0.0 } else { f });
             }
             Scalar::Vector(VectorData::from_slice(&coords))
+        }
+        ColType::Array(elem_ty) => {
+            let arr = val
+                .as_array()
+                .ok_or_else(|| StorageError::engine("expected JSON array in Qdrant payload"))?;
+            let variants = input.variants_for(idx);
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(decode_array_elem_json(elem_ty, item, variants)?);
+            }
+            Scalar::Array(out)
         }
         _ => {
             return Err(StorageError::engine(

@@ -200,7 +200,9 @@ fn bind(p: &Scalar) -> Value {
                 .map(|&c| json!(if c == 0.0 { 0.0f32 } else { c }))
                 .collect(),
         ),
-        Scalar::List(items) => Value::Array(items.iter().map(bind).collect()),
+        Scalar::List(items) | Scalar::Array(items) => {
+            Value::Array(items.iter().map(bind).collect())
+        }
         Scalar::Invalid(_) => unreachable!("invalid scalars are refused before JSON conversion"),
     }
 }
@@ -262,6 +264,22 @@ fn decode(ty: ValueType, raw: Value) -> Result<Scalar, StorageError> {
             }
             other => Err(StorageError::engine(format!(
                 "a stored {other} is not a value of type Vector({dim})"
+            ))),
+        };
+    }
+    if let ValueKind::Array(elem_kind) = ty.kind {
+        return match raw {
+            Value::Null => Ok(Scalar::Null),
+            Value::Array(items) => {
+                let elem_ty = ValueType::of(elem_kind.to_value_kind(), false);
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(decode(elem_ty, item)?);
+                }
+                Ok(Scalar::Array(out))
+            }
+            other => Err(StorageError::engine(format!(
+                "a stored {other} is not a value of type Array({elem_kind:?})"
             ))),
         };
     }

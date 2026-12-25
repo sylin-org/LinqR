@@ -182,7 +182,7 @@ pub(crate) fn bind_scalar(s: &Scalar) -> Result<Bson, StorageError> {
                 "vector column",
             )));
         }
-        Scalar::List(items) => {
+        Scalar::List(items) | Scalar::Array(items) => {
             Bson::Array(items.iter().map(bind_scalar).collect::<Result<_, _>>()?)
         }
         Scalar::Invalid(err) => return Err(StorageError::value(err.clone())),
@@ -478,6 +478,22 @@ pub(crate) fn off_runtime_static<R: Send + 'static>(
 }
 
 pub(crate) fn decode(ty: ValueType, v: Option<&Bson>) -> Result<Scalar, StorageError> {
+    if let ValueKind::Array(elem_kind) = ty.kind {
+        return match v {
+            None | Some(Bson::Null) => Ok(Scalar::Null),
+            Some(Bson::Array(items)) => {
+                let elem_ty = ValueType::of(elem_kind.to_value_kind(), false);
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(decode(elem_ty, Some(item))?);
+                }
+                Ok(Scalar::Array(out))
+            }
+            Some(other) => Err(engine(format!(
+                "a stored {other} is not a value of type Array({elem_kind:?})"
+            ))),
+        };
+    }
     const MICROS_PER_DAY: i64 = 86_400_000_000;
     Ok(match (ty.kind, scalar_of(v)?) {
         (_, Scalar::Null) => Scalar::Null,

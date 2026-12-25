@@ -76,6 +76,35 @@ pub enum ExprNode<E = ExprId, P = ParamId> {
         /// Static value type of the referenced group slot.
         ty: ValueType,
     },
+    /// Element-membership check on an array column (`array.contains(elem)`).
+    ArrayContains(E, E),
+    /// Element count of an array column (`array.len()`), yielding `u64` (or `Option<u64>`).
+    ArrayLen(E),
+    /// Existential quantifier over array elements (`array.any(|el| pred)`).
+    ArrayAny {
+        /// Array expression to iterate over.
+        array: E,
+        /// Static non-null element type bound at the quantifier's depth.
+        elem: ValueType,
+        /// Boolean predicate evaluated per element with [`ExprNode::ArrayElem`].
+        pred: E,
+    },
+    /// Universal quantifier over array elements (`array.all(|el| pred)`).
+    ArrayAll {
+        /// Array expression to iterate over.
+        array: E,
+        /// Static non-null element type bound at the quantifier's depth.
+        elem: ValueType,
+        /// Boolean predicate evaluated per element with [`ExprNode::ArrayElem`].
+        pred: E,
+    },
+    /// Reference to the current element bound by an enclosing [`ExprNode::ArrayAny`] or [`ExprNode::ArrayAll`].
+    ArrayElem {
+        /// Nesting depth of the enclosing quantifier (0 for outermost).
+        depth: u16,
+        /// Static value type of the bound element.
+        ty: ValueType,
+    },
 }
 
 impl<E, P> ExprNode<E, P> {
@@ -133,6 +162,19 @@ impl<E, P> ExprNode<E, P> {
                 slot,
                 ty,
             },
+            ArrayContains(a, b) => ArrayContains(expr(cx, a), expr(cx, b)),
+            ArrayLen(a) => ArrayLen(expr(cx, a)),
+            ArrayAny { array, elem, pred } => ArrayAny {
+                array: expr(cx, array),
+                elem,
+                pred: expr(cx, pred),
+            },
+            ArrayAll { array, elem, pred } => ArrayAll {
+                array: expr(cx, array),
+                elem,
+                pred: expr(cx, pred),
+            },
+            ArrayElem { depth, ty } => ArrayElem { depth, ty },
         }
     }
 }
@@ -363,6 +405,96 @@ impl EnumMeta {
     }
 }
 
+/// Static non-null element category of a [`ValueKind::Array`] expression.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ArrayElemKind {
+    /// Empty array literal parameter (`[]`), compatible with any array element kind.
+    Empty,
+    /// Unsigned 64-bit integer element.
+    U64,
+    /// Signed 64-bit integer element.
+    I64,
+    /// Boolean element.
+    Bool,
+    /// UTF-8 string element.
+    Str,
+    /// Unit enum element carrying its declared variant table.
+    Enum(EnumMeta),
+    /// 64-bit float element.
+    F64,
+    /// UTC microsecond timestamp element.
+    Timestamp,
+    /// Calendar date element.
+    Date,
+    /// 128-bit UUID element.
+    Uuid,
+    /// Exact base-10 fixed-point decimal element.
+    Decimal,
+}
+
+impl ArrayElemKind {
+    /// Converts a schema [`ArrayElemType`] and optional enum variant table into an [`ArrayElemKind`].
+    pub const fn from_col(
+        elem: crate::entity::ArrayElemType,
+        variants: Option<&'static [&'static str]>,
+    ) -> Self {
+        use crate::entity::ArrayElemType as E;
+        match elem {
+            E::U64 => Self::U64,
+            E::I64 => Self::I64,
+            E::Bool => Self::Bool,
+            E::Text => Self::Str,
+            E::Sym => Self::Enum(EnumMeta {
+                variants: match variants {
+                    Some(v) => v,
+                    None => &[],
+                },
+            }),
+            E::F64 => Self::F64,
+            E::Timestamp => Self::Timestamp,
+            E::Date => Self::Date,
+            E::Uuid => Self::Uuid,
+            E::Decimal => Self::Decimal,
+        }
+    }
+
+    /// Converts this element kind into its corresponding scalar [`ValueKind`].
+    pub const fn to_value_kind(self) -> ValueKind {
+        match self {
+            Self::Empty => ValueKind::Null,
+            Self::U64 => ValueKind::U64,
+            Self::I64 => ValueKind::I64,
+            Self::Bool => ValueKind::Bool,
+            Self::Str => ValueKind::Str,
+            Self::Enum(m) => ValueKind::Enum(m),
+            Self::F64 => ValueKind::F64,
+            Self::Timestamp => ValueKind::Timestamp,
+            Self::Date => ValueKind::Date,
+            Self::Uuid => ValueKind::Uuid,
+            Self::Decimal => ValueKind::Decimal,
+        }
+    }
+
+    /// Returns the schema [`ArrayElemType`], or `None` for an untyped empty array literal.
+    pub const fn elem_type(self) -> Option<crate::entity::ArrayElemType> {
+        use crate::entity::ArrayElemType as E;
+        match self {
+            Self::Empty => None,
+            Self::U64 => Some(E::U64),
+            Self::I64 => Some(E::I64),
+            Self::Bool => Some(E::Bool),
+            Self::Str => Some(E::Text),
+            Self::Enum(_) => Some(E::Sym),
+            Self::F64 => Some(E::F64),
+            Self::Timestamp => Some(E::Timestamp),
+            Self::Date => Some(E::Date),
+            Self::Uuid => Some(E::Uuid),
+            Self::Decimal => Some(E::Decimal),
+        }
+    }
+}
+
 /// Static non-null type category of an IR expression node.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -395,6 +527,8 @@ pub enum ValueKind {
     Decimal,
     /// Fixed-dimension `f32` embedding vector (`1..=65535`).
     Vector(u16),
+    /// Homogeneous array column value (`Vec<T>`).
+    Array(ArrayElemKind),
 }
 
 /// The static type of an expression: what it is, and whether it can be null.
@@ -499,6 +633,7 @@ impl ExprNode {
             | Upper(x)
             | ByteLen(x)
             | CharCount(x)
+            | ArrayLen(x)
             | StartsWith(x, _)
             | EndsWith(x, _)
             | Contains(x, _)
@@ -510,7 +645,14 @@ impl ExprNode {
             | EqNullable(a, b)
             | NeNullable(a, b)
             | Coalesce(a, b)
-            | VectorDistance { lhs: a, rhs: b, .. } => {
+            | ArrayContains(a, b)
+            | VectorDistance { lhs: a, rhs: b, .. }
+            | ArrayAny {
+                array: a, pred: b, ..
+            }
+            | ArrayAll {
+                array: a, pred: b, ..
+            } => {
                 visit(*a);
                 visit(*b);
             }
@@ -521,7 +663,7 @@ impl ExprNode {
                 }
                 visit(*else_expr);
             }
-            ConstBool(_) | Field(_) | Param(_) | GroupSlot { .. } => {}
+            ConstBool(_) | Field(_) | Param(_) | GroupSlot { .. } | ArrayElem { .. } => {}
         }
     }
 
@@ -538,6 +680,7 @@ impl ExprNode {
             ConstBool(_)
             | Field(_)
             | GroupSlot { .. }
+            | ArrayElem { .. }
             | Not(_)
             | IsNull(_)
             | IsNotNull(_)
@@ -546,6 +689,7 @@ impl ExprNode {
             | Upper(_)
             | ByteLen(_)
             | CharCount(_)
+            | ArrayLen(_)
             | And(_)
             | Or(_)
             | Cmp(_, _, _)
@@ -553,6 +697,9 @@ impl ExprNode {
             | EqNullable(_, _)
             | NeNullable(_, _)
             | Coalesce(_, _)
+            | ArrayContains(_, _)
+            | ArrayAny { .. }
+            | ArrayAll { .. }
             | VectorDistance { .. }
             | CaseWhen { .. } => {}
         }
@@ -561,7 +708,10 @@ impl ExprNode {
     pub(super) fn effects(&self, ty: ValueType, nodes: &[TypedNode]) -> Effects {
         let mut effects = Effects {
             checked: matches!(self, Self::Arith(..) | Self::VectorDistance { .. }),
-            validates: matches!(ty.kind, ValueKind::F64 | ValueKind::Vector(_)),
+            validates: matches!(
+                ty.kind,
+                ValueKind::F64 | ValueKind::Vector(_) | ValueKind::Array(ArrayElemKind::F64)
+            ),
             field_mask: match self {
                 Self::Field(fid) if fid.0 < 64 => 1u64 << fid.0,
                 _ => 0,

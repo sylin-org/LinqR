@@ -158,7 +158,8 @@ pub mod prelude {
 
 pub use describe::ScalarPresenter;
 pub use entity::{
-    ColumnType, DecodeError, EncodeError, FromRow, HasKey, ProxyOf, Queryable, QueryableEnum,
+    ArrayElem, ColumnType, DecodeError, EncodeError, FromRow, HasKey, ProxyOf, Queryable,
+    QueryableEnum,
 };
 pub use exec::{AsyncAdapter, ExecAsync, ExecSync, InMemory, SyncAdapter};
 pub use ir::{

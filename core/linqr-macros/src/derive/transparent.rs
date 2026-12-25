@@ -27,8 +27,37 @@ fn is_known_numeric(ty: &Type) -> bool {
     )
 }
 
+fn is_vec_u8(ty: &Type) -> bool {
+    let Type::Path(p) = ty else { return false };
+    let Some(seg) = p.path.segments.last() else {
+        return false;
+    };
+    if seg.ident != "Vec" {
+        return false;
+    }
+    let syn::PathArguments::AngleBracketed(args) = &seg.arguments else {
+        return false;
+    };
+    args.args.len() == 1
+        && matches!(
+            args.args.first(),
+            Some(syn::GenericArgument::Type(inner)) if last_type_ident(inner).as_deref() == Some("u8")
+        )
+}
+
 fn is_known_unordered(ty: &Type) -> bool {
-    matches!(last_type_ident(ty).as_deref(), Some("Vector"))
+    match last_type_ident(ty).as_deref() {
+        Some("Vector") => true,
+        Some("Vec") => !is_vec_u8(ty),
+        _ => false,
+    }
+}
+
+fn is_known_non_array_elem(ty: &Type) -> bool {
+    matches!(
+        last_type_ident(ty).as_deref(),
+        Some("u8" | "Option" | "Vec" | "Vector")
+    )
 }
 
 pub(super) fn has_transparent_attr(attrs: &[syn::Attribute]) -> Result<bool> {
@@ -125,6 +154,18 @@ pub(super) fn transparent_struct(input: &DeriveInput) -> Result<Ts> {
 
     let is_ordered = !explicit_unordered && !is_known_unordered(inner);
     let is_numeric = explicit_numeric || is_known_numeric(inner);
+    let is_array_elem = is_ordered && !is_known_non_array_elem(inner);
+
+    let array_elem_impl = if is_array_elem {
+        quote! {
+            impl #root::entity::ArrayElem for #name {
+                const ELEM_COL: #root::entity::ArrayElemType =
+                    <#inner as #root::entity::ArrayElem>::ELEM_COL;
+            }
+        }
+    } else {
+        quote! {}
+    };
 
     let ordered_impls = if is_ordered {
         quote! {
@@ -452,5 +493,6 @@ pub(super) fn transparent_struct(input: &DeriveInput) -> Result<Ts> {
 
         #ordered_impls
         #numeric_impls
+        #array_elem_impl
     })
 }

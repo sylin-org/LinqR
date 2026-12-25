@@ -103,7 +103,9 @@ pub(crate) fn check_temporal_scalar(value: &Scalar) -> Result<(), StorageError> 
         Scalar::Timestamp(micros) => PgTimestamp::from_unix(*micros)
             .map(|_| ())
             .map_err(StorageError::value),
-        Scalar::List(values) => values.iter().try_for_each(check_temporal_scalar),
+        Scalar::List(values) | Scalar::Array(values) => {
+            values.iter().try_for_each(check_temporal_scalar)
+        }
         _ => Ok(()),
     }
 }
@@ -128,6 +130,90 @@ pub(crate) fn push_postgres_array(
     values: &[Scalar],
 ) {
     match element {
+        ColType::Bool => {
+            builder.push_bind(
+                values
+                    .iter()
+                    .map(|value| match value {
+                        Scalar::Bool(b) => Some(*b),
+                        Scalar::Null => None,
+                        _ => unreachable!("bool array item"),
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        ColType::I64 => {
+            builder.push_bind(
+                values
+                    .iter()
+                    .map(|value| match value {
+                        Scalar::I64(n) => Some(*n),
+                        Scalar::Null => None,
+                        _ => unreachable!("i64 array item"),
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        ColType::U64 => {
+            builder.push_bind(
+                values
+                    .iter()
+                    .map(|value| match value {
+                        Scalar::U64(n) => Some(*n as i64),
+                        Scalar::Null => None,
+                        _ => unreachable!("u64 array item"),
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        ColType::F64 => {
+            builder.push_bind(
+                values
+                    .iter()
+                    .map(|value| match value {
+                        Scalar::F64(v) => Some(if v.0 == 0.0 { 0.0 } else { v.0 }),
+                        Scalar::Null => None,
+                        _ => unreachable!("f64 array item"),
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        ColType::Text => {
+            builder.push_bind(
+                values
+                    .iter()
+                    .map(|value| match value {
+                        Scalar::Str(s) => Some(s.clone()),
+                        Scalar::Null => None,
+                        _ => unreachable!("text array item"),
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        ColType::Sym => {
+            builder.push_bind(
+                values
+                    .iter()
+                    .map(|value| match value {
+                        Scalar::Sym(s) => Some(s.name().to_owned()),
+                        Scalar::Null => None,
+                        _ => unreachable!("enum array item"),
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        ColType::Decimal => {
+            builder.push_bind(
+                values
+                    .iter()
+                    .map(|value| match value {
+                        Scalar::Decimal(d) => Some(d.to_string()),
+                        Scalar::Null => None,
+                        _ => unreachable!("decimal array item"),
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
         ColType::Uuid => {
             builder.push_bind(
                 values
@@ -168,6 +254,6 @@ pub(crate) fn push_postgres_array(
                     .collect::<Vec<_>>(),
             );
         }
-        _ => unreachable!("other PostgreSQL membership predicates use JSON"),
+        _ => unreachable!("unsupported PostgreSQL array element type"),
     }
 }

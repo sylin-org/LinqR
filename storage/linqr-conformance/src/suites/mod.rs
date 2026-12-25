@@ -22,6 +22,8 @@ mod vector;
 pub(super) use vector::vector;
 mod group_window;
 pub(super) use group_window::group_window;
+mod array;
+pub(super) use array::array;
 
 fn check_projected<D: ConformanceTarget, T: TckEntity>(
     driver: &D,

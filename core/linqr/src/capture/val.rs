@@ -264,7 +264,7 @@ pub(super) struct DriverCtx {
     // Replay the prefix, then keep the entire new false suffix for backtracking.
     pub(super) path: Entries<(Atom, bool)>,
     pub(super) cursor: usize,
-    lowered: usize,
+    pub(super) lowered: usize,
     pub(super) pending_flag: Option<Flag>,
     pub(super) decisions: usize,
     total_decisions: usize,

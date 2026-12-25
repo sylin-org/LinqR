@@ -508,7 +508,7 @@ fn map_schema_leaves(schema: &Schema, parquet_schema: &SchemaDescriptor) -> Vec<
         .map(|col| {
             let name = parquet_column_name(col);
             by_name.get(&name).copied().or_else(|| {
-                matches!(col.ty, ColType::Vector(_))
+                matches!(col.ty, ColType::Vector(_) | ColType::Array(_))
                     .then(|| by_root.get(&name).copied())
                     .flatten()
             })

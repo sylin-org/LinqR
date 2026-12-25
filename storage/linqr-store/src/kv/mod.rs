@@ -127,7 +127,7 @@ pub fn encode_scalar_key(scalar: &Scalar, out: &mut Vec<u8>) -> bool {
             encode_escaped_bytes(b, out);
             true
         }
-        Scalar::Vector(_) | Scalar::List(_) | Scalar::Invalid(_) => false,
+        Scalar::Vector(_) | Scalar::Array(_) | Scalar::List(_) | Scalar::Invalid(_) => false,
     }
 }
 

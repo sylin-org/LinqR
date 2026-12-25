@@ -29,7 +29,10 @@ pub use temporal::*;
 pub use vector::*;
 
 macro_rules! impl_value_type {
-    ($($t:ty => $placeholder:expr),+ $(,)?) => {$(
+    ($($t:ty => $placeholder:expr => $elem_col:expr),+ $(,)?) => {$(
+        impl crate::entity::ArrayElem for $t {
+            const ELEM_COL: crate::entity::ArrayElemType = $elem_col;
+        }
         #[diagnostic::do_not_recommend]
         impl crate::entity::Field for $t {
             type Proxy = crate::capture::Val<$t>;
@@ -153,10 +156,10 @@ macro_rules! impl_value_type {
 pub(crate) use impl_value_type;
 
 impl_value_type!(
-    Timestamp => Scalar::Timestamp(0),
-    Date => Scalar::Date(0),
-    Uuid => Scalar::Uuid(0),
-    Decimal => Scalar::Decimal(Decimal::ZERO),
+    Timestamp => Scalar::Timestamp(0) => crate::entity::ArrayElemType::Timestamp,
+    Date => Scalar::Date(0) => crate::entity::ArrayElemType::Date,
+    Uuid => Scalar::Uuid(0) => crate::entity::ArrayElemType::Uuid,
+    Decimal => Scalar::Decimal(Decimal::ZERO) => crate::entity::ArrayElemType::Decimal,
 );
 
 impl NumSem for Decimal {}

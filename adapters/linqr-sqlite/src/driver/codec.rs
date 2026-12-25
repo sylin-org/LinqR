@@ -177,6 +177,14 @@ fn scalar_to_sql(s: Scalar) -> Result<SqlValue, StorageError> {
             }
             SqlValue::Blob(bytes)
         }
+        Scalar::Array(items) => {
+            let json = linqr_store::sql::format_json_array(
+                &items,
+                linqr_store::sql::RelationalDialect::SqliteChecked.capabilities(),
+            )
+            .map_err(map_relational_issue)?;
+            SqlValue::Text(json)
+        }
         Scalar::List(_) => unreachable!("a column value is never a list"),
         Scalar::Invalid(_) => unreachable!("invalid scalars are refused before SQL conversion"),
         #[allow(unreachable_patterns)]
@@ -276,6 +284,16 @@ pub(super) fn decode_cell_ref(
                 }
             }
         }
+        (ValueKind::Array(elem_kind), ValueRef::Text(bytes)) => {
+            let text = std::str::from_utf8(bytes).map_err(|e| {
+                engine(rusqlite::Error::FromSqlConversionFailure(
+                    idx,
+                    Type::Text,
+                    Box::new(e),
+                ))
+            })?;
+            decode_sqlite_json_array(text, elem_kind)?
+        }
         (kind, other) => {
             let stored = match other {
                 ValueRef::Null => "Null",
@@ -328,7 +346,7 @@ pub(super) fn create_table_on_conn<T: Queryable>(
                 | ColType::Bool
                 | ColType::Timestamp
                 | ColType::Date => "INTEGER",
-                ColType::Text | ColType::Sym => "TEXT",
+                ColType::Text | ColType::Sym | ColType::Array(_) => "TEXT",
                 ColType::Bytes | ColType::Uuid | ColType::Decimal | ColType::Vector(_) => "BLOB",
                 ColType::F64 => "REAL",
                 #[allow(unreachable_patterns)]
@@ -418,6 +436,234 @@ fn write_encoded_rows<T: Queryable>(
             .map_err(engine)?;
     }
     Ok(())
+}
+
+fn parse_hex_bytes<const N: usize>(hex: &str) -> Result<[u8; N], StorageError> {
+    if hex.len() != N * 2 {
+        return Err(StorageError::engine(format!(
+            "expected {} hex chars, got {}",
+            N * 2,
+            hex.len()
+        )));
+    }
+    let mut out = [0u8; N];
+    let bytes = hex.as_bytes();
+    for (slot, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        let hi = char::from(pair[0])
+            .to_digit(16)
+            .ok_or_else(|| StorageError::engine("invalid hex digit in JSON array"))?;
+        let lo = char::from(pair[1])
+            .to_digit(16)
+            .ok_or_else(|| StorageError::engine("invalid hex digit in JSON array"))?;
+        *slot = ((hi << 4) | lo) as u8;
+    }
+    Ok(out)
+}
+
+fn decode_sqlite_json_array(
+    text: &str,
+    elem_kind: linqr::ir::ArrayElemKind,
+) -> Result<Scalar, StorageError> {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    let skip_ws = |p: &mut usize| {
+        while *p < bytes.len() && matches!(bytes[*p], b' ' | b'\t' | b'\r' | b'\n') {
+            *p += 1;
+        }
+    };
+    let parse_str = |p: &mut usize| -> Result<String, StorageError> {
+        if bytes.get(*p) != Some(&b'"') {
+            return Err(StorageError::engine("expected JSON string in array"));
+        }
+        *p += 1;
+        let mut out = String::new();
+        while *p < bytes.len() {
+            let b = bytes[*p];
+            if b == b'"' {
+                *p += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                *p += 1;
+                let esc = *bytes
+                    .get(*p)
+                    .ok_or_else(|| StorageError::engine("truncated escape in JSON string"))?;
+                *p += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0c'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let hex = std::str::from_utf8(
+                            bytes
+                                .get(*p..*p + 4)
+                                .ok_or_else(|| StorageError::engine("truncated \\u escape"))?,
+                        )
+                        .map_err(|_| StorageError::engine("invalid \\u escape"))?;
+                        let code = u16::from_str_radix(hex, 16)
+                            .map_err(|_| StorageError::engine("invalid \\u hex"))?;
+                        *p += 4;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if bytes.get(*p..*p + 2) != Some(b"\\u") {
+                                return Err(StorageError::engine("unpaired UTF-16 surrogate"));
+                            }
+                            *p += 2;
+                            let low_hex = std::str::from_utf8(
+                                bytes
+                                    .get(*p..*p + 4)
+                                    .ok_or_else(|| StorageError::engine("truncated surrogate"))?,
+                            )
+                            .map_err(|_| StorageError::engine("invalid surrogate"))?;
+                            let low = u16::from_str_radix(low_hex, 16)
+                                .map_err(|_| StorageError::engine("invalid surrogate hex"))?;
+                            *p += 4;
+                            let cp = 0x10000
+                                + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                            let ch = char::from_u32(cp)
+                                .ok_or_else(|| StorageError::engine("invalid Unicode scalar"))?;
+                            out.push(ch);
+                        } else {
+                            let ch = char::from_u32(u32::from(code))
+                                .ok_or_else(|| StorageError::engine("invalid Unicode scalar"))?;
+                            out.push(ch);
+                        }
+                    }
+                    _ => return Err(StorageError::engine("unknown JSON string escape")),
+                }
+            } else {
+                let rest = std::str::from_utf8(&bytes[*p..])
+                    .map_err(|_| StorageError::engine("invalid UTF-8 in JSON string"))?;
+                let ch = rest.chars().next().expect("non-empty");
+                out.push(ch);
+                *p += ch.len_utf8();
+            }
+        }
+        Err(StorageError::engine("unterminated JSON string in array"))
+    };
+    let parse_token = |p: &mut usize| -> Result<&str, StorageError> {
+        let start = *p;
+        while *p < bytes.len() && !matches!(bytes[*p], b',' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+            *p += 1;
+        }
+        if *p == start {
+            return Err(StorageError::engine("expected JSON token in array"));
+        }
+        std::str::from_utf8(&bytes[start..*p])
+            .map_err(|_| StorageError::engine("invalid UTF-8 in JSON token"))
+    };
+
+    skip_ws(&mut pos);
+    if bytes.get(pos) != Some(&b'[') {
+        return Err(StorageError::engine("expected JSON array '['"));
+    }
+    pos += 1;
+    skip_ws(&mut pos);
+    let mut items = Vec::new();
+    if bytes.get(pos) == Some(&b']') {
+        pos += 1;
+        skip_ws(&mut pos);
+        if pos != bytes.len() {
+            return Err(StorageError::engine("trailing bytes after JSON array"));
+        }
+        return Ok(Scalar::Array(items));
+    }
+
+    loop {
+        skip_ws(&mut pos);
+        let scalar = match elem_kind {
+            linqr::ir::ArrayElemKind::Str => Scalar::Str(parse_str(&mut pos)?),
+            linqr::ir::ArrayElemKind::Enum(meta) => {
+                let name = parse_str(&mut pos)?;
+                enum_value(meta, &name).ok_or_else(|| {
+                    StorageError::engine(format!("`{name}` is not a variant of the stored enum"))
+                })?
+            }
+            linqr::ir::ArrayElemKind::Uuid => {
+                let hex = parse_str(&mut pos)?;
+                let raw = parse_hex_bytes::<16>(&hex)?;
+                Scalar::Uuid(u128::from_be_bytes(raw))
+            }
+            linqr::ir::ArrayElemKind::Decimal => {
+                let hex = parse_str(&mut pos)?;
+                let raw = parse_hex_bytes::<24>(&hex)?;
+                linqr::Decimal::from_ordered_bytes(raw)
+                    .map(Scalar::Decimal)
+                    .ok_or_else(|| StorageError::engine("invalid 24-byte decimal in JSON array"))?
+            }
+            linqr::ir::ArrayElemKind::Bool => match parse_token(&mut pos)? {
+                "0" | "false" => Scalar::Bool(false),
+                "1" | "true" => Scalar::Bool(true),
+                other => {
+                    return Err(StorageError::engine(format!(
+                        "invalid boolean `{other}` in JSON array"
+                    )));
+                }
+            },
+            linqr::ir::ArrayElemKind::I64 => {
+                let tok = parse_token(&mut pos)?;
+                Scalar::I64(tok.parse::<i64>().map_err(|_| {
+                    StorageError::engine(format!("invalid i64 `{tok}` in JSON array"))
+                })?)
+            }
+            linqr::ir::ArrayElemKind::U64 => {
+                let tok = parse_token(&mut pos)?;
+                Scalar::U64(tok.parse::<u64>().map_err(|_| {
+                    StorageError::engine(format!("invalid u64 `{tok}` in JSON array"))
+                })?)
+            }
+            linqr::ir::ArrayElemKind::Date => {
+                let tok = parse_token(&mut pos)?;
+                Scalar::Date(tok.parse::<i32>().map_err(|_| {
+                    StorageError::engine(format!("invalid date `{tok}` in JSON array"))
+                })?)
+            }
+            linqr::ir::ArrayElemKind::Timestamp => {
+                let tok = parse_token(&mut pos)?;
+                Scalar::Timestamp(tok.parse::<i64>().map_err(|_| {
+                    StorageError::engine(format!("invalid timestamp `{tok}` in JSON array"))
+                })?)
+            }
+            linqr::ir::ArrayElemKind::F64 => {
+                let tok = parse_token(&mut pos)?;
+                let bits = tok.parse::<i64>().map_err(|_| {
+                    StorageError::engine(format!("invalid f64 bits `{tok}` in JSON array"))
+                })?;
+                let f = f64::from_bits(bits as u64);
+                canonical_finite_f64(f)
+                    .map(Scalar::F64)
+                    .ok_or_else(|| StorageError::value(SqliteRefusal::NonFiniteFloat))?
+            }
+            linqr::ir::ArrayElemKind::Empty => {
+                return Err(StorageError::engine(
+                    "non-empty JSON array with empty element kind",
+                ));
+            }
+            _ => {
+                return Err(StorageError::engine(
+                    "unsupported SQLite JSON array element kind",
+                ));
+            }
+        };
+        items.push(scalar);
+        skip_ws(&mut pos);
+        match bytes.get(pos) {
+            Some(&b',') => pos += 1,
+            Some(&b']') => {
+                pos += 1;
+                skip_ws(&mut pos);
+                if pos != bytes.len() {
+                    return Err(StorageError::engine("trailing bytes after JSON array"));
+                }
+                return Ok(Scalar::Array(items));
+            }
+            _ => return Err(StorageError::engine("expected ',' or ']' in JSON array")),
+        }
+    }
 }
 
 pub(super) fn with_savepoint<R>(

@@ -844,6 +844,23 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
         true,
     )?;
     caught(
+        "Mutant::ArrayPredicateDroppingDriver",
+        |template| {
+            for node in &mut template.nodes {
+                if matches!(
+                    node.op,
+                    ExprNode::ArrayContains(..)
+                        | ExprNode::ArrayAny { .. }
+                        | ExprNode::ArrayAll { .. }
+                ) {
+                    node.op = ExprNode::ConstBool(true);
+                }
+            }
+        },
+        &[ArrayColumn],
+        true,
+    )?;
+    caught(
         "Mutant::SemiJoinResidualDroppingDriver",
         drop_semi_join_residual,
         &[SemiJoinWithWithout, InnerJoinProjectAndGroup],

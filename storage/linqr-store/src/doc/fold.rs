@@ -963,6 +963,7 @@ impl Cx<'_> {
             bytes_order_op: self.bytes_order_op,
             syn: self.syn,
             dialect: self.dialect,
+            array_depth: 0,
         };
 
         let mut group_doc: Vec<(Cow<'static, str>, DocVal)> =

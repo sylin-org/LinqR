@@ -78,6 +78,8 @@ idiomatic `PascalCase` Rust variants and declaration-order comparison. See
 | `Date` | a calendar day | `==` `<` | `linqr::Date` (optional `chrono::NaiveDate`, `time::Date`, `jiff::civil::Date`) |
 | `Uuid` | 16 bytes | `==` `<` | `linqr::Uuid` sorts byte-wise (optional `uuid::Uuid`) |
 | `Vector<N>` | fixed-dimension `f32` vector (`1 <= N <= 65535`) | `==` | Finite coordinates (`-0.0 == 0.0`). Supports exact `l2_distance`, `cosine_distance` and `inner_product` returning `f64` (orderable for exact Top-K) in both closures and `q!`. |
+| `Vec<T>` (`T: ArrayElem`) | homogeneous array of non-null scalar values | `==` | Keeps `Vec<u8>` as `Bytes`. Supports `contains`, `len`, `is_empty`, `any`, and `all` in both closures and `q!`, plus `Option<Vec<T>>`. |
+| `#[linqr(transparent)]` newtype | single-field tuple struct wrapping a column type | inherits inner | Derives `ColumnType`, `Field`, `OptionalField`, `Argument`, ordering, arithmetic (for numeric inners), and `ArrayElem` transparently. |
 | a `#[derive(Queryable)]` enum | one of its variants | `==` `<` | declaration order |
 
 ### Missing values and arithmetic

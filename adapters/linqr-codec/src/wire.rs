@@ -844,6 +844,18 @@ pub mod protobuf {
                     out.extend_from_slice(&packed);
                 }
             }
+            ColType::Array(_) => {
+                let arr = val.as_array().ok_or_else(|| CodecError::InvalidLiteral {
+                    field: field_name.clone(),
+                    expected: "array".into(),
+                    raw: val.to_string(),
+                    span: Span::new(0, 0),
+                })?;
+                let elem_col = col.array_element().expect("array column");
+                for elem in arr {
+                    encode_column_value(out, field_num, &elem_col, elem)?;
+                }
+            }
             _ => {
                 let s = val.to_string();
                 write_tag(out, field_num, 2);
@@ -903,6 +915,7 @@ pub mod protobuf {
             ColType::F64 => ("optional", "double"),
             ColType::Bytes => ("optional", "bytes"),
             ColType::Vector(_) => ("repeated", "float"),
+            ColType::Array(elem) => ("repeated", proto3_field_type(elem.col_type()).1),
             ColType::Text
             | ColType::Sym
             | ColType::Timestamp

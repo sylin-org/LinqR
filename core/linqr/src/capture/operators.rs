@@ -472,6 +472,166 @@ impl<const N: usize> PartialEq<Val<Option<crate::value::Vector<N>>>>
     }
 }
 
+impl<T: crate::entity::ArrayElem> Val<Vec<T>> {
+    /// Tests whether this array contains `elem`.
+    pub fn contains<V>(self, elem: V) -> bool
+    where
+        for<'c> Cap<'c, V>: Operand<T>,
+    {
+        probe(|a| self.expr(a).contains(a, Cap(&elem)))
+    }
+
+    /// Returns the number of elements in this array.
+    pub fn len(self) -> Val<usize> {
+        build(|a| self.expr(a).len(a))
+    }
+
+    /// Returns `true` when this array has zero elements (`self.len() == 0`).
+    pub fn is_empty(self) -> bool {
+        probe(|a| self.expr(a).is_empty(a))
+    }
+
+    /// Existential quantifier: `true` if at least one element satisfies `f`.
+    pub fn any<F: Fn(Val<T>) -> bool>(self, f: F) -> bool {
+        capture_array_quantifier(self, false, f)
+    }
+
+    /// Universal quantifier: `true` if every element satisfies `f` (vacuously `true` on `[]`).
+    pub fn all<F: Fn(Val<T>) -> bool>(self, f: F) -> bool {
+        capture_array_quantifier(self, true, f)
+    }
+}
+
+impl<T: crate::entity::ArrayElem> PartialEq<Vec<T>> for Val<Vec<T>> {
+    fn eq(&self, other: &Vec<T>) -> bool {
+        self.compare(CmpOp::Eq, Cap(other))
+    }
+    #[expect(
+        clippy::partialeq_ne_impl,
+        reason = "records CmpOp::Ne directly instead of Not(Eq)"
+    )]
+    fn ne(&self, other: &Vec<T>) -> bool {
+        self.compare(CmpOp::Ne, Cap(other))
+    }
+}
+
+impl<T: crate::entity::ArrayElem> PartialEq<&[T]> for Val<Vec<T>> {
+    fn eq(&self, other: &&[T]) -> bool {
+        self.compare(CmpOp::Eq, Cap(other))
+    }
+    #[expect(
+        clippy::partialeq_ne_impl,
+        reason = "records CmpOp::Ne directly instead of Not(Eq)"
+    )]
+    fn ne(&self, other: &&[T]) -> bool {
+        self.compare(CmpOp::Ne, Cap(other))
+    }
+}
+
+impl<T: crate::entity::ArrayElem, const N: usize> PartialEq<&[T; N]> for Val<Vec<T>> {
+    fn eq(&self, other: &&[T; N]) -> bool {
+        self.compare(CmpOp::Eq, Cap(other))
+    }
+    #[expect(
+        clippy::partialeq_ne_impl,
+        reason = "records CmpOp::Ne directly instead of Not(Eq)"
+    )]
+    fn ne(&self, other: &&[T; N]) -> bool {
+        self.compare(CmpOp::Ne, Cap(other))
+    }
+}
+
+impl PartialEq<&[&str]> for Val<Vec<String>> {
+    fn eq(&self, other: &&[&str]) -> bool {
+        self.compare(CmpOp::Eq, Cap(other))
+    }
+    #[expect(
+        clippy::partialeq_ne_impl,
+        reason = "records CmpOp::Ne directly instead of Not(Eq)"
+    )]
+    fn ne(&self, other: &&[&str]) -> bool {
+        self.compare(CmpOp::Ne, Cap(other))
+    }
+}
+
+impl<const N: usize> PartialEq<&[&str; N]> for Val<Vec<String>> {
+    fn eq(&self, other: &&[&str; N]) -> bool {
+        self.compare(CmpOp::Eq, Cap(other))
+    }
+    #[expect(
+        clippy::partialeq_ne_impl,
+        reason = "records CmpOp::Ne directly instead of Not(Eq)"
+    )]
+    fn ne(&self, other: &&[&str; N]) -> bool {
+        self.compare(CmpOp::Ne, Cap(other))
+    }
+}
+
+impl<T: crate::entity::ArrayElem> PartialEq<Option<Vec<T>>> for Val<Option<Vec<T>>> {
+    fn eq(&self, other: &Option<Vec<T>>) -> bool {
+        self.compare(CmpOp::Eq, Cap(other))
+    }
+    #[expect(
+        clippy::partialeq_ne_impl,
+        reason = "records CmpOp::Ne directly instead of Not(Eq)"
+    )]
+    fn ne(&self, other: &Option<Vec<T>>) -> bool {
+        self.compare(CmpOp::Ne, Cap(other))
+    }
+}
+
+impl<T: crate::entity::ArrayElem> PartialEq<Val<Vec<T>>> for Vec<T> {
+    fn eq(&self, rhs: &Val<Vec<T>>) -> bool {
+        rhs.eq(self)
+    }
+    #[expect(
+        clippy::partialeq_ne_impl,
+        reason = "records CmpOp::Ne directly instead of Not(Eq)"
+    )]
+    fn ne(&self, rhs: &Val<Vec<T>>) -> bool {
+        rhs.ne(self)
+    }
+}
+
+impl<T: crate::entity::ArrayElem> PartialEq<Val<Vec<T>>> for &[T] {
+    fn eq(&self, rhs: &Val<Vec<T>>) -> bool {
+        rhs.eq(self)
+    }
+    #[expect(
+        clippy::partialeq_ne_impl,
+        reason = "records CmpOp::Ne directly instead of Not(Eq)"
+    )]
+    fn ne(&self, rhs: &Val<Vec<T>>) -> bool {
+        rhs.ne(self)
+    }
+}
+
+impl<T: crate::entity::ArrayElem, const N: usize> PartialEq<Val<Vec<T>>> for &[T; N] {
+    fn eq(&self, rhs: &Val<Vec<T>>) -> bool {
+        rhs.eq(self)
+    }
+    #[expect(
+        clippy::partialeq_ne_impl,
+        reason = "records CmpOp::Ne directly instead of Not(Eq)"
+    )]
+    fn ne(&self, rhs: &Val<Vec<T>>) -> bool {
+        rhs.ne(self)
+    }
+}
+
+impl<T: crate::entity::ArrayElem> PartialEq<Val<Option<Vec<T>>>> for Option<Vec<T>> {
+    fn eq(&self, rhs: &Val<Option<Vec<T>>>) -> bool {
+        rhs.eq(self)
+    }
+    #[expect(
+        clippy::partialeq_ne_impl,
+        reason = "records CmpOp::Ne directly instead of Not(Eq)"
+    )]
+    fn ne(&self, rhs: &Val<Option<Vec<T>>>) -> bool {
+        rhs.ne(self)
+    }
+}
+
 #[doc(hidden)]
 pub fn opt_struct_is_none(proxy: &impl QProxy, leaves: usize, witness: Option<usize>) -> bool {
     probe(|a| match proxy.checked_base() {

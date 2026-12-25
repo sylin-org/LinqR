@@ -63,7 +63,9 @@ fn sqlite_type_matches(col_ty: linqr::entity::ColType, decl_type: &str) -> bool 
         | linqr::entity::ColType::Bool
         | linqr::entity::ColType::Timestamp
         | linqr::entity::ColType::Date => up.contains("INT") || up == "BOOL" || up == "BOOLEAN",
-        linqr::entity::ColType::Text | linqr::entity::ColType::Sym => {
+        linqr::entity::ColType::Text
+        | linqr::entity::ColType::Sym
+        | linqr::entity::ColType::Array(_) => {
             up.contains("CHAR") || up.contains("CLOB") || up.contains("TEXT")
         }
         linqr::entity::ColType::Bytes
@@ -84,7 +86,9 @@ fn sqlite_expected_type(col_ty: linqr::entity::ColType) -> &'static str {
         | linqr::entity::ColType::Bool
         | linqr::entity::ColType::Timestamp
         | linqr::entity::ColType::Date => "INTEGER",
-        linqr::entity::ColType::Text | linqr::entity::ColType::Sym => "TEXT",
+        linqr::entity::ColType::Text
+        | linqr::entity::ColType::Sym
+        | linqr::entity::ColType::Array(_) => "TEXT",
         linqr::entity::ColType::Bytes
         | linqr::entity::ColType::Uuid
         | linqr::entity::ColType::Decimal

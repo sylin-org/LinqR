@@ -29,7 +29,7 @@ mod uuid_support {
         }
     }
 
-    crate::value::impl_value_type!(uuid::Uuid => Scalar::Uuid(0));
+    crate::value::impl_value_type!(uuid::Uuid => Scalar::Uuid(0) => crate::entity::ArrayElemType::Uuid);
 }
 
 #[cfg(feature = "chrono")]
@@ -130,8 +130,8 @@ mod chrono_support {
     }
 
     crate::value::impl_value_type!(
-        NaiveDate => Scalar::Date(0),
-        DateTime<Utc> => Scalar::Timestamp(0),
+        NaiveDate => Scalar::Date(0) => crate::entity::ArrayElemType::Date,
+        DateTime<Utc> => Scalar::Timestamp(0) => crate::entity::ArrayElemType::Timestamp,
     );
 }
 
@@ -243,8 +243,8 @@ mod time_support {
     }
 
     crate::value::impl_value_type!(
-        Date => Scalar::Date(0),
-        OffsetDateTime => Scalar::Timestamp(0),
+        Date => Scalar::Date(0) => crate::entity::ArrayElemType::Date,
+        OffsetDateTime => Scalar::Timestamp(0) => crate::entity::ArrayElemType::Timestamp,
     );
 }
 
@@ -361,8 +361,8 @@ mod jiff_support {
     }
 
     crate::value::impl_value_type!(
-        jiff::civil::Date => Scalar::Date(0),
-        jiff::Timestamp => Scalar::Timestamp(0),
+        jiff::civil::Date => Scalar::Date(0) => crate::entity::ArrayElemType::Date,
+        jiff::Timestamp => Scalar::Timestamp(0) => crate::entity::ArrayElemType::Timestamp,
     );
 }
 
@@ -404,7 +404,9 @@ mod rust_decimal_support {
         }
     }
 
-    crate::value::impl_value_type!(ExtDecimal => Scalar::Decimal(LinqrDecimal::ZERO));
+    crate::value::impl_value_type!(
+        ExtDecimal => Scalar::Decimal(LinqrDecimal::ZERO) => crate::entity::ArrayElemType::Decimal
+    );
 
     impl NumSem for ExtDecimal {}
 

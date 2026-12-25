@@ -436,6 +436,11 @@ impl<T: IntoScalar> IntoScalar for Option<T> {
         self.map_or(Scalar::Null, T::into_scalar)
     }
 }
+impl<T: crate::entity::ArrayElem> IntoScalar for Vec<T> {
+    fn into_scalar(self) -> Scalar {
+        self.to_scalar()
+    }
+}
 
 /// Return conversion for single-pass `#[rules]` proxy methods lowered via `q!`.
 #[doc(hidden)]
@@ -484,6 +489,146 @@ impl<T> RuleOutput for Option<T> {
     fn from_expr(id: ExprId) -> Val<Option<T>> {
         Val::new(id)
     }
+}
+impl<T: crate::entity::ArrayElem> RuleOutput for Vec<T> {
+    type Proxy = Val<Vec<T>>;
+    fn from_expr(id: ExprId) -> Val<Vec<T>> {
+        Val::new(id)
+    }
+}
+
+/// Captures an element predicate inside `Val<Vec<T>>::any` / `all` using the active capture arena
+/// and owner while isolating its BDD path from the enclosing row trace.
+pub(super) fn capture_array_quantifier<T: crate::entity::ArrayElem, F: Fn(Val<T>) -> bool>(
+    array: Val<Vec<T>>,
+    is_all: bool,
+    f: F,
+) -> bool {
+    struct InnerTraceGuard {
+        path: Entries<(Atom, bool)>,
+        cursor: usize,
+        lowered: usize,
+        pending_flag: Option<Flag>,
+        decisions: usize,
+    }
+
+    impl Drop for InnerTraceGuard {
+        fn drop(&mut self) {
+            DRIVER.with_borrow_mut(|ctx| {
+                ctx.arena.leave_array_scope();
+                std::mem::swap(&mut ctx.path, &mut self.path);
+                ctx.cursor = self.cursor;
+                ctx.lowered = self.lowered;
+                ctx.pending_flag = self.pending_flag;
+                ctx.decisions = self.decisions;
+            });
+        }
+    }
+
+    fn walk_elem<T: crate::entity::ArrayElem, F: Fn(Val<T>) -> bool>(
+        f: &F,
+        elem: Val<T>,
+        bdd: &mut BddTable,
+    ) -> Result<BddId, CaptureError> {
+        let depth = DRIVER.with_borrow_mut(|ctx| {
+            ctx.cursor = 0;
+            ctx.decisions = 0;
+            ctx.arena.capture_error().map_or(Ok(ctx.path.len()), Err)
+        })?;
+        let out = f(elem);
+        DRIVER.with_borrow_mut(|ctx| {
+            ctx.finish_lookup();
+            if let Some(error) = ctx.arena.capture_error() {
+                return Err(error);
+            }
+            if ctx.cursor < depth {
+                return Err(CaptureError::ReplayDrift);
+            }
+            Ok(())
+        })?;
+        let mut root = bdd.leaf(LeafTerm::Bool(out));
+        while let Some(atom) = DRIVER.with_borrow_mut(|ctx| {
+            if ctx.path.len() == depth {
+                return None;
+            }
+            let (atom, choice) = ctx.path.last_mut().unwrap();
+            *choice = true;
+            Some(*atom)
+        }) {
+            let high = walk_elem(f, elem, bdd)?;
+            DRIVER.with_borrow_mut(|ctx| ctx.backtrack());
+            if root != high {
+                root = bdd.intern(BddNode::Binary {
+                    cond: atom,
+                    low: root,
+                    high,
+                });
+            }
+        }
+        Ok(root)
+    }
+
+    let elem_ty = ValueType::of(T::COL.kind(T::VARIANTS), false);
+    let setup = DRIVER.with_borrow_mut(|ctx| {
+        let arena = ctx.arena();
+        let array_id = array.expr(arena).resolve(arena);
+        if let Some(err) = arena.capture_error() {
+            return Err(err);
+        }
+        let depth = arena.enter_array_scope();
+        let elem_id = arena.intern(ExprNode::ArrayElem { depth, ty: elem_ty });
+        let mut guard = InnerTraceGuard {
+            path: Entries::default(),
+            cursor: ctx.cursor,
+            lowered: ctx.lowered,
+            pending_flag: ctx.pending_flag.take(),
+            decisions: ctx.decisions,
+        };
+        std::mem::swap(&mut ctx.path, &mut guard.path);
+        ctx.cursor = 0;
+        ctx.lowered = 0;
+        ctx.decisions = 0;
+        Ok((array_id, Val::<T>::new(elem_id), guard))
+    });
+
+    let (array_id, elem_val, guard) = match setup {
+        Ok(v) => v,
+        Err(err) => {
+            let id = DRIVER.with_borrow_mut(|ctx| ctx.arena.refuse(err));
+            return decide(Atom::Built(id));
+        }
+    };
+
+    let mut bdd = BddTable::new();
+    let walked = walk_elem(&f, elem_val, &mut bdd);
+    let pred_id = DRIVER.with_borrow_mut(|ctx| match walked {
+        Ok(root) => {
+            let id = bdd.lower_bool(root, &mut ctx.arena);
+            if bdd.exhausted() {
+                ctx.arena.refuse(CaptureError::DecisionDiagram)
+            } else {
+                id
+            }
+        }
+        Err(err) => ctx.arena.refuse(err),
+    });
+    drop(guard);
+
+    let node = if is_all {
+        ExprNode::ArrayAll {
+            array: array_id,
+            elem: elem_ty,
+            pred: pred_id,
+        }
+    } else {
+        ExprNode::ArrayAny {
+            array: array_id,
+            elem: elem_ty,
+            pred: pred_id,
+        }
+    };
+    let quant_id = DRIVER.with_borrow_mut(|ctx| ctx.arena().intern(node));
+    decide(Atom::Built(quant_id))
 }
 
 /// Evaluates an explicit `q!`-lowered domain rule method once and imports its expression node

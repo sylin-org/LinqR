@@ -256,6 +256,10 @@ pub fn queryable_enum(input: &DeriveInput) -> Result<Ts> {
         // Enum comparisons use column declaration order.
         impl #root::expression::OrdSem for #name {}
 
+        impl #root::entity::ArrayElem for #name {
+            const ELEM_COL: #root::entity::ArrayElemType = #root::entity::ArrayElemType::Sym;
+        }
+
         impl #root::expression::Argument for #name {
             fn placeholder() -> #root::ir::Scalar {
                 <#name as #root::entity::ColumnType>::to_scalar(

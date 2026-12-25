@@ -443,6 +443,76 @@ impl<T: ColumnType> ColumnType for Option<T> {
     }
 }
 
+/// A non-null scalar column type that can appear as the element of an array column (`Vec<T>`).
+///
+/// Implemented for scalar primitives (`bool`, `i8..=i64`, `u16..=u64`, `usize`, `f32`, `f64`,
+/// `char`, `String`), value types (`Date`, `Timestamp`, `Uuid`, `Decimal`, and enabled external
+/// crates), unit enums deriving `Queryable`, and `#[linqr(transparent)]` newtypes wrapping an
+/// `ArrayElem`. Intentionally **not** implemented for `u8`, so `Vec<u8>` remains a binary
+/// [`ColType::Bytes`] column.
+pub trait ArrayElem: ColumnType {
+    /// Logical element category stored in [`ColType::Array`].
+    const ELEM_COL: ArrayElemType;
+}
+
+macro_rules! impl_array_elem {
+    ($($t:ty => $elem:expr),+ $(,)?) => {$(
+        impl ArrayElem for $t {
+            const ELEM_COL: ArrayElemType = $elem;
+        }
+    )+};
+}
+
+impl_array_elem!(
+    bool => ArrayElemType::Bool,
+    i8 => ArrayElemType::I64,
+    i16 => ArrayElemType::I64,
+    i32 => ArrayElemType::I64,
+    i64 => ArrayElemType::I64,
+    u16 => ArrayElemType::I64,
+    u32 => ArrayElemType::I64,
+    u64 => ArrayElemType::U64,
+    usize => ArrayElemType::U64,
+    f32 => ArrayElemType::F64,
+    f64 => ArrayElemType::F64,
+    char => ArrayElemType::Text,
+    String => ArrayElemType::Text,
+);
+
+impl<T: ArrayElem> ColumnType for Vec<T> {
+    const VALIDATES: bool = T::VALIDATES;
+    const COL: ColType = ColType::Array(T::ELEM_COL);
+    const DOMAIN: ScalarDomain = ScalarDomain::Array(T::ELEM_COL);
+    const VARIANTS: Option<&'static [&'static str]> = T::VARIANTS;
+
+    #[inline]
+    fn to_scalar(&self) -> Scalar {
+        let mut out = Vec::with_capacity(self.len());
+        for item in self {
+            let s = item.to_scalar();
+            if let Scalar::Invalid(err) = s {
+                return Scalar::Invalid(err);
+            }
+            out.push(s);
+        }
+        Scalar::Array(out)
+    }
+
+    fn dup(&self) -> Self {
+        self.iter().map(T::dup).collect()
+    }
+
+    fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
+        match s {
+            Scalar::Array(items) => items.into_iter().map(T::try_from_scalar).collect(),
+            other => Err(DecodeError(format!(
+                "expected array scalar, got {:?}",
+                other.kind()
+            ))),
+        }
+    }
+}
+
 /// A unit-only enum usable as a column. Implemented by `#[derive(Queryable)]` on an enum.
 /// Nothing else is required of the type: not `Copy`, not `Eq`.
 #[diagnostic::on_unimplemented(
