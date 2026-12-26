@@ -280,6 +280,29 @@ pub enum WireExecError<E> {
     Source(E),
 }
 
+impl<E> WireExecError<E> {
+    /// Stable, payload-free classification for telemetry.
+    pub fn kind_label(&self) -> &'static str {
+        use WireError::*;
+        match self {
+            Self::Source(_) => "source",
+            Self::Wire(err) => match err {
+                AccessDenied(_) => "access_denied",
+                UnknownField(_) => "unknown_field",
+                TypeMismatch { .. } | ValueOutOfRange { .. } => "type_mismatch",
+                InvalidCursor(_) => "invalid_cursor",
+                TakeExceedsLimit { .. }
+                | PerGroupExceedsLimit { .. }
+                | TooManyListValues { .. }
+                | SnapshotCapacityExceeded { .. } => "limit_exceeded",
+                UnsupportedOperation { .. } => "unsupported",
+                QueryComplexity(_) => "complexity",
+                _ => "wire",
+            },
+        }
+    }
+}
+
 impl<E: fmt::Display> fmt::Display for WireExecError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

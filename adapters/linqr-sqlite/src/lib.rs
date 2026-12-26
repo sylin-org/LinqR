@@ -49,6 +49,8 @@ struct Readme;
 
 mod driver;
 mod emission;
+mod history;
+pub use history::{HistoryRetention, HistoryTable};
 mod udf;
 
 pub use driver::{SqliteCursor, SqliteDriver};
@@ -118,6 +120,8 @@ pub enum SqliteRefusal {
     IntegerArithmetic,
     FloatMembership,
     NullableKey,
+    /// Invalid managed history configuration, schema, or write mode.
+    History(&'static str),
     /// Multi-table joins and semi-joins require all input tables to belong to the same database.
     CrossDatabaseJoin,
     /// Unhandled relational expression operator.
@@ -139,6 +143,7 @@ impl std::fmt::Display for SqliteRefusal {
             Self::DecimalArithmetic => f.write_str("headless SQLite cannot evaluate decimal arithmetic or averages"),
             Self::TextPattern => f.write_str("wildcard text predicates are unsupported"),
             Self::FloatMembership => f.write_str("headless SQLite cannot decode exact floating-point membership sets"),
+            Self::History(reason) => f.write_str(reason),
             Self::NullableKey => f.write_str("managed SQLite tables require a non-null key"),
             Self::IntegerArithmetic => f.write_str("headless SQLite cannot evaluate checked integer arithmetic"),
             Self::CrossDatabaseJoin => f.write_str("all tables in a SQLite join must belong to the same database; use locally((left, right), max_rows) to execute across database boundaries"),

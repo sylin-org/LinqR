@@ -653,6 +653,75 @@ fn root_hub(
     Ok((RootSubscription { hub, id }, rx, overflow, canonical))
 }
 
+/// Single-file invalidations. The subscription follows a name across
+/// replacements and ends when the stream is dropped.
+pub struct PathSignals {
+    _watcher: notify::RecommendedWatcher,
+    rx: Rows<()>,
+}
+
+impl Stream for PathSignals {
+    type Item = ();
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<()>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+fn same_file_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    #[cfg(windows)]
+    if let (Some(a), Some(b)) = (a.to_str(), b.to_str()) {
+        return a.eq_ignore_ascii_case(b) || a.to_uppercase() == b.to_uppercase();
+    }
+    a == b
+}
+
+pub(crate) fn subscribe_file(path: &Path) -> Result<PathSignals, FeedError> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(error(
+            ErrorKind::InvalidInput,
+            "expected a literal file name",
+        ));
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let root = std::fs::canonicalize(parent).map_err(|e| io_error(parent, e))?;
+    if !root.is_dir() {
+        return Err(error(
+            ErrorKind::InvalidInput,
+            "expected a parent directory",
+        ));
+    }
+    let target = root.join(name);
+    let (tx, rx) = channel(1);
+    let callback = move |event: notify::Result<notify::Event>| {
+        if let Ok(event) = event
+            && !event.need_rescan()
+            && (matches!(event.kind, EventKind::Access(_))
+                || !event.paths.iter().any(|p| {
+                    p.parent() == target.parent()
+                        && p.file_name()
+                            .is_some_and(|n| same_file_name(n, target.file_name().unwrap()))
+                }))
+        {
+            return;
+        }
+        let _ = tx.try_send(());
+    };
+    let config = notify::Config::default().with_follow_symlinks(false);
+    let mut watcher = notify::RecommendedWatcher::new(callback, config)
+        .map_err(|e| error(ErrorKind::Other, e))?;
+    watcher
+        .watch(&root, RecursiveMode::NonRecursive)
+        .map_err(|e| error(ErrorKind::Other, e))?;
+    Ok(PathSignals {
+        _watcher: watcher,
+        rx,
+    })
+}
+
 /// Live `notify`-backed filesystem invalidation signal stream with no background polling timer.
 pub struct FsSignals {
     _subscription: RootSubscription,

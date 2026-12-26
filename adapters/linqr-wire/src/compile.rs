@@ -546,6 +546,14 @@ pub(crate) fn resolve_projection(
 /// Each accepted clause must have one consumer. Destructure exhaustively so a
 /// new wire operation cannot disappear into a less expressive delivery.
 pub(crate) fn validate(wire: &WireQuery, delivery: WireDelivery) -> Result<(), WireError> {
+    validate_options(wire, delivery, false)
+}
+
+pub(crate) fn validate_options(
+    wire: &WireQuery,
+    delivery: WireDelivery,
+    ordered: bool,
+) -> Result<(), WireError> {
     let WireQuery {
         filter: _,
         per_group,
@@ -581,7 +589,7 @@ pub(crate) fn validate(wire: &WireQuery, delivery: WireDelivery) -> Result<(), W
     let rows = window && !grouped;
     for (operation, refused) in [
         ("per_group", has_per_group && !rows),
-        ("order_by", !order_by.is_empty() && !window),
+        ("order_by", !order_by.is_empty() && !window && !ordered),
         (
             "select",
             select.is_some() && !(rows || delivery == WireDelivery::KeyedSnapshot),
@@ -612,16 +620,27 @@ pub(crate) fn validate(wire: &WireQuery, delivery: WireDelivery) -> Result<(), W
 
 type KeyedProjection = (Vec<FieldId>, Vec<&'static ColumnDef>, Vec<usize>);
 
-/// Validates that `schema` has declared keys and every key column is selected, permitted, and
-/// unmasked under `rec`. Authorizes and records all required key columns before
-/// reporting `EmptyProjection` or `MissingKeyColumn`, and never injects a hidden or unselected
-/// key column.
+/// Declared keys must be selected. Host keys can be internal projection slots.
 pub(crate) fn resolve_keyed_projection(
     schema: &'static Schema,
     select: Option<&[impl AsRef<str>]>,
     rec: &mut DemandRecorder<'_>,
+    host: Option<&[String]>,
 ) -> Result<KeyedProjection, WireError> {
-    if schema.key.is_empty() {
+    let mut custom = Vec::new();
+    let keys = if let Some(names) = host {
+        for name in names {
+            let (id, _) = lookup_column(schema, name)?;
+            if custom.contains(&id) {
+                return Err(WireError::DuplicateProjection(name.clone()));
+            }
+            custom.push(id);
+        }
+        custom.as_slice()
+    } else {
+        schema.key
+    };
+    if host.is_none() && keys.is_empty() {
         return Err(WireError::MissingKeyColumn {
             field: "<key>".into(),
             reason: "entity declares no key columns",
@@ -629,7 +648,7 @@ pub(crate) fn resolve_keyed_projection(
     }
     // Preserve grant-denial precedence on all required key columns before checking projection
     // emptiness or missing explicit key components.
-    for &key_fid in schema.key {
+    for &key_fid in keys {
         let key_col = schema.col(key_fid);
         let demand = WireColumnDemand {
             col: key_col,
@@ -638,12 +657,17 @@ pub(crate) fn resolve_keyed_projection(
         };
         rec.require(demand)?;
     }
-    let (ids, columns) = resolve_projection(schema, select, rec, false)?;
-    let mut key_positions = Vec::with_capacity(schema.key.len());
-    for &key_fid in schema.key {
+    let (mut ids, columns) = resolve_projection(schema, select, rec, false)?;
+    let mut key_positions = Vec::with_capacity(keys.len());
+    for &key_fid in keys {
         let key_col = schema.col(key_fid);
         let key_name = key_col.path.join(".");
-        let Some(pos) = ids.iter().position(|&fid| fid == key_fid) else {
+        let pos = if let Some(pos) = ids.iter().position(|&fid| fid == key_fid) {
+            pos
+        } else if host.is_some() {
+            ids.push(key_fid);
+            ids.len() - 1
+        } else {
             return Err(WireError::MissingKeyColumn {
                 field: key_name,
                 reason: "key column must be selected for keyed snapshot delivery",

@@ -4,7 +4,7 @@
 //! whole-answer [`Changes`](crate::Changes) (scalar/aggregate answer comparisons),
 //! [`KeyedView::snapshots`] compares successive *complete* keyed answers and emits:
 //!
-//! 1. One [`KeyedChange::Baseline`] (in ascending key order, including an empty baseline), then
+//! 1. One [`KeyedChange::Baseline`] (in ascending key order by default, including an empty baseline), then
 //! 2. Zero or more atomic [`KeyedChange::Batch`] items, each carrying `Delta::Exited` entries
 //!    first in ascending key order followed by `Delta::Entered` and `Delta::Modified` entries in
 //!    ascending key order.
@@ -81,7 +81,7 @@ impl<K, V> From<Vec<(K, V)>> for CompleteSnapshot<K, V> {
 /// Output delivered by [`KeyedView::snapshots`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyedChange<K, V> {
-    /// Initial complete keyed answer in ascending key order (may be empty).
+    /// Initial complete keyed answer in key order by default (may be empty).
     Baseline(Vec<(K, V)>),
     /// Atomic, non-empty diff from the previous accepted snapshot to the next one.
     ///
@@ -340,6 +340,7 @@ pub struct KeyedView<K, V> {
     // An untagged snapshot preserves the stale-read check, but cannot anchor CDC.
     watermark: Option<u64>,
     tagged: bool,
+    preserve_order: bool,
     max_rows: usize,
 }
 
@@ -354,7 +355,17 @@ where
             state: None,
             watermark: None,
             tagged: false,
+            preserve_order: false,
             max_rows,
+        }
+    }
+
+    /// Retain incoming presentation order on baselines only. Later batches
+    /// continue to report exits and upserts in deterministic key order.
+    pub fn preserving_baseline_order(max_rows: usize) -> Self {
+        Self {
+            preserve_order: true,
+            ..Self::new(max_rows)
         }
     }
 
@@ -380,7 +391,9 @@ where
     }
 
     fn clear(&mut self) {
-        *self = Self::new(self.max_rows);
+        self.state = None;
+        self.watermark = None;
+        self.tagged = false;
     }
 
     fn check_revision(&mut self, revision: Option<u64>) -> Result<(), KeyedError> {
@@ -413,7 +426,22 @@ where
         snapshot: CompleteSnapshot<K, V>,
         retain: bool,
     ) -> Result<KeyedChange<K, V>, KeyedError> {
-        let rows = ordered_snapshot(snapshot.rows, self.max_rows).inspect_err(|_| self.clear())?;
+        let rows = if self.preserve_order {
+            if snapshot.rows.len() > self.max_rows {
+                self.clear();
+                return Err(KeyedError::CapacityExceeded {
+                    max_rows: self.max_rows,
+                });
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            if snapshot.rows.iter().any(|(k, _)| !seen.insert(k)) {
+                self.clear();
+                return Err(KeyedError::DuplicateKey);
+            }
+            snapshot.rows
+        } else {
+            ordered_snapshot(snapshot.rows, self.max_rows).inspect_err(|_| self.clear())?
+        };
         if retain {
             self.state = Some(rows.iter().cloned().collect());
             self.accept_revision(snapshot.revision);

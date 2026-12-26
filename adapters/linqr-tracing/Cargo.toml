@@ -18,3 +18,8 @@ workspace = true
 [dependencies]
 linqr.workspace = true
 tracing = "0.1"
+
+[dev-dependencies]
+linqr-wire.workspace = true
+serde_json.workspace = true
+linqr = { workspace = true, features = ["guard"] }

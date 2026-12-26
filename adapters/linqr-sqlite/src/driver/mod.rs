@@ -160,6 +160,20 @@ where
     // DDL, seeding, fixture reuse, and raw connection access
     // ------------------------------------------------------------------------
 
+    pub(crate) fn append_history<T: Queryable>(
+        &self,
+        name: &str,
+        rows: &[T],
+        cap: Option<i64>,
+    ) -> Result<(), StorageError> {
+        let encoded = encode_rows(rows)?;
+        let conn = self.lock_conn()?;
+        with_savepoint(&conn, "_linqr_history", || {
+            insert_encoded_on_conn::<T>(&conn, name, encoded)?;
+            crate::history::trim(&conn, name, cap)
+        })
+    }
+
     /// Creates the default table (`table_name(T::schema())`) for entity `T` and returns a
     /// queryable [`Table`] handle.
     pub fn create_table<T: Queryable>(&self) -> Result<Table<'static, Self, T>, StorageError> {

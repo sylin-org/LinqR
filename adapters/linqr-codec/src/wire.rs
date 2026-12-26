@@ -26,7 +26,72 @@ pub enum WireFormat {
     MultipartMixedReplace,
 }
 
+/// How to present an answer at the transport boundary.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum WireFraming {
+    /// Preserve the complete answer, as in [`WireFormat::write`].
+    #[default]
+    TaggedAnswer,
+    /// Present rows and groups as bare records. Counts, existence checks,
+    /// summaries and pages retain their envelope, including any cursor.
+    BareRows,
+}
+
 impl WireFormat {
+    /// Write an answer with the requested record framing.
+    pub fn write_with(
+        self,
+        answer: &linqr_wire::WireResponse,
+        framing: WireFraming,
+        sink: impl std::io::Write,
+    ) -> std::io::Result<()> {
+        use linqr_wire::WireResponse::{Groups, Rows};
+        match (framing, answer) {
+            (WireFraming::BareRows, Rows(rows) | Groups(rows)) => self.write_rows(rows, sink),
+            _ => self.write(answer, sink),
+        }
+    }
+
+    /// Write an array for JSON or CBOR, or one record per row for NDJSON,
+    /// SSE and CBOR sequences. Empty streams contain no records.
+    pub fn write_rows(
+        self,
+        rows: &[serde_json::Value],
+        mut sink: impl std::io::Write,
+    ) -> std::io::Result<()> {
+        match self {
+            Self::Json => serde_json::to_writer(sink, rows)?,
+            Self::Ndjson | Self::Sse => {
+                for row in rows {
+                    if self == Self::Sse {
+                        sink.write_all(b"data: ")?;
+                    }
+                    serde_json::to_writer(&mut sink, row)?;
+                    sink.write_all(if self == Self::Sse { b"\n\n" } else { b"\n" })?;
+                }
+            }
+            Self::Cbor | Self::CborSeq => {
+                let mut buf = Vec::new();
+                if self == Self::Cbor {
+                    cbor::write_head(&mut buf, 4, rows.len() as u64);
+                    sink.write_all(&buf)?;
+                }
+                for row in rows {
+                    buf.clear();
+                    cbor::write_value(&mut buf, row);
+                    sink.write_all(&buf)?;
+                }
+            }
+            Self::Protobuf | Self::ProtoSchema | Self::MultipartMixedReplace => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "format requires a row schema or multipart boundary",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Write one complete, already presented answer per record. A page keeps
     /// its cursor even when empty. Schema-driven rows and multipart streams
     /// require a schema or a boundary and cannot encode an arbitrary answer.
@@ -236,7 +301,7 @@ pub mod cbor {
         Ok((item, cursor))
     }
 
-    fn write_head(out: &mut Vec<u8>, major: u8, val: u64) {
+    pub(super) fn write_head(out: &mut Vec<u8>, major: u8, val: u64) {
         let prefix = major << 5;
         if val < 24 {
             out.push(prefix | (val as u8));
@@ -265,7 +330,7 @@ pub mod cbor {
         out.extend_from_slice(b);
     }
 
-    fn write_value(out: &mut Vec<u8>, value: &Value) {
+    pub(super) fn write_value(out: &mut Vec<u8>, value: &Value) {
         match value {
             Value::Null => out.push(0xF6),
             Value::Bool(false) => out.push(0xF4),

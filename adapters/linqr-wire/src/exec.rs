@@ -39,6 +39,8 @@ pub trait Questions {
             permit: self.borrow().clone(),
             limit,
             max_per_group: None,
+            ordering: false,
+            key_columns: None,
         }
     }
 
@@ -84,6 +86,8 @@ pub struct Requests<T: Queryable, L> {
     permit: Permit<'static, T>,
     limit: L,
     max_per_group: Option<usize>,
+    ordering: bool,
+    key_columns: Option<Vec<String>>,
 }
 
 impl<T: Queryable> Requests<T, WireLimits> {
@@ -130,6 +134,105 @@ impl<T: Queryable> Questions for Permit<'static, T> {
 }
 
 impl<T: Queryable> AuthorizedRule<T> {
+    /// Register interest only. A routing hit never authorizes a row.
+    #[cfg(feature = "router")]
+    pub fn subscribe(
+        &self,
+        router: &mut linqr::router::Router<T>,
+    ) -> Result<linqr::router::SubId, WireError> {
+        let permit = &self.permit;
+        router
+            .subscribe_permitted(permit, &self.filter)
+            .map_err(|err| match err {
+                GuardedError::Denied(denied) => WireError::AccessDenied(denied),
+                GuardedError::Source(eval) => WireError::QueryComplexity(eval.to_string()),
+                other => WireError::QueryComplexity(other.to_string()),
+            })
+    }
+
+    /// Materialize a bounded local join input under both the row scope and predicate.
+    /// Since a whole entity can be probed on any field, every column must be
+    /// visible and filterable. Validate the declared keys even for empty inputs.
+    pub fn matching_rows(
+        &self,
+        source: &[T],
+        join_columns: &[&str],
+        max_rows: usize,
+    ) -> Result<Vec<T>, WireExecError<linqr::EvalError>>
+    where
+        T: Clone,
+    {
+        let schema = T::schema();
+        for key in join_columns {
+            lookup_column(schema, key)?;
+        }
+        for col in &schema.columns {
+            check_wire_demand(typed_demand(col), self.permit.columns())?;
+            self.permit
+                .columns()
+                .check_column(col, ColumnUsage::Project)
+                .map_err(WireError::AccessDenied)?;
+        }
+        let mut rows = Vec::new();
+        for row in source {
+            if self.matches(row).map_err(failure)? {
+                if rows.len() == max_rows {
+                    return Err(WireError::SnapshotCapacityExceeded { max_rows }.into());
+                }
+                rows.push(row.clone());
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Extract join keys from rows satisfying both the permit scope and the predicate.
+    /// Columns must be distinct, filterable, projectable and unveiled. At least
+    /// one is required. Tuples follow the requested column order and retain
+    /// source order and repeated values. Exceeding `max_rows` fails the whole read.
+    pub fn matching_keys(
+        &self,
+        source: &[T],
+        join_columns: &[&str],
+        max_rows: usize,
+    ) -> Result<Vec<Vec<Scalar>>, WireExecError<linqr::EvalError>> {
+        if join_columns.is_empty() {
+            return Err(WireError::EmptyProjection.into());
+        }
+        let schema = T::schema();
+        let mut ids = Vec::new();
+        for &name in join_columns {
+            let (id, col) = lookup_column(schema, name)?;
+            check_wire_demand(
+                WireColumnDemand {
+                    usages: &[ColumnUsage::Filter, ColumnUsage::Project],
+                    ..typed_demand(col)
+                },
+                self.permit.columns(),
+            )?;
+            if ids.contains(&id) {
+                return Err(WireError::DuplicateProjection(name.to_owned()).into());
+            }
+            ids.push(id);
+        }
+
+        let mut keys = Vec::new();
+        for row in source {
+            if !self.matches(row).map_err(failure)? {
+                continue;
+            }
+            if keys.len() == max_rows {
+                return Err(WireError::SnapshotCapacityExceeded { max_rows }.into());
+            }
+            let key = ids
+                .iter()
+                .map(|&id| row.field_scalar(id).checked())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(WireExecError::Source)?;
+            keys.push(key);
+        }
+        Ok(keys)
+    }
+
     pub fn matches(&self, row: &T) -> Result<bool, GuardedError<linqr::EvalError>> {
         self.permit.matches(&self.filter, row)
     }
@@ -164,14 +267,9 @@ impl Projection {
     fn resolve<T: Queryable>(
         fields: Option<&[impl AsRef<str>]>,
         rec: &mut DemandRecorder<'_>,
-        keyed: bool,
     ) -> Result<Self, WireError> {
-        let (ids, columns, keys) = if keyed {
-            resolve_keyed_projection(T::schema(), fields, rec)?
-        } else {
-            let (ids, columns) = resolve_projection(T::schema(), fields, rec, false)?;
-            (ids, columns, Vec::new())
-        };
+        let (ids, columns) = resolve_projection(T::schema(), fields, rec, false)?;
+        let keys = Vec::new();
         Ok(Self {
             ids,
             columns,
@@ -190,11 +288,22 @@ impl Projection {
         {
             return Ok(None);
         }
-        let mut fields = Self::resolve::<T>(
-            None::<&[&str]>,
-            &mut DemandRecorder::new(columns),
-            !self.keys.is_empty(),
-        )?;
+        let mut fields = Self::resolve::<T>(None::<&[&str]>, &mut DemandRecorder::new(columns))?;
+        // Implicit projections are recomputed against the bound source.
+        // Demands already require every identity column to remain visible.
+        for &key in &self.keys {
+            let id = self.ids[key];
+            fields.keys.push(
+                fields
+                    .ids
+                    .iter()
+                    .position(|&col| col == id)
+                    .ok_or_else(|| WireError::MissingKeyColumn {
+                        field: T::schema().col(id).path.join("."),
+                        reason: "key no longer visible",
+                    })?,
+            );
+        }
         fields.nested = self.nested;
         Ok(Some(fields))
     }
@@ -211,9 +320,16 @@ impl Projection {
         &self,
         filter: &Rule<T>,
         limit: AllOrError,
+        order: &[(FieldId, SortDir)],
     ) -> Result<Question<T, RowOp>, WireError> {
+        let plan = Plan::from(filter.clone());
+        let plan = if order.is_empty() {
+            plan
+        } else {
+            plan.order_by(|_| Q(order))
+        };
         Ok(self
-            .project(filter.clone().into())?
+            .project(plan)?
             .take(limit.max_rows.saturating_add(1))
             .all())
     }
@@ -359,7 +475,7 @@ impl<T: Queryable> Questions for Requests<T, WireLimits> {
             } else {
                 plan.order_by(|_| Q(order.as_slice()))
             };
-            let fields = Projection::resolve::<T>(request.select.as_deref(), &mut rec, false)?;
+            let fields = Projection::resolve::<T>(request.select.as_deref(), &mut rec)?;
             let take = resolve_take(request.take, self.limit)?;
             if request.page || request.cursor.is_some() {
                 if request.order_by.is_empty() {
@@ -480,6 +596,22 @@ pub struct KeyedSelection<T: Queryable> {
     fields: Projection,
     question: Question<T, RowOp>,
     limit: AllOrError,
+    order: Vec<(FieldId, SortDir)>,
+}
+
+impl<T: Queryable> Requests<T, AllOrError> {
+    /// Permit authorized ordering of complete snapshots. Incremental edits stay keyed.
+    pub fn allow_ordering(mut self) -> Self {
+        self.ordering = true;
+        self
+    }
+    /// Override identity with ordered, visible, non-veiled fields. Unselected
+    /// keys appear only in the key tuple. An empty list produces a unit key
+    /// for singleton views. Reconciliation must reject duplicate identities.
+    pub fn with_key_columns(mut self, keys: &[&str]) -> Self {
+        self.key_columns = Some(keys.iter().map(|s| s.to_string()).collect());
+        self
+    }
 }
 
 impl<T: Queryable> Questions for Requests<T, AllOrError> {
@@ -488,7 +620,13 @@ impl<T: Queryable> Questions for Requests<T, AllOrError> {
     const DELIVERY: WireDelivery = WireDelivery::KeyedSnapshot;
 
     fn fields(&self) -> impl Iterator<Item = OfferedField> {
-        schema::fields(T::schema(), self.permit.columns(), Some(Self::DELIVERY))
+        schema::fields_with_keys(
+            T::schema(),
+            self.permit.columns(),
+            Some(Self::DELIVERY),
+            self.key_columns.as_deref(),
+            self.ordering,
+        )
     }
 
     fn describe_tool_with(&self, name: &str, description: &str) -> Value {
@@ -498,17 +636,41 @@ impl<T: Queryable> Questions for Requests<T, AllOrError> {
             name,
             description,
             self.fields(),
-            Some(self.limit),
+            Some((self.limit, self.key_columns.as_deref())),
         )
     }
 
     fn compile(&self, request: &WireQuery) -> Result<KeyedSelection<T>, WireError> {
-        validate(request, Self::DELIVERY)?;
+        validate_options(request, Self::DELIVERY, self.ordering)?;
         let mut rec = DemandRecorder::new(self.permit.columns());
         let filter = compile_user_filter::<T>(request, &mut rec)?;
-        let fields = Projection::resolve::<T>(request.select.as_deref(), &mut rec, true)?;
-        let question = fields.snapshot(&filter, self.limit)?;
+        let order = resolve_sort_specs(T::schema(), &request.order_by, &mut rec)?;
+        for &(id, _) in &order {
+            rec.require(WireColumnDemand {
+                col: T::schema().col(id),
+                usages: &[],
+                veil_refusal: Some(VeilRefusal::AccessDenied(
+                    ColumnUsage::Sort,
+                    "cannot order by a veiled field",
+                )),
+            })?;
+        }
+        let (ids, columns, keys) = resolve_keyed_projection(
+            T::schema(),
+            request.select.as_deref(),
+            &mut rec,
+            self.key_columns.as_deref(),
+        )?;
+        let fields = Projection {
+            ids,
+            columns,
+            keys,
+            implicit: request.select.is_none(),
+            nested: false,
+        };
+        let question = fields.snapshot(&filter, self.limit, &order)?;
         Ok(KeyedSelection {
+            order,
             rule: AuthorizedRule {
                 permit: self.permit.clone(),
                 filter,
@@ -538,7 +700,7 @@ impl<T: Queryable> KeyedSelection<T> {
     pub fn under(mut self, source: &Permit<'static, T>) -> Result<Self, WireError> {
         self.rule.permit = source.and(&self.rule.permit);
         if let Some(fields) = self.narrow(self.rule.permit.columns())? {
-            self.question = fields.snapshot(&self.rule.filter, self.limit)?;
+            self.question = fields.snapshot(&self.rule.filter, self.limit, &self.order)?;
             self.fields = fields;
         }
         Ok(self)
@@ -555,15 +717,8 @@ impl<T: Queryable> KeyedSelection<T> {
         &self,
         router: &mut linqr::router::Router<T>,
     ) -> Result<linqr::router::SubId, WireError> {
-        let permit = &self.rule.permit;
-        check_wire_demands(&self.demands, permit.columns())?;
-        router
-            .subscribe_permitted(permit, &self.rule.filter)
-            .map_err(|err| match err {
-                GuardedError::Denied(denied) => WireError::AccessDenied(denied),
-                GuardedError::Source(eval) => WireError::QueryComplexity(eval.to_string()),
-                other => WireError::QueryComplexity(other.to_string()),
-            })
+        check_wire_demands(&self.demands, self.rule.permit.columns())?;
+        self.rule.subscribe(router)
     }
 
     pub fn columns(&self) -> &[&'static ColumnDef] {
@@ -633,19 +788,117 @@ pub enum Reply<'g, T: Queryable, C, X, A, R, P> {
     Page(P, Cols, Columns<'g, T>, bool),
 }
 
+fn typed_demand(col: &'static ColumnDef) -> WireColumnDemand {
+    WireColumnDemand {
+        col,
+        usages: FILTER_ONLY_USAGES,
+        veil_refusal: Some(VeilRefusal::AccessDenied(
+            ColumnUsage::Filter,
+            "cannot probe a veiled field",
+        )),
+    }
+}
+
+#[doc(hidden)]
+pub struct Lifecycle<M>(M);
+
+impl<I: ?Sized, M: linqr::Observe<()>> linqr::Observe<I> for Lifecycle<M> {
+    const ACTIVE: bool = M::ACTIVE;
+    fn on_start(&mut self, facts: linqr::RunFacts) {
+        self.0.on_start(facts);
+    }
+    fn on_progress(&mut self, p: linqr::Progress) {
+        self.0.on_progress(p);
+    }
+    fn on_finish(&mut self, r: RunReport) {
+        self.0.on_finish(r);
+    }
+    fn on_error(&mut self, e: &dyn fmt::Display, p: linqr::Progress) {
+        self.0.on_error(e, p);
+    }
+    fn on_cancel(&mut self, p: linqr::Progress) {
+        self.0.on_cancel(p);
+    }
+}
+
+// Keep validation failures inside delivery so asynchronous rejection stays lazy.
+#[doc(hidden)]
+pub struct Bound<'g, T: Queryable, P> {
+    answer: &'g PreparedAnswer<T>,
+    permit: P,
+    demands: Result<Vec<WireColumnDemand>, WireError>,
+}
+
+impl<'g, S: linqr::LinqSource<Entity = T>, T: Queryable, D>
+    linqr::exec::AskTarget<S, T, linqr::ir::WholeRow, D> for &'g PreparedAnswer<T>
+where
+    D: Answer<S, Bound<'g, T, Permit<'g, T>>>,
+{
+    type Output = AnswerOf<S, Bound<'g, T, Permit<'g, T>>, D>;
+    fn ask_on(self, source: S, plan: Plan<T>, delivery: D) -> Self::Output {
+        let mut permit = self.permit.clone();
+        let mut demands = Vec::new();
+        plan.visit_columns(false, |id, _| {
+            demands.push(typed_demand(&T::schema().columns[id.0 as usize]))
+        });
+        let demands = if plan.stages().is_empty() {
+            Ok(demands)
+        } else {
+            Rule::try_from(plan)
+                .map(|rule| {
+                    permit = permit.and(&Permit::new(
+                        rule,
+                        linqr::guard::Guard::allow_unclassified(),
+                        (),
+                    ));
+                    demands
+                })
+                .map_err(|_| WireError::UnsupportedOperation {
+                    operation: "non-filter prefix",
+                    delivery: WireDelivery::Answer,
+                })
+        };
+        delivery.answer(
+            source,
+            Bound {
+                answer: self,
+                permit,
+                demands,
+            },
+        )
+    }
+}
+
 macro_rules! dispatch {
-    ($this:ident, $source:ident, $exec:ident) => {{
-        let source = $source.under(&$this.permit).into_owned();
-        let narrowed = $this.narrow(source.columns())?;
-        Ok(match narrowed.as_ref().unwrap_or(&$this.intent) {
-            Intent::Count(q) => Reply::Count(q.clone().$exec(source, ())),
-            Intent::Exists(q) => Reply::Exists(q.clone().$exec(source, ())),
-            Intent::Summary(q, names) => Reply::Summary(q.clone().$exec(source, ()), names.clone()),
-            Intent::Groups(q, names) => Reply::Groups(q.clone().$exec(source, ()), names.clone()),
+    ($bound:ident, $source:ident, $exec:ident, $mon:ident) => {{
+        let source = $source.under($bound.permit).into_owned();
+        let this = $bound.answer;
+        let narrowed = $bound
+            .demands
+            .and_then(|demands| {
+                check_wire_demands(&demands, source.columns())?;
+                this.narrow(source.columns())
+            })
+            .inspect_err(|e| {
+                $mon.on_error(
+                    e,
+                    linqr::monitor::unmonitored_report(linqr::RunFacts::unknown(), 0).progress,
+                )
+            })?;
+        let observer = Lifecycle($mon);
+        Ok(match narrowed.as_ref().unwrap_or(&this.intent) {
+            Intent::Count(q) => Reply::Count(q.clone().$exec(source, observer)),
+            Intent::Exists(q) => Reply::Exists(q.clone().$exec(source, observer)),
+            Intent::Summary(q, names) => {
+                Reply::Summary(q.clone().$exec(source, observer), names.clone())
+            }
+            Intent::Groups(q, names) => {
+                Reply::Groups(q.clone().$exec(source, observer), names.clone())
+            }
             Intent::Rows(q, fields, _) => {
                 let cols = source.columns().clone();
                 Reply::Rows(
-                    q.clone().$exec(source, ()),
+                    q.clone().$exec(source, observer),
                     fields.columns.clone(),
                     cols,
                     fields.nested,
@@ -654,7 +907,7 @@ macro_rules! dispatch {
             Intent::Page(q, fields, ..) => {
                 let cols = source.columns().clone();
                 Reply::Page(
-                    q.clone().$exec(source, ()),
+                    q.clone().$exec(source, observer),
                     fields.columns.clone(),
                     cols,
                     fields.nested,
@@ -751,21 +1004,29 @@ where
     }
 }
 
-type Deferred<'g, T, B, K> = <Question<T, K> as ExecAsync<OwnedRestricted<'g, B>>>::Fut;
+type Deferred<'g, T, B, M, K> =
+    <Question<T, K> as ExecAsync<OwnedRestricted<'g, B>, Lifecycle<M>>>::Fut;
 
-impl<'g, T: Queryable, S, B, E: fmt::Display> ExecSync<S> for &'g PreparedAnswer<T>
+impl<'g, T: Queryable, S, B, E: fmt::Display, M: linqr::Observe<()>, P> ExecSync<S, M>
+    for Bound<'g, T, P>
 where
-    S: Under<&'g Permit<'g, T>, Output = Restricted<'g, B>> + 'g,
+    S: Under<P, Output = Restricted<'g, B>> + 'g,
     B: NarrowScope<Entity = T> + 'g,
     Question<T, RowCount>:
-        ExecSync<OwnedRestricted<'g, B>, Output = usize, Error = GuardedError<E>>,
-    Question<T, Exists>: ExecSync<OwnedRestricted<'g, B>, Output = bool, Error = GuardedError<E>>,
+        ExecSync<OwnedRestricted<'g, B>, Lifecycle<M>, Output = usize, Error = GuardedError<E>>,
+    Question<T, Exists>:
+        ExecSync<OwnedRestricted<'g, B>, Lifecycle<M>, Output = bool, Error = GuardedError<E>>,
     Question<T, Measures<ScalarRow>>:
-        ExecSync<OwnedRestricted<'g, B>, Output = ScalarRow, Error = GuardedError<E>>,
-    Question<T, RowOp>:
-        ExecSync<OwnedRestricted<'g, B>, Output = Vec<ScalarRow>, Error = GuardedError<E>>,
+        ExecSync<OwnedRestricted<'g, B>, Lifecycle<M>, Output = ScalarRow, Error = GuardedError<E>>,
+    Question<T, RowOp>: ExecSync<
+            OwnedRestricted<'g, B>,
+            Lifecycle<M>,
+            Output = Vec<ScalarRow>,
+            Error = GuardedError<E>,
+        >,
     Question<T, PageOp>: ExecSync<
             OwnedRestricted<'g, B>,
+            Lifecycle<M>,
             Output = SeekPage<ScalarRow>,
             Error = GuardedError<SeekError<E>>,
         >,
@@ -774,25 +1035,32 @@ where
     type Output = WireResponse;
     type Error = WireExecError<E>;
 
-    fn exec_sync(self, source: S, _: ()) -> Delivered<WireResponse, E> {
-        let result: Result<Complete<'g, T, E>, WireError> = dispatch!(self, source, exec_sync);
+    fn exec_sync(self, source: S, mut monitor: M) -> Delivered<WireResponse, E> {
+        let result: Result<Complete<'g, T, E>, WireError> =
+            dispatch!(self, source, exec_sync, monitor);
         result?.finish()
     }
 }
 
-impl<'g, T: Queryable, S, B, E: fmt::Display> ExecAsync<S> for &'g PreparedAnswer<T>
+impl<'g, T: Queryable, S, B, E: fmt::Display, M: linqr::Observe<()>, P> ExecAsync<S, M>
+    for Bound<'g, T, P>
 where
-    S: Under<&'g Permit<'g, T>, Output = Restricted<'g, B>> + 'g,
+    S: Under<P, Output = Restricted<'g, B>> + 'g,
     B: NarrowScope<Entity = T> + 'g,
     Question<T, RowCount>:
-        ExecAsync<OwnedRestricted<'g, B>, Output = usize, Error = GuardedError<E>>,
-    Question<T, Exists>: ExecAsync<OwnedRestricted<'g, B>, Output = bool, Error = GuardedError<E>>,
-    Question<T, Measures<ScalarRow>>:
-        ExecAsync<OwnedRestricted<'g, B>, Output = ScalarRow, Error = GuardedError<E>>,
-    Question<T, RowOp>:
-        ExecAsync<OwnedRestricted<'g, B>, Output = Vec<ScalarRow>, Error = GuardedError<E>>,
+        ExecAsync<OwnedRestricted<'g, B>, Lifecycle<M>, Output = usize, Error = GuardedError<E>>,
+    Question<T, Exists>:
+        ExecAsync<OwnedRestricted<'g, B>, Lifecycle<M>, Output = bool, Error = GuardedError<E>>,
+    Question<T, Measures<ScalarRow>>: ExecAsync<OwnedRestricted<'g, B>, Lifecycle<M>, Output = ScalarRow, Error = GuardedError<E>>,
+    Question<T, RowOp>: ExecAsync<
+            OwnedRestricted<'g, B>,
+            Lifecycle<M>,
+            Output = Vec<ScalarRow>,
+            Error = GuardedError<E>,
+        >,
     Question<T, PageOp>: ExecAsync<
             OwnedRestricted<'g, B>,
+            Lifecycle<M>,
             Output = SeekPage<ScalarRow>,
             Error = GuardedError<SeekError<E>>,
         >,
@@ -805,19 +1073,54 @@ where
         Reply<
             'g,
             T,
-            Deferred<'g, T, B, RowCount>,
-            Deferred<'g, T, B, Exists>,
-            Deferred<'g, T, B, Measures<ScalarRow>>,
-            Deferred<'g, T, B, RowOp>,
-            Deferred<'g, T, B, PageOp>,
+            Deferred<'g, T, B, M, RowCount>,
+            Deferred<'g, T, B, M, Exists>,
+            Deferred<'g, T, B, M, Measures<ScalarRow>>,
+            Deferred<'g, T, B, M, RowOp>,
+            Deferred<'g, T, B, M, PageOp>,
         >,
     >;
 
-    fn exec_async(self, source: S, _: ()) -> Self::Fut {
-        Pending((|| dispatch!(self, source, exec_async))())
+    fn exec_async(self, source: S, mut monitor: M) -> Self::Fut {
+        Pending((|| dispatch!(self, source, exec_async, monitor))())
     }
 }
 
+impl<'g, T: Queryable, S, M: linqr::Observe<()>> ExecSync<S, M> for &'g PreparedAnswer<T>
+where
+    Bound<'g, T, &'g Permit<'g, T>>: ExecSync<S, M, Item = ()>,
+{
+    type Item = ();
+    type Output = <Bound<'g, T, &'g Permit<'g, T>> as ExecSync<S, M>>::Output;
+    type Error = <Bound<'g, T, &'g Permit<'g, T>> as ExecSync<S, M>>::Error;
+
+    fn exec_sync(self, source: S, monitor: M) -> Result<(Self::Output, RunReport), Self::Error> {
+        Bound {
+            answer: self,
+            permit: &self.permit,
+            demands: Ok(Vec::new()),
+        }
+        .exec_sync(source, monitor)
+    }
+}
+
+impl<'g, T: Queryable, S, M: linqr::Observe<()>> ExecAsync<S, M> for &'g PreparedAnswer<T>
+where
+    Bound<'g, T, &'g Permit<'g, T>>: ExecAsync<S, M, Item = ()>,
+{
+    type Item = ();
+    type Output = <Bound<'g, T, &'g Permit<'g, T>> as ExecAsync<S, M>>::Output;
+    type Error = <Bound<'g, T, &'g Permit<'g, T>> as ExecAsync<S, M>>::Error;
+    type Fut = <Bound<'g, T, &'g Permit<'g, T>> as ExecAsync<S, M>>::Fut;
+    fn exec_async(self, source: S, monitor: M) -> Self::Fut {
+        Bound {
+            answer: self,
+            permit: &self.permit,
+            demands: Ok(Vec::new()),
+        }
+        .exec_async(source, monitor)
+    }
+}
 /// Choose the output paths of a restricted source before asking for its rows.
 pub trait SelectFields<'g, S: NarrowScope> {
     fn select_fields(self, paths: &[impl AsRef<str>]) -> Result<Fields<'g, S>, WireError>;
@@ -833,7 +1136,6 @@ impl<'g, S: linqr::scoped::OneShotSource + 'g> SelectFields<'g, S> for Restricte
         let fields = Projection::resolve::<<S as NarrowScope>::Entity>(
             Some(paths),
             &mut DemandRecorder::new(self.columns()),
-            false,
         )?;
         Ok(Fields {
             source: self.into_owned(),
@@ -847,7 +1149,6 @@ impl<'g, S: linqr::scoped::ReusableScope + 'g> SelectFields<'g, S> for &Restrict
         let fields = Projection::resolve::<S::Entity>(
             Some(paths),
             &mut DemandRecorder::new(self.columns()),
-            false,
         )?;
         Ok(Fields {
             source: self.clone().into_owned(),
@@ -919,7 +1220,7 @@ impl<T: Queryable> KeyedSelection<T> {
         let Some(fields) = self.narrow(access)? else {
             return Ok((self.question.clone(), self.fields.clone(), self.limit));
         };
-        let q = fields.snapshot(&self.rule.filter, self.limit)?;
+        let q = fields.snapshot(&self.rule.filter, self.limit, &self.order)?;
         Ok((q, fields, self.limit))
     }
 }

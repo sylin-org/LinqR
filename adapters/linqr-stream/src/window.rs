@@ -126,7 +126,7 @@ impl std::error::Error for TimeWindowError {
     }
 }
 
-fn validate_window_micros(window: Duration) -> Result<i64, TimeWindowError> {
+pub(crate) fn validate_window_micros(window: Duration) -> Result<i64, TimeWindowError> {
     if window.is_zero() || !window.subsec_nanos().is_multiple_of(1_000) {
         return Err(TimeWindowError::InvalidWindow(window));
     }

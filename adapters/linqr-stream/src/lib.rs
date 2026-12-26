@@ -36,6 +36,8 @@ mod changes;
 pub use changes::{Changes, Follow, Following};
 mod keyed;
 pub use keyed::{CompleteSnapshot, KeyedChange, KeyedEdit, KeyedError, KeyedView, Track};
+mod sustained;
+pub use sustained::{Sustained, SustainedAlerts, SustainedMatch, SustainedTracker};
 mod window;
 use futures_core::Stream;
 use linqr::exec::AsyncAdapter;

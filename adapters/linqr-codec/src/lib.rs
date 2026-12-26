@@ -34,7 +34,7 @@ pub mod wire;
 
 pub use cache::{HotCodecCache, HotCodecStats, ScopedCodecCache};
 pub use tokenizer::{Token, tokenize};
-pub use wire::WireFormat;
+pub use wire::{WireFormat, WireFraming};
 
 use linqr::entity::{ColType, Queryable, Schema};
 use linqr_wire::{OfferedField, Questions, WireDelivery, WireError, WireQuery};

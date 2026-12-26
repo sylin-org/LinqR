@@ -35,13 +35,13 @@ use linqr_stream::Feed;
 use std::path::{Path, PathBuf};
 
 pub use linqr_stream::FeedError;
-pub use scan::{DeltaStream, FsSignals, Input};
+pub use scan::{DeltaStream, FsSignals, Input, PathSignals};
 pub use source::FsCursor;
 
 pub mod prelude {
     pub use crate::{
         Change, ChangeKind, DeltaStream, Deltas, Entries, EntryKind, ExplicitPathMatches,
-        FileChanges, FileEntry, FileSystem, FsSignals, PathMatches, ScopedEntries, fs,
+        FileChanges, FileEntry, FileSystem, FsSignals, PathMatches, PathSignals, ScopedEntries, fs,
     };
     pub use linqr::prelude::*;
 }
@@ -211,6 +211,12 @@ impl ScopedEntries {
 }
 
 impl FileSystem {
+    /// Subscribe to one literal file name, even before its first creation.
+    /// The parent must exist. Re-read the file on each coalesced signal.
+    pub fn file_signals(self, path: impl AsRef<Path>) -> Result<PathSignals, FeedError> {
+        scan::subscribe_file(path.as_ref())
+    }
+
     /// Descendants of a literal directory, excluding the root itself.
     pub fn entries(self, root: impl AsRef<Path>) -> Entries {
         Entries::in_dir(root)

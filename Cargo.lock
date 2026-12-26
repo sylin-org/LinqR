@@ -2133,6 +2133,8 @@ name = "linqr-tracing"
 version = "0.2.0"
 dependencies = [
  "linqr",
+ "linqr-wire",
+ "serde_json",
  "tracing",
 ]
 

@@ -20,6 +20,7 @@ use std::sync::Arc;
 pub struct TracingMonitor {
     operation: Arc<str>,
     emit_progress: bool,
+    kinds_only: bool,
 }
 
 impl TracingMonitor {
@@ -28,12 +29,19 @@ impl TracingMonitor {
         Self {
             operation: Arc::from(operation.into()),
             emit_progress: false,
+            kinds_only: false,
         }
     }
 
     /// Enables or disables `DEBUG`-level `linqr.progress` events during row streaming.
     pub fn with_progress_events(mut self, enabled: bool) -> Self {
         self.emit_progress = enabled;
+        self
+    }
+
+    /// Emit a static error kind without formatting potentially sensitive errors.
+    pub fn with_error_kinds_only(mut self, enabled: bool) -> Self {
+        self.kinds_only = enabled;
         self
     }
 
@@ -84,7 +92,13 @@ impl TracingMonitor {
         });
 
         let op_error = Arc::clone(&self.operation);
+        let kinds_only = self.kinds_only;
         monitor = monitor.on_error(move |err, progress| {
+            if kinds_only {
+                tracing::warn!(target: "linqr", event = "linqr.error", operation = %op_error,
+                    yielded = progress.yielded, seen = progress.seen, error_kind = "error");
+                return;
+            }
             tracing::warn!(
                 target: "linqr",
                 event = "linqr.error",
@@ -226,5 +240,81 @@ mod tests {
         assert!(recorded.iter().any(|e| e.get("event").map(String::as_str)
             == Some("linqr.cancel")
             && e.get("operation").map(String::as_str) == Some("items.stream")));
+    }
+
+    #[test]
+    fn wire_telemetry_never_formats_rows_or_denial_details() {
+        use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Permit, Veil};
+        use linqr::ir::ColumnDef;
+        use linqr_wire::{Questions, WireLimits, WireQuery, WireResponse};
+        const SECRET: &str = "sentinel-never-trace";
+        #[derive(Clone, Queryable)]
+        struct Message {
+            id: i64,
+            body: String,
+        }
+        struct Privacy(bool);
+        impl GuardContributor<()> for Privacy {
+            fn check_column(&self, c: &ColumnDef, _: ColumnUsage, _: &()) -> AccessDecision {
+                if self.0 && c.path == ["body"] {
+                    AccessDecision::Deny(SECRET.into())
+                } else {
+                    AccessDecision::Abstain
+                }
+            }
+            fn veil(&self, c: &ColumnDef, _: &()) -> Option<Veil<()>> {
+                if c.path == ["body"] {
+                    Some(|_, _| "masked".into())
+                } else {
+                    None
+                }
+            }
+        }
+        let sub = CaptureSubscriber::default();
+        let events = Arc::clone(&sub.events);
+        tracing::subscriber::with_default(sub, || {
+            let rows = vec![Message {
+                id: 1,
+                body: SECRET.into(),
+            }];
+            let query: WireQuery =
+                serde_json::from_value(serde_json::json!({"select":["body"]})).unwrap();
+            let prepared = Permit::<Message>::unrestricted()
+                .answers(WireLimits::default())
+                .compile(&query)
+                .unwrap();
+            let monitor = || {
+                TracingMonitor::new("op")
+                    .with_progress_events(true)
+                    .with_error_kinds_only(true)
+                    .monitor()
+            };
+            let (answer, _) = rows.observe(monitor()).ask(&prepared).unwrap();
+            assert!(matches!(answer,WireResponse::Rows(r) if r[0]["body"]==SECRET));
+            for deny in [false, true] {
+                let permit =
+                    Permit::from_guard(Guard::allow_unclassified().with(Privacy(deny)), ());
+                let result = rows.under(&permit).observe(monitor()).ask(&prepared);
+                if deny {
+                    assert_eq!(result.unwrap_err().kind_label(), "access_denied");
+                } else {
+                    assert!(
+                        matches!(result.unwrap().0,WireResponse::Rows(r) if r[0]["body"]=="masked")
+                    );
+                }
+            }
+        });
+        let events = events.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["event"] == "linqr.finish")
+                .count(),
+            2
+        );
+        assert!(events.iter().any(|e| e["event"] == "linqr.error"
+            && e["error_kind"] == "error"
+            && !e.contains_key("error")));
+        assert!(!format!("{events:?}").contains(SECRET));
     }
 }

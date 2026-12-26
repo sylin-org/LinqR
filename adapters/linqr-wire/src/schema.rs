@@ -37,11 +37,22 @@ pub(crate) fn fields(
     access: &dyn ColumnAccess,
     delivery: Option<WireDelivery>,
 ) -> impl Iterator<Item = OfferedField> {
+    fields_with_keys(schema, access, delivery, None, false)
+}
+
+pub(crate) fn fields_with_keys(
+    schema: &'static Schema,
+    access: &dyn ColumnAccess,
+    delivery: Option<WireDelivery>,
+    host: Option<&[String]>,
+    ordering: bool,
+) -> impl Iterator<Item = OfferedField> {
     let available = delivery != Some(WireDelivery::KeyedSnapshot)
         || compile::resolve_keyed_projection(
             schema,
             None::<&[&str]>,
             &mut compile::DemandRecorder::new(access),
+            host,
         )
         .is_ok();
     schema.columns.iter().filter_map(move |col| {
@@ -51,6 +62,9 @@ pub(crate) fn fields(
         let filter = access.allows(col, ColumnUsage::Filter);
         let sort = match delivery {
             None => true,
+            Some(WireDelivery::KeyedSnapshot) if ordering => {
+                !access.veils(col) && !matches!(col.ty, ColType::Vector(_) | ColType::Array(_))
+            }
             Some(WireDelivery::Answer) => !matches!(col.ty, ColType::Vector(_) | ColType::Array(_)),
             _ => false,
         } && access.allows(col, ColumnUsage::Sort);
@@ -481,29 +495,6 @@ pub(crate) fn describe_answers(
         }
     });
 
-    let build_order_def = |allowed: Vec<Value>| {
-        if allowed.is_empty() {
-            json!({
-                "type": "array",
-                "maxItems": 0,
-                "items": false
-            })
-        } else {
-            json!({
-                "type": "array",
-                "maxItems": allowed.len(),
-                "items": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["field"],
-                    "properties": {
-                        "field": { "type": "string", "enum": allowed },
-                        "dir": { "type": "string", "enum": ["asc", "desc"], "default": "asc" }
-                    }
-                }
-            })
-        }
-    };
     let can_page = !schema.key.is_empty()
         && schema
             .key
@@ -783,23 +774,51 @@ pub(crate) fn describe_answers(
     })
 }
 
+fn build_order_def(allowed: Vec<Value>) -> Value {
+    if allowed.is_empty() {
+        json!({
+            "type": "array",
+            "maxItems": 0,
+            "items": false
+        })
+    } else {
+        json!({
+            "type": "array",
+            "maxItems": allowed.len(),
+            "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["field"],
+                "properties": {
+                    "field": { "type": "string", "enum": allowed },
+                    "dir": { "type": "string", "enum": ["asc", "desc"], "default": "asc" }
+                }
+            }
+        })
+    }
+}
+
 pub(crate) fn describe_filter(
     entity_name: &'static str,
     schema: &'static linqr::entity::Schema,
     tool_name: &str,
     description: &str,
     fields: impl Iterator<Item = OfferedField>,
-    complete: Option<AllOrError>,
+    complete: Option<(AllOrError, Option<&[String]>)>,
 ) -> Value {
     let mut branches = Vec::new();
     let mut projects = Vec::new();
+    let mut sorts = Vec::new();
     let columns = fields.inspect(|field| {
         let name = field_name(field.column);
         if field.filter {
             branches.extend(filter_branches_for_column(field.column, &name));
         }
         if field.project {
-            projects.push(Value::String(name));
+            projects.push(Value::String(name.clone()));
+        }
+        if field.sort {
+            sorts.push(Value::String(name));
         }
     });
     let entity = entity_schema(entity_name, columns);
@@ -811,7 +830,7 @@ pub(crate) fn describe_filter(
         "$defs": { "filter": build_filter_def(branches) },
         "x-linqr-entity": entity
     });
-    if let Some(AllOrError { max_rows }) = complete {
+    if let Some((AllOrError { max_rows }, host)) = complete {
         // A usable key always contributes at least one projected field.
         let available = !projects.is_empty();
         input["x-linqr-max-rows"] = json!(max_rows);
@@ -820,18 +839,26 @@ pub(crate) fn describe_filter(
             input["description"] = json!(format!(
                 "Return every matching row with its key. If more than {max_rows} match, the entire read fails."
             ));
-            let keys: Vec<_> = schema
-                .key
-                .iter()
-                .map(|&id| field_name(schema.col(id)))
-                .collect();
             let mut select = build_select_schema(projects);
-            select["minItems"] = json!(keys.len());
-            select["allOf"] = Value::Array(
-                keys.iter()
-                    .map(|k| json!({ "contains": { "const": k } }))
-                    .collect(),
-            );
+            let keys = if let Some(keys) = host {
+                keys.to_vec()
+            } else {
+                let keys: Vec<_> = schema
+                    .key
+                    .iter()
+                    .map(|&id| field_name(schema.col(id)))
+                    .collect();
+                select["minItems"] = json!(keys.len());
+                select["allOf"] = Value::Array(
+                    keys.iter()
+                        .map(|k| json!({"contains":{"const":k}}))
+                        .collect(),
+                );
+                keys
+            };
+            if !sorts.is_empty() {
+                input["properties"]["order_by"] = build_order_def(sorts);
+            }
             input["properties"]["select"] = select;
             input["x-linqr-key-fields"] = json!(keys);
         } else {
