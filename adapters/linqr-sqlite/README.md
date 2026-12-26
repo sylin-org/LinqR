@@ -74,6 +74,40 @@ assert_eq!(read.table().sum(|s| s.value)?, 11);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
+### Add optional fields to an existing log
+
+`open_history` creates a missing table and requires an exact match on reopen.
+`open_history_readonly` requires an existing, matching table and never creates,
+alters or trims it. To keep older observations when a new release starts recording
+a unit, put the optional field last and opt in on the writable open.
+
+```rust
+use linqr::prelude::*;
+use linqr_sqlite::{HistoryRetention::MaxRows, HistorySchemaPolicy::AdditiveNullable, Sqlite};
+
+#[derive(Queryable)]
+struct Sample { id: i64, value: i64 }
+#[derive(Queryable)]
+struct WithUnit { id: i64, value: i64, unit: Option<String> }
+
+let db = Sqlite::in_memory()?.blocking();
+let old = db.open_history::<Sample>("samples", MaxRows(100))?;
+old.append(&[Sample { id: 1, value: 4 }])?;
+
+let log = db.open_history_with_policy::<WithUnit>("samples", MaxRows(100), AdditiveNullable)?;
+log.append(&[WithUnit { id: 1, value: 5, unit: Some("ms".into()) }])?;
+let units = log.table().order_by(|s| s.value).select(|s| s.unit).all()?;
+assert_eq!(units, [None, Some("ms".into())]);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Every stored column must match in name, order, declared SQLite type and
+nullability. LinqR refuses removed or renamed columns, new required fields,
+changes to the `_linqr_seq` rowid key and unique indexes. Each trailing nullable
+field gets one `ALTER TABLE … ADD COLUMN`. Those statements and the retention
+trim share a savepoint, so a failed trim also rolls back the schema change.
+After an upgrade, an older type will fail the schema check on reopen.
+
 ## Documentation
 
 [API docs](https://docs.rs/linqr-sqlite) · [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) ·

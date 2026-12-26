@@ -324,7 +324,7 @@ move out of the result. Buffered document readers use the same
 
 ### Ordering and selecting buffered rows
 
-The [stable sorter](../core/linqr/src/ir/eval.rs) evaluates keys in encounter
+The [stable sorter](../core/linqr/src/ir/eval/pipeline.rs) evaluates keys in encounter
 order into one flat vector. It sorts the input positions, then follows the
 cycles of that permutation to reorder the original slice. Ties preserve the
 order at the start of this sort. If a key fails, the slice is still intact.
@@ -342,7 +342,7 @@ order can pass the completed rows through unchanged.
 
 ### Borrowing expression inputs
 
-[`FieldValue`](../core/linqr/src/ir/eval.rs) lets an expression read a borrowed
+[`FieldValue`](../core/linqr/src/ir/eval/mod.rs) lets an expression read a borrowed
 scalar, a native text or byte slice, or an owned scalar. Its constructors put
 text and bytes in the same representation regardless of ownership. A hash join
 can index an owned key and find it with a slice borrowed from another input.
@@ -367,7 +367,7 @@ a field still request two reads. The evaluator keeps no per-row value cache.
 
 ### Who owns the output?
 
-The [row assembler](../core/linqr/src/ir/eval.rs) uses the same rule for
+The [row assembler](../core/linqr/src/ir/eval/aggregate.rs) uses the same rule for
 group keys, completed group slots and federated join fields. When a result
 keeps the existing cells in order, it can truncate the row or append computed
 values. For example, `(g.key(), g.count())` can extend the key vector itself.
@@ -384,7 +384,7 @@ need independent copies. The right side can serve other matches and chunks,
 so the join copies its output cells. A completed group batch can pass directly
 to projection in the physical evaluator.
 
-[`FromRow`](../core/linqr/src/entity.rs) drains owned scalar buffers through
+[`FromRow`](../core/linqr/src/entity/row.rs) drains owned scalar buffers through
 the ordinary typed decoder. A dynamic `ScalarRow` takes the vector itself.
 The collection executor reserves the projected width before filling each
 row. A borrowed entity and an adapter field reader still supply their own
@@ -402,7 +402,7 @@ The plan visits each input with its own expression arena, including semi-joins i
 
 The [physical input plan](../storage/linqr-store/src/plan/inputs.rs) pairs each adapter's access strategy with the columns its evaluator needs. It marks expressions used by the surviving stages and terminal, then walks each expression arena backwards. Shared expressions contribute their fields once. A discarded sort adds no fields. A sort that determines the first observable arithmetic error still contributes its keys. Join and membership keys, mandatory scopes and checked projections participate even when absent from the result.
 
-Each input’s `demanded_columns` bounds what the adapter fetches. The [expression evaluator](../core/linqr/src/ir/eval.rs) decides which of those fields to convert for each row. For example, a query that filters on `active` and selects `if preferred { email } else { phone }` may fetch all four columns. A rejected row needs only `active`. An accepted row reads `preferred` and one contact field. Repeated field references can repeat conversion. The evaluator keeps no decoded field cache.
+Each input’s `demanded_columns` bounds what the adapter fetches. The [expression evaluator](../core/linqr/src/ir/eval/mod.rs) decides which of those fields to convert for each row. For example, a query that filters on `active` and selects `if preferred { email } else { phone }` may fetch all four columns. A rejected row needs only `active`. An accepted row reads `preferred` and one contact field. Repeated field references can repeat conversion. The evaluator keeps no decoded field cache.
 
 The fused evaluator can borrow typed entities and scalar rows or consume rows as an adapter decodes them. Filters and windows feed each selected row directly to the projection, count, aggregate or first group fold. A plain count reads no fields. A count over a checked projection evaluates `projection_checks` before adding the contribution of a row or a run of identical operands. An existence request stops after its first accepted row, subject to earlier operations that must finish.
 
@@ -473,7 +473,7 @@ In the example above, a summary of A’s fields sees 32 consecutive copies of th
 
 The evaluator finds the last branch required by the aggregate operands and checked projections, or by the keys and operands of the first group. It uses the same expression walk that determines which fields an adapter fetches. Any intervening filter, sort or membership check keeps the ordinary row scan. Each completed group contributes one row to the next stage.
 
-The [shared accumulator](../core/linqr/src/ir/eval.rs) adds the multiplicity to counts, scales integer contributions to sums and means, and compares a repeated minimum or maximum once. Null operands contribute only to the row count. Floating-point and Decimal sums and non-integer means still perform each arithmetic step in order. For multiple measures, the accumulator checks the first row before applying the remaining copies, so a later overflow cannot hide an earlier expression error.
+The [shared accumulator](../core/linqr/src/ir/eval/aggregate.rs) adds the multiplicity to counts, scales integer contributions to sums and means, and compares a repeated minimum or maximum once. Null operands contribute only to the row count. Floating-point and Decimal sums and non-integer means still perform each arithmetic step in order. For multiple measures, the accumulator checks the first row before applying the remaining copies, so a later overflow cannot hide an earlier expression error.
 
 Error order determines where buffering matters. If the first selected row overflows in a projection and the next row fails its filter, the projection error wins. A sort between the filter and projection must finish consuming its input first, so the filter error wins. Filters on completed group slots finish before the next fold or projection.
 

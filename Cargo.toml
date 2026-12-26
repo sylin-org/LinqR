@@ -28,7 +28,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 repository = "https://github.com/sylin-org/LinqR"
@@ -42,25 +42,25 @@ unsafe_code = "forbid"
 
 [workspace.dependencies]
 linqr-live = { path = "integration/live" }
-linqr = { path = "core/linqr", version = "=0.2.0", default-features = false }
-linqr-macros = { path = "core/linqr-macros", version = "=0.2.0" }
-linqr-fixture = { path = "core/linqr-fixture", version = "=0.2.0" }
-linqr-store = { path = "storage/linqr-store", version = "=0.2.0", default-features = false }
-linqr-store-macros = { path = "storage/linqr-store-macros", version = "=0.2.0" }
-linqr-conformance = { path = "storage/linqr-conformance", version = "=0.2.0" }
-linqr-sqlite = { path = "adapters/linqr-sqlite", version = "=0.2.0" }
-linqr-sqlx = { path = "adapters/linqr-sqlx", version = "=0.2.0" }
-linqr-jsondoc = { path = "adapters/linqr-jsondoc", version = "=0.2.0" }
-linqr-mongodb = { path = "adapters/linqr-mongodb", version = "=0.2.0" }
-linqr-parquet = { path = "adapters/linqr-parquet", version = "=0.2.0" }
-linqr-qdrant = { path = "adapters/linqr-qdrant", version = "=0.2.0" }
-linqr-redb = { path = "adapters/linqr-redb", version = "=0.2.0" }
-linqr-fs = { path = "adapters/linqr-fs", version = "=0.2.0" }
-linqr-stream = { path = "adapters/linqr-stream", version = "=0.2.0" }
-linqr-cedar = { path = "adapters/linqr-cedar", version = "=0.2.0" }
-linqr-garde = { path = "adapters/linqr-garde", version = "=0.2.0" }
-linqr-wire = { path = "adapters/linqr-wire", version = "=0.2.0" }
-linqr-codec = { path = "adapters/linqr-codec", version = "=0.2.0" }
+linqr = { path = "core/linqr", version = "=0.3.0", default-features = false }
+linqr-macros = { path = "core/linqr-macros", version = "=0.3.0" }
+linqr-fixture = { path = "core/linqr-fixture", version = "=0.3.0" }
+linqr-store = { path = "storage/linqr-store", version = "=0.3.0", default-features = false }
+linqr-store-macros = { path = "storage/linqr-store-macros", version = "=0.3.0" }
+linqr-conformance = { path = "storage/linqr-conformance", version = "=0.3.0" }
+linqr-sqlite = { path = "adapters/linqr-sqlite", version = "=0.3.0" }
+linqr-sqlx = { path = "adapters/linqr-sqlx", version = "=0.3.0" }
+linqr-jsondoc = { path = "adapters/linqr-jsondoc", version = "=0.3.0" }
+linqr-mongodb = { path = "adapters/linqr-mongodb", version = "=0.3.0" }
+linqr-parquet = { path = "adapters/linqr-parquet", version = "=0.3.0" }
+linqr-qdrant = { path = "adapters/linqr-qdrant", version = "=0.3.0" }
+linqr-redb = { path = "adapters/linqr-redb", version = "=0.3.0" }
+linqr-fs = { path = "adapters/linqr-fs", version = "=0.3.0" }
+linqr-stream = { path = "adapters/linqr-stream", version = "=0.3.0" }
+linqr-cedar = { path = "adapters/linqr-cedar", version = "=0.3.0" }
+linqr-garde = { path = "adapters/linqr-garde", version = "=0.3.0" }
+linqr-wire = { path = "adapters/linqr-wire", version = "=0.3.0" }
+linqr-codec = { path = "adapters/linqr-codec", version = "=0.3.0" }
 mongodb = "3.11"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

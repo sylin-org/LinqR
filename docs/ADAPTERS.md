@@ -349,8 +349,8 @@ Add both as `[dev-dependencies]`:
 
 ```toml
 [dev-dependencies]
-linqr-conformance = "0.2"
-linqr-fixture = "0.2"
+linqr-conformance = "0.3"
+linqr-fixture = "0.3"
 ```
 
 Implement `StoreFixture` (sync) or `AsyncStoreFixture` (async) on a disposable

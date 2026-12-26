@@ -1841,7 +1841,7 @@ dependencies = [
 
 [[package]]
 name = "linqr"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "jiff 1.1.1",
@@ -1855,7 +1855,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-cedar"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cedar-policy",
  "cedar-policy-core",
@@ -1865,7 +1865,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-codec"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "linqr",
  "linqr-wire",
@@ -1875,7 +1875,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-conformance"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "linqr",
  "linqr-fixture",
@@ -1885,7 +1885,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-doc-tests"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1910,7 +1910,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-edition-2021"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "linqr",
  "linqr-store",
@@ -1918,14 +1918,14 @@ dependencies = [
 
 [[package]]
 name = "linqr-fixture"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "linqr",
 ]
 
 [[package]]
 name = "linqr-fs"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-core",
  "futures-util",
@@ -1938,7 +1938,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-garde"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "garde",
  "linqr",
@@ -1946,7 +1946,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-integration"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -1977,7 +1977,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-jsondoc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "linqr",
  "linqr-conformance",
@@ -1987,7 +1987,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-live"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "linqr",
  "linqr-mongodb",
@@ -2000,7 +2000,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-macros"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2009,7 +2009,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-mongodb"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "futures-core",
@@ -2024,7 +2024,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-parquet"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -2041,7 +2041,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-qdrant"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "linqr",
  "linqr-conformance",
@@ -2056,7 +2056,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-redb"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "linqr",
  "linqr-conformance",
@@ -2070,7 +2070,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-sqlite"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "linqr",
@@ -2083,7 +2083,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-sqlx"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "futures-core",
@@ -2100,7 +2100,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "linqr",
  "linqr-fixture",
@@ -2110,7 +2110,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-store-macros"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2119,7 +2119,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-stream"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-channel",
  "futures-core",
@@ -2130,7 +2130,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-tracing"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "linqr",
  "linqr-wire",
@@ -2140,7 +2140,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-wire"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "linqr",
  "proptest",

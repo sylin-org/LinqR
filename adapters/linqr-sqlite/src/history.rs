@@ -14,6 +14,16 @@ pub enum HistoryRetention {
     Unbounded,
 }
 
+/// Which changes a writable open may make to an existing history table.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum HistorySchemaPolicy {
+    /// Require an exact match, as in [`SqliteDriver::open_history`].
+    #[default]
+    Strict,
+    /// Append only trailing nullable columns. Existing rows read them as `None`.
+    AdditiveNullable,
+}
+
 /// A managed append handle. Entity keys may repeat, so they do not uniquely
 /// identify observations for cursor pagination or keyed reconciliation.
 pub struct HistoryTable<F, T> {
@@ -69,7 +79,13 @@ fn columns<T: Queryable>() -> Result<Vec<Column>, StorageError> {
         .collect()
 }
 
-fn verify(conn: &Connection, quoted: &str, columns: &[Column]) -> Result<(), StorageError> {
+// Return only the suffix that may be added, after checking the entire stored schema.
+fn verify<'a>(
+    conn: &Connection,
+    quoted: &str,
+    columns: &'a [Column],
+    policy: HistorySchemaPolicy,
+) -> Result<&'a [Column], StorageError> {
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_xinfo({quoted})"))
         .map_err(engine)?;
@@ -80,9 +96,10 @@ fn verify(conn: &Connection, quoted: &str, columns: &[Column]) -> Result<(), Sto
         ty: "INTEGER",
         required: false,
     };
-    for (index, col) in std::iter::once(&seq).chain(columns).enumerate() {
-        let Some(row) = rows.next().map_err(engine)? else {
-            return Err(refusal("history table or required column is missing"));
+    let mut expected = std::iter::once(&seq).chain(columns).enumerate();
+    while let Some(row) = rows.next().map_err(engine)? {
+        let Some((index, col)) = expected.next() else {
+            return Err(refusal("unexpected history column"));
         };
         if row.get::<_, String>(1).map_err(engine)? != col.name
             || row.get::<_, String>(2).map_err(engine)? != col.ty
@@ -95,8 +112,16 @@ fn verify(conn: &Connection, quoted: &str, columns: &[Column]) -> Result<(), Sto
             ));
         }
     }
-    if rows.next().map_err(engine)?.is_some() {
-        return Err(refusal("unexpected history column"));
+    let missing = match expected.next() {
+        None => &[][..],
+        Some((0, _)) => return Err(refusal("history table or sequence is missing")),
+        Some((index, _)) => &columns[index - 1..],
+    };
+    if !missing.is_empty() && policy == HistorySchemaPolicy::Strict {
+        return Err(refusal("history column is missing"));
+    }
+    if missing.iter().any(|c| c.required) {
+        return Err(refusal("new history columns must be nullable"));
     }
     // A unique index would silently restore live-entity uniqueness. A separate
     // primary-key index also indicates the sequence is not a rowid alias.
@@ -109,7 +134,7 @@ fn verify(conn: &Connection, quoted: &str, columns: &[Column]) -> Result<(), Sto
             return Err(refusal("history cannot have unique indexes"));
         }
     }
-    Ok(())
+    Ok(missing)
 }
 
 pub(crate) fn trim(conn: &Connection, name: &str, cap: Option<i64>) -> Result<(), StorageError> {
@@ -131,6 +156,17 @@ where
         name: impl Into<String>,
         retention: HistoryRetention,
     ) -> Result<HistoryTable<F, T>, StorageError> {
+        self.open_history_with_policy(name, retention, HistorySchemaPolicy::Strict)
+    }
+
+    /// Create a history table or check it against `T` using the given schema policy.
+    /// Column additions and retention share one savepoint. Any failure rolls back both.
+    pub fn open_history_with_policy<T: Queryable>(
+        &self,
+        name: impl Into<String>,
+        retention: HistoryRetention,
+        policy: HistorySchemaPolicy,
+    ) -> Result<HistoryTable<F, T>, StorageError> {
         let cap = match retention {
             HistoryRetention::Unbounded => None,
             HistoryRetention::MaxRows(n) => Some(
@@ -140,7 +176,7 @@ where
                     .ok_or_else(|| refusal("history capacity must be in 1..=i64::MAX"))?,
             ),
         };
-        self.history(name.into(), cap, false)
+        self.history(name.into(), cap, Some(policy))
     }
 
     /// Verify an existing table without creating or evicting any observations.
@@ -148,14 +184,14 @@ where
         &self,
         name: impl Into<String>,
     ) -> Result<HistoryTable<F, T>, StorageError> {
-        self.history(name.into(), None, true)
+        self.history(name.into(), None, None)
     }
 
     fn history<T: Queryable>(
         &self,
         name: String,
         cap: Option<i64>,
-        readonly: bool,
+        writable: Option<HistorySchemaPolicy>,
     ) -> Result<HistoryTable<F, T>, StorageError> {
         if name.is_empty() || name.contains('\0') {
             return Err(refusal("invalid history table name"));
@@ -163,8 +199,14 @@ where
         let cols = columns::<T>()?;
         let table = quote_ident(&name);
         self.with_connection(|conn| {
-            if readonly {
-                return verify(conn, &table, &cols);
+            let Some(policy) = writable else {
+                verify(conn, &table, &cols, HistorySchemaPolicy::Strict)?;
+                return Ok(());
+            };
+            if conn.is_readonly(rusqlite::MAIN_DB).map_err(engine)? {
+                return Err(refusal(
+                    "cannot open writable history on a read-only database",
+                ));
             }
             let tx = conn.savepoint().map_err(engine)?;
             let mut defs = vec![format!("{SEQ} INTEGER PRIMARY KEY AUTOINCREMENT")];
@@ -181,7 +223,14 @@ where
                 defs.join(", ")
             ))
             .map_err(engine)?;
-            verify(&tx, &table, &cols)?;
+            for col in verify(&tx, &table, &cols, policy)? {
+                let column = quote_ident(&col.name);
+                tx.execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN {column} {}", col.ty),
+                    [],
+                )
+                .map_err(engine)?;
+            }
             trim(&tx, &name, cap)?;
             tx.commit().map_err(engine)
         })??;
@@ -189,7 +238,7 @@ where
             driver: self.clone(),
             name,
             cap,
-            readonly,
+            readonly: writable.is_none(),
             entity: PhantomData,
         })
     }

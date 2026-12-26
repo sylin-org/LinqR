@@ -5,7 +5,9 @@
   </picture>
 </h1>
 
-<p align="center">Ask the same question of a Rust collection or a database. Follow the answer as it changes.</p>
+<p align="center">Write a typed query in Rust. Run it on a vector or a database, then follow the answer as it changes.</p>
+
+## 80% · Typed Rust queries
 
 How many open tickets still need an owner?
 
@@ -15,17 +17,11 @@ let now = tickets.query(|t| t.open && t.assignee.is_none()).count()?;
 // result: 2
 ```
 
-[From five numbers to a live monitor](docs/wiki/From-five-numbers-to-a-live-monitor.md) · [Run the ticket example](docs/wiki/Run-the-example.md) · [Try SQLite](docs/wiki/Follow-a-count.md) · [Find a recipe](docs/SCENARIOS.md) · [Coming from .NET?](docs/LINQ-COMPARISON.md)
-
-## Which tickets are they?
-
 ```sh
 cargo add linqr
 ```
 
-To run against this checkout, [use local paths](docs/COMPATIBILITY.md#using-this-checkout) for all LinqR crates.
-
-Derive `Queryable` on your Rust type. The examples use four tickets in a `Vec<Ticket>`.
+Derive `Queryable` on your row type. The examples use a `Vec<Ticket>` with four rows.
 
 <!-- example: ticket -->
 ```rust
@@ -42,19 +38,20 @@ struct Ticket { id: i64, open: bool, assignee: Option<String>, points: i64 }
 | 43 | Yes | None | 13 |
 | 44 | No | None | 21 |
 
-Give the rule a name when the queue and dashboard both need it.
+[Run the ticket example](docs/wiki/Run-the-example.md) · [Use local paths](docs/COMPATIBILITY.md#using-this-checkout) · [Coming from .NET?](docs/LINQ-COMPARISON.md)
+
+### Which tickets should we pick up first?
+
+Save the filter as a `Rule` and put the smallest estimate first. The ticket ID breaks ties.
 
 <!-- example: readme_queue -->
 ```rust
 let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
-let queue = waiting.on(&tickets).select(|t| t.id).all()?;
+let queue = waiting.on(&tickets).order_by(|t| (t.points, t.id)).select(|t| t.id).all()?;
 // result: [41, 43]
 ```
 
-Use `waiting.matches(&ticket)?` to check one ticket or `tickets.every(waiting.test())?` to check them all.
-
-How much work is waiting? Save the count and total points as one question.
-Ask it across the full queue and again for tickets worth at least eight points.
+Use `waiting.matches(&ticket)?` to check a single ticket. For the dashboard, save the count and sum together with `aggregate`. Each call to `ask` reads the current rows.
 
 <!-- example: readme_totals -->
 ```rust
@@ -64,38 +61,43 @@ let large = Ticket::rule(|t| t.points >= 8);
 let visible = tickets.under(&large).ask(&workload)?;
 ```
 
-`overall` is `(2, 16)`. Only ticket 43 meets the minimum, so `visible` is `(1, 13)`.
+The queue has two tickets worth 16 points in total. Only ticket 43 meets the eight-point minimum, so `visible` is `(1, 13)`.
 
-[Rank tickets](docs/wiki/Build-a-queue.md) · [Group by owner](docs/SCENARIOS.md#5-how-is-open-work-split-between-owners) · [Count and sum together](docs/SCENARIOS.md#9-count-the-backlog-and-its-points-in-one-result)
+### How is the open work split?
 
-## Following a stream
+<!-- example: readme_groups -->
+```rust
+let by_owner = tickets.query(|t| t.open)
+    .group_by(|t| t.assignee)
+    .select(|g| (g.key(), g.points.sum()))
+    .all()?;
+```
 
-Save the count to read it from SQLite and follow it as tickets change.
+Jo has 8 points. The other 16 have no owner. Ticket 44 is closed, so its 21 points never enter either group.
+
+### Run the same query on SQLite
+
+Add [`linqr-sqlite`](adapters/linqr-sqlite/README.md) and put the four tickets in an in-memory database. The worker runs the query when you await the result.
 
 <!-- example: readme_database -->
 ```rust
-use linqr_stream::Follow;
+use linqr_sqlite::Sqlite;
+
+let db = Sqlite::in_memory()?;
+let table = db.create_table::<Ticket>()?;
+db.insert(&tickets)?;
 
 let count = waiting.count();
 let stored = table.ask(&count).await?;
-let mut updates = table.follow(signals).ask(&count);
+assert_eq!(stored, now);
+assert_eq!(table.ask(&workload).await?, overall);
 ```
 
-SQLite returns `2`. The stream reads the table on its first poll and again on each signal from your application. It skips unchanged counts.
+For synchronous calls, use `db.blocking()` before creating the table and drop the two `.await`s. The core targets Rust 1.89+ with no runtime dependencies by default. [Adapter requirements vary](docs/COMPATIBILITY.md#choose-dependencies).
 
-Jo takes ticket 41. Two unassigned tickets arrived. Only one is still waiting.
+### What if we changed the rule?
 
-| Question | Expression | Answer |
-| --- | --- | --- |
-| How many arrived? | [`feed.running().ask(&count)`](docs/wiki/Follow-a-count.md#following-arrivals) | `1`, then `2` |
-| How many are waiting now? | [`table.follow(signals).ask(&count)`](docs/wiki/Watch-a-queue.md#you-only-know-that-something-changed) | `2`, then `1` |
-| Which ticket left? | [`Delta::matching(&waiting, Some(&before), Some(&after))?`](docs/wiki/Watch-a-queue.md) | `Delta::Exited` for 41 |
-
-A [keyed queue](examples/review_queue/examples/follow.rs) reports a swap even when the count stays the same. An edit to a private note advances the revision without notifying listeners who can't see it. A gap in the log requires a fresh, complete answer.
-
-## What if we changed the rule?
-
-Go back to the original four tickets. What if the team reviewed every open ticket worth at least eight points?
+Suppose we review every open ticket worth at least eight points. Would the queue change?
 
 <!-- example: readme_proposed -->
 ```rust
@@ -109,11 +111,71 @@ let leaves = tickets.query(waiting.except(&proposed).test()).select(|t| t.id).al
 // result: [41]
 ```
 
-Both counts are two. Only ticket 43 qualifies under both rules. With `verify`, LinqR can [generate a ticket that separates the rules](docs/wiki/Test-a-rule.md) even when the queue is empty.
+Both counts are two. Ticket 42 replaces 41, and 43 stays on the list.
 
-## Checking a queue handoff
+Keep closures pure because capture can replay them. LinqR binds captured values as parameters. Use [`q!`](docs/QUERY.md#capture-a-predicate) for branch-heavy expressions. Providers refuse unsupported operations.
 
-Keep the original rule. Flag estimates over eight points for review.
+[Find a recipe](docs/SCENARIOS.md) · [Choose a provider](docs/PROVIDERS.md) · [Inspect a query](docs/wiki/Inspect-a-query.md) · [Supply native rows](docs/ADAPTERS.md#supplying-native-rows)
+
+## 15% · Live streams, files and bounded history
+
+### Follow the queue
+
+Give [`linqr-stream`](adapters/linqr-stream/README.md) a stream of signals from your application. The first poll reads the count. Each signal refreshes it.
+
+<!-- example: readme_follow -->
+```rust
+use linqr_stream::Follow;
+
+let mut updates = table.follow(signals).ask(&count);
+```
+
+Jo takes ticket 41. The count falls from two to one. If Jo switches to 43, the count stays at one and the stream skips that update.
+
+| What do you need to know? | Use |
+| --- | --- |
+| How many matching tickets arrived? | [`feed.running().ask(&count)`](docs/wiki/Follow-a-count.md#following-arrivals) |
+| Which tickets entered or left, even if the count stayed the same? | [Follow a queue by key](examples/review_queue/examples/follow.rs) |
+| Which log files changed? | Filter `fs.files(root)` and call `.changes()` with [`linqr-fs`](adapters/linqr-fs/README.md) |
+| Can two teams watch the same release feed? | [Route file events to both teams](examples/artifact_watch/README.md) |
+
+### Keep the last 100 observations
+
+Append a fresh snapshot whenever the application samples the queue. A ticket can appear more than once. The log keeps the last 100 **rows** in insertion order, even across batches.
+
+<!-- example: readme_history -->
+```rust
+use linqr_sqlite::{HistoryRetention::MaxRows, HistorySchemaPolicy::AdditiveNullable};
+
+let history = db.open_history_with_policy::<Ticket>("samples", MaxRows(100), AdditiveNullable)?;
+history.append(&tickets)?;
+let waiting_samples = history.table().ask(&count).await?;
+```
+
+This first sample has two waiting tickets. If a later release adds a trailing `Option<String>`, older rows read it as `None`. [SQLite history](adapters/linqr-sqlite/README.md#add-optional-fields-to-an-existing-log) adds nullable fields and trims old rows atomically. Both `open_history` and `open_history_readonly` require an exact match on reopen.
+
+[From five numbers to a live monitor](docs/wiki/From-five-numbers-to-a-live-monitor.md) walks through arrivals, file changes and a live SQLite count.
+
+## 5% · When you need it — untrusted callers, proofs and federation
+
+When someone else writes the query, decide which rows they may read with a `Permit`. A `Guard` controls how they can use each column. A `Veil` masks values when you present the answer.
+
+| Task | Start here |
+| --- | --- |
+| Accept JSON requests or describe an MCP tool | [`linqr-wire`](adapters/linqr-wire/README.md) derives JSON schemas from the caller’s allowed operations. |
+| Accept shell commands | [`linqr-codec`](adapters/linqr-codec/README.md) parses a shell grammar under the same limits. |
+| Check whether a rule change could drop a ticket | Enable [`verify`](docs/wiki/Test-a-rule.md) for implication proofs and counterexamples. |
+| Combine results from multiple sources | Each source applies its own restrictions. Pass complete results to [`federated::merge_responses`](adapters/linqr-wire/README.md#combining-partial-answers) before applying global pagination. |
+| Track execution time and row counts | Attach [`linqr-tracing`](adapters/linqr-tracing/README.md) through `.observe(monitor)`. |
+
+[How S² queries live systems](docs/wiki/Case-study-S2.md) shows what subscribers see when only a hidden field changes.
+
+### Checking a queue handoff
+
+<details>
+<summary>Try a reviewer’s checks, console and JSON tool on the four tickets</summary>
+
+Require an open, unassigned ticket. Flag estimates over eight points for review.
 
 <!-- example: readme_trust -->
 ```rust
@@ -125,7 +187,7 @@ let submission = rules.validate(&tickets[2]);
 let findings = tickets.audit(&rules)?;
 ```
 
-Ticket 43 passes with a warning. The audit explains why 42 and 44 fail. Use the required checks to limit a reviewer's access.
+Ticket 43 passes with a warning. Tickets 42 and 44 fail the required check. Use that check to limit the reviewer’s queue.
 
 <!-- example: readme_checked -->
 ```rust
@@ -136,7 +198,7 @@ let eligible = tickets.ask(&checked)?;
 // result: [41, 43]
 ```
 
-Which eligible tickets triggered the size warning?
+Which eligible ticket triggered the warning?
 
 <!-- example: readme_warning -->
 ```rust
@@ -146,11 +208,7 @@ let flagged = tickets.under(&permit).ask(&review)?;
 // result: [43]
 ```
 
-The checked question carries its permit. A source can restrict access further. [Column rules](adapters/linqr-wire/README.md#column-grants-and-veiling) can hide a field or mask its value.
-
-## What can a person or an agent ask?
-
-The console and the JSON tool share the reviewer's permit. With `tickets count` as input, the answer is `Count(2)`.
+With `tickets count` as input, the console returns `Count(2)`. The JSON tool shares the same permit.
 
 <!-- example: readme_console -->
 ```rust
@@ -164,37 +222,12 @@ let question = console.parse(input)?;
 let answer = tickets.ask(&question)?;
 ```
 
-`tool` describes the allowed requests. For JSON text or a decoded value, use `answers.json(input)?` in place of `console.parse(input)?`.
+Use `answers.json(input)?` for JSON text or a decoded value. For a [complete subscription](examples/review_queue/README.md), `permit.answers(linqr_wire::AllOrError { max_rows: 100 })` fails at 101 matches. A partial list could make a missing ticket look like an exit.
 
-A [complete subscription](examples/review_queue/README.md) needs every matching key. With `permit.answers(linqr_wire::AllOrError { max_rows: 100 })`, 101 matches fail the read. A partial snapshot would make a missing ticket look like an exit.
+</details>
 
-## Can two teams share a feed?
-
-In [Artifact watch](examples/artifact_watch/README.md), the signing team watches for unsigned releases. Storage watches for files over 100 MB. The `router` feature lets both handlers act on the same event.
-
-```text
-Received desktop.zip
-Storage: desktop.zip is 180 MB
-Signing: desktop.zip is unsigned
-```
-
-## What do I need?
-
-| Task | Start with |
-| --- | --- |
-| Query collections, validate rows, audit a batch | [`linqr`](core/linqr/README.md) |
-| Run a query on SQLite, PostgreSQL, MongoDB, Parquet, Redb or Qdrant | [Choose a provider](docs/PROVIDERS.md) |
-| Follow arrivals, refresh totals or track edits by key | [`linqr-stream`](adapters/linqr-stream/README.md) |
-| Accept JSON or operator commands | [`linqr-wire`](adapters/linqr-wire/README.md) and [`linqr-codec`](adapters/linqr-codec/README.md) · [Build a console](docs/wiki/Build-a-query-language.md) |
-| Read a new source | [Supply native rows](docs/ADAPTERS.md#supplying-native-rows) |
-| Work with a coding assistant | [Install the seven playbooks](docs/AGENT-SKILL.md) |
-
-The core targets Rust 1.89+ and has no runtime dependencies by default. [Adapter requirements vary](docs/COMPATIBILITY.md#choose-dependencies). APIs can change before [1.0](VISION.md#prelude).
-
-Your application owns writes, migrations, pools and transactions. LinqR binds captured values as parameters. Keep closures pure because capture can replay them. Use [`q!`](docs/QUERY.md#capture-a-predicate) for branch-heavy expressions.
-
-Providers refuse unsupported operations. [Inspect the plan](docs/wiki/Inspect-a-query.md) to see where work runs.
+---
 
 [Ticket tour](docs/wiki/Home.md) · [Quicksheet](docs/QUICKSHEET.md) · [Query semantics](docs/QUERY.md) · [API](https://docs.rs/linqr) · [Verification and benchmarks](docs/VERIFICATION.md)
 
-[Architecture](docs/ARCHITECTURE.md) · [Roadmap](docs/ROADMAP.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [AI disclosure](AI-DECLARATION.md) · [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
+[Agent playbooks](docs/AGENT-SKILL.md) · [Architecture](docs/ARCHITECTURE.md) · [Roadmap](docs/ROADMAP.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [AI disclosure](AI-DECLARATION.md) · [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)

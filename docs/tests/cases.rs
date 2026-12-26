@@ -245,11 +245,11 @@ mod readme {
         example!(readme_totals);
         assert_eq!((overall, visible), ((2, 16), (1, 13)));
 
-        let db = linqr_sqlite::Sqlite::in_memory()?;
-        let table = db.create_table::<Ticket>()?;
-        db.insert(&tickets)?;
-        let signals = futures_util::stream::iter([(), ()]);
+        example!(readme_groups);
+        assert_eq!(by_owner, [(None, 16), (Some("Jo".into()), 8)]);
         example!(readme_database);
+        let signals = futures_util::stream::iter([(), ()]);
+        example!(readme_follow);
         use futures_util::TryStreamExt;
         assert_eq!(stored, now);
         assert_eq!(updates.try_next().await?, Some(2));
@@ -263,6 +263,8 @@ mod readme {
         assert_eq!(updates.try_next().await?, None);
         assert_eq!(edited.query(waiting.test()).select(|t| t.id).all()?, [41]);
 
+        example!(readme_history);
+        assert_eq!(waiting_samples, 2);
         example!(readme_proposed);
         assert_eq!(total, now);
         answers(

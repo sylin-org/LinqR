@@ -4,7 +4,10 @@ use linqr::{
     ir::ColumnDef,
     prelude::*,
 };
-use linqr_sqlite::{HistoryRetention::*, Sqlite};
+use linqr_sqlite::{
+    HistoryRetention::*, HistorySchemaPolicy::AdditiveNullable, Sqlite, SqliteRefusal, relational,
+};
+use linqr_store::StorageError;
 
 #[derive(Queryable, Clone, Debug, PartialEq, Eq)]
 struct Metric {
@@ -109,11 +112,169 @@ fn scoped_grouping_and_veiling() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Queryable, Debug, PartialEq)]
+struct Reading {
+    id: i64,
+    value: i64,
+}
+
+#[relational(table = "readings")]
+#[derive(Queryable, Debug, PartialEq)]
+struct Extended {
+    id: i64,
+    value: i64,
+    label: Option<String>,
+    #[relational(column = "select")]
+    rank: Option<i64>,
+}
+
+fn assert_history_refusal<T>(result: Result<T, StorageError>) {
+    let Err(err) = result else {
+        panic!("expected a history refusal");
+    };
+    assert!(matches!(err, StorageError::Unsupported(_)), "{err:?}");
+    assert!(
+        matches!(
+            err.reason::<SqliteRefusal>(),
+            Some(SqliteRefusal::History(_))
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn evolution_preserves_rows_sequence_and_retention() -> anyhow::Result<()> {
+    let db = Sqlite::in_memory()?.blocking();
+    let name = "log \"data\"";
+    let old = db.open_history_with_policy::<Reading>(name, Unbounded, AdditiveNullable)?;
+    old.append(&[1, 2, 3].map(|value| Reading { id: 1, value }))?;
+    assert_history_refusal(db.open_history::<Extended>(name, MaxRows(1)));
+    assert_eq!(old.count()?, 3);
+
+    let log = db.open_history_with_policy::<Extended>(name, MaxRows(2), AdditiveNullable)?;
+    let prior = |value| Extended {
+        id: 1,
+        value,
+        label: None,
+        rank: None,
+    };
+    assert_eq!(log.latest_sequence()?, Some(3));
+    assert_eq!(
+        log.table().order_by(|m| m.value).all()?,
+        [prior(2), prior(3)]
+    );
+    let new = Extended {
+        label: Some("indoor".into()),
+        rank: Some(7),
+        ..prior(4)
+    };
+    log.append(std::slice::from_ref(&new))?;
+    let reopened = db.open_history_with_policy::<Extended>(name, MaxRows(2), AdditiveNullable)?;
+    assert_eq!(reopened.latest_sequence()?, Some(4));
+    assert_eq!(
+        db.open_history_readonly::<Extended>(name)?
+            .table()
+            .order_by(|m| m.value)
+            .all()?,
+        [prior(3), new]
+    );
+    assert_history_refusal(db.open_history_with_policy::<Reading>(
+        name,
+        Unbounded,
+        AdditiveNullable,
+    ));
+    Ok(())
+}
+
+#[test]
+fn failed_trim_rolls_back_all_added_columns() -> anyhow::Result<()> {
+    let db = Sqlite::in_memory()?.blocking();
+    let log = db.open_history::<Reading>("samples", Unbounded)?;
+    log.append(&[1, 2].map(|value| Reading { id: 1, value }))?;
+    db.execute_batch(
+        "CREATE TRIGGER fail_trim BEFORE DELETE ON samples BEGIN SELECT RAISE(ABORT,'stop'); END;",
+    )?;
+    assert!(matches!(
+        db.open_history_with_policy::<Extended>("samples", MaxRows(1), AdditiveNullable),
+        Err(StorageError::Engine(_))
+    ));
+    let original = db.open_history_readonly::<Reading>("samples")?;
+    assert_eq!(original.count()?, 2);
+    assert_eq!(original.latest_sequence()?, Some(2));
+    Ok(())
+}
+
+#[test]
+fn required_column_after_nullable_addition_refuses_the_whole_upgrade() -> anyhow::Result<()> {
+    #[derive(Queryable)]
+    struct Required {
+        id: i64,
+        value: i64,
+        label: Option<String>,
+        rank: i64,
+    }
+    let db = Sqlite::in_memory()?.blocking();
+    let rows = [1, 2].map(|value| Reading { id: 1, value });
+    db.open_history::<Reading>("samples", Unbounded)?
+        .append(&rows)?;
+    assert_history_refusal(db.open_history_with_policy::<Required>(
+        "samples",
+        MaxRows(1),
+        AdditiveNullable,
+    ));
+    assert_eq!(
+        db.open_history_readonly::<Reading>("samples")?
+            .table()
+            .order_by(|r| r.value)
+            .all()?,
+        rows
+    );
+    Ok(())
+}
+
+#[test]
+fn older_file_is_unchanged_by_readonly_opens() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let file = temp.path().join("older.db");
+    {
+        let db = Sqlite::open(&file)?;
+        db.open_history::<Reading>("log", Unbounded)?
+            .append(&[Reading { id: 1, value: 4 }])?;
+    }
+    let original = std::fs::read(&file)?;
+    {
+        let db = Sqlite::open(&file)?;
+        assert_history_refusal(db.open_history_readonly::<Metric>("log"));
+    }
+    {
+        let conn = rusqlite::Connection::open_with_flags(
+            &file,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let db = Sqlite::from_connection(conn)?;
+        assert_history_refusal(db.open_history_readonly::<Metric>("log"));
+        assert_history_refusal(db.open_history_with_policy::<Metric>(
+            "log",
+            Unbounded,
+            AdditiveNullable,
+        ));
+        assert_eq!(db.open_history_readonly::<Reading>("log")?.count()?, 1);
+    }
+    assert_eq!(std::fs::read(file)?, original);
+    Ok(())
+}
+
 #[test]
 fn schema_drift_fails_closed() -> anyhow::Result<()> {
     let db = Sqlite::in_memory()?.blocking();
     for ddl in [
-        "_linqr_seq INTEGER PRIMARY KEY,id INTEGER NOT NULL,value INTEGER NOT NULL",
+        "_linqr_seq INTEGER PRIMARY KEY,id INTEGER NOT NULL",
+        "_linqr_seq INTEGER PRIMARY KEY,value INTEGER NOT NULL,id INTEGER NOT NULL",
+        "_linqr_seq INTEGER PRIMARY KEY,id INTEGER NOT NULL,value INTEGER NOT NULL,label TEXT NOT NULL",
+        "_linqr_seq INTEGER PRIMARY KEY,id INTEGER NOT NULL UNIQUE,value INTEGER NOT NULL",
+        "_linqr_seq INTEGER PRIMARY KEY DESC,id INTEGER NOT NULL,value INTEGER NOT NULL",
+        "seq INTEGER PRIMARY KEY,id INTEGER NOT NULL,value INTEGER NOT NULL",
+        "_linqr_seq INTEGER PRIMARY KEY,id INTEGER NOT NULL,value INTEGER NOT NULL,label TEXT GENERATED ALWAYS AS (value)",
         "_linqr_seq INTEGER PRIMARY KEY,id TEXT NOT NULL,value INTEGER NOT NULL,label TEXT",
         "_linqr_seq INTEGER PRIMARY KEY,id INTEGER,value INTEGER NOT NULL,label TEXT",
         "_linqr_seq INTEGER PRIMARY KEY,id INTEGER NOT NULL,value INTEGER NOT NULL,label TEXT,extra TEXT",
@@ -130,6 +291,11 @@ fn schema_drift_fails_closed() -> anyhow::Result<()> {
             db.open_history::<Metric>("readings", MaxRows(2)).is_err(),
             "{ddl}"
         );
+        assert_history_refusal(db.open_history_with_policy::<Metric>(
+            "readings",
+            MaxRows(2),
+            AdditiveNullable,
+        ));
         db.execute_batch("DROP TABLE readings")?;
     }
     Ok(())

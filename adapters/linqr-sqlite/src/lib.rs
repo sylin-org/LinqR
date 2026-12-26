@@ -50,7 +50,7 @@ struct Readme;
 mod driver;
 mod emission;
 mod history;
-pub use history::{HistoryRetention, HistoryTable};
+pub use history::{HistoryRetention, HistorySchemaPolicy, HistoryTable};
 mod udf;
 
 pub use driver::{SqliteCursor, SqliteDriver};

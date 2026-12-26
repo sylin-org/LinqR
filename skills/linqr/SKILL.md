@@ -6,7 +6,7 @@ description: >-
   and caller-facing query languages. Use when a task involves LinqR or its
   adapter crates.
 metadata:
-  linqr-version: "0.2.0"
+  linqr-version: "0.3.0"
 ---
 
 # Build with LinqR
@@ -29,7 +29,7 @@ fn main() -> Result<(), EvalError> {
 
 For a collection, `cargo add linqr` includes `policy` and `guard` by
 default. Keep storage names in the adapter. Open the playbook that
-matches the task. CI runs the examples against `linqr 0.2.0`.
+matches the task. CI runs the examples against `linqr 0.3.0`.
 
 ## Playbooks
 

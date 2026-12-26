@@ -1,62 +1,81 @@
-//! Reuse a Rust rule across collections and databases. Follow the answer as it changes.
+//! Write a typed query once. Run it on a Rust collection or a database.
 //!
-//! # Which tickets need an owner?
+//! # 80% · Typed Rust queries
 //!
-//! A [`Rule`] decides which tickets qualify. Save two [questions](Question)
-//! so the dashboard can show a count and the queue can show ticket IDs.
+//! Which open tickets still need an owner? Use `.query()` for a single read.
+//! Name a [`Rule`] when the queue and the dashboard need the same filter.
 //!
 //! ```
 //! use linqr::prelude::*;
 //!
 //! #[derive(Queryable)]
-//! struct Ticket { id: i64, open: bool, assignee: Option<String> }
+//! struct Ticket { id: i64, open: bool, assignee: Option<String>, points: i64 }
 //!
 //! let mut tickets = vec![
-//!     Ticket { id: 41, open: true, assignee: None },
-//!     Ticket { id: 42, open: true, assignee: Some("Jo".into()) },
-//!     Ticket { id: 43, open: true, assignee: None },
-//!     Ticket { id: 44, open: false, assignee: None },
+//!     Ticket { id: 41, open: true, assignee: None, points: 3 },
+//!     Ticket { id: 42, open: true, assignee: Some("Jo".into()), points: 8 },
+//!     Ticket { id: 43, open: true, assignee: None, points: 13 },
+//!     Ticket { id: 44, open: false, assignee: None, points: 21 },
 //! ];
 //!
-//! let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
-//! let count = waiting.count();
-//! let ids = waiting.select(|t| t.id).all();
+//! assert_eq!(tickets.query(|t| t.open).count()?, 3);
 //!
-//! assert_eq!(tickets.ask(&count)?, 2);
+//! let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
+//! let ids = waiting.order_by(|t| t.points).select(|t| t.id).all();
+//! let workload = waiting.aggregate(|g| (g.count(), g.points.sum()));
 //! assert_eq!(tickets.ask(&ids)?, [41, 43]);
+//! assert_eq!(tickets.ask(&workload)?, (2, 16));
+//!
+//! let by_owner = tickets.query(|t| t.open)
+//!     .group_by(|t| t.assignee)
+//!     .select(|g| (g.key(), g.points.sum()))
+//!     .all()?;
+//! assert_eq!(by_owner, [(None, 16), (Some("Jo".into()), 8)]);
 //!
 //! tickets[0].assignee = Some("Jo".into());
 //! assert_eq!(tickets.ask(&ids)?, [43]);
+//! assert_eq!(tickets.ask(&workload)?, (1, 13));
 //! # Ok::<(), linqr::EvalError>(())
 //! ```
 //!
-//! # When does a question read rows?
+//! A [`Plan`] saves stages such as sorting and projection. A [`Question`]
+//! like `workload` also fixes the answer shape. Each `ask` reads the current
+//! rows. With a [SQLite table](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-sqlite/README.md),
+//! use `table.ask(&workload).await?` on the worker or `table.ask(&workload)?`
+//! on a blocking handle. Use [`Rows`] to pull a large result in batches.
 //!
-//! `waiting.count()` saves a question. Each `tickets.ask(&count)?` reads
-//! the collection as it is now. A [`Plan`] saves stages such as sorting,
-//! a window or a projection while leaving the choice of answer open.
+//! [Prelude](prelude) · [Recipes](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md) · [Ticket tour](https://github.com/sylin-org/LinqR/wiki)
 //!
-//! For a single read, `tickets.query(|t| t.open).count()?` counts all open
-//! tickets. Use `.first()` for an optional first match, `.all()` for every
-//! match or [`Rows`] to pull results in batches. Attach `.measure()` or
-//! `.observe(monitor)` before asking for the answer.
+//! # 15% · Live streams, files and bounded history
 //!
-//! # Where else can I ask?
+//! - With [`linqr-stream`](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-stream/README.md),
+//!   `table.follow(signals).ask(&workload)` refreshes on each signal and skips
+//!   unchanged totals. Use `feed.running().ask(&workload)` to count arrivals.
+//! - With [`linqr-fs`](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-fs/README.md),
+//!   filter directory entries and call `.changes()` to follow matching paths.
+//! - With [`linqr-sqlite`](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-sqlite/README.md#retain-repeated-observations),
+//!   append observations to a log bounded by `HistoryRetention::MaxRows`.
+//!   Reopen with `HistorySchemaPolicy::AdditiveNullable` to add trailing optional
+//!   fields. Older rows yield `None`. Ordinary opens require an exact match.
 //!
-//! - [Ask SQLite](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Follow-a-count.md) with `table.ask(&count).await?`.
-//! - [Follow the queue](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Watch-a-queue.md) to see ticket 41 leave even if another ticket takes its place.
-//! - [Offer a console or JSON tool](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Build-a-query-language.md) under the caller's permit.
+//! [From five numbers to a live monitor](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/From-five-numbers-to-a-live-monitor.md)
 //!
-//! [Prelude](prelude) · [Ticket tour](https://github.com/sylin-org/LinqR/wiki) · [Recipes](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md) · [Coding agent playbooks](https://github.com/sylin-org/LinqR/blob/main/docs/AGENT-SKILL.md)
+//! # 5% · When you need it — untrusted callers, proofs and federation
 //!
-//! # API organization
+//! When someone else supplies the query, use a `Permit` to limit rows, a
+//! `Guard` to control column use and a `Veil` to mask presented values.
+//! [`linqr-wire`](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-wire/README.md)
+//! describes the allowed JSON requests and MCP tools.
+//! [`linqr-codec`](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-codec/README.md)
+//! uses the same limits for its shell grammar.
 //!
-//! - **Application API**: [`prelude`], [`query`], [`group`], [`join`], [`scoped`],
-//!   `guard` *(feature `guard`)*, `policy` *(feature `policy`)*,
-//!   `router` *(feature `router`)*, `verify` *(feature `verify`)*,
-//!   [`rows`], [`seek`], [`seam`], [`monitor`], [`value`], and [`inspect`].
-//! - **Adapter & Storage SPI**: [`entity`], [`ir`], [`exec`], [`question`],
-//!   [`collections`], and [`streaming`].
+//! - Enable `verify` to [prove rule implications or find counterexamples](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Test-a-rule.md).
+//! - Combine complete, independently authorized results with
+//!   [`federated::merge_responses`](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-wire/README.md#combining-partial-answers).
+//! - Attach [`linqr-tracing`](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-tracing/README.md)
+//!   with `.observe(monitor)` for timings and row counts.
+//!
+//! [How S² queries live systems](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Case-study-S2.md)
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
