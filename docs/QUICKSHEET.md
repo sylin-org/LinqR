@@ -71,6 +71,60 @@ Read each row independently. `open` stands for `tickets.query(|t| t.open)`.
 | `distinct` | Deduplicate rows or projected values. | `open.select(\|t\| t.owner).distinct()` |
 | `group_by` + `top` / `bottom` | Keep the highest or lowest `n` rows per partition (or `.order_by(..).skip(..).take(..)`). | `tickets.group_by(\|t\| t.owner).top(3, \|t\| (t.points, t.id))` |
 | `window` / `window_by` | Row-preserving analytic windows (`row_number`, `rank`, `dense_rank`, `lag`, `lead`, `running_sum`/`count`/`min`/`max`/`avg`, `rows(start, end)`, `partition()`). | `txs.window_by(\|t\| t.acct).order_by(\|t\| (t.ts, t.id)).select(\|w\| (w.id, w.row_number(), w.running_sum(w.amount)))` |
+## Keep units explicit across JSON
+
+A transfer uses mebibytes and elapsed time. `#[linqr(transparent)]` gives
+`MiB` the scalar representation of its inner `u64`. A `linqr::Duration`
+holds signed microseconds. A wire filter accepts an integer in those units
+or an ISO-8601 string. The answer presents the duration as a string.
+
+<!-- example: quick_units -->
+```rust
+use linqr::prelude::*;
+use linqr_codec::WireFormat;
+use linqr_wire::{Questions, WireLimits, WireResponse};
+
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[linqr(transparent)]
+struct MiB(u64);
+
+#[derive(Queryable)]
+struct Transfer {
+    size: MiB,
+    elapsed: linqr::Duration,
+}
+
+let transfers = vec![Transfer {
+    size: MiB(32),
+    elapsed: linqr::Duration::from_micros(1_500_000),
+}];
+let permit = Permit::from(Transfer::rule(|t| t.size >= MiB(1)));
+let answers = permit.answers(WireLimits::default());
+let find = |literal: &str| {
+    let json = format!(r#"{{"filter":{{"field":"elapsed","op":"eq","value":{literal}}}}}"#);
+    answers.json(json.as_str())
+};
+let elapsed_us = transfers[0].elapsed.micros();
+assert_eq!(elapsed_us, 1_500_000);
+let answer = transfers.ask(&find(&elapsed_us.to_string())?)?;
+let WireResponse::Rows(rows) = &answer else { panic!("expected rows") };
+assert_eq!(rows[0]["size"], 32);
+assert_eq!(rows[0]["elapsed"], "PT1.500000S");
+
+let mut bytes = Vec::new();
+WireFormat::Json.write(&answer, &mut bytes)?;
+let elapsed_json = rows[0]["elapsed"].to_string();
+assert!(std::str::from_utf8(&bytes)?.contains(&elapsed_json));
+assert_eq!(transfers.ask(&find(&elapsed_json)?)?, answer);
+```
+
+The Serde round trip above takes the returned JSON scalar, including its
+quotes, back through the filter decoder. For a separate numeric JSON contract
+such as `elapsed_us`, serialize `elapsed.micros()` as an `i64` and reconstruct
+it with `linqr::Duration::from_micros`. A newtype that derives Serde can use
+`#[serde(transparent)]` to preserve its inner number. The LinqR attribute
+controls the column mapping independently.
+
 ## Control access
 
 | Use | What it does | Example |

@@ -118,6 +118,13 @@ mod readme {
     }
 
     #[test]
+    fn quick_units() -> anyhow::Result<()> {
+        example!(quick_units);
+        assert!(String::from_utf8(bytes)?.contains("PT1.500000S"));
+        Ok(())
+    }
+
+    #[test]
     fn quick_console() -> anyhow::Result<()> {
         let tickets = backlog();
         let permit = Permit::from(Ticket::rule(|t| t.points >= 10));

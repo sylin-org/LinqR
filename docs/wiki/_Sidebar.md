@@ -2,6 +2,8 @@
 
 [From five numbers to a live monitor](From-five-numbers-to-a-live-monitor.md)
 
+[How S² queries live systems](Case-study-S2.md)
+
 **The ticket queue**
 
 1. [Run your first query](Run-the-example.md)

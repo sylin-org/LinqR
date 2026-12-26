@@ -473,3 +473,7 @@ assert!(matches!(edit, Some(Delta::Modified { .. })));
 ```
 
 This time we hear about it. The ID is still `2`. Beside it, `700` has become `600`.
+
+[How S² queries live systems](Case-study-S2.md) follows a shared monitor
+whose subscribers have different permissions. What should a subscriber
+hear when the only change is in a hidden field?
