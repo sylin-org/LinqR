@@ -194,6 +194,41 @@ Use `rows.ask(&selection)?` for the baseline and `selection.change(before, after
 
 For multiple listeners, enable `linqr-wire/router`. Then `let id = selection.subscribe(&mut router)?;` registers interest. Use `selection.present(&row)?` on an insert even after a routing hit. It checks the actual row and returns `None` for a miss.
 
+## Combining partial answers
+
+Use `linqr_wire::federated::merge_responses(&query, parts)` after each source has applied
+its own mandatory scope, permits and filter. Request complete partial answers without
+a local skip or truncation. Apply the original global query only at the merge. A
+truncated answer cannot tell the merger which rows or groups were lost.
+
+```rust
+use linqr_wire::{WireQuery, WireResponse, federated::merge_responses};
+use serde_json::json;
+
+let query = WireQuery::try_from(json!({"order_by":[{"field":"score","dir":"desc"}],"take":1}))?;
+let parts = vec![
+    WireResponse::Rows(vec![json!({"score":2})]),
+    WireResponse::Rows(vec![json!({"score":5})]),
+];
+assert_eq!(merge_responses(&query, parts)?, WireResponse::Rows(vec![json!({"score":5})]));
+# Ok::<(), linqr_wire::WireError>(())
+```
+
+Supply each authorized sort key in every row. Use `federated::strip_fields`
+after merging to remove keys added for sorting. Ties keep source order and
+then row position. Ascending scalar order is null, boolean, number, text.
+Text compares lexically. Use only fields whose wire order matches the intended
+order. Variant declaration order and typed comparisons of formatted strings
+cannot be inferred from JSON.
+
+Counts use checked addition and existence uses OR. Grouped answers combine
+equal key tuples before ordering and applying the global window. Summaries and
+groups support count, sum, min and max. Sum accepts consistent integral,
+floating-point or decimal-string partials. Floating-point addition follows
+response order and can differ from a single pass due to rounding. For a mean,
+request separate sum and non-null count partials. The merger rejects bare
+averages, pages, distinct answers and per-group windows.
+
 ## Validation, limits, and encoding
 
 The compiling permit checks a field before its operand is parsed. Use the caller's actual grant here. A narrower source checks the original field uses again before reading, even when the predicate simplifies away. An omitted selection shrinks to visible fields. An explicit selection must remain available in full.

@@ -51,6 +51,8 @@
 //! }
 //! ```
 
+#![forbid(unsafe_code)]
+
 // The crate README compiles and runs with the documentation tests.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
@@ -672,6 +674,7 @@ impl WireOp {
 
 mod compile;
 mod exec;
+pub mod federated;
 mod parse;
 mod present;
 mod schema;

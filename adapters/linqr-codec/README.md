@@ -110,6 +110,47 @@ Change the cache epoch and rebuild the field list when authority changes.
 | Text & null checks | `contains` / `~` / `like`, `starts_with`, `ends_with`, `icontains` / `ilike`, `istarts_with`, `iends_with`, `ieq`, `is null` / `is_null`, `is not null` / `is_not_null` |
 | Combinators | `and`, `or`, `not`, parentheses `(...)` |
 
+## Opt-in text conventions
+
+The default grammar leaves `groupby`, `group_by` and `aggregate` available to host clauses.
+Enable `analytics` to parse these words into `WireQuery` instead. The builder rejects
+collisions with registered host keywords when this option is on.
+
+```rust
+use linqr::prelude::*;
+use linqr_codec::{Codec, CodecErgonomics};
+use linqr_wire::WireAggOp;
+
+#[derive(Queryable)]
+struct Ticket { team: String, points: u64 }
+
+let codec = Codec::builder()
+    .schema("tickets", &[], Ticket::schema())
+    .column_alias("tickets", "score", "points")
+    .ergonomics(CodecErgonomics {
+        analytics: true,
+        merge_multiple_where: true,
+        ..Default::default()
+    })
+    .build()?;
+let decoded = codec.decode("tickets where score > 0 where score < 10 groupby team aggregate count")?;
+assert_eq!(decoded.query.aggregate.as_ref().unwrap()["count"].op, WireAggOp::Count);
+assert_eq!(codec.decode(&codec.encode(&decoded))?, decoded);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Use `aggregate count` for a single count or pass a shell-quoted JSON measure map
+such as `aggregate '{"total":{"op":"sum","field":"score"}}' orderby total desc`.
+Each alias resolves to its canonical field on one entity. A measure operand needs
+filter and projection access. A group key also needs sort access. Compile with the
+same permit for type checks, veiling and row scope.
+
+Each switch is independent. `merge_multiple_where` joins filters with AND while
+preserving OR groups. `case_insensitive_string_ops` maps contains, starts-with
+and ends-with to their insensitive forms. `normalize_enum_hyphens` accepts
+`in-progress` for `in_progress` without changing text literals. Exact enum
+spellings take precedence. Ambiguous normalized spellings are rejected.
+
 ## Application-specific clauses
 
 `Codec::builder()` can register custom flags, keyword values, key-value pairs, and nested queries while checking for collisions with the relational grammar. The host interprets those clauses:
@@ -136,6 +177,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `HotCodecCache` stores input text and decoded literal values up to its configured capacity, so advance the epoch whenever schema or host context changes and always apply current caller permissions at execution time.
+
+### Separating callers in a shared cache
+
+Use `cache.scoped("team-a", revision).decode_for("tickets", input)?` to reuse a
+decoded command for the same canonical entity, scope, epoch and exact text.
+Use `parse_for` to reject host clauses, or `decode` and `parse` for full commands.
+Unscoped entries and the empty scope are distinct. The capacity and FIFO order
+are shared across all scopes. Zero capacity disables retention.
+
+Pass a non-secret scope identifier and the current revision on each request.
+A revision change bypasses earlier entries. `clear()` removes every partition
+and prevents in-flight decodes from repopulating it. Concurrent cold lookups can
+each count as a miss. Scope keys partition reuse only. Build a separate codec
+for each different field catalog and compile under the current permit.
 
 ## Output formats
 

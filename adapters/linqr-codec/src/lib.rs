@@ -19,6 +19,8 @@
 //! For repeated input, [`HotCodecCache`] caches decoded commands by entity,
 //! input and epoch.
 
+#![forbid(unsafe_code)]
+
 // The crate README compiles and runs with the documentation tests.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
@@ -30,7 +32,7 @@ mod parser;
 mod tokenizer;
 pub mod wire;
 
-pub use cache::{HotCodecCache, HotCodecStats};
+pub use cache::{HotCodecCache, HotCodecStats, ScopedCodecCache};
 pub use tokenizer::{Token, tokenize};
 pub use wire::WireFormat;
 
@@ -627,6 +629,13 @@ impl EntityEntry {
                 "where" | "and" | "or" | "not" | "is" | "null" => {
                     self.columns.iter().any(|c| c.field.filter)
                 }
+                "groupby" | "group_by" => {
+                    delivery == WireDelivery::Answer
+                        && self
+                            .columns
+                            .iter()
+                            .any(|c| c.field.filter && c.field.sort && c.field.project)
+                }
                 "select" => self.columns.iter().any(|c| c.field.project),
                 "orderby" | "asc" | "desc" => self.columns.iter().any(|c| c.field.sort),
                 _ => delivery == WireDelivery::Answer,
@@ -643,14 +652,46 @@ impl EntityEntry {
     }
 }
 
+/// Independent, opt-in text conventions. All switches default to false.
+/// These affect decoding only. Execution still requires the caller's permit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CodecErgonomics {
+    /// Fold contains, starts-with and ends-with to their insensitive wire forms.
+    pub case_insensitive_string_ops: bool,
+    /// Combine successive `where` clauses by conjunction.
+    pub merge_multiple_where: bool,
+    /// Match hyphens and underscores interchangeably after exact enum lookup.
+    pub normalize_enum_hyphens: bool,
+    /// Reserve `groupby`, `group_by` and `aggregate` for native wire measures.
+    pub analytics: bool,
+}
+
+const ANALYTICS: &[&str] = &["groupby", "group_by", "aggregate"];
+
 /// Boot-time builder for an immutable [`Codec`].
 #[derive(Default)]
 pub struct CodecBuilder {
+    ergonomics: CodecErgonomics,
+    column_aliases: Vec<(String, String, String)>,
     entities: Vec<EntityEntry>,
     clauses: Vec<Clause>,
 }
 
 impl CodecBuilder {
+    /// Configure the grammar for all registered entities and nested queries.
+    pub fn ergonomics(mut self, options: CodecErgonomics) -> Self {
+        self.ergonomics = options;
+        self
+    }
+
+    /// Register a case-insensitive shorthand for one offered column. The target
+    /// must be canonical. An alias cannot shadow another name or relax a grant.
+    pub fn column_alias(mut self, entity: &str, alias: &str, field: &str) -> Self {
+        self.column_aliases
+            .push((entity.into(), alias.into(), field.into()));
+        self
+    }
+
     /// Register a full schema for a trusted dialect. Use [`Self::questions`]
     /// when the names or field uses depend on the caller.
     pub fn schema(self, name: &str, aliases: &[&str], schema: &'static Schema) -> Self {
@@ -717,11 +758,52 @@ impl CodecBuilder {
     /// Validates all registered entities and clauses and freezes an immutable,
     /// O(1)-indexed [`Codec`].
     pub fn build(self) -> Result<Codec, CodecBuildError> {
-        let Self { entities, clauses } = self;
+        let Self {
+            mut entities,
+            clauses,
+            ergonomics,
+            column_aliases,
+        } = self;
         let entity_index = index_names(&entities, |e| (&e.name, &e.aliases), false)?;
         let clause_index = index_names(&clauses, |c| (&c.name, &c.aliases), true)?;
 
+        if ergonomics.analytics {
+            for &token in ANALYTICS {
+                if let Some(&i) = clause_index.get(token) {
+                    return Err(CodecBuildError::ReservedKeywordCollision {
+                        clause: clauses[i].name.clone(),
+                        token: token.into(),
+                    });
+                }
+            }
+        }
+        for (name, alias, field) in column_aliases {
+            validate_token_name("column alias", &alias)?;
+            let invalid = |reason| CodecBuildError::InvalidName {
+                kind: "column alias",
+                name: alias.clone(),
+                reason,
+            };
+            let index = entity_index
+                .get(&name.to_ascii_lowercase())
+                .ok_or_else(|| invalid("unknown entity"))?;
+            let entry = &mut entities[*index];
+            let target = entry
+                .columns
+                .iter()
+                .position(|c| c.canonical.eq_ignore_ascii_case(&field))
+                .ok_or_else(|| invalid("target is not an offered column"))?;
+            let token = alias.to_ascii_lowercase();
+            if is_reserved_keyword(&token)
+                || clause_index.contains_key(&token)
+                || (ergonomics.analytics && ANALYTICS.contains(&token.as_str()))
+                || entry.column_index.insert(token, target).is_some()
+            {
+                return Err(invalid("alias conflicts with a column or keyword"));
+            }
+        }
         Ok(Codec {
+            ergonomics,
             entities,
             entity_index,
             clauses,
@@ -836,6 +918,7 @@ impl<'a, Q: Questions> Console<'a, Q> {
 /// Construct once at startup with [`Codec::builder`], optionally wrap in
 /// [`HotCodecCache`], and share across threads via `Arc<Codec>`.
 pub struct Codec {
+    ergonomics: CodecErgonomics,
     pub(crate) entities: Vec<EntityEntry>,
     pub(crate) entity_index: HashMap<String, usize>,
     pub(crate) clauses: Vec<Clause>,
@@ -994,12 +1077,19 @@ impl Codec {
         CodecDescriptor {
             entities,
             clauses: self.clauses.clone(),
-            relational_keywords: RESERVED_KEYWORDS
-                .iter()
+            relational_keywords: self
+                .keywords()
                 .filter(|kw| self.entities.is_empty() || self.entities.iter().any(|e| e.offers(kw)))
-                .map(|kw| (*kw).to_owned())
+                .map(str::to_owned)
                 .collect(),
         }
+    }
+
+    fn keywords(&self) -> impl Iterator<Item = &str> {
+        RESERVED_KEYWORDS
+            .iter()
+            .chain(ANALYTICS.iter().filter(|_| self.ergonomics.analytics))
+            .copied()
     }
 
     /// Returns the static LinqR [`Schema`] only when every field is projectable.

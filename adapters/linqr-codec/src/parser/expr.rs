@@ -81,6 +81,18 @@ impl<'a> Parser<'a> {
         self.parse_predicate()
     }
 
+    fn string_op(&self, op: WireOp) -> WireOp {
+        if !self.codec.ergonomics.case_insensitive_string_ops {
+            return op;
+        }
+        match op {
+            WireOp::Contains => WireOp::Icontains,
+            WireOp::StartsWith => WireOp::IstartsWith,
+            WireOp::EndsWith => WireOp::IendsWith,
+            _ => op,
+        }
+    }
+
     fn parse_predicate(&mut self) -> Result<WireFilter, CodecError> {
         let tok = self.next().ok_or_else(|| CodecError::Syntax {
             message: "expected a filter predicate".into(),
@@ -90,6 +102,7 @@ impl<'a> Parser<'a> {
 
         // 1. Compact inline operator form (e.g. `status=up`, `working_set_mb>=500`, `name~chrome`).
         if let Some((field_raw, op, val_raw, val_quoted)) = split_inline_predicate(tok) {
+            let op = self.string_op(op);
             let col = self.resolve_column(field_raw, tok.span, "where", |f| f.filter)?;
             let (raw_val, quoted, val_span) = if val_raw.is_empty() && !val_quoted {
                 // Allow `field= value` when operator is glued to field but space precedes value.
@@ -104,7 +117,14 @@ impl<'a> Parser<'a> {
             } else {
                 (val_raw, val_quoted, tok.span)
             };
-            let value = parse_op_value(col, op, raw_val, quoted, val_span)?;
+            let value = parse_op_value(
+                self.codec.ergonomics.normalize_enum_hyphens,
+                col,
+                op,
+                raw_val,
+                quoted,
+                val_span,
+            )?;
             return Ok(WireFilter::Predicate {
                 field: col.canonical.clone(),
                 op,
@@ -123,6 +143,7 @@ impl<'a> Parser<'a> {
         };
 
         let op = self.parse_wire_op(op_tok)?;
+        let op = self.string_op(op);
         match op {
             WireOp::IsNull | WireOp::IsNotNull => Ok(WireFilter::Predicate {
                 field: col.canonical.clone(),
@@ -148,7 +169,14 @@ impl<'a> Parser<'a> {
                         hint: None,
                     });
                 };
-                let value = parse_op_value(col, op, &val_tok.text, val_tok.quoted, val_tok.span)?;
+                let value = parse_op_value(
+                    self.codec.ergonomics.normalize_enum_hyphens,
+                    col,
+                    op,
+                    &val_tok.text,
+                    val_tok.quoted,
+                    val_tok.span,
+                )?;
                 Ok(WireFilter::Predicate {
                     field: col.canonical.clone(),
                     op,
@@ -382,11 +410,25 @@ impl<'a> Parser<'a> {
                     });
                 }
                 self.check_in_limit()?;
-                values.push(parse_literal(col, piece, false, tok.span, false)?);
+                values.push(parse_literal(
+                    self.codec.ergonomics.normalize_enum_hyphens,
+                    col,
+                    piece,
+                    false,
+                    tok.span,
+                    false,
+                )?);
             }
         } else {
             self.check_in_limit()?;
-            values.push(parse_literal(col, &tok.text, tok.quoted, tok.span, false)?);
+            values.push(parse_literal(
+                self.codec.ergonomics.normalize_enum_hyphens,
+                col,
+                &tok.text,
+                tok.quoted,
+                tok.span,
+                false,
+            )?);
         }
         Ok(())
     }

@@ -11,11 +11,14 @@ struct CacheKey {
     /// Canonical entity name, or empty string `""` for full-command `decode_command_hot`.
     entity: String,
     input: String,
+    scope: Option<String>,
     epoch: u64,
 }
 
 #[derive(Default)]
 struct CacheState {
+    // Do not let a decode already in flight refill a cleared cache.
+    generation: u64,
     entries: HashMap<CacheKey, Arc<DecodedQuery>>,
     order: VecDeque<CacheKey>,
 }
@@ -38,7 +41,8 @@ pub struct HotCodecStats {
 
 /// Hot in-memory prepared decode cache wrapping an immutable [`Arc<Codec>`].
 ///
-/// Entries are keyed by `(canonical_entity, input, epoch)`. Bumping `epoch`
+/// Entries are keyed by `(canonical_entity, scope, epoch, input)`. Calls without
+/// a [scope](Self::scoped) have a separate key even from an empty scope. Bumping `epoch`
 /// (for instance when host policy rotates) immediately bypasses stale entries
 /// without needing a global lock pause. A `Codec` built with
 /// `CodecBuilder::questions` freezes its offered fields at build time, so
@@ -52,7 +56,53 @@ pub struct HotCodecCache {
     evictions: AtomicU64,
 }
 
+/// Borrowed view of a shared cache, partitioned by caller-defined scope and epoch.
+/// This does not grant access or change the immutable codec's field catalog.
+#[derive(Clone, Copy)]
+pub struct ScopedCodecCache<'a> {
+    cache: &'a HotCodecCache,
+    scope_key: &'a str,
+    epoch: u64,
+}
+
+impl ScopedCodecCache<'_> {
+    /// Decode clauses for one entity, retaining registered host clauses.
+    pub fn decode_for(&self, entity: &str, input: &str) -> Result<Arc<DecodedQuery>, CodecError> {
+        self.cache
+            .lookup_or_decode(Some(entity), input, Some(self.scope_key), self.epoch, false)
+    }
+
+    /// Decode a full command, retaining registered host clauses.
+    pub fn decode(&self, input: &str) -> Result<Arc<DecodedQuery>, CodecError> {
+        self.cache
+            .lookup_or_decode(None, input, Some(self.scope_key), self.epoch, false)
+    }
+
+    /// Accept only relational clauses, including on cache hits.
+    pub fn parse_for(&self, entity: &str, input: &str) -> Result<Arc<DecodedQuery>, CodecError> {
+        self.cache
+            .lookup_or_decode(Some(entity), input, Some(self.scope_key), self.epoch, true)
+    }
+
+    /// Accept only a relational command, including on cache hits.
+    pub fn parse(&self, input: &str) -> Result<Arc<DecodedQuery>, CodecError> {
+        self.cache
+            .lookup_or_decode(None, input, Some(self.scope_key), self.epoch, true)
+    }
+}
+
 impl HotCodecCache {
+    /// Bind an opaque, non-secret partition key and the current policy/schema
+    /// revision for this request. Never reuse a revision for different grants.
+    /// All views share this cache's capacity, eviction order and counters.
+    pub fn scoped<'a>(&'a self, scope_key: &'a str, epoch: u64) -> ScopedCodecCache<'a> {
+        ScopedCodecCache {
+            cache: self,
+            scope_key,
+            epoch,
+        }
+    }
+
     /// Recommended default cache capacity.
     pub const DEFAULT_CAPACITY: usize = 256;
 
@@ -90,7 +140,7 @@ impl HotCodecCache {
         input: &str,
         epoch: u64,
     ) -> Result<Arc<DecodedQuery>, CodecError> {
-        self.lookup_or_decode(Some(entity), input, epoch, true)
+        self.lookup_or_decode(Some(entity), input, None, epoch, true)
     }
 
     /// Parse a cached relational command including its entity name.
@@ -99,7 +149,7 @@ impl HotCodecCache {
         input: &str,
         epoch: u64,
     ) -> Result<Arc<DecodedQuery>, CodecError> {
-        self.lookup_or_decode(None, input, epoch, true)
+        self.lookup_or_decode(None, input, None, epoch, true)
     }
 
     /// Decodes a query targeting `entity` (canonical name or alias) under the
@@ -110,7 +160,7 @@ impl HotCodecCache {
         input: &str,
         epoch: u64,
     ) -> Result<Arc<DecodedQuery>, CodecError> {
-        self.lookup_or_decode(Some(entity), input, epoch, false)
+        self.lookup_or_decode(Some(entity), input, None, epoch, false)
     }
 
     /// Decodes a full command string (first token = entity name/alias) under
@@ -120,13 +170,14 @@ impl HotCodecCache {
         input: &str,
         epoch: u64,
     ) -> Result<Arc<DecodedQuery>, CodecError> {
-        self.lookup_or_decode(None, input, epoch, false)
+        self.lookup_or_decode(None, input, None, epoch, false)
     }
 
     fn lookup_or_decode(
         &self,
         entity: Option<&str>,
         input: &str,
+        scope: Option<&str>,
         epoch: u64,
         require_relational: bool,
     ) -> Result<Arc<DecodedQuery>, CodecError> {
@@ -139,9 +190,10 @@ impl HotCodecCache {
         let key = CacheKey {
             entity: entry.map(|e| e.name.clone()).unwrap_or_default(),
             input: input.to_owned(),
+            scope: scope.map(str::to_owned),
             epoch,
         };
-        if self.capacity > 0 {
+        let generation = if self.capacity > 0 {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = guard.entries.get(&key) {
                 if require_relational {
@@ -150,7 +202,10 @@ impl HotCodecCache {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(Arc::clone(hit));
             }
-        }
+            guard.generation
+        } else {
+            0
+        };
 
         self.misses.fetch_add(1, Ordering::Relaxed);
         let decoded = match entry {
@@ -160,14 +215,13 @@ impl HotCodecCache {
         if require_relational {
             decoded.require_relational(input.len())?;
         }
-        let decoded = Arc::new(decoded);
-        self.insert(key, Arc::clone(&decoded));
-        Ok(decoded)
+        Ok(self.insert(key, Arc::new(decoded), generation))
     }
 
     /// Clears all cached entries without resetting telemetry counters.
     pub fn clear(&self) {
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        guard.generation = guard.generation.wrapping_add(1);
         guard.entries.clear();
         guard.order.clear();
     }
@@ -201,13 +255,21 @@ impl HotCodecCache {
         }
     }
 
-    fn insert(&self, key: CacheKey, value: Arc<DecodedQuery>) {
+    fn insert(
+        &self,
+        key: CacheKey,
+        value: Arc<DecodedQuery>,
+        generation: u64,
+    ) -> Arc<DecodedQuery> {
         if self.capacity == 0 {
-            return;
+            return value;
         }
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-        if guard.entries.contains_key(&key) {
-            return;
+        if guard.generation != generation {
+            return value;
+        }
+        if let Some(hit) = guard.entries.get(&key) {
+            return Arc::clone(hit);
         }
         while guard.entries.len() >= self.capacity {
             if let Some(oldest) = guard.order.pop_front() {
@@ -219,6 +281,7 @@ impl HotCodecCache {
             }
         }
         guard.order.push_back(key.clone());
-        guard.entries.insert(key, value);
+        guard.entries.insert(key, Arc::clone(&value));
+        value
     }
 }

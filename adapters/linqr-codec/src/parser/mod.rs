@@ -4,7 +4,7 @@
 use crate::tokenizer::Token;
 use crate::{
     Clause, ClauseBag, ClauseKind, Codec, CodecError, ColumnEntry, DecodedQuery, EntityEntry,
-    NestedClause, RESERVED_KEYWORDS, Span, closest_match,
+    NestedClause, Span, closest_match,
 };
 use linqr::entity::{ColType, ScalarDomain};
 use linqr_wire::{
@@ -139,9 +139,9 @@ impl<'a> Parser<'a> {
 
     fn unknown_top_level_token(&self, tok: &Token) -> CodecError {
         // Suggest against relational clause keywords + registered host clauses.
-        let candidates = RESERVED_KEYWORDS
-            .iter()
-            .copied()
+        let candidates = self
+            .codec
+            .keywords()
             .filter(|kw| self.entity.offers(kw))
             .chain(self.codec.clauses.iter().flat_map(|c| {
                 std::iter::once(c.name.as_str()).chain(c.aliases.iter().map(String::as_str))

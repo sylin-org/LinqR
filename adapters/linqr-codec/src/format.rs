@@ -22,6 +22,24 @@ pub(crate) fn encode_clauses(codec: &Codec, decoded: &DecodedQuery) -> String {
         parts.push(format!("where {}", format_filter(filter, 0)));
     }
 
+    if codec.ergonomics.analytics {
+        if let Some(keys) = &q.group_by {
+            parts.push(format!("groupby {}", keys.join(", ")));
+        }
+        if let Some(measures) = &q.aggregate {
+            let arg = if measures.len() == 1
+                && measures
+                    .get("count")
+                    .is_some_and(|m| m.op == linqr_wire::WireAggOp::Count && m.field.is_none())
+            {
+                "count".to_owned()
+            } else {
+                quote_double(&serde_json::to_string(measures).expect("serializable wire measures"))
+            };
+            parts.push(format!("aggregate {arg}"));
+        }
+    }
+
     if let Some(pg) = &q.per_group {
         let keys = pg.group_by.join(", ");
         let order: Vec<String> = pg
@@ -44,9 +62,20 @@ pub(crate) fn encode_clauses(codec: &Codec, decoded: &DecodedQuery) -> String {
         let items: Vec<String> = q
             .order_by
             .iter()
-            .map(|s| match s.dir {
-                WireSortDir::Asc => s.field.clone(),
-                WireSortDir::Desc => format!("{} desc", s.field),
+            .map(|s| {
+                let name = if codec.ergonomics.analytics
+                    && q.aggregate
+                        .as_ref()
+                        .is_some_and(|m| m.contains_key(&s.field))
+                {
+                    quote_double(&s.field)
+                } else {
+                    s.field.clone()
+                };
+                match s.dir {
+                    WireSortDir::Asc => name,
+                    WireSortDir::Desc => format!("{name} desc"),
+                }
             })
             .collect();
         parts.push(format!("orderby {}", items.join(", ")));

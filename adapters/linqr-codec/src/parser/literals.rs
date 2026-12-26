@@ -75,6 +75,7 @@ pub(super) fn find_matching_paren(tokens: &[Token], open_idx: usize) -> Result<u
 }
 
 pub(super) fn parse_op_value(
+    normalize: bool,
     col: &ColumnEntry,
     op: WireOp,
     raw: &str,
@@ -102,10 +103,11 @@ pub(super) fn parse_op_value(
         }
         return Ok(Value::String(raw.to_owned()));
     }
-    parse_literal(col, raw, quoted, span, true)
+    parse_literal(normalize, col, raw, quoted, span, true)
 }
 
 pub(super) fn parse_literal(
+    normalize: bool,
     col: &ColumnEntry,
     raw: &str,
     quoted: bool,
@@ -205,6 +207,15 @@ pub(super) fn parse_literal(
             }
             if let Some(&ci) = variants.iter().find(|&&v| v.eq_ignore_ascii_case(raw)) {
                 return Ok(Value::String(ci.to_owned()));
+            }
+            if normalize {
+                let canonical = raw.replace('-', "_");
+                let mut candidates = variants
+                    .iter()
+                    .filter(|v| v.replace('-', "_").eq_ignore_ascii_case(&canonical));
+                if let (Some(&only), None) = (candidates.next(), candidates.next()) {
+                    return Ok(Value::String(only.to_owned()));
+                }
             }
             Err(CodecError::InvalidLiteral {
                 field: col.canonical.clone(),

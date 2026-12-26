@@ -1,5 +1,8 @@
 use super::literals::*;
 use super::*;
+use linqr_wire::{WireAggOp, WireAggregate};
+use std::collections::BTreeMap;
+type Measures = BTreeMap<String, WireAggregate>;
 
 impl<'a> Parser<'a> {
     pub(super) fn parse_top_level(&mut self) -> Result<DecodedQuery, CodecError> {
@@ -7,7 +10,7 @@ impl<'a> Parser<'a> {
         let mut clauses = ClauseBag::default();
         while let Some(tok) = self.peek() {
             if !tok.quoted {
-                if let Some(clause) = relational_clause(&tok.text) {
+                if let Some(clause) = self.clause(&tok.text) {
                     self.next();
                     let once = |seen| {
                         if seen {
@@ -21,8 +24,39 @@ impl<'a> Parser<'a> {
                     };
                     match clause {
                         "where" => {
-                            once(query.filter.is_some())?;
-                            query.filter = Some(self.parse_or_expr(1)?);
+                            once(
+                                query.filter.is_some()
+                                    && !self.codec.ergonomics.merge_multiple_where,
+                            )?;
+                            let next = self.parse_or_expr(1)?;
+                            query.filter = Some(match query.filter.take() {
+                                None => next,
+                                Some(previous) => {
+                                    let mut and = match previous {
+                                        WireFilter::And { and } => and,
+                                        other => vec![other],
+                                    };
+                                    match next {
+                                        WireFilter::And { and: more } => and.extend(more),
+                                        other => and.push(other),
+                                    }
+                                    WireFilter::And { and }
+                                }
+                            });
+                        }
+                        "group_by" => {
+                            once(query.group_by.is_some())?;
+                            query.group_by = Some(self.field_list(
+                                clause,
+                                tok.span,
+                                |f| f.filter && f.sort && f.project,
+                                None,
+                                |name, _, _| Ok(name),
+                            )?);
+                        }
+                        "aggregate" => {
+                            once(query.aggregate.is_some())?;
+                            query.aggregate = Some(self.measures(tok.span)?);
                         }
                         "per_group" => {
                             once(query.per_group.is_some())?;
@@ -30,7 +64,8 @@ impl<'a> Parser<'a> {
                         }
                         "orderby" => {
                             once(!query.order_by.is_empty())?;
-                            query.order_by = self.parse_orderby(tok.span)?;
+                            query.order_by =
+                                self.parse_orderby(tok.span, query.aggregate.as_ref())?;
                         }
                         "select" => {
                             once(query.select.is_some())?;
@@ -328,12 +363,12 @@ impl<'a> Parser<'a> {
             });
         }
         let ob_span = self.next().unwrap().span;
-        let order_by = self.parse_orderby(ob_span)?;
+        let order_by = self.parse_orderby(ob_span, None)?;
 
         let mut skip = None;
         if let Some(tok) = self.peek()
             && !tok.quoted
-            && relational_clause(&tok.text) == Some("skip")
+            && self.clause(&tok.text) == Some("skip")
         {
             let skip_span = self.next().unwrap().span;
             skip = Some(self.parse_usize_arg("skip", skip_span)?);
@@ -363,32 +398,78 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_select(&mut self, span: Span) -> Result<Vec<String>, CodecError> {
-        self.field_list(
-            "select",
-            span,
-            |f| f.project,
-            |col, _, _| Ok(col.canonical.clone()),
-        )
+    fn clause(&self, word: &str) -> Option<&'static str> {
+        if self.codec.ergonomics.analytics {
+            if word.eq_ignore_ascii_case("groupby") || word.eq_ignore_ascii_case("group_by") {
+                return Some("group_by");
+            }
+            if word.eq_ignore_ascii_case("aggregate") {
+                return Some("aggregate");
+            }
+        }
+        relational_clause(word)
     }
 
-    fn parse_orderby(&mut self, span: Span) -> Result<Vec<WireSort>, CodecError> {
+    fn measures(&mut self, span: Span) -> Result<Measures, CodecError> {
+        let bad = |span| CodecError::Syntax {
+            message: "expected count or a named aggregate map".into(),
+            span,
+            hint: Some(
+                r#"try aggregate count or aggregate '{"total":{"op":"sum","field":"amount"}}'"#
+                    .into(),
+            ),
+        };
+        let tok = self.next().ok_or_else(|| bad(span))?;
+        if tok.text.eq_ignore_ascii_case("count") {
+            return Ok(BTreeMap::from([(
+                "count".into(),
+                WireAggregate {
+                    op: WireAggOp::Count,
+                    field: None,
+                },
+            )]));
+        }
+        let mut measures: Measures = serde_json::from_str(&tok.text).map_err(|_| bad(tok.span))?;
+        if measures.is_empty() {
+            return Err(bad(tok.span));
+        }
+        for measure in measures.values_mut() {
+            match (measure.op, measure.field.as_mut()) {
+                (WireAggOp::Count, None) => {}
+                (WireAggOp::Count, Some(_)) | (_, None) => return Err(bad(tok.span)),
+                (_, Some(field)) => {
+                    let col = self
+                        .resolve_column(field, tok.span, "aggregate", |f| f.filter && f.project)?;
+                    field.clone_from(&col.canonical);
+                }
+            }
+        }
+        Ok(measures)
+    }
+
+    fn parse_select(&mut self, span: Span) -> Result<Vec<String>, CodecError> {
+        self.field_list("select", span, |f| f.project, None, |name, _, _| Ok(name))
+    }
+
+    fn parse_orderby(
+        &mut self,
+        span: Span,
+        measures: Option<&Measures>,
+    ) -> Result<Vec<WireSort>, CodecError> {
         let mut seen = HashSet::new();
         self.field_list(
             "orderby",
             span,
             |f| f.sort,
-            |col, span, dir| {
-                if !seen.insert(col.canonical.as_str()) {
+            measures,
+            |name, span, dir| {
+                if !seen.insert(name.clone()) {
                     return Err(CodecError::DuplicateClause {
-                        clause: format!("orderby {}", col.canonical),
+                        clause: format!("orderby {name}"),
                         span,
                     });
                 }
-                Ok(WireSort {
-                    field: col.canonical.clone(),
-                    dir,
-                })
+                Ok(WireSort { field: name, dir })
             },
         )
     }
@@ -401,7 +482,8 @@ impl<'a> Parser<'a> {
         clause: &'static str,
         span: Span,
         allows: fn(&linqr_wire::OfferedField) -> bool,
-        mut item: impl FnMut(&'a ColumnEntry, Span, WireSortDir) -> Result<R, CodecError>,
+        measures: Option<&Measures>,
+        mut item: impl FnMut(String, Span, WireSortDir) -> Result<R, CodecError>,
     ) -> Result<Vec<R>, CodecError> {
         let mut fields = Vec::new();
         let mut pending = None;
@@ -445,7 +527,13 @@ impl<'a> Parser<'a> {
                     });
                 }
                 if !word.is_empty() && direction.is_none() {
-                    let col = self.resolve_column(word, tok.span, clause, allows)?;
+                    let col = if measures.is_some_and(|m| m.contains_key(word)) {
+                        word.to_owned()
+                    } else {
+                        self.resolve_column(word, tok.span, clause, allows)?
+                            .canonical
+                            .clone()
+                    };
                     if separator {
                         fields.push(item(col, tok.span, WireSortDir::Asc)?);
                     } else {
@@ -482,7 +570,7 @@ impl<'a> Parser<'a> {
         if tok.quoted {
             return false;
         }
-        if relational_clause(&tok.text).is_some() {
+        if self.clause(&tok.text).is_some() {
             return true;
         }
         if let Some((lhs, _, _)) = split_inline_kv(tok)
