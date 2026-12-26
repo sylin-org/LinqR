@@ -42,7 +42,7 @@ Report unsupported shapes before execution when the limitation is known during c
 | Piece | First implementation | Reference |
 | --- | --- | --- |
 | Adapter crate | Depend on `linqr` (`default-features = false`) and `linqr-store` (`default-features = false, features = ["sql" | "doc" | "columnar" | "kv" | "vector"]`), plus your engine driver. Add `linqr-conformance` under `[dev-dependencies]` (see out-of-tree note below). | [SQLite](../adapters/linqr-sqlite/Cargo.toml) · [MongoDB](../adapters/linqr-mongodb/Cargo.toml) · [Parquet](../adapters/linqr-parquet/Cargo.toml) · [Redb](../adapters/linqr-redb/Cargo.toml) · [Qdrant](../adapters/linqr-qdrant/Cargo.toml) |
-| Driver implementation | Implement `DriverBase` (`default_relation_name`, `same_database`, `explain_request`, `explain_error`) plus [`InputDriver`](#supplying-native-rows) for shared execution, or `SyncDriver` (`query_rows_sync`, `query_count_sync`, `query_exists_sync`, `open_cursor_sync`) or `AsyncDriver`, then wrap it in `linqr_store::Db::new(driver)`. A borrowed `Dataset<D, T>` automatically implements `LinqSource`, `Executor` / `AsyncExecutor`, `JoinSource`, `RowSource`, and `ExplainSource`. | [Store driver shell](../storage/linqr-store/src/driver.rs) |
+| Driver implementation | Implement `DriverBase` (`default_relation_name`, `same_database`, `explain_request`, `explain_error`) plus [`InputDriver`](#supplying-native-rows) for shared execution, or `SyncDriver` (`query_rows_sync`, `query_count_sync`, `query_exists_sync`, `open_cursor_sync`) or `AsyncDriver`, then wrap it in `linqr_store::Db::new(driver)`. A borrowed `Dataset<D, T>` automatically implements `LinqSource`, `Executor` / `AsyncExecutor`, `JoinSource`, `RowSource`, and `ExplainSource`. | [Store driver shell](../storage/linqr-store/src/driver/mod.rs) |
 | Compiler | Implement `PlanCompiler::compile(&PhysicalTemplate) -> Result<Self::Artifact, Self::Refusal>`. | [Store contract](../storage/linqr-store/src/lib.rs) |
 | Database boundary | Bind this invocation's values and relation names, execute the native command, and decode its result into canonical `Scalar`s. | [SQLite driver](../adapters/linqr-sqlite/src/lib.rs) · [MongoDB driver](../adapters/linqr-mongodb/src/driver.rs) |
 | Tests | Use `StoreFixture` with `certify(&fixture)` or `AsyncStoreFixture` with `certify_async(&fixture)`. Reuse one real relation per schema and input slot. The async fixture supplies `block_on`, so call the suite outside its runtime. | [SQLite target](../adapters/linqr-sqlite/tests/provider.rs) · [PostgreSQL live target](../adapters/linqr-sqlx/tests/live_pg.rs) · [MongoDB live target](../adapters/linqr-mongodb/tests/live.rs) |
@@ -236,6 +236,21 @@ The expression arena checks operand types as well as references. Convert a captu
 refusal into a request error before executing the plan.
 
 A trusted predicate uses `request.compile::<Ticket>()?`. For a caller, `permit.compile(&request)?.matches(&row)?` keeps the mandatory scope attached. Both reject any operation beyond a filter. A keyed inventory uses `permit.answers(AllOrError { max_rows }).compile(&request)?` and requires every unmasked identity field. Ask for a complete snapshot or subscribe to a router. An overflow returns an error before the caller receives any rows.
+
+### Adapter choices for live queries
+
+| Need | API and boundary |
+| --- | --- |
+| Bare collections | `WireFormat::write_rows` or `WireFraming::BareRows` preserves row framing while pages stay tagged. |
+| Lifecycle telemetry | Observe a prepared answer with `TracingMonitor::with_error_kinds_only(true)`. Use `WireExecError::kind_label` for static classifications. |
+| Permitted joins | `AuthorizedRule::matching_keys` reads just the approved keys. `matching_rows` checks every column. |
+| Presentation order | Pair `allow_ordering()` with `KeyedView::preserving_baseline_order`. Overflow still rejects the entire snapshot. |
+| External identity | `with_key_columns` supplies visible key columns independently of the display. `AuthorizedRule::subscribe` registers routing interest. |
+| Continuous conditions | `Feed::sustained` and `SustainedTracker` use caller ticks and bounded per-key state. |
+| Literal files | `fs.file_signals(path)` survives replacement by watching the parent and coalescing invalidations. |
+| Repeated observations | `open_history` assigns independent sequences and trims on append. `open_history_readonly` only verifies. |
+
+[ADR 0060](adr/0060-sustained-streams-and-managed-history.md) explains time and retention boundaries.
 
 ## Lowering and caching
 

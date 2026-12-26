@@ -171,6 +171,43 @@ an open watch. An unchanged refresh does not count toward that limit.
 - `changes(capacity)?` rejects `order_by`, `skip`, `take` and `group_by` at construction. It probes one row past capacity. Overflow fails with `KeyedError::CapacityExceeded`. A failed read ends the stream with `KeyedError::Source(_)` and emits no partial changes.
 - `window(duration, capacity)` consumes `TimedInput` arrivals and ticks. The count covers matching arrivals in `(tick − duration, tick]`. A tick can expire rows without a new arrival. Replays use the supplied times. A backward clock, a missing final tick or too many active matches ends the stream with an error.
 
+## Sustained conditions and baseline order
+
+A sustained condition fires on the first qualifying tick for each key.
+A nonmatch resets that key. Silence leaves it active. For complete snapshots,
+use `SustainedTracker::mark_absent` before the tick to reset missing keys.
+Capacity counts active keys, including those that already fired.
+
+```rust
+use linqr::prelude::*;
+use linqr::value::Timestamp;
+use linqr_stream::{Feed, TimedInput, KeyedView, CompleteSnapshot, KeyedChange};
+use std::time::Duration;
+
+#[derive(Queryable, Clone)]
+struct Sensor { #[linqr(key)] code: i64, hot: bool }
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let t = Timestamp::from_micros;
+    let alerts = Feed::replay([
+        TimedInput::arrival(t(0), Sensor { code: 2, hot: true }),
+        TimedInput::tick(t(5)), TimedInput::tick(t(6)),
+    ]).sustained_by_key(Duration::from_micros(5), 8)
+      .stream(Sensor::rule(|s| s.hot)).await?;
+    assert_eq!(alerts.len(), 1);
+
+    let mut view = KeyedView::preserving_baseline_order(2);
+    let rows = vec![(2, 90), (1, 70)];
+    assert_eq!(view.reset(CompleteSnapshot::new(rows.clone()))?, KeyedChange::Baseline(rows));
+    Ok(())
+}
+```
+
+For a custom identity, use `feed.sustained(duration, capacity, |s| s.code)`.
+`KeyedView::new` sorts baselines by key. Preserving input order changes only
+the baseline. Both modes reject duplicates and reconcile edits in key order.
+
 ## Documentation
 
 [API docs](https://docs.rs/linqr-stream) · [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) · [Render a total and follow updates](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md#19-render-a-total-and-follow-updates)

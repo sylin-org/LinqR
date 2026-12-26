@@ -20,3 +20,6 @@ mod rules {}
 
 #[doc = include_str!("../../../skills/linqr/references/snapshots.md")]
 mod snapshots {}
+
+#[doc = include_str!("../../adr/0060-sustained-streams-and-managed-history.md")]
+mod sustained_history {}

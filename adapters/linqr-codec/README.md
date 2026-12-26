@@ -196,6 +196,26 @@ for each different field catalog and compile under the current permit.
 
 `format.write(&answer, sink)?` writes one complete answer per record in JSON, NDJSON, CBOR, CBOR sequence or SSE. Each record preserves the answer kind and any cursor. Negotiate with `WireFormat::from_accept_header`. Protobuf rows require a matching schema and `wire::protobuf::encode_protobuf_rows`. Generate their schema with `codec.proto_schema`. A multipart stream needs a host-supplied boundary. These schema- and transport-specific formats reject a generic answer before writing.
 
+Use `write_rows` when a peer expects a bare collection. JSON and CBOR write
+one array, including an empty array for no rows. NDJSON, CBOR sequence and
+SSE write one record per row. `write_with` applies the same choice to rows
+and groups while keeping pages, summaries, counts and existence answers tagged.
+
+```rust
+use linqr_codec::{WireFormat, WireFraming};
+use linqr_wire::WireResponse;
+use serde_json::json;
+
+let rows = vec![json!({"id": 7})];
+let mut out = Vec::new();
+WireFormat::Ndjson.write_rows(&rows, &mut out)?;
+assert_eq!(out, b"{\"id\":7}\n");
+let mut array = Vec::new();
+WireFormat::Json.write_with(&WireResponse::Rows(rows), WireFraming::BareRows, &mut array)?;
+assert_eq!(array, br#"[{"id":7}]"#);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
 ## Documentation
 
 [API docs](https://docs.rs/linqr-codec) · [Build a query language](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Build-a-query-language.md) · [`linqr-wire`](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-wire/README.md)

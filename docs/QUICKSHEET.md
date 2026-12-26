@@ -247,6 +247,11 @@ A filter-only edit that preserves membership and the selected values gives
 [Try the observatory exercise](SCENARIOS.md#can-you-predict-the-observatorys-answers)
 or [build a console](wiki/Build-a-query-language.md).
 
+Use `permit.compile(&request)?.matching_keys(&rows, &["id"], cap)?` for a
+bounded join on visible keys. For ordered complete reads, chain
+`.with_key_columns(&["id"]).allow_ordering()` after `answers(AllOrError { max_rows })`
+and use `KeyedView::preserving_baseline_order(max_rows)` for the first display.
+
 ## Defining a rule and asking for index advice
 
 Use `policy` to define the rule and the `sql` feature of `linqr-store` for index suggestions.

@@ -52,6 +52,16 @@ The records below link each milestone to its implementation or measurements.
 
 <a id="m5-give-time-an-explicit-meaning"></a>
 
+## Adapter additions for v0.3
+
+- `linqr-codec` supports bare collection framing. `linqr-wire` exposes observed
+  prepared answers and bounded typed join keys. `linqr-tracing` can omit error text.
+- Complete snapshots accept opt-in ordering and host-supplied key columns.
+  `KeyedView` can preserve baseline order while reconciling changes by key.
+- `linqr-fs` follows a literal file through replacement. `linqr-stream` detects
+  sustained episodes and `linqr-sqlite` retains repeated observations under
+  an independent sequence. See [ADR 0060](adr/0060-sustained-streams-and-managed-history.md).
+
 ## Execution and integration
 
 The [design test](../VISION.md#what-should-a-new-source-inherit) is how much
@@ -226,7 +236,7 @@ A failed advisory check never rejects an otherwise valid submission. An
 and its field paths for a form. An [audit](../integration/tests/semantic_laws.rs)
 returns an error even if another rule already selected the row.
 [Guard tests](../core/linqr/src/guard/tests.rs) cover redaction, denied reads,
-repeated grants and narrower sources. [Proof tests](../core/linqr/src/verify.rs)
+repeated grants and narrower sources. [Proof tests](../core/linqr/src/verify/mod.rs)
 keep an undecided policy audit from reporting a clean result.
 
 ### M10.5 — Execution
@@ -257,7 +267,7 @@ instead of keeping a live traversal. `explain()` predicts access while
 
 [Cursor tests](../core/linqr/src/rows.rs) cover interrupted batches and errors.
 [Feed tests](../adapters/linqr-stream/tests/feed.rs) count upstream polls,
-repeated deliveries and cancellation. [Driver tests](../storage/linqr-store/src/driver.rs)
+repeated deliveries and cancellation. [Driver tests](../storage/linqr-store/src/driver/mod.rs)
 check denied opens and explicit totals. [Federated joins](../core/linqr/src/seam/mod.rs)
 reuse the same bounded pull for branch reads.
 
@@ -832,7 +842,7 @@ let flagged  = eligible.ask(&review)?;
 gives an ordinary rule a code, severity and explanation. Composition and
 severity selection share the declarations. Structural comparison reads
 each rule’s own bindings, so thresholds of five and eight remain distinct.
-[Static verification](../core/linqr/src/verify.rs) borrows the same rules.
+[Static verification](../core/linqr/src/verify/mod.rs) borrows the same rules.
 Required checks combine with `&`. An audit combines all selected checks
 and uses the policy itself to explain the rows. This removes the policy
 arena, both cached predicates, the custom conjunction builder and `AuditOp`.

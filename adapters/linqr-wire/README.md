@@ -188,11 +188,49 @@ Import `linqr_wire::{AllOrError, Questions}`. Use `.json(input)?` for JSON text 
 
 An answer carries `kind` and `data`. The kind is `rows`, `page`, `count`, `exists`, `summary` or `groups`. A page contains `items`, `next_cursor` and `has_more`. For nested row objects, call `.nested()` on the compiled question. [`linqr-codec`](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-codec/README.md) can write the same answer to multiple sinks.
 
-A keyed request accepts only a filter and a selection containing every unmasked identity field. Use `let watch = permit.answers(AllOrError { max_rows });` for both `watch.describe_tool("watch")` and `watch.compile(&request)?`. When the source imposes additional restrictions, bind them once with `let selection = selection.under(&source_permit)?;` before taking a baseline or processing edits.
+By default, a keyed request accepts only a filter and a selection containing every unmasked identity field. Use `let watch = permit.answers(AllOrError { max_rows });` for both `watch.describe_tool("watch")` and `watch.compile(&request)?`. When the source imposes additional restrictions, bind them once with `let selection = selection.under(&source_permit)?;` before taking a baseline or processing edits.
 
 Use `rows.ask(&selection)?` for the baseline and `selection.change(before, after)?` for edits. Pass `Some(&row)` for each available version and `None` for a missing side. A change to a hidden field stays silent.
 
 For multiple listeners, enable `linqr-wire/router`. Then `let id = selection.subscribe(&mut router)?;` registers interest. Use `selection.present(&row)?` on an insert even after a routing hit. It checks the actual row and returns `None` for a miss.
+
+### Choosing join keys and snapshot order
+
+`matching_keys` checks filter and projection access on each requested key
+and rejects veiled keys before reading rows. It keeps the scope and predicate.
+Use `matching_rows` for whole typed entities when every column is visible
+and filterable. Both fail on overflow. With the `router` feature, a compiled
+predicate can also register interest through `rule.subscribe(&mut router)?`.
+
+```rust
+use linqr::prelude::*;
+use linqr::guard::{Guard, Permit};
+use linqr_wire::{AllOrError, Questions, WireQuery};
+use serde_json::json;
+
+#[derive(Queryable, Clone)]
+struct Sensor { code: i64, value: i64 }
+
+let rows = vec![Sensor { code: 1, value: 5 }, Sensor { code: 2, value: 8 }];
+let permit = Permit::new(Sensor::rule(|s| s.value > 0), Guard::allow_unclassified(), ());
+let rule = permit.compile(&WireQuery::default())?;
+assert_eq!(rule.matching_keys(&rows, &["code"], 2)?[0], [Scalar::I64(1)]);
+assert_eq!(rule.matching_rows(&rows, &["code"], 2)?.len(), 2);
+
+let watch = permit.answers(AllOrError { max_rows: 2 })
+    .with_key_columns(&["code"]).allow_ordering();
+let question = watch.json(json!({
+    "select": ["value"], "order_by": [{"field": "value", "dir": "desc"}]
+}))?;
+let snapshot = rows.ask(&question)?;
+assert_eq!(snapshot[0], (vec![Scalar::I64(2)], json!({"value": 8})));
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Host keys must be projectable and unveiled, even when omitted from the
+display. Use `with_key_columns(&[])` only for a singleton. A keyed view
+rejects duplicate identities. Ordering affects complete reads, while edits
+still compare individual keys and presented values.
 
 ## Combining partial answers
 

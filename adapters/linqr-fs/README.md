@@ -31,6 +31,22 @@ The prelude includes `FileChanges`. Call `fs.files(root).changes()` to
 receive existing matches as additions and then follow filesystem events.
 You can import `linqr_stream::Changes` alongside it.
 
+## Follow one file
+
+Subscribe before reading the initial contents. `PathSignals` watches the
+existing parent directory non-recursively, so the file may be absent or
+replaced by rename. Re-read on each signal. Bursts coalesce into one pending
+signal and watcher errors request a rescan. Drop the stream to unsubscribe.
+
+```rust
+use linqr_fs::prelude::*;
+
+let dir = tempfile::tempdir()?;
+let changes: PathSignals = fs.file_signals(dir.path().join("settings.json"))?;
+drop(changes);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
 ## Documentation
 
 [API docs](https://docs.rs/linqr-fs) · [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) · [Worked examples](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md#16-which-rust-files-change)

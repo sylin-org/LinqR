@@ -581,6 +581,12 @@ assert_eq!(scores, [80, 95]);
 assert_eq!((report.progress.seen, report.progress.yielded), (Some(3), 2));
 ```
 
+For a prepared wire answer, use `rows.measure().ask(&question)?` for a
+report or `rows.observe(monitor).ask(&question)?` for lifecycle callbacks.
+A filter prefix is checked against the combined grants. Other prefix stages
+are refused. If errors may contain sensitive values, configure
+`TracingMonitor::new("read").with_error_kinds_only(true).monitor()`.
+
 ## Domain rules, `Permit` guards, and standing-query routing
 
 `#[rules]` on an `impl Entity` block lowers methods across `&T`, unadorned closures and `q!`,

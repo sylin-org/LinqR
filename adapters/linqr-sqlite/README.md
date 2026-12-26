@@ -50,6 +50,30 @@ Open a database with `Sqlite::in_memory`, `Sqlite::open`, or `Sqlite::from_conne
 
 `compile_sqlite` and `SqliteStatement::predicate` emit SQL for connections this crate does not manage and refuse expressions that depend on those functions.
 
+## Retain repeated observations
+
+An independent `_linqr_seq` orders appends even when entity keys repeat.
+A writable open verifies the schema and applies retention. Each append
+inserts and trims in a single savepoint. Choose `HistoryRetention::Unbounded`
+to keep every observation. Avoid using a repeating key as a unique cursor.
+
+```rust
+use linqr::prelude::*;
+use linqr_sqlite::{Sqlite, HistoryRetention};
+
+#[derive(Queryable)]
+struct Sample { #[linqr(key)] id: i64, value: i64 }
+
+let db = Sqlite::in_memory()?.blocking();
+let log = db.open_history::<Sample>("samples", HistoryRetention::MaxRows(2))?;
+log.append(&[Sample { id: 1, value: 4 }, Sample { id: 1, value: 5 }])?;
+log.append(&[Sample { id: 1, value: 6 }])?;
+let read = db.open_history_readonly::<Sample>("samples")?;
+assert_eq!(read.latest_sequence()?, Some(3));
+assert_eq!(read.table().sum(|s| s.value)?, 11);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
 ## Documentation
 
 [API docs](https://docs.rs/linqr-sqlite) · [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) ·
