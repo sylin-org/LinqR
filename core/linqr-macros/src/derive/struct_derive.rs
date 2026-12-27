@@ -79,7 +79,7 @@ fn field_attrs(attrs: &[syn::Attribute]) -> Result<FieldAttrs> {
             } else if m.path.is_ident("key") {
                 out.key = true;
                 Ok(())
-            } else if m.path.is_ident("skip") {
+            } else if m.path.is_ident("skip") || m.path.is_ident("ignore") {
                 out.skip = true;
                 Ok(())
             } else if m.path.is_ident("default") {
@@ -94,7 +94,7 @@ fn field_attrs(attrs: &[syn::Attribute]) -> Result<FieldAttrs> {
                 out.notes.push(parse_note(&m)?);
                 Ok(())
             } else {
-                Err(m.error("unknown #[linqr(..)] field option (expected `val`, `key`, `skip`, or `default = \"...\"`)"))
+                Err(m.error("unknown #[linqr(..)] field option (expected `val`, `key`, `skip`, `ignore`, or `default = \"...\"`)"))
             }
         })?;
     }

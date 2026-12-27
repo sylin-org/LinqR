@@ -126,6 +126,18 @@ impl std::error::Error for TimeWindowError {
     }
 }
 
+pub(crate) fn check_monotonic(
+    last: Option<Timestamp>,
+    observed: Timestamp,
+) -> Result<(), TimeWindowError> {
+    if let Some(previous) = last
+        && observed < previous
+    {
+        return Err(TimeWindowError::ClockRegression { previous, observed });
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_window_micros(window: Duration) -> Result<i64, TimeWindowError> {
     if window.is_zero() || !window.subsec_nanos().is_multiple_of(1_000) {
         return Err(TimeWindowError::InvalidWindow(window));

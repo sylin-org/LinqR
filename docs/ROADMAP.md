@@ -1311,6 +1311,13 @@ These open questions will be prioritized as concrete workloads require them:
 
 ## Live subscriptions
 
+[Stream state and capture](../adapters/linqr-stream/README.md#attach-the-latest-state)
+now cover two cases that used to require caller-managed state. `with_signal`
+attaches the latest observed update to each arrival. `PreRollTracker` and
+`PreRoll` retain bounded history until a rule or explicit signal fires.
+`#[linqr(ignore)]` uses the same field exclusion as `#[linqr(skip)]`.
+Neither spelling changes whole-row ownership or decoding defaults.
+
 **M6.4 complete. Keep read selection with the host.** The
 [shared-state study](VERIFICATION.md#one-map-for-snapshots-and-cdc-m63)
 supports continuing one authorized view across changes of input. The

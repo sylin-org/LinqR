@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1
+
+- Added `#[linqr(ignore)]` as a parse-time synonym for `#[linqr(skip)]` in `linqr-macros`, sharing the same skipped-field mechanism while preserving zero-copy pass-through of carried payloads (`Arc<[T]>`) in `linqr-stream::Feed`, `Window`, and `Sustained`.
+- Added bounded `O(1)` latest-state signal attachment (`with_signal`, `with_latest`, `Signaled`, `SignalLatch`) in `linqr-stream`, with primary-first poll-budget fairness and deterministic explicit-time replay.
+- Added bounded explicit-time pre-roll ring capture (`PreRoll`, `PreRollTracker`, `PreRollInput`, `PreRollEvent`, `PreRollPhase`, zero-copy `PreRollBatch`) in `linqr-stream`, supporting rule, timestamp, and boolean signal triggers.
+
 ## 0.3.0
 
 - SQLite history can now add trailing nullable columns on a writable reopen.

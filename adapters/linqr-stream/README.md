@@ -14,6 +14,8 @@ Minimum supported Rust version: `1.89` (no async runtime dependency; works with 
 
 | Input shape | Question | Primitive |
 | --- | --- | --- |
+| Primary items and state updates | Attach the latest observed value | [`with_signal`](#attach-the-latest-state) |
+| Timestamped arrivals | Keep rows around an incident | [`PreRoll`](#keep-history-around-a-trigger) |
 | Append-only stream of arrivals | Filter/project items as they arrive | `Feed::new(stream).query(...).rows()` |
 | Append-only stream of arrivals | Running count/sum/min/max/avg | `Feed::new(stream).running().ask(&question)` |
 | Append-only stream with explicit UTC timestamps | Rolling count over `(t - window, t]` | `feed.window(duration, capacity).ask(&count)` |
@@ -207,6 +209,67 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 For a custom identity, use `feed.sustained(duration, capacity, |s| s.code)`.
 `KeyedView::new` sorts baselines by key. Preserving input order changes only
 the baseline. Both modes reject duplicates and reconcile edits in key order.
+
+## Attach the latest state
+
+`with_signal` keeps one value. Each poll gives the primary first use of the
+shared budget, then drains ready updates before emitting the item. An open
+signal never delays a primary item. A closed signal leaves its last value in
+place. Use `with_latest` to start with `None`, or `SignalLatch::update` and
+`attach` to replay timestamped inputs in caller order.
+
+```rust
+use futures_util::{stream, StreamExt};
+use linqr_stream::with_signal;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let mut items = with_signal(stream::iter([41, 42]), stream::iter([1, 2]), 0);
+    assert_eq!(items.next().await.unwrap().signal, 2);
+    assert_eq!(items.next().await.unwrap().signal, 2);
+}
+```
+
+## Keep history around a trigger
+
+`PreRollTracker` keeps at most `max_buffered` arrivals from `(t - pre_roll, t]`.
+A matching row releases that history in arrival order, then the row itself.
+The episode includes the post-roll deadline. Another trigger through that
+deadline extends the episode. Once it passes, the next arrival starts new
+history. Untriggered rows are discarded when input ends.
+
+```rust
+use linqr::{prelude::*, value::Timestamp};
+use linqr_stream::{PreRollTracker, TimedInput};
+use std::time::Duration;
+
+#[derive(Queryable)]
+struct Reading { id: i64, fault: bool }
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let span = Duration::from_secs(1);
+    let mut history = PreRollTracker::new(span, span, 8, Reading::rule(|r| r.fault))?;
+    let t = Timestamp::from_micros;
+    let inputs = [
+        TimedInput::arrival(t(0), Reading { id: 1, fault: false }),
+        TimedInput::arrival(t(2), Reading { id: 2, fault: true }),
+        TimedInput::arrival(t(3), Reading { id: 3, fault: false }),
+    ];
+    let mut ids = Vec::new();
+    for input in inputs {
+        ids.extend(history.push(input)?.map(|e| e.row.id));
+    }
+    assert_eq!(ids, [1, 2, 3]);
+    Ok(())
+}
+```
+
+For async input, use `PreRoll::new(source, tracker)`. It drains each batch
+before polling again. Use `PreRollTracker::external(pre, post, max_buffered)`
+with `trigger_at(t)` for a separate trigger, or feed `with_signal` pairs of
+`(Timestamp, row)` with a boolean signal. Each true flag triggers its row.
+Timestamps must be nondecreasing. Equal times preserve input order. Ticks
+are optional. Rows move through the ring without a `Clone` bound.
 
 ## Documentation
 

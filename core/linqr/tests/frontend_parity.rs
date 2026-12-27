@@ -2338,3 +2338,48 @@ fn group_window_and_correlated_semi_join_agree_across_frontends() {
     assert_eq!(within_limit_c, vec![2, 3, 4, 5]);
     assert_eq!(within_limit_c, within_limit_q);
 }
+
+#[test]
+fn ignored_and_skipped_fields_share_schema_predicates_and_row_encoding() {
+    #[derive(Queryable)]
+    struct Entry {
+        id: i64,
+        #[linqr(ignore)]
+        handle: Option<String>,
+        #[linqr(skip)]
+        cache: Option<String>,
+        #[linqr(ignore, default = "17")]
+        revision: u64,
+        #[linqr(skip, default = "17")]
+        generation: u64,
+        open: bool,
+    }
+    let rows = vec![Entry {
+        id: 7,
+        handle: Some("private".into()),
+        cache: Some("private".into()),
+        revision: 11,
+        generation: 11,
+        open: true,
+    }];
+    assert_eq!(Entry::LEAVES, 2);
+    let paths: Vec<_> = Entry::schema()
+        .columns
+        .iter()
+        .map(|c| c.path.join("."))
+        .collect();
+    assert_eq!(paths, ["id", "open"]);
+    assert_eq!(
+        rows[0].try_leaf_scalars().unwrap(),
+        [Scalar::I64(7), Scalar::Bool(true)]
+    );
+    let live = rows.query(|e| e.open && e.id == 7).all().unwrap();
+    assert_eq!(live[0].handle.as_deref(), Some("private"));
+    assert_eq!(live[0].cache, live[0].handle);
+    assert_eq!((live[0].revision, live[0].generation), (11, 11));
+    let decoded: Vec<Entry> = rows.query(|e| e.open).collect().unwrap();
+    assert_eq!((decoded[0].id, decoded[0].open), (7, true));
+    assert_eq!(decoded[0].handle, None);
+    assert_eq!(decoded[0].cache, None);
+    assert_eq!((decoded[0].revision, decoded[0].generation), (17, 17));
+}

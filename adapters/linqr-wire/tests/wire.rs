@@ -4033,3 +4033,27 @@ fn array_columns_schema_contains_filter_and_presentation() {
             .is_err()
     );
 }
+
+#[test]
+fn whole_row_json_omits_ignored_and_skipped_fields() {
+    #[derive(Queryable)]
+    struct Record {
+        id: i64,
+        #[linqr(ignore)]
+        token: String,
+        #[linqr(skip)]
+        cache: String,
+    }
+    let rows = vec![Record {
+        id: 7,
+        token: "private".into(),
+        cache: "runtime".into(),
+    }];
+    let permit = Permit::<Record>::unrestricted();
+    let plan = permit
+        .answers(WireLimits::default())
+        .compile(&WireQuery::try_from("{}").unwrap())
+        .unwrap();
+    assert_eq!(items(rows.ask(&plan).unwrap()), [json!({"id": 7})]);
+    assert_eq!((&*rows[0].token, &*rows[0].cache), ("private", "runtime"));
+}

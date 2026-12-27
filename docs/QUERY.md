@@ -51,9 +51,11 @@ primary key (overriding `id`); composite keys are queried with a tuple in `.find
 establish sort and `seek_after` uniqueness only once every key column is present in the sort
 prefix, and emit a composite `PRIMARY KEY` in SQL DDL.
 A nested struct (including `Option<Nested>`) contributes its leaf columns. Mark non-persisted
-runtime fields (such as caches or handles) with `#[linqr(skip)]` (or
-`#[linqr(skip, default = "expr")]`) to exclude them from the schema, proxies, and row deltas
-while initializing them during decoding and duplication. For example,
+runtime fields such as caches or handles with `#[linqr(skip)]` or `#[linqr(ignore)]`.
+Both exclude the field from the schema, proxy, wire rows and deltas. A whole row
+moved through a feed keeps the field intact. Decoding from columns initializes it
+with `Default` or a supplied expression such as `#[linqr(ignore, default = "17")]`.
+For example,
 `Ticket::schema().entity` is `"Ticket"` and `Ticket::schema().columns.len()` is eight.
 Enums contribute one column and compare in declaration order. By default, each variant's
 canonical symbol name (`QueryableEnum::VARIANTS`, used by `linqr-wire`, `explain`, cursors,

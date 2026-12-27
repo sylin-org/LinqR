@@ -36,6 +36,12 @@ mod changes;
 pub use changes::{Changes, Follow, Following};
 mod keyed;
 pub use keyed::{CompleteSnapshot, KeyedChange, KeyedEdit, KeyedError, KeyedView, Track};
+mod preroll;
+pub use preroll::{
+    PreRoll, PreRollBatch, PreRollEvent, PreRollInput, PreRollPhase, PreRollTracker,
+};
+mod signal;
+pub use signal::{SignalLatch, Signaled, WithSignal, with_latest, with_signal};
 mod sustained;
 pub use sustained::{Sustained, SustainedAlerts, SustainedMatch, SustainedTracker};
 mod window;

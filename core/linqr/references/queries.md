@@ -104,7 +104,9 @@ fn main() -> Result<(), linqr::EvalError> {
   also works.
 - A non-nullable `id` supplies the key for `find(key)`. Mark custom or
   composite key fields with `#[linqr(key)]`, and non-persisted runtime fields
-  with `#[linqr(skip)]` (optionally `#[linqr(skip, default = "expr")]`).
+  with `#[linqr(skip)]` or `#[linqr(ignore)]`. Both keep the field on a
+  moved row and use `Default` when decoding from columns. To choose a
+  different initial value, use `#[linqr(ignore, default = "expr")]`.
   Enable `uuid`, `chrono`, `time`, `jiff` or `rust_decimal` when using those
   column types.
 - Check stage order with a closed ticket at the front. `take(2).query(...)`
