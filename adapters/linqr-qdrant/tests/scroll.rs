@@ -76,6 +76,12 @@ fn scroll_and_search_request_only_the_pages_and_fields_they_need() {
             input.read_exact(&mut buf).unwrap();
             let req: Value = serde_json::from_slice(&buf).unwrap();
             assert_eq!(req.get("offset").and_then(Value::as_i64), offset);
+            if path == "query" {
+                assert_eq!(
+                    req["filter"],
+                    json!({"must":[{"key":"__linqr_u64_id","match":{"value":"3"}}]})
+                );
+            }
             assert_eq!(req["with_payload"], selector);
             assert_eq!(req["with_vector"], false);
             let data =
@@ -109,6 +115,7 @@ fn scroll_and_search_request_only_the_pages_and_fields_they_need() {
     assert_eq!(db.scan_stats().points_fetched, 3);
     let probe = Vector::new([1.0, 0.0, 0.0]);
     let top = points
+        .scoped(|p| p.id == 3)
         .order_by(|p| p.embedding.l2_distance(probe))
         .take(1)
         .select(|p| (p.id, if p.id == 3 { 0.0.into() } else { p.ratio }))

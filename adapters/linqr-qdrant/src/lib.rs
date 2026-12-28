@@ -75,7 +75,7 @@ impl InputRow for Point {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum QdrantRefusal {
-    /// Two collections in one join or semi-join belong to different [`QdrantDriver`] instances.
+    /// Two collections in one join or semi-join belong to different [`QdrantDriver`] instances or scope policies.
     CrossDatabaseJoin,
     /// A required predicate cannot be enforced exactly by Qdrant.
     UnpushableScope,
@@ -84,10 +84,12 @@ pub enum QdrantRefusal {
 impl fmt::Display for QdrantRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnpushableScope => f.write_str("Qdrant cannot enforce the entire mandatory scope remotely"),
-            Self::CrossDatabaseJoin => f.write_str(
-                "all collections in a Qdrant join must belong to the same client; use locally((left, right), max_rows) to join across sources",
-            ),
+            Self::UnpushableScope => {
+                f.write_str("Qdrant cannot enforce the entire mandatory scope remotely")
+            }
+            Self::CrossDatabaseJoin => {
+                f.write_str("all collections in a Qdrant join must share a client and scope policy")
+            }
         }
     }
 }
@@ -147,7 +149,7 @@ impl Qdrant {
         timeout: Duration,
     ) -> QdrantDb {
         Db::new(QdrantDriver {
-            allow_local_scope_fallback: false,
+            scope_policy: ScopePolicy::RemoteOnly,
             inner: Arc::new(QdrantInner {
                 http: HttpClient::new(base_url, api_key, timeout),
                 stats: Mutex::new(QdrantScanStats::default()),
@@ -158,10 +160,16 @@ impl Qdrant {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScopePolicy {
+    RemoteOnly,
+    TrustedHost,
+}
+
 /// [`linqr_store::SyncDriver`] backed by a live Qdrant server over REST JSON.
 #[derive(Clone)]
 pub struct QdrantDriver {
-    allow_local_scope_fallback: bool,
+    scope_policy: ScopePolicy,
     inner: Arc<QdrantInner>,
     mode: SearchMode,
 }
@@ -171,6 +179,7 @@ impl fmt::Debug for QdrantDriver {
         f.debug_struct("QdrantDriver")
             .field("base_url", &self.inner.http.base_url())
             .field("mode", &self.mode)
+            .field("scope_policy", &self.scope_policy)
             .finish()
     }
 }
@@ -179,18 +188,20 @@ impl QdrantDriver {
     /// Returns a [`Db`] handle sharing this client configured with `mode`.
     pub fn with_search_mode(&self, mode: SearchMode) -> QdrantDb {
         Db::new(Self {
-            allow_local_scope_fallback: self.allow_local_scope_fallback,
-            inner: Arc::clone(&self.inner),
             mode,
+            ..self.clone()
         })
     }
 
     /// Trust the host to evaluate mandatory predicates that cannot run remotely.
     /// This can transfer out-of-scope candidate rows to the host before filtering.
-    /// Use only when the host is authorized to receive those rows.
+    /// Only use this for internal work on a host authorized for every candidate
+    /// from every input. Keep externally exposed queries on the default policy.
+    /// All collections in a native join must use the same policy. A local
+    /// mandatory predicate forces a scroll even in approximate mode.
     pub fn allow_host_scope_filtering(&self) -> QdrantDb {
         Db::new(Self {
-            allow_local_scope_fallback: true,
+            scope_policy: ScopePolicy::TrustedHost,
             ..self.clone()
         })
     }
@@ -437,20 +448,28 @@ impl QdrantDriver {
         }))
     }
 
-    // Validate every branch before a search can issue the first request.
-    fn check_scopes(&self, plan: &VectorPlan, params: &[Scalar]) -> Result<(), StorageError> {
-        if !self.allow_local_scope_fallback {
-            for rel in &plan.relations {
-                if !rel.access.mandatory_scope_pushed
-                    || rel.access.mandatory_filters.iter().any(|filter| {
-                        !compile_qdrant_filter(rel.schema, Some(filter), params).exact
-                    })
-                {
-                    return Err(StorageError::unsupported(QdrantRefusal::UnpushableScope));
-                }
-            }
+    // Admit every input before any I/O. Native search consumes the window,
+    // so it is safe only after Qdrant can enforce the entire mandatory scope.
+    fn check_scopes<'a>(
+        &self,
+        plan: &'a VectorPlan,
+        params: &[Scalar],
+    ) -> Result<Option<&'a VectorSearchOp>, StorageError> {
+        let remote = plan.relations.iter().all(|rel| {
+            rel.access.mandatory_scope_pushed
+                && rel
+                    .access
+                    .mandatory_filters
+                    .iter()
+                    .all(|filter| compile_qdrant_filter(rel.schema, Some(filter), params).exact)
+        });
+        if remote {
+            Ok(plan.search.as_ref())
+        } else if self.scope_policy == ScopePolicy::TrustedHost {
+            Ok(None)
+        } else {
+            Err(StorageError::unsupported(QdrantRefusal::UnpushableScope))
         }
-        Ok(())
     }
 
     fn access<'a>(
@@ -627,8 +646,7 @@ impl DriverBase for QdrantDriver {
     }
 
     fn same_database(&self, other: &Self) -> bool {
-        self.inner.instance_id == other.inner.instance_id
-            && self.allow_local_scope_fallback == other.allow_local_scope_fallback
+        self.inner.instance_id == other.inner.instance_id && self.scope_policy == other.scope_policy
     }
 
     fn cross_database_error() -> StorageError {
@@ -641,10 +659,10 @@ impl DriverBase for QdrantDriver {
         description: String,
     ) -> Self::Explanation {
         let (plan, hit) = compile_cached_vector(req.prepare_inputs::<Self>()?);
-        self.check_scopes(&plan, &req.params)?;
+        let admitted_search = self.check_scopes(&plan, &req.params)?;
         let mut steps = Vec::new();
         for rel in &plan.relations {
-            let (filter, search) = self.access(rel, plan.search.as_ref(), &req.params);
+            let (filter, search) = self.access(rel, admitted_search, &req.params);
             let filtered = filter.is_some();
             steps.push(match search {
                 Some(search) => {
@@ -694,13 +712,13 @@ impl InputDriver for QdrantDriver {
         req: &mut PhysicalRequest<'_>,
     ) -> Result<Vec<InputRows<impl InputRow + 'static>>, StorageError> {
         let (plan, _) = compile_cached_vector(&req.template);
-        self.check_scopes(&plan, &req.params)?;
+        let admitted_search = self.check_scopes(&plan, &req.params)?;
         plan.relations
             .iter()
             .zip(req.relations)
             .map(|(rel, name)| -> Result<Rows, StorageError> {
                 let slot = usize::from(rel.slot.0);
-                let (filter, search) = self.access(rel, plan.search.as_ref(), &req.params);
+                let (filter, search) = self.access(rel, admitted_search, &req.params);
                 let Some(search) = search else {
                     return Ok(self.scroll_relation(name, plan.clone(), slot, filter));
                 };

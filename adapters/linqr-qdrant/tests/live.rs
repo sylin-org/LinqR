@@ -321,6 +321,25 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
         Some(QdrantExactness::Approximate)
     );
 
+    // Both closest points are hidden. Approximation cannot spend the
+    // window before a mandatory unsigned range has run on the host.
+    let trusted = db
+        .allow_host_scope_filtering()
+        .with_search_mode(approx_db.search_mode())
+        .collection_named::<EmbeddingDoc>(&coll_name);
+    let visible = trusted.scoped(|d| d.id > 1 && d.id < 4);
+    let nearest = || {
+        visible
+            .order_by(|d| d.embedding.l2_distance(probe))
+            .take(1)
+            .select(|d| d.id)
+    };
+    db.reset_scan_stats();
+    assert_eq!(nearest().all().unwrap(), [3]);
+    assert!(nearest().explain().unwrap().scans_table());
+    assert_eq!(db.scan_stats().vector_searches, 0);
+    assert_eq!(db.scan_stats().points_fetched, 4);
+
     // 3. Cross-engine `locally` join: Qdrant Top-2 vector hits enriched from SQLite metadata!
     #[derive(Queryable, Debug, PartialEq)]
     struct DocTitle {

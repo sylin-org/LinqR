@@ -234,6 +234,11 @@ fields for unsigned and floating-point equality. Ordering comparisons for
 those types stay in LinqR. Use `Qdrant::connect_with_timeout` to set a
 request deadline. HTTPS support is enabled by default.
 
+For externally exposed Qdrant endpoints keep the default remote-only policy.
+The [trusted host exception](../SECURITY.md#qdrant-scope-enforcement) permits
+internal hosts to receive candidates for local scope checks. A mandatory
+local check forces a scroll before ranking in either search mode.
+
 A document store holds what any writer put there. On JsonDoc and MongoDB, a comparison is
 false for a document that lacks the compared field, holds null in it, or holds an enum name
 the entity does not declare, and a Boolean column counts only when it holds `true`. A

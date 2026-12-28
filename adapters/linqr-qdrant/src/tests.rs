@@ -139,10 +139,45 @@ fn mandatory_arithmetic_requires_host_opt_in_before_http() {
     assert_eq!(
         trusted
             .scoped(|r| r.id + 1 == 3)
-            .select(|r| r.id)
+            .take(1)
+            .select(|r| 4 / r.id)
             .all()
             .unwrap(),
         [2]
     );
     assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+fn scope_admission_covers_both_join_inputs_before_any_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let db = Qdrant::connect_with_timeout(
+        format!("http://{}", listener.local_addr().unwrap()),
+        None,
+        SearchMode::Approximate { hnsw_ef: None },
+        std::time::Duration::from_millis(100),
+    );
+    let trusted = db.allow_host_scope_filtering();
+    let strict = db.collection_named::<Entry>("strict");
+    let local = trusted.collection_named::<Entry>("local");
+    let exact = strict.scoped(|r| r.id == 1234567);
+    let inexact = strict.scoped(|r| r.id + 1 == 1234567);
+    let other = local.scoped(|r| r.id == 1234567);
+    for (left, right) in [
+        (&exact, &inexact),
+        (&inexact, &exact),
+        (&other, &exact),
+        (&exact, &other),
+    ] {
+        let joined = || left.join(right.on(|a, b| a.id == b.id)).select(|a, _| a.id);
+        let err = joined().explain().unwrap_err();
+        assert!(err.is_refusal());
+        assert!(!err.to_string().contains("1234567"));
+        assert!(joined().all().unwrap_err().is_refusal());
+    }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }

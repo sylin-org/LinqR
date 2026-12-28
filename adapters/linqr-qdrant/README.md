@@ -22,10 +22,20 @@ Qdrant can express it exactly.
 
 Single-collection scrolls request another page only when the query needs more rows. `scan_stats().points_fetched` includes the whole response, even if `exists()` succeeds on its first point. Dropping a flat `.rows()` cursor prevents further page requests.
 
-A mandatory scope must translate exactly to a Qdrant filter on every input.
-The driver refuses the query before contacting Qdrant if any scope cannot run
-remotely. Use `db.allow_host_scope_filtering()` only when the host may receive
-out-of-scope candidates. User filters can still run locally on authorized rows.
+## Mandatory scopes
+
+Keep the default remote-only policy on externally exposed endpoints.
+If any mandatory scope cannot run exactly on Qdrant, the driver refuses the
+query before contacting the server. Native joins require the same client and
+policy on every input.
+
+Only an internal host authorized to receive all candidates may opt into
+`db.allow_host_scope_filtering()`. The new handle retains its policy across
+search mode changes. If a scope needs local evaluation, the adapter scrolls
+and enforces it before caller expressions, ranking, skip and take. This also
+applies in approximate mode. A caller must never control this opt-in.
+
+## Payloads and writes
 
 Both scrolls and native searches request the payload fields needed for evaluation. Projecting only `id` from a `u64` field requests `id` and `__linqr_u64_id` to preserve values above the signed range. Local filter checks and final ranking can require additional fields. The HTTP client parses the response as JSON. LinqR converts each payload field to a scalar only when evaluation reaches it. Joins keep the input points and read their payloads through references. Plain counts and existence checks request no payload and still visit point IDs.
 

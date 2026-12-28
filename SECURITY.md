@@ -23,11 +23,25 @@ LinqR distinguishes three trust boundaries:
 
 The following guarantees are security boundaries; bypassing any of them is a vulnerability:
 
-- Mandatory row scopes: a `.scoped(..)` or `.under(..)` restriction applies ahead of every caller stage. Any query, cursor, or saved plan that skips the scope, runs it after a window, or evaluates it on the client breaks this guarantee, as does an error raised by a caller expression on a row the scope hides.
+- Mandatory row scopes: a `.scoped(..)` or `.under(..)` restriction applies ahead of every caller stage. Every query, cursor and saved plan must enforce it before caller expressions and windows. An external client must never receive hidden rows or be responsible for enforcing the restriction.
 - Column grants and veiling: a `Guard` or `Permit` controls which columns a query can filter, sort, project, cursor-seek, or explain. Reading a refused column, disclosing a denied column's type on refusal, or presenting a veiled column in the clear (including through `distinct`, `group_by`, or aggregates) breaks this guarantee. Authorized typed Rust results retain their original values. Use the wire encoder or the grant’s presenter before showing them to a caller.
 - Parameterized execution: query values reach storage engines as bound parameters, never interpolated into SQL or command text.
 - Untrusted wire and codec bounds: `linqr-wire` JSON payloads and `linqr-codec` text queries must stay within their `Permit`, `WireLimits` (`default_take`, `max_take`), filter nesting depth (`MAX_FILTER_DEPTH = 64`; 63 from JSON text), and total `in`-list value cap (`MAX_IN_VALUES = 1,024`) regardless of input shape.
 - Memory safety: no query, row, or request causes memory unsafety. The workspace forbids unsafe code (`unsafe_code = "forbid"`) across `linqr`, `linqr-store`, `linqr-wire`, `linqr-codec`, `linqr-stream`, `linqr-parquet`, `linqr-redb`, and `linqr-qdrant`. Adapters that wrap C libraries or external drivers (`linqr-sqlite` via bundled SQLite, `linqr-sqlx`, `linqr-mongodb`, `linqr-fs`) inherit upstream driver security advisories.
+
+### Qdrant scope enforcement
+
+Externally exposed endpoints must use the default remote-only policy. The
+adapter refuses a mandatory predicate it cannot enforce exactly on every
+input before sending any request. Approximate ranking grants no additional
+access.
+
+Only internal applications already authorized to receive all candidate rows
+may call `allow_host_scope_filtering()`. The trusted application then forms
+part of the enforcement boundary. It may fetch hidden candidates, but the
+scope still runs before caller expressions, ranking and windows. The host
+chooses this policy when constructing handles. Never let a request select
+it. A native join requires the same client and scope policy on all inputs.
 
 ### Host responsibilities (out of scope for LinqR)
 
