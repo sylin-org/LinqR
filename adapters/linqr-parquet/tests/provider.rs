@@ -733,3 +733,38 @@ fn explain_checks_mappings_and_embedded_descriptors_without_scanning() {
         .unwrap();
     assert_eq!(missing.steps[0].operation, "EMPTY");
 }
+
+#[test]
+fn parquet_discovery_distinguishes_absence_from_open_failure()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let writer = Parquet::open_dir(dir.path())?;
+    let fresh = Parquet::open_dir(dir.path())?;
+    let path = dir.path().join("data.parquet");
+    writer.insert_named("data", &[item(1)])?;
+    writer.register_parquet_file::<Item>("external", &path);
+    std::fs::remove_file(&path)?;
+    let missing = writer.dataset_named::<Item>("external");
+    assert!(matches!(missing.count(), Err(StorageError::Engine(_))));
+    assert!(matches!(
+        missing.query(|_| true).explain(),
+        Err(StorageError::Engine(_))
+    ));
+    for db in [&writer, &fresh] {
+        let table = db.dataset_named::<Item>("data");
+        assert_eq!(table.count()?, 0);
+        assert_eq!(table.query(|_| true).explain()?.steps[0].operation, "EMPTY");
+    }
+    fresh.insert_named("data", &[item(2)])?;
+    assert_eq!(writer.dataset_named::<Item>("data").all()?, [item(2)]);
+    fresh.clear_named("data")?;
+    assert!(writer.dataset_named::<Item>("data").all()?.is_empty());
+    // An invalid path fails before a file can be opened on any platform.
+    let blocked = fresh.dataset_named::<Item>("invalid\0name");
+    assert!(matches!(blocked.count(), Err(StorageError::Engine(_))));
+    assert!(matches!(
+        blocked.query(|_| true).explain(),
+        Err(StorageError::Engine(_))
+    ));
+    Ok(())
+}

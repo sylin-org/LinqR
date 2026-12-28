@@ -89,12 +89,12 @@ pub struct ParquetScanStats {
 }
 
 #[derive(Clone)]
-enum DatasetSource {
+enum DatasetSource<F = PathBuf> {
     /// One or more Snappy-compressed Parquet payloads held in memory.
     MemoryParquet(Vec<Bytes>, &'static Schema),
     ExternalBytes(Bytes, &'static Schema),
     /// External or directory-backed `.parquet` file path on disk.
-    File(PathBuf, Option<&'static Schema>),
+    File(F, Option<&'static Schema>),
     /// In-memory Arrow `RecordBatch`es registered directly without Parquet serialization.
     RecordBatches(Vec<RecordBatch>, &'static Schema),
 }
@@ -266,8 +266,7 @@ impl ParquetDriver {
             }
             if let Some(dir) = &dir {
                 let path = dir.join(format!("{name}.parquet"));
-                if path.try_exists().map_err(io_error)? {
-                    let file = File::open(path).map_err(io_error)?;
+                if let Some(file) = open_managed(&path)? {
                     checked_footer(&file, schema, false)?;
                 }
             }
@@ -355,7 +354,7 @@ impl ParquetDriver {
         let (dir, row_group_size) = {
             let guard = self.lock();
             let managed = match guard.datasets.get(name) {
-                None | Some(DatasetSource::File(_, None)) => true,
+                None => true,
                 Some(DatasetSource::MemoryParquet(_, schema)) => {
                     check_mapping(schema, T::schema())?;
                     true
@@ -373,9 +372,7 @@ impl ParquetDriver {
         if let Some(dir) = dir {
             let path = dir.join(format!("{name}.parquet"));
             let mut batches = Vec::new();
-            if path.try_exists().map_err(io_error)? {
-                let file = File::open(&path)
-                    .map_err(|e| StorageError::engine(ParquetRefusal::Io(e.to_string())))?;
+            if let Some(file) = open_managed(&path)? {
                 let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| {
                     StorageError::engine(ParquetRefusal::InvalidParquet(e.to_string()))
                 })?;
@@ -398,10 +395,9 @@ impl ParquetDriver {
                 tempfile::NamedTempFile::new_in(path.parent().unwrap_or(&dir)).map_err(io)?;
             std::io::Write::write_all(&mut tmp, &bytes).map_err(io)?;
             tmp.persist(&path).map_err(|e| io(e.error))?;
-            let mut guard = self.lock();
-            guard
-                .datasets
-                .insert(name.to_owned(), DatasetSource::File(path, None));
+            // Managed files are always resolved from the directory. A successful
+            // replacement supersedes any explicit registration under this name.
+            self.lock().datasets.remove(name);
         } else {
             let bytes = batches_to_parquet_bytes(arrow_schema, &[batch], row_group_size)?;
             let mut guard = self.lock();
@@ -432,9 +428,7 @@ impl ParquetDriver {
         }
         if let Some(dir) = &guard.dir {
             let path = dir.join(format!("{name}.parquet"));
-            if path.exists() {
-                return Some(visit(&DatasetSource::File(path, None)));
-            }
+            return Some(visit(&DatasetSource::File(path, None)));
         }
         None
     }
@@ -443,17 +437,35 @@ impl ParquetDriver {
         &self,
         name: &str,
         schema: &Schema,
-    ) -> Result<Option<DatasetSource>, StorageError> {
+    ) -> Result<Option<DatasetSource<File>>, StorageError> {
         let Some(source) = self.resolve_source(name, Clone::clone) else {
             return Ok(None);
         };
         source.check_mapping(schema)?;
-        if let DatasetSource::RecordBatches(batches, _) = &source {
-            for batch in batches {
-                check_metadata(batch.schema().as_ref(), schema, true)?;
+        Ok(Some(match source {
+            DatasetSource::File(path, mapped) => {
+                let file = if mapped.is_some() {
+                    File::open(path).map_err(io_error)?
+                } else if let Some(file) = open_managed(&path)? {
+                    file
+                } else {
+                    return Ok(None);
+                };
+                DatasetSource::File(file, mapped)
             }
-        }
-        Ok(Some(source))
+            DatasetSource::RecordBatches(batches, mapped) => {
+                for batch in &batches {
+                    check_metadata(batch.schema().as_ref(), schema, true)?;
+                }
+                DatasetSource::RecordBatches(batches, mapped)
+            }
+            DatasetSource::ExternalBytes(bytes, mapped) => {
+                DatasetSource::ExternalBytes(bytes, mapped)
+            }
+            DatasetSource::MemoryParquet(parts, mapped) => {
+                DatasetSource::MemoryParquet(parts, mapped)
+            }
+        }))
     }
 
     fn visit(&self, rel: &RelationColumnPlan) {
@@ -549,6 +561,15 @@ impl ParquetDriver {
             };
             rows_or_error(read())
         })))
+    }
+}
+
+// An absent managed name is empty. Explicit registrations require the file.
+fn open_managed(path: &Path) -> Result<Option<File>, StorageError> {
+    match File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_error(e)),
     }
 }
 
@@ -870,12 +891,8 @@ impl DriverBase for ParquetDriver {
             // Validate all footers without reading data pages or recording a scan.
             let arrow = match source {
                 DatasetSource::RecordBatches(..) => true,
-                DatasetSource::File(path, mapped) => {
-                    checked_footer(
-                        &File::open(path).map_err(io_error)?,
-                        rel.schema,
-                        mapped.is_some(),
-                    )?;
+                DatasetSource::File(file, mapped) => {
+                    checked_footer(&file, rel.schema, mapped.is_some())?;
                     false
                 }
                 DatasetSource::ExternalBytes(bytes, _) => {
@@ -951,15 +968,12 @@ impl InputDriver for ParquetDriver {
                             ))
                         }))
                     }
-                    Some(DatasetSource::File(path, mapped)) => {
-                        let file = File::open(path).map_err(io_error)?;
-                        driver.parquet_rows(
-                            move || file.try_clone().map_err(io_error),
-                            rel,
-                            mapped.is_some(),
-                            &req.params,
-                        )?
-                    }
+                    Some(DatasetSource::File(file, mapped)) => driver.parquet_rows(
+                        move || file.try_clone().map_err(io_error),
+                        rel,
+                        mapped.is_some(),
+                        &req.params,
+                    )?,
                 })
             })
             .collect()

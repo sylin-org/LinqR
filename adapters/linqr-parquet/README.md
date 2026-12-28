@@ -45,6 +45,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Logical schema checks
 
+An absent managed file reads as an empty dataset, including after a clear
+from another handle. A missing explicitly registered file and other open
+failures return engine errors on both reads and explanation.
+
 Managed files store a versioned logical descriptor in Arrow schema metadata.
 The driver checks it before pruning, footer counts, append and replacement.
 `explain()` checks mappings and embedded descriptors without scanning rows.
