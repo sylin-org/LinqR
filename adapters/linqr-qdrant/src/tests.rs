@@ -261,3 +261,30 @@ fn timed_out_reads_retry_twice_and_writes_are_sent_once() {
     assert!(db.clear_named("x").is_err());
     assert_eq!(attempts(), 1);
 }
+
+#[test]
+fn native_page_consumes_only_its_own_window_once() {
+    #[derive(Queryable)]
+    struct Doc {
+        embedding: linqr::Vector<2>,
+    }
+    let probe = linqr::Vector::new([1.0, 0.0]);
+    let query = Doc::plan()
+        .order_by(|d| d.embedding.l2_distance(probe))
+        .skip(1)
+        .take(2);
+    let (mut template, params) =
+        linqr_store::lower_to_physical(None, &query, linqr::Fetch::All).unwrap();
+    let (plan, _) = compile_cached_vector(&template);
+    let db = Qdrant::connect("http://localhost");
+    let (_, search) = db.access(&plan.relations[0], plan.search.as_ref(), &params);
+    let mut search = search.unwrap();
+    let original = template.clone();
+    search.skip = 0;
+    assert!(search.consume_window(&mut template, &params).is_err());
+    assert_eq!(template, original);
+    search.skip = 1;
+    search.consume_window(&mut template, &params).unwrap();
+    assert_eq!(template.blocks[0].window, PhysicalWindow::Unbounded);
+    assert!(search.consume_window(&mut template, &params).is_err());
+}

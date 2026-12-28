@@ -31,7 +31,8 @@ use linqr_store::vector::{
 };
 use linqr_store::{
     Collection, Db, DriverBase, ExecutionPlan, FieldId, FieldValue, InputDriver, InputRow,
-    InputRows, PhysicalRequest, PhysicalWindow, PlanStep, StepKind, StorageError,
+    InputRows, PhysicalRequest, PhysicalTemplate, PhysicalWindow, PlanStep, StepKind, StorageError,
+    TerminalDemand,
 };
 
 use serde_json::{Map, Value, json};
@@ -53,6 +54,36 @@ struct Search<'a> {
     vector: &'a linqr::VectorData,
     skip: usize,
     limit: Option<usize>,
+}
+
+impl Search<'_> {
+    // Only a successful native search may discharge this exact window.
+    // The evaluator still owns ordering, projection and terminal demand.
+    fn consume_window(
+        &self,
+        template: &mut PhysicalTemplate,
+        params: &[Scalar],
+    ) -> Result<(), StorageError> {
+        let mismatch = || StorageError::engine("Qdrant search does not match the requested window");
+        let [block] = template.blocks.as_mut_slice() else {
+            return Err(mismatch());
+        };
+        let bounds = block.window.resolve(params);
+        let limit = bounds
+            .take
+            .or_else(|| matches!(template.demand, TerminalDemand::First(_)).then_some(1));
+        if template.join.is_some()
+            || !template.groups.is_empty()
+            || !block.semi_joins.is_empty()
+            || block.group_window.is_some()
+            || bounds.skip != self.skip as u64
+            || limit != self.limit.map(|n| n as u64)
+        {
+            return Err(mismatch());
+        }
+        block.window = PhysicalWindow::Unbounded;
+        Ok(())
+    }
 }
 
 struct Point {
@@ -507,7 +538,7 @@ impl QdrantDriver {
         &self,
         name: &str,
         input: &RelationVectorPlan,
-        search: Search<'_>,
+        search: &Search<'_>,
         qfilter: Option<Value>,
     ) -> Result<Vec<Value>, StorageError> {
         let Search {
@@ -516,7 +547,7 @@ impl QdrantDriver {
             vector: qvec,
             skip,
             limit: maybe_limit,
-        } = search;
+        } = *search;
         let is_approx = matches!(self.mode, SearchMode::Approximate { .. });
 
         // Determine the Qdrant `limit`. For unbounded exact vector ranking (no `take`), count
@@ -712,28 +743,33 @@ impl InputDriver for QdrantDriver {
     ) -> Result<Vec<InputRows<impl InputRow + 'static>>, StorageError> {
         let (plan, _) = compile_cached_vector(&req.template);
         let admitted_search = self.check_scopes(&plan, &req.params)?;
-        plan.relations
+        if let ([rel], [name]) = (plan.relations.as_slice(), req.relations) {
+            let (filter, search) = self.access(rel, admitted_search, &req.params);
+            let Some(search) = search else {
+                return Ok(vec![self.scroll_relation(name, plan, 0, filter)]);
+            };
+            let rows = self.vector_query(name, rel, &search, filter)?;
+            search.consume_window(&mut req.template, &req.params)?;
+            let rows: Rows = Box::new(rows.into_iter().map(move |value| {
+                Ok(Point {
+                    plan: plan.clone(),
+                    slot: 0,
+                    value,
+                })
+            }));
+            return Ok(vec![rows]);
+        }
+
+        // Scrolling supplies candidates only. Leave every local stage intact.
+        Ok(plan
+            .relations
             .iter()
             .zip(req.relations)
-            .map(|(rel, name)| -> Result<Rows, StorageError> {
-                let slot = usize::from(rel.slot.0);
-                let (filter, search) = self.access(rel, admitted_search, &req.params);
-                let Some(search) = search else {
-                    return Ok(self.scroll_relation(name, plan.clone(), slot, filter));
-                };
-                let rows = self.vector_query(name, rel, search, filter)?;
-                // Only a single-relation native search has already consumed the window.
-                req.template.blocks[0].window = PhysicalWindow::Unbounded;
-                let plan = plan.clone();
-                Ok(Box::new(rows.into_iter().map(move |value| {
-                    Ok(Point {
-                        plan: plan.clone(),
-                        slot,
-                        value,
-                    })
-                })))
+            .map(|(rel, name)| {
+                let (filter, _) = self.access(rel, None, &req.params);
+                self.scroll_relation(name, plan.clone(), usize::from(rel.slot.0), filter)
             })
-            .collect()
+            .collect())
     }
 }
 

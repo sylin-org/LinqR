@@ -280,6 +280,34 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
     assert_eq!(db.scan_stats().vector_searches, 0);
     assert!(db.scan_stats().scrolls > 0);
 
+    // Neither a native page nor its scroll equivalent may reapply the offset.
+    for (skip, take, expected) in [
+        (1, 1, vec![3]),
+        (2, 5, vec![2]),
+        (3, 1, vec![]),
+        (1, 0, vec![]),
+    ] {
+        let ranked = visible
+            .order_by(|d| d.embedding.l2_distance(probe))
+            .skip(skip)
+            .take(take);
+        let local = visible
+            .order_by(|d| (d.embedding.l2_distance(probe), d.id))
+            .skip(skip)
+            .take(take);
+        db.reset_scan_stats();
+        assert_eq!(ranked.select(|d| d.id).on(&docs).all().unwrap(), expected);
+        assert_eq!(db.scan_stats().points_fetched, expected.len());
+        assert_eq!(local.select(|d| d.id).on(&docs).all().unwrap(), expected);
+        assert_eq!(ranked.on(&docs).count().unwrap(), expected.len());
+    }
+    let after = visible.order_by(|d| d.embedding.l2_distance(probe)).skip(1);
+    assert_eq!(after.select(|d| d.id).on(&docs).first().unwrap(), Some(3));
+    // ID 2 is outside this page. Moving the predicate before the page or
+    // forgetting the local limit would incorrectly let it through.
+    let residual = after.take(1).query(|d| d.id != 3).select(|d| d.id);
+    assert!(residual.on(&docs).all().unwrap().is_empty());
+
     // The disjunction needs a local field comparison. Its first candidate
     // fails, so pushing top-1 ahead of the residual would lose the result.
     let residual = EmbeddingDoc::plan()
