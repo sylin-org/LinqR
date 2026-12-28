@@ -23,3 +23,10 @@ permit. It requires a complete answer from each trusted in-process shard,
 checks the selection, policy epoch and visible numeric sort key, then takes
 the top two globally. A network host must authenticate each source and
 associate replies with the request before using this pattern.
+
+The [delivery host and its contract test](src/delivery.rs) serialize publication
+and revocation. Capture the selection identity before starting a read. Recheck
+it when applying the result, including a result already removed from the queue.
+After a restart, require a new complete baseline unless the host can prove
+continuity. A refresh with unchanged visible values can advance the revision
+without sending a batch.

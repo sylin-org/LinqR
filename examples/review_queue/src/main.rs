@@ -8,7 +8,9 @@
 //! - Rule comparison (`except` + `verify`), keeping `Unknown` distinct from proofs and audit errors distinct
 //!   from empty violation lists.
 
+mod delivery;
 mod federation;
+use delivery::DeliveryHost;
 
 use futures_util::{FutureExt, StreamExt, stream};
 use linqr::entity::ColumnDef;
@@ -24,7 +26,7 @@ use linqr_wire::{
     AllOrError, Questions, WireDelivery, WireError, WireExecError, WireLimits, WireResponse,
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -209,63 +211,6 @@ impl Executor for ScopedLiveProvider {
         let rows = self.inner.current().expect("valid snapshot");
         let scoped = (&rows).under(&self.scope);
         (&scoped).exec_aggregate(question)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DeliveryState {
-    AwaitingBaseline(u64),
-    Live(u64),
-    Revoked,
-}
-
-/// The host checks authorization again at delivery, even for in-flight changes.
-struct DeliveryHost {
-    state: DeliveryState,
-    max_generation: u64,
-    outbound: VecDeque<(u64, KeyedChange<Vec<Scalar>, Value>)>,
-    consumer_view: BTreeMap<Vec<Scalar>, Value>,
-}
-
-impl DeliveryHost {
-    fn new(generation: u64) -> Self {
-        assert!(generation > 0);
-        Self {
-            state: DeliveryState::AwaitingBaseline(generation),
-            max_generation: generation,
-            outbound: VecDeque::new(),
-            consumer_view: BTreeMap::new(),
-        }
-    }
-
-    fn revoke(&mut self) {
-        self.state = DeliveryState::Revoked;
-        self.outbound.clear();
-        self.consumer_view.clear();
-    }
-
-    fn reauthorize(&mut self, generation: u64) -> bool {
-        if generation <= self.max_generation {
-            return false;
-        }
-        self.revoke();
-        self.max_generation = generation;
-        self.state = DeliveryState::AwaitingBaseline(generation);
-        true
-    }
-
-    fn deliver(&mut self, item_generation: u64, change: KeyedChange<Vec<Scalar>, Value>) -> bool {
-        match self.state {
-            DeliveryState::AwaitingBaseline(current)
-                if item_generation == current && change.is_baseline() =>
-            {
-                self.state = DeliveryState::Live(current);
-            }
-            DeliveryState::Live(current) if item_generation == current => {}
-            _ => return false,
-        }
-        change.apply(&mut self.consumer_view);
-        true
     }
 }
 
@@ -836,7 +781,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 4b. Deterministic barrier race INSIDE an async provider after entry: revoke generation 1
     //     while `fetch_async` is actively running, observe provider future cancellation, reject
     //     any late gen-1 delivery, and verify a fresh Baseline on rebind.
-    let mut host = DeliveryHost::new(1);
+    let first = keyed_shared.identity(1, 1);
+    let mut host = DeliveryHost::new(first.clone());
     let race_entries = Arc::new(AtomicUsize::new(0));
     let race_completions = Arc::new(AtomicUsize::new(0));
     let race_dropped = Arc::new(AtomicBool::new(false));
@@ -883,7 +829,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let gen1_base = race_sub.next().await.unwrap().unwrap();
-    assert!(host.deliver(1, gen1_base));
+    assert!(host.deliver(&first, gen1_base));
     assert_eq!(race_entries.load(Ordering::SeqCst), 1);
     assert_eq!(race_completions.load(Ordering::SeqCst), 1);
 
@@ -896,29 +842,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(race_entries.load(Ordering::SeqCst), 2);
     assert_eq!(race_completions.load(Ordering::SeqCst), 1);
 
-    host.revoke();
-    drop(race_sub);
-    assert!(race_dropped.load(Ordering::SeqCst));
-    let _ = gate_tx.send(());
-    assert_eq!(race_completions.load(Ordering::SeqCst), 1);
-
     // 4c. Already-produced gen-1 batch has LEFT the outbound queue (held in-hand) before revocation:
     //     the unconditional delivery-boundary generation check rejects it.
     let stale_batch = KeyedChange::Batch(vec![Delta::Modified {
         before: (vec![Scalar::U64(43)], json!({ "id": 43, "points": 13 })),
         after: (vec![Scalar::U64(43)], json!({ "id": 43, "points": 21 })),
     }]);
-    host.outbound.push_back((1, stale_batch));
+    host.outbound.push_back((first.clone(), stale_batch));
     let (in_hand_gen, in_hand_item) = host.outbound.pop_front().unwrap();
     host.revoke();
-    assert!(!host.deliver(0, KeyedChange::Baseline(vec![])));
-    assert!(!host.deliver(in_hand_gen, in_hand_item.clone()));
+    drop(race_sub);
+    assert!(race_dropped.load(Ordering::SeqCst));
+    let _ = gate_tx.send(());
+    assert_eq!(race_completions.load(Ordering::SeqCst), 1);
+
+    assert!(!host.deliver(&first, KeyedChange::Baseline(vec![])));
+    assert!(!host.deliver(&in_hand_gen, in_hand_item.clone()));
     assert!(host.consumer_view.is_empty());
 
     // Reauthorize as generation 2 on the UNCHANGED baseline snapshot -> fresh Baseline delivered!
-    assert!(!host.reauthorize(1));
-    assert!(host.reauthorize(2));
-    assert!(!host.deliver(2, in_hand_item));
+    assert!(!host.reauthorize(first));
+    let second = keyed_shared.identity(1, 2);
+    assert!(host.reauthorize(second.clone()));
+    assert!(!host.deliver(&second, in_hand_item));
     assert!(host.consumer_view.is_empty());
     let prov_gen2 = AsyncTicketProvider {
         rows: snap0.clone(),
@@ -938,7 +884,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let gen2_base = sub_gen2.next().await.unwrap().unwrap();
     assert!(gen2_base.is_baseline());
-    assert!(host.deliver(2, gen2_base));
+    assert!(host.deliver(&second, gen2_base));
     assert_eq!(host.consumer_view.len(), 2);
     assert_eq!(race_entries.load(Ordering::SeqCst), 3);
     assert_eq!(race_completions.load(Ordering::SeqCst), 2);
