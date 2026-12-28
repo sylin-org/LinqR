@@ -200,3 +200,64 @@ fn a_server_echo_cannot_reveal_a_sealed_filter_in_read_errors() {
     }
     assert_eq!(server.join().unwrap().len(), 2);
 }
+
+#[test]
+fn post_retries_follow_operation_even_when_the_path_changes() {
+    let (uri, server) = serve(&[429, 200]);
+    let db = Qdrant::connect(uri);
+    db.inner
+        .http
+        .post_json(Operation::Read, "/points/scroll?timeout=2", &json!({}))
+        .unwrap();
+    let requests = server.join().unwrap();
+    assert_eq!(requests[0], requests[1]);
+    for status in [0, 429, 503] {
+        let (uri, server) = serve(&[status, 200]);
+        let db = Qdrant::connect(uri);
+        assert!(
+            db.inner
+                .http
+                .post_json(Operation::Mutation, "/mutation/query", &json!({}))
+                .is_err()
+        );
+        db.health_check().unwrap();
+        assert!(server.join().unwrap()[1].starts_with("GET /readyz "));
+    }
+}
+
+#[test]
+fn ambiguous_writes_and_malformed_reads_are_not_replayed() {
+    let (uri, server) = serve(&[0, 0, 0, 200]);
+    let db = Qdrant::connect(uri);
+    assert!(db.create_collection_named::<Entry>("x").is_err());
+    assert!(db.clear_named("x").is_err());
+    assert!(db.drop_collection("x").is_err());
+    db.health_check().unwrap();
+    let requests = server.join().unwrap();
+    for (request, expected) in requests.iter().zip(["PUT ", "POST ", "DELETE ", "GET "]) {
+        assert!(request.starts_with(expected));
+    }
+    let (uri, server) = serve_body(&[200, 200], "bad json");
+    let db = Qdrant::connect(uri);
+    assert!(db.collection_named::<Entry>("x").count().is_err());
+    db.health_check().unwrap();
+    assert!(server.join().unwrap()[1].starts_with("GET /readyz "));
+}
+
+#[test]
+fn timed_out_reads_retry_twice_and_writes_are_sent_once() {
+    // Queue connections without responding until the client's timeout expires.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let db = Qdrant::connect_with_timeout(
+        format!("http://{}", listener.local_addr().unwrap()),
+        None,
+        SearchMode::Exact,
+        std::time::Duration::from_millis(100),
+    );
+    let attempts = || listener.incoming().take_while(Result::is_ok).count();
+    assert!(db.health_check().is_err());
+    assert_eq!(attempts(), 3);
+    assert!(db.clear_named("x").is_err());
+    assert_eq!(attempts(), 1);
+}

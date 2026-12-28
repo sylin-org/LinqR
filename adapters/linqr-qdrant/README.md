@@ -50,7 +50,11 @@ on those fields run in the evaluator to preserve precision.
 HTTP requests default to 30 seconds per attempt. Set a different timeout
 with `Qdrant::connect_with_timeout(url, api_key, mode, timeout)`. Reads retry
 up to twice on transient connection failures or HTTP 429, 502, 503 and 504.
-Writes are never retried by the adapter.
+The adapter decides retry eligibility by operation and sends each mutation
+once. After a timeout or lost reply the server may have applied the write.
+Replacement clears the collection and uploads batches, so readers can see
+an empty or partially refilled collection. Inspect its state before retrying.
+For atomic publication, stage a separate collection and switch its alias.
 
 ## Features
 

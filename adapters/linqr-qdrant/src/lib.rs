@@ -20,7 +20,7 @@ use codec::{
     payload_selector, vector_slot_name, zero_flag_key,
 };
 use filter::compile_qdrant_filter;
-use http::{HttpClient, collection_path};
+use http::{HttpClient, Operation, collection_path};
 use std::time::Duration;
 
 use linqr::entity::{Queryable, Schema};
@@ -348,6 +348,7 @@ impl QdrantDriver {
     /// Removes all points from collection `name` while keeping its schema intact.
     pub fn clear_named(&self, name: &str) -> Result<(), StorageError> {
         self.inner.http.post_json(
+            Operation::Mutation,
             &collection_path(name, "/points/delete?wait=true"),
             &json!({ "filter": {} }),
         )?;
@@ -361,6 +362,7 @@ impl QdrantDriver {
             body.insert("filter".to_owned(), f);
         }
         let resp = self.inner.http.post_json(
+            Operation::Read,
             &collection_path(name, "/points/count"),
             &Value::Object(body),
         )?;
@@ -403,7 +405,7 @@ impl QdrantDriver {
                 }
                 // An error is terminal. Only an explicit next offset reopens this scan.
                 done = true;
-                let mut resp = match driver.inner.http.post_json(&path, &body) {
+                let mut resp = match driver.inner.http.post_json(Operation::Read, &path, &body) {
                     Ok(resp) => resp,
                     Err(e) => return Some(Err(e)),
                 };
@@ -580,6 +582,7 @@ impl QdrantDriver {
         }
 
         let mut resp = self.inner.http.post_json(
+            Operation::Read,
             &collection_path(name, "/points/query"),
             &Value::Object(body),
         )?;

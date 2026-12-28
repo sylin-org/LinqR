@@ -12,6 +12,12 @@ pub(crate) fn collection_path(name: &str, suffix: &str) -> String {
     )
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Operation {
+    Read,
+    Mutation,
+}
+
 #[derive(Clone)]
 pub(crate) struct HttpClient {
     base_url: String,
@@ -47,7 +53,7 @@ impl HttpClient {
         method: Method,
         path: &str,
         body: Option<&Value>,
-        read: bool,
+        operation: Operation,
     ) -> Result<(u16, String), StorageError> {
         let mut builder = Request::builder()
             .method(method.clone())
@@ -74,7 +80,7 @@ impl HttpClient {
         let mut retries = 0;
         loop {
             let result = send();
-            if read
+            if matches!(operation, Operation::Read)
                 && retries < 2
                 && matches!(
                     &result,
@@ -127,23 +133,31 @@ impl HttpClient {
     }
 
     pub(crate) fn get_status(&self, path: &str) -> Result<u16, StorageError> {
-        self.request(Method::GET, path, None, true)
+        self.request(Method::GET, path, None, Operation::Read)
             .map(|(status, _)| status)
     }
 
     pub(crate) fn get(&self, path: &str) -> Result<(u16, Value), StorageError> {
-        Self::json("GET", path, self.request(Method::GET, path, None, true)?)
+        Self::json(
+            "GET",
+            path,
+            self.request(Method::GET, path, None, Operation::Read)?,
+        )
     }
 
     pub(crate) fn put_json(&self, path: &str, body: &Value) -> Result<Value, StorageError> {
-        let response = self.request(Method::PUT, path, Some(body), false)?;
+        let response = self.request(Method::PUT, path, Some(body), Operation::Mutation)?;
         let (status, json) = Self::json("PUT", path, response)?;
         Self::check_status("PUT", path, status, json)
     }
 
-    pub(crate) fn post_json(&self, path: &str, body: &Value) -> Result<Value, StorageError> {
-        let read = matches!(path.rsplit('/').next(), Some("scroll" | "query" | "count"));
-        let response = self.request(Method::POST, path, Some(body), read)?;
+    pub(super) fn post_json(
+        &self,
+        operation: Operation,
+        path: &str,
+        body: &Value,
+    ) -> Result<Value, StorageError> {
+        let response = self.request(Method::POST, path, Some(body), operation)?;
         let (status, json) = Self::json("POST", path, response)?;
         Self::check_status("POST", path, status, json)
     }
@@ -152,7 +166,7 @@ impl HttpClient {
         Self::json(
             "DELETE",
             path,
-            self.request(Method::DELETE, path, None, false)?,
+            self.request(Method::DELETE, path, None, Operation::Mutation)?,
         )
     }
 }
