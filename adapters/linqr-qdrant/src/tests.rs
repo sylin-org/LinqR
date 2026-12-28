@@ -252,3 +252,21 @@ fn native_page_consumes_only_its_own_window_once() {
     assert_eq!(template.blocks[0].window, PhysicalWindow::Unbounded);
     assert!(search.consume_window(&mut template, &params).is_err());
 }
+
+#[test]
+fn replacement_retries_only_the_initial_read() {
+    for status in [0, 429, 503] {
+        // One read retry, one clear and one ambiguous upsert. The next
+        // request must be our independent probe, never a replay.
+        let (uri, server) = serve(&[status, 200, 200, status, 200]);
+        let db = Qdrant::connect(uri);
+        assert!(db.replace_named("x", &[Entry { id: 1 }]).is_err());
+        db.health_check().unwrap();
+        let paths = server.join().unwrap();
+        assert_eq!(paths[0], paths[1]);
+        assert!(paths[0].starts_with("GET /collections/x "));
+        assert!(paths[2].starts_with("POST /collections/x/points/delete?wait=true "));
+        assert!(paths[3].starts_with("PUT /collections/x/points?wait=true "));
+        assert!(paths[4].starts_with("GET /readyz "));
+    }
+}
