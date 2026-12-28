@@ -50,13 +50,21 @@ impl PhysicalTemplate {
         &self,
         mut compile: impl FnMut(&'static Schema, &[TypedNode], Option<ExprId>) -> T,
     ) -> Vec<RelationPlan<T>> {
-        let mut input = |slot, schema, nodes: &[TypedNode], filter| RelationPlan {
-            slot,
-            schema,
-            access: compile(schema, nodes, filter),
-            demanded_columns: Vec::new(),
-            enum_variants: Vec::new(),
-        };
+        self.map_inputs_with_scope(|schema, nodes, filter, _| compile(schema, nodes, filter))
+    }
+
+    pub(crate) fn map_inputs_with_scope<T>(
+        &self,
+        mut compile: impl FnMut(&'static Schema, &[TypedNode], Option<ExprId>, &[ExprId]) -> T,
+    ) -> Vec<RelationPlan<T>> {
+        let mut input =
+            |slot, schema, nodes: &[TypedNode], filter, scope: &[ExprId]| RelationPlan {
+                slot,
+                schema,
+                access: compile(schema, nodes, filter, scope),
+                demanded_columns: Vec::new(),
+                enum_variants: Vec::new(),
+            };
         let mut slots = Vec::new();
         if self.join.is_none() {
             let filter = input_filter(&self.groups, &self.blocks);
@@ -65,6 +73,7 @@ impl PhysicalTemplate {
                 self.schema,
                 &self.nodes,
                 filter,
+                &self.mandatory_scope,
             )));
         }
         self.visit_subqueries(|slot, sub| {
@@ -73,7 +82,13 @@ impl PhysicalTemplate {
                 slots.resize_with(i + 1, || None);
             }
             let filter = input_filter(&sub.groups, &sub.blocks);
-            slots[i] = Some(input(slot, sub.schema, &sub.nodes, filter));
+            slots[i] = Some(input(
+                slot,
+                sub.schema,
+                &sub.nodes,
+                filter,
+                &sub.mandatory_scope,
+            ));
         });
         let mut relations: Vec<_> = slots
             .into_iter()

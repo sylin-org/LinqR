@@ -178,6 +178,8 @@ fn next_slot(existing: usize, additional: usize) -> Result<ParamId, EvalError> {
 /// Every [`ParamId`] inside `nodes` indexes into the enclosing [`PhysicalTemplate`]'s `param_kinds`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PhysicalSubquery {
+    /// Sealed filter roots in this input arena, before fusion with user predicates.
+    pub mandatory_scope: Vec<ExprId>,
     /// Schema of the input relation.
     pub schema: &'static Schema,
     /// Interned typed expression nodes referenced by `groups` and `blocks`.
@@ -454,6 +456,8 @@ impl GroupSegment {
 /// therefore cannot retain stale parameter values.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)] // comparable, so it can key the artifact cache
 pub struct PhysicalTemplate {
+    /// Sealed filter roots in this input arena, before fusion with user predicates.
+    pub mandatory_scope: Vec<ExprId>,
     /// Root output relation schema (entity schema or synthetic joined schema).
     pub schema: &'static Schema,
     /// Interned typed expression arena referenced by `groups`, `blocks`, and `demand`.
@@ -615,6 +619,7 @@ enum RelationOp<Meta> {
 pub struct StorageRelation<Meta> {
     schema: &'static Schema,
     meta: Meta,
+    unique_keys: bool,
     mandatory_scope: Vec<(Arc<PlanArena>, ExprId)>,
     capture_error: Option<CaptureError>,
     ops: Vec<RelationOp<Meta>>,
@@ -626,6 +631,7 @@ impl<Meta> StorageRelation<Meta> {
         let mut relation = Self {
             schema: T::schema(),
             meta,
+            unique_keys: true,
             mandatory_scope: Vec::new(),
             capture_error: None,
             ops: Vec::new(),
@@ -634,6 +640,17 @@ impl<Meta> StorageRelation<Meta> {
             relation.push_mandatory_scope(scope);
         }
         relation
+    }
+
+    /// Declare that separate observations can share the entity key.
+    pub fn without_unique_keys(mut self) -> Self {
+        self.unique_keys = false;
+        self
+    }
+
+    /// Whether this source guarantees uniqueness of the declared key.
+    pub fn has_unique_keys(&self) -> bool {
+        self.unique_keys
     }
 
     pub(crate) fn has_scope(&self) -> bool {

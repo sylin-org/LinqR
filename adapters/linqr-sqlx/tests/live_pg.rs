@@ -1040,3 +1040,33 @@ async fn postgres_tight_pool_saturation_recovers_after_cancellation() -> anyhow:
     db.drop_table(&tname).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn pooled_seed_rolls_back_ddl_and_earlier_batches() -> anyhow::Result<()> {
+    let Some(uri) = discover_uri() else {
+        return Ok(());
+    };
+    #[derive(Queryable)]
+    struct Seed {
+        #[linqr(key)]
+        id: i64,
+    }
+    let pool = sqlx::PgPool::connect(&uri).await?;
+    let db = Postgres::pool(&pool);
+    let name = next_table_name("atomic");
+    let mut rows: Vec<_> = (1..=259).map(|id| Seed { id }).collect();
+    rows.push(Seed { id: 1 });
+    assert!(db.create_table_named(&name, &rows).await.is_err());
+    let absent: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NULL")
+        .bind(&name)
+        .fetch_one(&pool)
+        .await?;
+    assert!(absent);
+    let table = db.create_table_named(&name, &[Seed { id: 0 }]).await?;
+    rows[259].id = 0;
+    let owned = Postgres::from_pool(pool.clone());
+    assert!(owned.insert_named(&name, &rows).await.is_err());
+    assert_eq!(table.select(|s| s.id).all().await?, [0]);
+    db.drop_table(&name).await?;
+    Ok(())
+}

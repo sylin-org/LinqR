@@ -10,6 +10,10 @@ struct Entry {
 }
 
 fn serve(statuses: &[u16]) -> (String, thread::JoinHandle<Vec<String>>) {
+    serve_body(statuses, r#"{"result":{"points":[]}}"#)
+}
+
+fn serve_body(statuses: &[u16], body: &'static str) -> (String, thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let uri = format!("http://{}", listener.local_addr().unwrap());
     let statuses = statuses.to_vec();
@@ -30,7 +34,6 @@ fn serve(statuses: &[u16]) -> (String, thread::JoinHandle<Vec<String>>) {
             if status == 0 {
                 continue;
             }
-            let body = r#"{"result":{"points":[]}}"#;
             write!(
                 conn,
                 "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -103,4 +106,43 @@ fn configurable_timeout_and_retry_bound() {
     );
     assert!(db.health_check().is_err());
     assert_eq!(server.join().unwrap().len(), 3);
+}
+
+#[test]
+fn repeated_scroll_offset_is_terminal() {
+    let (uri, server) = serve_body(
+        &[200, 200],
+        r#"{"result":{"points":[],"next_page_offset":7}}"#,
+    );
+    let db = Qdrant::connect(uri);
+    let result = db.collection_named::<Entry>("x").all();
+    assert!(
+        matches!(result, Err(StorageError::Engine(e)) if e.to_string().contains("repeated page offset"))
+    );
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+fn mandatory_arithmetic_requires_host_opt_in_before_http() {
+    let (uri, server) = serve_body(
+        &[200],
+        r#"{"result":{"points":[{"payload":{"id":0}},{"payload":{"id":2}}]}}"#,
+    );
+    let db = Qdrant::connect(uri);
+    let rows = db.collection_named::<Entry>("x");
+    let result = rows.scoped(|r| r.id + 1 == 3).select(|r| r.id).all();
+    assert!(matches!(result, Err(e) if e.is_refusal()));
+    assert_eq!(db.scan_stats().scrolls, 0);
+    let trusted = db
+        .allow_host_scope_filtering()
+        .collection_named::<Entry>("x");
+    assert_eq!(
+        trusted
+            .scoped(|r| r.id + 1 == 3)
+            .select(|r| r.id)
+            .all()
+            .unwrap(),
+        [2]
+    );
+    assert_eq!(server.join().unwrap().len(), 1);
 }

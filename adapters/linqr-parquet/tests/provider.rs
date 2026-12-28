@@ -549,3 +549,59 @@ fn missing_dataset_reads_as_empty() {
     let db = Parquet::in_memory();
     assert_eq!(db.dataset::<Item>().query(|_| true).count().unwrap(), 0);
 }
+
+fn item(id: i64) -> Item {
+    Item {
+        id,
+        label: id.to_string(),
+    }
+}
+
+#[test]
+fn external_append_and_failed_clear_preserve_the_binding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let disk = Parquet::open_dir(tmp.path()).unwrap();
+    disk.insert_named("source", &[item(1)]).unwrap();
+    let memory = Parquet::in_memory();
+    for db in [&memory, &disk] {
+        db.register_parquet_file("ext", tmp.path().join("source.parquet"));
+        assert!(db.insert_named("ext", &[item(2)]).unwrap_err().is_refusal());
+        assert_eq!(db.dataset_named::<Item>("ext").all().unwrap(), [item(1)]);
+    }
+    // remove_file must fail on a directory on every platform.
+    std::fs::create_dir(tmp.path().join("ext.parquet")).unwrap();
+    assert!(disk.clear_named("ext").is_err());
+    assert_eq!(disk.dataset_named::<Item>("ext").all().unwrap(), [item(1)]);
+    disk.clear_named("source").unwrap();
+    disk.clear_named("source").unwrap();
+    assert!(
+        Parquet::open_dir(tmp.path())
+            .unwrap()
+            .dataset_named::<Item>("source")
+            .all()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn concurrent_directory_appends_keep_every_row() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Parquet::open_dir(tmp.path()).unwrap();
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for parity in [0, 1] {
+            let (db, start) = (&db, &start);
+            scope.spawn(move || {
+                start.wait();
+                for i in 0..4 {
+                    db.insert(&[item(2 * i + parity)]).unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(
+        db.dataset::<Item>().order_by(|r| r.id).all().unwrap(),
+        (0..8).map(item).collect::<Vec<_>>()
+    );
+}

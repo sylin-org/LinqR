@@ -2,6 +2,7 @@
 
 use crate::plan::PhysicalTemplate;
 pub use crate::plan::PlanCompiler;
+use std::any::TypeId;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,6 +33,7 @@ pub struct ArtifactCacheStats {
 }
 
 struct CacheEntry<A> {
+    compiler: TypeId,
     hash: u64,
     template: Arc<PhysicalTemplate>,
     artifact: Arc<A>,
@@ -54,20 +56,21 @@ impl<A> ShardState<A> {
         }
     }
 
-    fn find(&self, hash: u64, tpl: &PhysicalTemplate) -> Option<&CacheEntry<A>> {
+    fn find(&self, hash: u64, compiler: TypeId, tpl: &PhysicalTemplate) -> Option<&CacheEntry<A>> {
         self.entries
             .iter()
-            .find(|e| e.hash == hash && *e.template == *tpl)
+            .find(|e| e.hash == hash && e.compiler == compiler && *e.template == *tpl)
     }
 }
 
-fn hash_template(tpl: &PhysicalTemplate) -> u64 {
+fn hash_template(compiler: TypeId, tpl: &PhysicalTemplate) -> u64 {
     let mut hasher = DefaultHasher::new();
+    compiler.hash(&mut hasher);
     tpl.hash(&mut hasher);
     hasher.finish()
 }
 
-/// Compiled artifacts keyed on the value-free template.
+/// Compiled artifacts keyed on compiler identity and the value-free template.
 ///
 /// Uses lock-striped [`RwLock`] shards with [`AtomicU64`] recency/hit counters and
 /// pre-computed template hashes outside the lock, so concurrent cache hits acquire
@@ -146,7 +149,7 @@ impl<A> ArtifactCache<A> {
     /// Returns the artifact and whether it was present when looked up. A miss
     /// compiles outside the lock, so concurrent misses can compile the same shape.
     /// All callers use the already-retained artifact if another caller inserts it first.
-    pub fn get_or_compile<C: PlanCompiler<Artifact = A>>(
+    pub fn get_or_compile<C: PlanCompiler<Artifact = A> + 'static>(
         &self,
         tpl: &PhysicalTemplate,
     ) -> Result<(Arc<A>, bool), C::Refusal> {
@@ -162,7 +165,8 @@ impl<A> ArtifactCache<A> {
         }
 
         // Compute structural hash once outside all locks.
-        let hash = hash_template(tpl);
+        let compiler = TypeId::of::<C>();
+        let hash = hash_template(compiler, tpl);
         let shards = self.init_shards();
         let shard = &shards[(hash as usize) % shards.len()];
 
@@ -171,7 +175,7 @@ impl<A> ArtifactCache<A> {
             let guard = shard
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = guard.find(hash, tpl) {
+            if let Some(entry) = guard.find(hash, compiler, tpl) {
                 let tick = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
                 entry.last_used.store(tick, Ordering::Relaxed);
                 self.hits.fetch_add(1, Ordering::Relaxed);
@@ -191,7 +195,7 @@ impl<A> ArtifactCache<A> {
         let mut guard = shard
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = guard.find(hash, tpl) {
+        if let Some(entry) = guard.find(hash, compiler, tpl) {
             return Ok((Arc::clone(&entry.artifact), false));
         }
         if guard.entries.len() == guard.capacity
@@ -206,6 +210,7 @@ impl<A> ArtifactCache<A> {
         }
         let tick = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
         guard.entries.push(CacheEntry {
+            compiler,
             hash,
             template: Arc::new(tpl.clone()),
             artifact: Arc::clone(&compiled),
@@ -228,6 +233,34 @@ mod tests {
     use linqr::Queryable;
     use linqr_fixture::Product;
     use std::io;
+
+    #[test]
+    fn compiler_identity_separates_equal_artifact_types() {
+        struct CompilerA;
+        struct CompilerB;
+        impl PlanCompiler for CompilerA {
+            type Artifact = String;
+            type Refusal = io::Error;
+            fn compile(_: &PhysicalTemplate) -> Result<String, io::Error> {
+                Ok("A".into())
+            }
+        }
+        impl PlanCompiler for CompilerB {
+            type Artifact = String;
+            type Refusal = io::Error;
+            fn compile(_: &PhysicalTemplate) -> Result<String, io::Error> {
+                Ok("B".into())
+            }
+        }
+        let tpl = template(&Product::plan(), Fetch::All);
+        let cache = ArtifactCache::new();
+        for hit in [false, true] {
+            let (a, h) = cache.get_or_compile::<CompilerA>(&tpl).unwrap();
+            assert_eq!((a.as_str(), h), ("A", hit));
+            let (b, h) = cache.get_or_compile::<CompilerB>(&tpl).unwrap();
+            assert_eq!((b.as_str(), h), ("B", hit));
+        }
+    }
 
     struct Compiler;
 

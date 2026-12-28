@@ -109,6 +109,7 @@ struct StoreState {
 #[derive(Clone)]
 pub struct ParquetDriver {
     state: Arc<Mutex<StoreState>>,
+    writes: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for ParquetDriver {
@@ -137,6 +138,7 @@ impl Parquet {
     /// Opens an empty in-memory Parquet store with a custom maximum row-group size.
     pub fn with_row_group_size(row_group_size: usize) -> ParquetDb {
         Db::new(ParquetDriver {
+            writes: Arc::new(Mutex::new(())),
             state: Arc::new(Mutex::new(StoreState {
                 dir: None,
                 row_group_size: row_group_size.max(1),
@@ -161,6 +163,7 @@ impl Parquet {
         std::fs::create_dir_all(&dir)
             .map_err(|e| StorageError::engine(ParquetRefusal::Io(e.to_string())))?;
         Ok(Db::new(ParquetDriver {
+            writes: Arc::new(Mutex::new(())),
             state: Arc::new(Mutex::new(StoreState {
                 dir: Some(dir),
                 row_group_size: row_group_size.max(1),
@@ -178,7 +181,8 @@ impl ParquetDriver {
         self.insert_named(&name, rows)
     }
 
-    /// Appends `rows` into the named dataset.
+    /// Appends to a managed dataset. External file and batch bindings require explicit replacement.
+    /// Writes are serialized across clones of this driver.
     pub fn insert_named<T: Queryable>(&self, name: &str, rows: &[T]) -> Result<(), StorageError> {
         self.write_rows(name, rows, false)
     }
@@ -195,21 +199,28 @@ impl ParquetDriver {
     }
 
     /// Clears all rows from `T`'s default dataset.
-    pub fn clear<T: Queryable>(&self) {
-        self.clear_named(&dataset_name(T::schema()));
+    pub fn clear<T: Queryable>(&self) -> Result<(), StorageError> {
+        self.clear_named(&dataset_name(T::schema()))
     }
 
-    /// Clears all rows from the named dataset.
-    pub fn clear_named(&self, name: &str) {
-        let mut guard = self.lock();
-        guard.datasets.remove(name);
-        if let Some(dir) = &guard.dir {
-            let _ = std::fs::remove_file(dir.join(format!("{name}.parquet")));
+    /// Remove the managed file and forget the binding only after successful deletion.
+    pub fn clear_named(&self, name: &str) -> Result<(), StorageError> {
+        let _write = self.lock_writes();
+        let dir = self.lock().dir.clone();
+        if let Some(dir) = dir {
+            match std::fs::remove_file(dir.join(format!("{name}.parquet"))) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(io_error(e)),
+            }
         }
+        self.lock().datasets.remove(name);
+        Ok(())
     }
 
     /// Registers an existing `.parquet` file on disk under `name` without copying it.
     pub fn register_parquet_file(&self, name: impl Into<String>, path: impl Into<PathBuf>) {
+        let _write = self.lock_writes();
         let mut guard = self.lock();
         guard
             .datasets
@@ -218,6 +229,7 @@ impl ParquetDriver {
 
     /// Registers raw Parquet file bytes in memory under `name`.
     pub fn register_parquet_bytes(&self, name: impl Into<String>, bytes: Bytes) {
+        let _write = self.lock_writes();
         let mut guard = self.lock();
         guard
             .datasets
@@ -226,6 +238,7 @@ impl ParquetDriver {
 
     /// Registers Arrow `RecordBatch`es directly under `name`.
     pub fn register_record_batches(&self, name: impl Into<String>, batches: Vec<RecordBatch>) {
+        let _write = self.lock_writes();
         let mut guard = self.lock();
         guard
             .datasets
@@ -248,6 +261,12 @@ impl ParquetDriver {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn lock_writes(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn write_rows<T: Queryable>(
         &self,
         name: &str,
@@ -256,15 +275,28 @@ impl ParquetDriver {
     ) -> Result<(), StorageError> {
         let batch = entities_to_record_batch(rows)?;
         let arrow_schema = batch.schema();
+        let _write = self.lock_writes();
         let (dir, row_group_size) = {
             let guard = self.lock();
+            let managed = match (&guard.dir, guard.datasets.get(name)) {
+                (_, None) | (None, Some(DatasetSource::MemoryParquet(_))) => true,
+                (Some(dir), Some(DatasetSource::File(path))) => {
+                    *path == dir.join(format!("{name}.parquet"))
+                }
+                _ => false,
+            };
+            if !replace && !managed {
+                return Err(StorageError::unsupported(
+                    "cannot append into an externally registered Parquet file or RecordBatch; use replace_named or copy into a managed dataset",
+                ));
+            }
             (guard.dir.clone(), guard.row_group_size)
         };
 
         if let Some(dir) = dir {
             let path = dir.join(format!("{name}.parquet"));
             let mut batches = Vec::new();
-            if !replace && path.exists() {
+            if !replace && path.try_exists().map_err(io_error)? {
                 let file = File::open(&path)
                     .map_err(|e| StorageError::engine(ParquetRefusal::Io(e.to_string())))?;
                 let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| {

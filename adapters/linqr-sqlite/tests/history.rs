@@ -319,3 +319,23 @@ async fn async_and_physical_read_only_reopen() -> anyhow::Result<()> {
     assert!(db.open_history_readonly::<Metric>("missing").is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn repeated_history_keys_keep_secondary_order_and_refuse_seek() -> anyhow::Result<()> {
+    let db = Sqlite::in_memory()?;
+    let history = db.open_history::<Metric>("samples", MaxRows(3))?;
+    history.append(&[sample(2), sample(1)])?;
+    let table = history.table();
+    assert_eq!(
+        table
+            .order_by(|r| (r.id, r.value))
+            .select(|r| r.value)
+            .all()
+            .await?,
+        [1, 2]
+    );
+    assert!(
+        matches!(table.order_by(|r| r.id).seek_after(None,1).await, Err(SeekError::Source(e)) if e.is_refusal())
+    );
+    Ok(())
+}

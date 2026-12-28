@@ -435,6 +435,8 @@ impl NativeRow for PgRow {
     }
 }
 
+const SEED_BATCH: usize = 250;
+
 fn push_seed_batch(
     builder: &mut QueryBuilder<sqlx::Postgres>,
     schema: &'static Schema,
@@ -663,17 +665,19 @@ impl<'a> PostgresDriver<'a> {
     ) -> Result<Table<'a, Self, T>, StorageError> {
         let name = name.into();
         let rows = self.encode_seed(seed)?;
-        self.create_schema::<T>(&name, "").await?;
-        self.insert_seed::<T>(&name, &rows).await?;
+        let ddl = self.schema_sql::<T>(&name, "")?;
+        self.write_seed::<T>(&name, &rows, Some(&ddl)).await?;
         Ok(Table::named(self.clone(), name))
     }
 
-    /// Create a session-local table. Use a transaction or a dedicated connection.
+    /// Create a session-local table. Use [`Postgres::tx`] with a caller-owned transaction.
+    /// A shared pool cannot guarantee that subsequent statements use the same session.
     pub async fn create_temp_table_named<T: Queryable>(
         &self,
         name: &str,
     ) -> Result<(), StorageError> {
-        self.create_schema::<T>(name, "TEMP ").await
+        self.execute_sql(&self.schema_sql::<T>(name, "TEMP ")?)
+            .await
     }
 
     /// Append a validated batch to an existing table.
@@ -682,7 +686,8 @@ impl<'a> PostgresDriver<'a> {
         name: &str,
         rows: &[T],
     ) -> Result<(), StorageError> {
-        self.insert_seed::<T>(name, &self.encode_seed(rows)?).await
+        self.write_seed::<T>(name, &self.encode_seed(rows)?, None)
+            .await
     }
 
     fn encode_seed<T: Queryable>(&self, seed: &[T]) -> Result<Vec<Vec<Scalar>>, StorageError> {
@@ -714,11 +719,7 @@ impl<'a> PostgresDriver<'a> {
         Ok(encoded_rows)
     }
 
-    async fn create_schema<T: Queryable>(
-        &self,
-        name: &str,
-        kind: &str,
-    ) -> Result<(), StorageError> {
+    fn schema_sql<T: Queryable>(&self, name: &str, kind: &str) -> Result<String, StorageError> {
         let schema = T::schema();
         let mut col_defs = Vec::with_capacity(schema.columns.len());
         for (i, c) in schema.columns.iter().enumerate() {
@@ -782,14 +783,44 @@ impl<'a> PostgresDriver<'a> {
 
         let quoted = quote_ident(name);
         let ddl = format!("CREATE {kind}TABLE {quoted} ({})", col_defs.join(", "));
-        self.execute_sql(&ddl).await
+        Ok(ddl)
     }
 
-    async fn insert_seed<T: Queryable>(
+    async fn write_seed<T: Queryable>(
         &self,
+        name: &str,
+        rows: &[Vec<Scalar>],
+        ddl: Option<&str>,
+    ) -> Result<(), StorageError> {
+        if ddl.is_none() && rows.is_empty() {
+            return Ok(());
+        }
+        if let Target::Tx(tx) = &self.target {
+            let mut conn = tx.lock().await;
+            return Self::seed_on::<T>(&mut conn, name, rows, ddl).await;
+        }
+        let pool = self.pool().expect("pool target");
+        if ddl.is_none() && rows.len() <= SEED_BATCH {
+            let mut conn = pool.acquire().await.map_err(map_sqlx_error)?;
+            return Self::seed_on::<T>(&mut conn, name, rows, None).await;
+        }
+        let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+        Self::seed_on::<T>(&mut tx, name, rows, ddl).await?;
+        tx.commit().await.map_err(map_sqlx_error)
+    }
+
+    async fn seed_on<T: Queryable>(
+        conn: &mut PgConnection,
         table_name: &str,
         encoded_rows: &[Vec<Scalar>],
+        ddl: Option<&str>,
     ) -> Result<(), StorageError> {
+        if let Some(ddl) = ddl {
+            sqlx::query(sqlx::AssertSqlSafe(ddl))
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx_error)?;
+        }
         if encoded_rows.is_empty() {
             return Ok(());
         }
@@ -801,13 +832,14 @@ impl<'a> PostgresDriver<'a> {
             .map(|c| quote_ident(&column_name(c)))
             .collect();
         let prefix = format!("INSERT INTO {quoted} ({}) VALUES ", col_names.join(", "));
-        for batch in encoded_rows.chunks(250) {
-            on_target!(self.target, |executor| {
-                let mut builder = QueryBuilder::<sqlx::Postgres>::new(&prefix);
-                push_seed_batch(&mut builder, schema, batch);
-                builder.build().execute(executor).await
-            })
-            .map_err(map_sqlx_error)?;
+        for batch in encoded_rows.chunks(SEED_BATCH) {
+            let mut builder = QueryBuilder::<sqlx::Postgres>::new(&prefix);
+            push_seed_batch(&mut builder, schema, batch);
+            builder
+                .build()
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx_error)?;
         }
         Ok(())
     }

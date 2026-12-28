@@ -457,6 +457,12 @@ fn push_logical<Meta>(
     stages.push(LoweredStage::Logical(stage));
 }
 
+struct RelationStages {
+    stages: Vec<LoweredStage>,
+    mandatory_scope: Vec<ExprId>,
+    unique_key: &'static [FieldId],
+}
+
 // Root and nested relations import the same sealed prefix and interleaved
 // operations. The caller chooses the arena and the terminal order demand.
 fn lower_stages<Meta: Clone>(
@@ -464,10 +470,12 @@ fn lower_stages<Meta: Clone>(
     arena: &mut PlanArena,
     shared_params: &mut Vec<Scalar>,
     relations: &mut Vec<Meta>,
-) -> Result<Vec<LoweredStage>, EvalError> {
+) -> Result<RelationStages, EvalError> {
     let mut stages = Vec::new();
+    let mut mandatory_scope = Vec::new();
     for (source, id) in &rel.mandatory_scope {
         let filter = arena.import_expr(source, *id);
+        mandatory_scope.push(filter);
         stages.push(LoweredStage::Logical(LogicalStage::Filter(filter)));
     }
     for op in &rel.ops {
@@ -499,7 +507,15 @@ fn lower_stages<Meta: Clone>(
             }
         }
     }
-    Ok(stages)
+    Ok(RelationStages {
+        stages,
+        mandatory_scope,
+        unique_key: if rel.has_unique_keys() {
+            rel.schema.key
+        } else {
+            &[]
+        },
+    })
 }
 
 fn lower_subquery_relation<Meta: Clone>(
@@ -517,9 +533,9 @@ fn lower_subquery_relation<Meta: Clone>(
     );
     relations.push(rel.meta.clone());
     let mut arena = PlanArena::for_execution(rel.schema);
-    let ordered_stages = lower_stages(rel, &mut arena, shared_params, relations)?;
+    let input = lower_stages(rel, &mut arena, shared_params, relations)?;
     let (mut groups, mut blocks) =
-        partition_and_fuse_stages(&mut arena, ordered_stages, rel.schema.key, order_sensitive)?;
+        partition_and_fuse_stages(&mut arena, input.stages, input.unique_key, order_sensitive)?;
     let (mut nodes, params) = arena.into_parts();
     let offset = next_slot(shared_params.len(), params.len())?.0;
     shift_local_params(&mut nodes, &mut groups, &mut blocks, offset);
@@ -528,6 +544,7 @@ fn lower_subquery_relation<Meta: Clone>(
     Ok((
         slot,
         PhysicalSubquery {
+            mandatory_scope: input.mandatory_scope,
             schema: rel.schema,
             nodes,
             groups,
@@ -572,11 +589,12 @@ fn finish_relation<T: Queryable, Meta>(
     prepared: PreparedPlan<'_, T>,
     fetch: Fetch,
     mut arena: PlanArena,
-    mut ordered_stages: Vec<LoweredStage>,
+    input: RelationStages,
     mut shared_params: Vec<Scalar>,
     relations: &mut Vec<Meta>,
     join: Option<PhysicalJoinSpec>,
 ) -> Result<(PhysicalTemplate, Vec<Scalar>), EvalError> {
+    let mut ordered_stages = input.stages;
     for st in prepared.plan().stages() {
         push_logical(
             &mut ordered_stages,
@@ -599,8 +617,12 @@ fn finish_relation<T: Queryable, Meta>(
 
     let final_order_sens =
         !projection_checks.is_empty() || demand_is_order_sensitive(&arena, &demand);
-    let (mut groups, mut blocks) =
-        partition_and_fuse_stages(&mut arena, ordered_stages, T::KEY, final_order_sens)?;
+    let (mut groups, mut blocks) = partition_and_fuse_stages(
+        &mut arena,
+        ordered_stages,
+        input.unique_key,
+        final_order_sens,
+    )?;
     let (mut nodes, params) = arena.into_parts();
     let offset = next_slot(shared_params.len(), params.len())?.0;
     shift_local_params(&mut nodes, &mut groups, &mut blocks, offset);
@@ -609,6 +631,7 @@ fn finish_relation<T: Queryable, Meta>(
 
     Ok((
         PhysicalTemplate {
+            mandatory_scope: input.mandatory_scope,
             schema: T::schema(),
             nodes,
             param_kinds,
@@ -763,7 +786,11 @@ fn lower_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
         prepared,
         fetch,
         root_arena,
-        ordered_stages,
+        RelationStages {
+            stages: ordered_stages,
+            mandatory_scope: Vec::new(),
+            unique_key: Shape::KEY,
+        },
         shared_params,
         &mut relations,
         Some(PhysicalJoinSpec { base, steps }),

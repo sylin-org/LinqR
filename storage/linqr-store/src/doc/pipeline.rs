@@ -507,6 +507,7 @@ mod tests {
             let mut block = empty_block();
             block.filter = Some(ends);
             let tpl = PhysicalTemplate {
+                mandatory_scope: Vec::new(),
                 schema: UserAccount::schema(),
                 nodes,
                 param_kinds,
@@ -544,6 +545,7 @@ mod tests {
         let mut arena = PlanArena::for_schema(UserAccount::schema());
         let score = arena.intern(ExprNode::Field(FieldId(2)));
         let tpl = PhysicalTemplate {
+            mandatory_scope: Vec::new(),
             schema: UserAccount::schema(),
             nodes: arena.into_parts().0,
             param_kinds: Vec::new(),
@@ -573,12 +575,14 @@ mod tests {
         let is_not_null = arena.intern(ExprNode::IsNotNull(r_sku));
 
         let base = PhysicalSubquery {
+            mandatory_scope: Vec::new(),
             schema: Line::schema(),
             nodes: Vec::new(),
             groups: Vec::new(),
             blocks: vec![empty_block()],
         };
         let right = PhysicalSubquery {
+            mandatory_scope: Vec::new(),
             schema: SkuInfo::schema(),
             nodes: Vec::new(),
             groups: Vec::new(),
@@ -594,6 +598,7 @@ mod tests {
             filters: vec![is_not_null],
         };
         let tpl = PhysicalTemplate {
+            mandatory_scope: Vec::new(),
             schema: Joined::schema(),
             nodes: arena.into_parts().0,
             param_kinds: Vec::new(),
@@ -622,6 +627,7 @@ mod tests {
             right,
         });
         let stpl = PhysicalTemplate {
+            mandatory_scope: Vec::new(),
             schema: Line::schema(),
             nodes: Vec::new(),
             param_kinds: Vec::new(),

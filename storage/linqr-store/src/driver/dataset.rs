@@ -188,9 +188,21 @@ impl<D, T: Queryable> Dataset<'_, D, T, Open> {
         })
     }
 
+    /// Retain secondary sort keys and refuse keyset pagination on repeated observations.
+    pub fn without_unique_keys(mut self) -> Self {
+        self.input.relation =
+            Arc::new(Arc::unwrap_or_clone(self.input.relation).without_unique_keys());
+        self
+    }
+
     /// Returns a handle targeting the given relation name.
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
-        self.input.relation = Arc::new(StorageRelation::from_table::<T>(name.into(), None));
+        let relation = StorageRelation::from_table::<T>(name.into(), None);
+        self.input.relation = Arc::new(if self.input.relation.has_unique_keys() {
+            relation
+        } else {
+            relation.without_unique_keys()
+        });
         self
     }
 

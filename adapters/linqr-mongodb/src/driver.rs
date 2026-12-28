@@ -212,12 +212,16 @@ impl<'a> MongoDriver<'a> {
     }
 
     /// Replaces all documents in the default collection for `T` with `rows` (reusing the collection).
+    /// This seeding helper deletes then writes batches. Readers can see partial results.
+    /// For atomic replacement, use a replica-set transaction or stage a collection and rename it.
     pub async fn replace_ordered<T: Queryable>(&self, rows: &[T]) -> Result<(), StorageError> {
         let name = collection_name(T::schema());
         self.replace_ordered_named(&name, rows).await
     }
 
     /// Replaces all documents in collection `name` with `rows` without dropping the collection.
+    /// This seeding helper deletes then writes batches. Readers can see partial results.
+    /// For atomic replacement, use a replica-set transaction or stage a collection and rename it.
     pub async fn replace_ordered_named<T: Queryable>(
         &self,
         name: &str,
@@ -508,11 +512,15 @@ impl<'a> MongoSyncDriver<'a> {
         off_runtime_static(move || coll.insert_many(docs).run().map(|_| ()).map_err(engine))
     }
 
+    /// This seeding helper deletes then writes batches. Readers can see partial results.
+    /// For atomic replacement, use a replica-set transaction or stage a collection and rename it.
     pub fn replace_ordered<T: Queryable>(&self, rows: &[T]) -> Result<(), StorageError> {
         let name = collection_name(T::schema());
         self.replace_ordered_named(&name, rows)
     }
 
+    /// This seeding helper deletes then writes batches. Readers can see partial results.
+    /// For atomic replacement, use a replica-set transaction or stage a collection and rename it.
     pub fn replace_ordered_named<T: Queryable>(
         &self,
         name: &str,

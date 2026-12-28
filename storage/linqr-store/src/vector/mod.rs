@@ -159,6 +159,10 @@ pub struct VectorAccess {
     pub pre_filter: Option<VectorFilter>,
     /// True when `pre_filter` captures the *entire* block-0 filter without remainder.
     pub fully_pushed_filter: bool,
+    /// All sealed conjuncts are represented in the pre-filter.
+    pub mandatory_scope_pushed: bool,
+    /// The required subset of the pre-filter for adapter-specific exactness checks.
+    pub mandatory_filters: Vec<VectorFilter>,
 }
 
 /// Per-input columns and vector filter coverage.
@@ -202,9 +206,31 @@ pub fn compile_cached_vector(template: &PhysicalTemplate) -> (Arc<VectorPlan>, b
 
 /// Compiles `template` into a value-free [`VectorPlan`].
 pub fn compile_vector_plan(template: &PhysicalTemplate) -> VectorPlan {
-    let relations = template.map_inputs(|schema, nodes, filter| {
+    let relations = template.map_inputs_with_scope(|schema, nodes, filter, scope| {
         let (pre_filter, fully_pushed_filter) = extract_block0_filter(schema, nodes, filter);
+        let mut mandatory_filters = Vec::new();
+        let mandatory_scope_pushed = scope.iter().all(|&root| {
+            let mut covered = true;
+            let complete = visit_infallible_prefix(nodes, root, &mut |id| {
+                if matches!(nodes[usize::from(id.0)].op, ExprNode::ConstBool(true)) {
+                    return;
+                }
+                if let Some(required) = lower_infallible_filter(schema, nodes, id, false) {
+                    covered &= match &pre_filter {
+                        Some(VectorFilter::And(parts)) => parts.contains(&required),
+                        Some(other) => other == &required,
+                        None => false,
+                    };
+                    mandatory_filters.push(required);
+                } else {
+                    covered = false;
+                }
+            });
+            complete && covered
+        });
         VectorAccess {
+            mandatory_filters,
+            mandatory_scope_pushed,
             pre_filter,
             fully_pushed_filter,
         }

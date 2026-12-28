@@ -77,11 +77,14 @@ impl InputRow for Point {
 pub enum QdrantRefusal {
     /// Two collections in one join or semi-join belong to different [`QdrantDriver`] instances.
     CrossDatabaseJoin,
+    /// A required predicate cannot be enforced exactly by Qdrant.
+    UnpushableScope,
 }
 
 impl fmt::Display for QdrantRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::UnpushableScope => f.write_str("Qdrant cannot enforce the entire mandatory scope remotely"),
             Self::CrossDatabaseJoin => f.write_str(
                 "all collections in a Qdrant join must belong to the same client; use locally((left, right), max_rows) to join across sources",
             ),
@@ -144,6 +147,7 @@ impl Qdrant {
         timeout: Duration,
     ) -> QdrantDb {
         Db::new(QdrantDriver {
+            allow_local_scope_fallback: false,
             inner: Arc::new(QdrantInner {
                 http: HttpClient::new(base_url, api_key, timeout),
                 stats: Mutex::new(QdrantScanStats::default()),
@@ -157,6 +161,7 @@ impl Qdrant {
 /// [`linqr_store::SyncDriver`] backed by a live Qdrant server over REST JSON.
 #[derive(Clone)]
 pub struct QdrantDriver {
+    allow_local_scope_fallback: bool,
     inner: Arc<QdrantInner>,
     mode: SearchMode,
 }
@@ -174,8 +179,19 @@ impl QdrantDriver {
     /// Returns a [`Db`] handle sharing this client configured with `mode`.
     pub fn with_search_mode(&self, mode: SearchMode) -> QdrantDb {
         Db::new(Self {
+            allow_local_scope_fallback: self.allow_local_scope_fallback,
             inner: Arc::clone(&self.inner),
             mode,
+        })
+    }
+
+    /// Trust the host to evaluate mandatory predicates that cannot run remotely.
+    /// This can transfer out-of-scope candidate rows to the host before filtering.
+    /// Use only when the host is authorized to receive those rows.
+    pub fn allow_host_scope_filtering(&self) -> QdrantDb {
+        Db::new(Self {
+            allow_local_scope_fallback: true,
+            ..self.clone()
         })
     }
 
@@ -275,11 +291,15 @@ impl QdrantDriver {
 
     /// Replaces all rows in the default collection for `T` without dropping and recreating the
     /// collection when it already exists.
+    /// This seeding helper deletes then writes batches. Readers can see partial results.
+    /// For atomic replacement, stage a collection and switch its alias.
     pub fn replace<T: Queryable>(&self, rows: &[T]) -> Result<(), StorageError> {
         self.replace_named(&collection_name(T::schema()), rows)
     }
 
     /// Replaces all rows in collection `name`, reusing the existing collection when present.
+    /// This seeding helper deletes then writes batches. Readers can see partial results.
+    /// For atomic replacement, stage a collection and switch its alias.
     pub fn replace_named<T: Queryable>(&self, name: &str, rows: &[T]) -> Result<(), StorageError> {
         self.write_named(name, rows, true)
     }
@@ -358,6 +378,8 @@ impl QdrantDriver {
         }
         let mut points = Vec::<Value>::new().into_iter();
         let mut done = false;
+        let mut seen_offsets = std::collections::HashSet::new();
+        let mut empty_pages = 0;
         Box::new(std::iter::from_fn(move || {
             loop {
                 if let Some(point) = points.next() {
@@ -390,16 +412,45 @@ impl QdrantDriver {
                 stats.scrolls += 1;
                 stats.points_fetched += page.len();
                 stats.last_exactness = Some(SearchExactness::Exact);
-                points = page.into_iter();
+                drop(stats);
+                empty_pages = if page.is_empty() { empty_pages + 1 } else { 0 };
+
                 if let Some(next) = resp
                     .pointer("/result/next_page_offset")
                     .filter(|v| !v.is_null())
                 {
+                    if !seen_offsets.insert(next.to_string()) {
+                        return Some(Err(StorageError::engine(
+                            "Qdrant scroll repeated page offset; aborting cyclic pagination",
+                        )));
+                    }
+                    if empty_pages > 64 {
+                        return Some(Err(StorageError::engine(
+                            "Qdrant scroll exceeded empty-page limit",
+                        )));
+                    }
                     body["offset"] = next.clone();
                     done = false;
                 }
+                points = page.into_iter();
             }
         }))
+    }
+
+    // Validate every branch before a search can issue the first request.
+    fn check_scopes(&self, plan: &VectorPlan, params: &[Scalar]) -> Result<(), StorageError> {
+        if !self.allow_local_scope_fallback {
+            for rel in &plan.relations {
+                if !rel.access.mandatory_scope_pushed
+                    || rel.access.mandatory_filters.iter().any(|filter| {
+                        !compile_qdrant_filter(rel.schema, Some(filter), params).exact
+                    })
+                {
+                    return Err(StorageError::unsupported(QdrantRefusal::UnpushableScope));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn access<'a>(
@@ -577,6 +628,7 @@ impl DriverBase for QdrantDriver {
 
     fn same_database(&self, other: &Self) -> bool {
         self.inner.instance_id == other.inner.instance_id
+            && self.allow_local_scope_fallback == other.allow_local_scope_fallback
     }
 
     fn cross_database_error() -> StorageError {
@@ -589,6 +641,7 @@ impl DriverBase for QdrantDriver {
         description: String,
     ) -> Self::Explanation {
         let (plan, hit) = compile_cached_vector(req.prepare_inputs::<Self>()?);
+        self.check_scopes(&plan, &req.params)?;
         let mut steps = Vec::new();
         for rel in &plan.relations {
             let (filter, search) = self.access(rel, plan.search.as_ref(), &req.params);
@@ -641,6 +694,7 @@ impl InputDriver for QdrantDriver {
         req: &mut PhysicalRequest<'_>,
     ) -> Result<Vec<InputRows<impl InputRow + 'static>>, StorageError> {
         let (plan, _) = compile_cached_vector(&req.template);
+        self.check_scopes(&plan, &req.params)?;
         plan.relations
             .iter()
             .zip(req.relations)

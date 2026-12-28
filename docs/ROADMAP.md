@@ -13,6 +13,11 @@ adoption. Earlier milestones include migration examples and superseded syntax.
 - `Date::start()` now returns `Option<Timestamp>`. Handle `None` for midnight outside the microsecond range. Wire timestamps apply the offset before checking this range.
 - A failed measure update preserves the previous snapshot. A keyed view that loses its baseline retains its revision floor. Start a new view to change streams.
 
+- History inputs now preserve secondary ordering and refuse seeks on repeated keys. Mark other such datasets with `without_unique_keys()`.
+- Parquet `clear` and `clear_named` now return `Result`. Propagate deletion failures with `?`.
+- Qdrant refuses mandatory filters it cannot send exactly. Only trusted hosts may opt into the prior fallback with `allow_host_scope_filtering()`.
+- Cached compilers now require `'static` identity so two compilers with the same output type cannot share an entry.
+
 ## Shipped milestones
 
 The records below link each milestone to its implementation or measurements.

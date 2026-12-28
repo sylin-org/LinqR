@@ -174,6 +174,11 @@ impl<D: DriverBase, T: Queryable> Input<D, T> for StoreJoin<'_, D> {
         if self.cross_database {
             return Err(D::cross_database_error());
         }
+        if !self.relation.has_unique_keys() && !plan.cursor_keys().is_empty() {
+            return Err(StorageError::unsupported(
+                "seek_after requires a source with unique entity keys; append-only history tables repeat entity keys",
+            ));
+        }
         let (template, params, names) = lower_relation_to_physical(&self.relation, plan, fetch)?;
         Ok((self.driver.clone(), template, params, names))
     }
