@@ -554,7 +554,7 @@ async fn existing_postgres_types_support_native_rows_and_predicates() -> anyhow:
     let distant = Date::from_ymd(5_000_000, 1, 1).unwrap();
     let pg_epoch = Date::from_ymd(2000, 1, 1).unwrap();
     let before_epoch = Timestamp::from_micros(-1);
-    let pg_epoch_plus = Timestamp::from_micros(pg_epoch.start().micros() + 123);
+    let pg_epoch_plus = Timestamp::from_micros(pg_epoch.start().unwrap().micros() + 123);
     let after_epoch = Timestamp::from_micros(1);
     let seed = [
         NativeEvent {

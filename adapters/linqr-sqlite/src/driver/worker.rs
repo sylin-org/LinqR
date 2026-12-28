@@ -10,7 +10,7 @@ use std::thread::{self, JoinHandle};
 // Worker thread & zero-dependency Future for AsyncDriver<'static>
 // ============================================================================
 
-pub(super) type WorkerJob = Box<dyn FnOnce(&mut Session) + Send + 'static>;
+pub(super) type WorkerJob = Box<dyn FnOnce(&Mutex<Session>) + Send + 'static>;
 
 pub(super) struct WorkerHandle {
     pub(super) tx: Option<mpsc::Sender<WorkerJob>>,
@@ -24,15 +24,8 @@ impl WorkerHandle {
             .name("linqr-sqlite-worker".to_owned())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    let mut guard = match conn.lock() {
-                        Ok(g) => g,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    // A job that panics drops its completion slot, which reports the failure
-                    // to its caller. The worker stays up for the jobs that follow.
-                    let _ =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut guard)));
-                    guard.reap();
+                    // A panicking job drops its slot after unlocking the session.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&conn)));
                 }
             })
             .map_err(StorageError::engine)?;
@@ -53,7 +46,7 @@ impl WorkerHandle {
 
 // The caller owns the queued payload. The worker holds only a weak ticket
 // until it has the connection, so cancelling also discards parameters and wakers.
-pub(super) type Pending<R> = Box<dyn FnOnce(&mut Session, CompletionSlot<R>) + Send>;
+pub(super) type Pending<R> = Box<dyn FnOnce(&mut Session) -> Result<R, StorageError> + Send>;
 
 pub(super) struct SharedState<R> {
     pub(super) pending: Option<Pending<R>>,
@@ -100,7 +93,8 @@ impl<R> Future for WorkerFuture<R> {
 pub(super) struct CompletionSlot<R>(pub(super) Weak<Reply<R>>);
 
 impl<R> CompletionSlot<R> {
-    pub(super) fn run(self, conn: &mut Session) {
+    pub(super) fn run(mut self, conn: &Mutex<Session>) {
+        let mut session = conn.lock().unwrap_or_else(|e| e.into_inner());
         let Some(reply) = self.0.upgrade() else {
             return;
         };
@@ -112,11 +106,10 @@ impl<R> CompletionSlot<R> {
             .take()
             .expect("worker job admitted once");
         drop(reply);
-        job(conn, self);
-    }
-
-    pub(super) fn complete(mut self, value: Result<R, StorageError>) {
-        self.send(value);
+        let result = session.check_healthy().and_then(|()| job(&mut session));
+        session.reap();
+        drop(session);
+        self.send(result);
     }
 
     fn send(&mut self, value: Result<R, StorageError>) {

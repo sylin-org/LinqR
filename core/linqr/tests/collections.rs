@@ -584,3 +584,50 @@ fn retain_matching_leaves_each_collection_intact_when_a_predicate_fails() {
     assert_eq!(deque, [2, 0, 4]);
     assert_eq!(set, HashSet::from([2, 0, 4]));
 }
+
+#[derive(Queryable, Clone, Debug, PartialEq, Eq, Hash)]
+struct IgnoredMember {
+    id: i64,
+    #[linqr(ignore)]
+    note: String,
+}
+#[derive(Queryable, Clone, Debug, PartialEq, Eq, Hash)]
+struct SkippedMember {
+    id: i64,
+    #[linqr(skip)]
+    note: String,
+}
+
+#[test]
+fn hash_set_retains_actual_members_and_restores_them_on_error() {
+    macro_rules! check {
+        ($member:ident) => {{
+            let member = |id, note: &str| $member {
+                id,
+                note: note.into(),
+            };
+            let mut set = HashSet::from([member(1, "local")]);
+            assert_eq!(set.retain_matching(|t| t.id > 1), Ok(1));
+            assert!(set.is_empty());
+            set.extend([member(1, "local"), member(1, "")]);
+            assert_eq!(set.retain_matching(|t| t.id > 1), Ok(2));
+            assert!(set.is_empty());
+            set.extend([member(1, "keep"), member(2, "drop"), member(0, "boom")]);
+            let before = set.clone();
+            assert_eq!(
+                set.retain_matching(q!(|t| 10 / t.id > 0)),
+                Err(linqr::EvalError::DivisionByZero)
+            );
+            assert_eq!(set, before);
+            // Force extraction before division fails irrespective of hash iteration order.
+            let last = set.iter().last().unwrap().id;
+            assert_eq!(
+                set.retain_matching(q!(|t| 1 / (t.id - last) > 10)),
+                Err(linqr::EvalError::DivisionByZero)
+            );
+            assert_eq!(set, before);
+        }};
+    }
+    check!(IgnoredMember);
+    check!(SkippedMember);
+}

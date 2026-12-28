@@ -278,9 +278,9 @@ impl Date {
             day as u32,
         )
     }
-    /// Midnight UTC at the start of this day.
-    pub fn start(self) -> Timestamp {
-        Timestamp(i64::from(self.0) * MICROS_PER_DAY)
+    /// Midnight UTC at the start of this day, or `None` outside the range of [`Timestamp`].
+    pub fn start(self) -> Option<Timestamp> {
+        i64::from(self.0).checked_mul(MICROS_PER_DAY).map(Timestamp)
     }
 }
 /// `1970-01-01`. A year outside 0000 to 9999 carries its sign and at least four digits, as

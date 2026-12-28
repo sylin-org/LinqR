@@ -43,6 +43,7 @@ struct Active {
 }
 
 pub(super) struct Session {
+    tainted: bool,
     connection: Rc<Connection>,
     readers: HashMap<usize, Active>,
 }
@@ -72,9 +73,23 @@ impl std::ops::Deref for Session {
 impl Session {
     pub fn new(conn: Connection) -> Self {
         Self {
+            tainted: false,
             connection: Rc::new(conn),
             readers: HashMap::new(),
         }
+    }
+
+    pub fn check_healthy(&self) -> Result<(), StorageError> {
+        if self.tainted {
+            return Err(StorageError::engine(
+                "SQLite connection is in an uncertain transaction state after failed savepoint cleanup",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn mark_tainted(&mut self) {
+        self.tainted = true;
     }
 
     pub fn exclusive(&mut self) -> Result<&mut Connection, StorageError> {

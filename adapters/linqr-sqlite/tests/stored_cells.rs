@@ -80,3 +80,37 @@ fn a_panic_in_a_callers_own_closure_does_not_disable_the_connection() -> Result<
     assert_eq!((&notes).select(|n| n.title).all()?, ["fine"]);
     Ok(())
 }
+
+#[test]
+fn failed_release_and_nested_write_restore_their_own_savepoint() -> Result<(), StorageError> {
+    let db = Sqlite::in_memory()?.blocking();
+    db.execute_batch("PRAGMA foreign_keys=ON;
+        CREATE TABLE parent(id INTEGER PRIMARY KEY, title TEXT);
+        CREATE TABLE child(id INTEGER PRIMARY KEY REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED, title TEXT);")?;
+    let row = |id| Note {
+        id,
+        title: String::new(),
+    };
+    let state = || {
+        db.with_connection(|conn| {
+            (
+                conn.is_autocommit(),
+                conn.query_row("SELECT count(*) FROM child", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                conn.query_row("SELECT count(*) FROM parent", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+            )
+        })
+    };
+    assert!(db.insert_named("child", &[row(1)]).is_err());
+    assert_eq!(state()?, (true, 0, 0));
+    db.insert_named("parent", &[row(1)])?;
+    assert_eq!(state()?, (true, 0, 1));
+    db.execute_batch("BEGIN; INSERT INTO parent VALUES (2,'caller');")?;
+    // A deferred FK is checked only on outer commit. Fail the nested batch on its second key.
+    assert!(db.insert_named("child", &[row(2), row(2)]).is_err());
+    assert_eq!(state()?, (false, 0, 2));
+    db.execute_batch("COMMIT")?;
+    assert_eq!(state()?, (true, 0, 2));
+    Ok(())
+}

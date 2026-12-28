@@ -333,7 +333,11 @@ fn the_value_types_are_plain_values() {
         ]
     );
     assert_eq!(
-        Date::from_ymd(-1, 12, 31).unwrap().start().to_string(),
+        Date::from_ymd(-1, 12, 31)
+            .unwrap()
+            .start()
+            .unwrap()
+            .to_string(),
         "-0001-12-31T00:00:00.000000Z"
     );
     assert_eq!(Date::from_ymd(1970, 1, 1), Some(Date::from_days(0)));
@@ -358,7 +362,7 @@ fn the_value_types_are_plain_values() {
         Some(Timestamp::from_micros(5_000))
     );
     assert_eq!(Timestamp::from_secs(i64::MAX), None);
-    assert_eq!(leap.start().date(), leap);
+    assert_eq!(leap.start().unwrap().date(), leap);
     let system = std::time::SystemTime::from(t);
     assert_eq!(Timestamp::try_from(system), Ok(t));
     assert!(
@@ -594,4 +598,11 @@ fn vectors_compute_exact_distances_enforce_finiteness_and_agree_across_frontends
         .unwrap();
     assert_eq!(eq_hits, vec![1]);
     assert_eq!(eq_hits_q, vec![1]);
+}
+
+#[test]
+fn midnight_checks_timestamp_range() {
+    assert!(Date::from_days(106_751_992).start().is_none());
+    assert!(Date::from_days(-106_751_992).start().is_none());
+    assert!(Date::from_days(106_751_991).start().is_some());
 }

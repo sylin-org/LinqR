@@ -108,12 +108,13 @@ impl<F: 'static> SqliteDriver<F> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         session.reap();
+        session.check_healthy()?;
         Ok(session)
     }
 
     fn submit<R: Send + 'static>(
         &self,
-        job: impl FnOnce(&mut Session, CompletionSlot<R>) + Send + 'static,
+        job: impl FnOnce(&mut Session) -> Result<R, StorageError> + Send + 'static,
     ) -> Result<WorkerFuture<R>, StorageError> {
         let reply = Arc::new(Reply {
             state: Mutex::new(SharedState {
@@ -144,11 +145,7 @@ impl<F: 'static> SqliteDriver<F> {
         job: impl FnOnce(&Connection) -> Result<R, StorageError> + Send + 'static,
     ) -> BoxFuture<'static, Result<R, StorageError>> {
         let driver = self.clone();
-        Box::pin(async move {
-            driver
-                .submit(move |conn, slot| slot.complete(job(conn)))?
-                .await
-        })
+        Box::pin(async move { driver.submit(move |conn| job(conn))?.await })
     }
 }
 
@@ -167,10 +164,12 @@ where
         cap: Option<i64>,
     ) -> Result<(), StorageError> {
         let encoded = encode_rows(rows)?;
-        let conn = self.lock_conn()?;
-        with_savepoint(&conn, "_linqr_history", || {
-            insert_encoded_on_conn::<T>(&conn, name, encoded)?;
-            crate::history::trim(&conn, name, cap)
+        let mut session = self.lock_conn()?;
+        with_savepoint(&mut session, "_linqr_history", |conn| {
+            if !encoded.is_empty() {
+                write_encoded_rows::<T>(conn, name, encoded)?;
+            }
+            crate::history::trim(conn, name, cap)
         })
     }
 
@@ -206,8 +205,10 @@ where
             return Ok(());
         }
         let encoded = encode_rows(rows)?;
-        let conn = self.lock_conn()?;
-        insert_encoded_on_conn::<T>(&conn, name, encoded)
+        let mut session = self.lock_conn()?;
+        with_savepoint(&mut session, "_linqr_insert", |conn| {
+            write_encoded_rows::<T>(conn, name, encoded)
+        })
     }
 
     /// Inserts a single `row` into the default table for entity `T`.
@@ -233,8 +234,8 @@ where
         rows: &[T],
     ) -> Result<(), StorageError> {
         let encoded = encode_rows(rows)?;
-        let conn = self.lock_conn()?;
-        replace_encoded_on_conn::<T>(&conn, name, encoded)
+        let mut conn = self.lock_conn()?;
+        replace_encoded_on_conn::<T>(&mut conn, name, encoded)
     }
 
     /// Deletes all rows from the default table for `T` without dropping the table.
@@ -259,6 +260,8 @@ where
 
     /// Runs `f` with exclusive mutable access to the underlying `rusqlite::Connection`.
     /// Returns an error while a suspended reader owns a statement on this connection.
+    /// The callback holds the connection mutex. Use the supplied connection directly.
+    /// Reentering blocking methods on the same handle can deadlock.
     pub fn with_connection<R>(
         &self,
         f: impl FnOnce(&mut Connection) -> R,
@@ -357,9 +360,7 @@ impl AsyncCursor for SqliteCursor {
         if self.batch.needs_refill() {
             if self.refill.is_none() {
                 let key = self.key();
-                self.refill = Some(self.driver.submit(move |session, reply| {
-                    reply.complete(session.step(&key));
-                })?);
+                self.refill = Some(self.driver.submit(move |session| session.step(&key))?);
             }
             let batch = std::task::ready!(Pin::new(self.refill.as_mut().unwrap()).poll(cx));
             self.refill = None;
@@ -611,9 +612,7 @@ impl AsyncDriver<'static> for SqliteDriver {
             let key = cursor.key();
             let first = cursor
                 .driver
-                .submit(move |session, reply| {
-                    reply.complete(session.open(key, reader));
-                })?
+                .submit(move |session| session.open(key, reader))?
                 .await?;
             Ok(cursor.started(first))
         })
@@ -933,7 +932,7 @@ mod tests {
             lower_to_physical(None, &linqr::Plan::<Sample>::new(), Fetch::All).unwrap();
         let worker_id = || {
             driver
-                .submit(|_, reply| reply.complete(Ok(thread::current().id())))
+                .submit(|_| Ok(thread::current().id()))
                 .unwrap()
                 .wait()
                 .unwrap()
@@ -995,13 +994,70 @@ mod tests {
     }
 
     #[test]
+    fn worker_unlocks_before_waking_even_on_panic() {
+        use std::task::{Context, Wake, Waker};
+        struct Probe(Arc<Mutex<Session>>, std::sync::mpsc::Sender<bool>);
+        impl Wake for Probe {
+            fn wake(self: Arc<Self>) {
+                self.1
+                    .send(!matches!(
+                        self.0.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ))
+                    .unwrap();
+            }
+        }
+        let driver = SqliteDriver::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        for abort in [false, true] {
+            let guard = driver.lock_conn().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let waker = Waker::from(Arc::new(Probe(driver.inner.conn.clone(), tx)));
+            let mut job = Box::pin(
+                driver
+                    .submit(move |_| {
+                        assert!(!abort, "test worker panic");
+                        Ok(())
+                    })
+                    .unwrap(),
+            );
+            assert!(
+                std::future::Future::poll(job.as_mut(), &mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            drop(guard);
+            assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        }
+    }
+
+    #[test]
+    fn failed_cleanup_rejects_sync_and_worker_jobs() {
+        let driver = SqliteDriver::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let mut session = driver.lock_conn().unwrap();
+        let err = with_savepoint::<()>(&mut session, "test", |conn| {
+            conn.execute_batch("RELEASE test").unwrap();
+            Err(StorageError::engine("original failure"))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("original failure"));
+        drop(session);
+        assert!(driver.execute_batch("SELECT 1").is_err());
+        let result = driver.submit(|_| Ok(())).unwrap().wait();
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("uncertain transaction")
+        );
+    }
+
+    #[test]
     fn cancelled_job_releases_its_payload_before_admission_and_never_runs() {
         let driver = SqliteDriver::from_connection(Connection::open_in_memory().unwrap()).unwrap();
         let payload = Arc::new(());
         let weak = Arc::downgrade(&payload);
         let conn = driver.lock_conn().unwrap();
         let cancelled = driver
-            .submit(move |_, _: CompletionSlot<()>| {
+            .submit(move |_| -> Result<(), StorageError> {
                 drop(payload);
                 panic!("a cancelled job reached SQLite");
             })
@@ -1009,7 +1065,7 @@ mod tests {
         drop(cancelled);
         assert!(weak.upgrade().is_none());
         drop(conn);
-        let barrier = driver.submit(|_, reply| reply.complete(Ok(()))).unwrap();
+        let barrier = driver.submit(|_| Ok(())).unwrap();
         barrier.wait().unwrap();
     }
 }

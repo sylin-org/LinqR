@@ -151,6 +151,7 @@ impl<'a, T: Queryable, Out: FromRow> MeasureFold<'a, T, Out> {
         )
     }
 
+    /// Rejecting a row leaves every measure unchanged. The fold can accept further rows.
     pub fn push_row(&mut self, row: &T) -> Result<(), EvalError> {
         self.step(|arena, id| value(arena, id, row))
     }

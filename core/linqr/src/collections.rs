@@ -1316,12 +1316,25 @@ impl<T: Queryable + Eq + Hash, H: BuildHasher> RetainMatching<T> for HashSet<T, 
     ) -> Result<usize, EvalError> {
         let plan = crate::ir::Plan::<T>::new().query(f);
         let mut keep = keeper(plan.prepare()?);
-        let mut removed = Vec::new();
-        for row in &*self {
-            if !keep(row)? {
-                removed.push(row.duplicate());
-            }
+        let mut error = None;
+        let removed: Vec<_> = self
+            .extract_if(|row| {
+                if error.is_some() {
+                    return false;
+                }
+                match keep(row) {
+                    Ok(keep) => !keep,
+                    Err(err) => {
+                        error = Some(err);
+                        false
+                    }
+                }
+            })
+            .collect();
+        if let Some(err) = error {
+            self.extend(removed);
+            return Err(err);
         }
-        Ok(removed.into_iter().filter(|row| self.remove(row)).count())
+        Ok(removed.len())
     }
 }

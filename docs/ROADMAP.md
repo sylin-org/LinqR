@@ -8,6 +8,11 @@ The [quicksheet](QUICKSHEET.md) is the working API baseline as of
 [M12.4](#m124--one-predicate-vocabulary). Keep that surface steady during
 adoption. Earlier milestones include migration examples and superseded syntax.
 
+## Invariant hardening
+
+- `Date::start()` now returns `Option<Timestamp>`. Handle `None` for midnight outside the microsecond range. Wire timestamps apply the offset before checking this range.
+- A failed measure update preserves the previous snapshot. A keyed view that loses its baseline retains its revision floor. Start a new view to change streams.
+
 ## Shipped milestones
 
 The records below link each milestone to its implementation or measurements.

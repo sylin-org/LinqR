@@ -124,24 +124,46 @@ impl AggregateAcc {
         for id in checks {
             read(id)?;
         }
-        // Only a repeated, multi-measure row needs to hold numeric operands
-        // while the remaining first-row expressions are checked.
-        let mut rest = Vec::new();
-        for (acc, op) in accs.iter_mut().zip(ops) {
-            let value = match op.expr() {
-                Some(id) => read(id)?,
-                None => Scalar::Null,
-            };
-            if copies == 1 || ops.len() == 1 || matches!(acc, Self::Min(_) | Self::Max(_)) {
-                acc.step_copies(value, copies)?;
-            } else {
-                acc.step_scalar(value.clone())?;
-                rest.push((acc, value));
+        let operand = |op: &AggregateOp| match op.expr() {
+            Some(id) => read(id),
+            None => Ok(Scalar::Null),
+        };
+        // Keep a single measure allocation-free, including repeated rows.
+        if let ([acc], [op]) = (&mut *accs, ops) {
+            let value = operand(op)?;
+            let mut next = acc.clone();
+            next.step_copies(value, copies)?;
+            *acc = next;
+            return Ok(());
+        }
+        // Defer reporting an operand error until earlier measures have been
+        // checked for first-row overflow, in declaration order.
+        let mut values = Vec::with_capacity(ops.len());
+        let mut failure = None;
+        for op in ops {
+            match operand(op) {
+                Ok(value) => values.push(value),
+                Err(err) => {
+                    failure = Some(err);
+                    break;
+                }
             }
         }
-        for (acc, value) in rest {
-            acc.step_copies(value, copies - 1)?;
+        let mut staged = accs.to_vec();
+        for (acc, value) in staged.iter_mut().zip(&values) {
+            acc.step_scalar(value.clone())?;
         }
+        if let Some(err) = failure {
+            return Err(err);
+        }
+        if copies > 1 {
+            for (acc, value) in staged.iter_mut().zip(values) {
+                if !matches!(acc, Self::Min(_) | Self::Max(_)) {
+                    acc.step_copies(value, copies - 1)?;
+                }
+            }
+        }
+        accs.swap_with_slice(&mut staged);
         Ok(())
     }
 

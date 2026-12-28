@@ -2063,7 +2063,7 @@ fn a_day_that_was_returned_can_be_asked_for() {
     ] {
         let mut rows = three_parcels();
         rows[0].day = Date::from_ymd(year, 1, 1).unwrap();
-        rows[0].seen = Some(rows[0].day.start());
+        rows[0].seen = rows[0].day.start();
         let returned = open_rows(&first, &rows, limits).expect("the row");
         assert_eq!(returned, [json!({ "day": day, "seen": seen })]);
         for field in ["day", "seen"] {

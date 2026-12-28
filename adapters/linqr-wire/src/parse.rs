@@ -336,16 +336,14 @@ fn parse_rfc3339_str(field: &str, s: &str) -> Result<Timestamp, WireError> {
         _ => return Err(syntax_err()),
     };
 
-    let day_micros = date.start().micros();
-    let tod_secs = i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second);
-    let total = day_micros
-        .checked_add(tod_secs * 1_000_000)
-        .and_then(|v| v.checked_add(frac_micros))
-        .and_then(|v| v.checked_sub(offset_secs * 1_000_000))
-        .ok_or_else(|| WireError::ValueOutOfRange {
-            field: field.to_owned(),
-            detail: format!("timestamp `{s}` overflows 64-bit microseconds"),
-        })?;
+    let day_micros = i128::from(date.days()) * 86_400_000_000;
+    let seconds = i128::from(hour) * 3600 + i128::from(minute) * 60 + i128::from(second);
+    let utc =
+        day_micros + (seconds - i128::from(offset_secs)) * 1_000_000 + i128::from(frac_micros);
+    let total = i64::try_from(utc).map_err(|_| WireError::ValueOutOfRange {
+        field: field.to_owned(),
+        detail: format!("timestamp `{s}` overflows 64-bit microseconds"),
+    })?;
     Ok(Timestamp::from_micros(total))
 }
 
@@ -647,4 +645,24 @@ pub(crate) fn array_elem_column_def(
     _elem_ty: linqr::entity::ArrayElemType,
 ) -> ColumnDef {
     col.array_element().expect("array column")
+}
+
+#[test]
+fn rfc3339_checks_only_the_final_utc_instant() {
+    for s in ["+294247-01-11T00:00:00Z", "-290308-01-01T00:00:00Z"] {
+        assert!(matches!(
+            parse_rfc3339_str("ts", s),
+            Err(WireError::ValueOutOfRange { .. })
+        ));
+    }
+    for (day, time, micros) in [
+        (106_751_992, "00:00:00+23:00", 9223372026000000000i64),
+        (-106_751_992, "23:00:00Z", -9223372026000000000),
+    ] {
+        let s = format!("{}T{time}", Date::from_days(day));
+        assert_eq!(
+            parse_rfc3339_str("ts", &s).unwrap(),
+            Timestamp::from_micros(micros)
+        );
+    }
 }

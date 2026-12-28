@@ -383,26 +383,13 @@ pub(super) fn create_table_on_conn<T: Queryable>(
         .map_err(engine)
 }
 
-pub(super) fn insert_encoded_on_conn<T: Queryable>(
-    conn: &Connection,
-    table: &str,
-    rows: Vec<Vec<SqlValue>>,
-) -> Result<(), StorageError> {
-    if rows.is_empty() {
-        return Ok(());
-    }
-    with_savepoint(conn, "_linqr_insert", || {
-        write_encoded_rows::<T>(conn, table, rows)
-    })
-}
-
 pub(super) fn replace_encoded_on_conn<T: Queryable>(
-    conn: &Connection,
+    conn: &mut Session,
     table: &str,
     rows: Vec<Vec<SqlValue>>,
 ) -> Result<(), StorageError> {
     let quoted = quote_ident(table);
-    with_savepoint(conn, "_linqr_replace", || {
+    with_savepoint(conn, "_linqr_replace", |conn| {
         conn.execute(&format!("DELETE FROM {quoted}"), [])
             .map_err(engine)?;
         if !rows.is_empty() {
@@ -412,7 +399,7 @@ pub(super) fn replace_encoded_on_conn<T: Queryable>(
     })
 }
 
-fn write_encoded_rows<T: Queryable>(
+pub(super) fn write_encoded_rows<T: Queryable>(
     conn: &Connection,
     table: &str,
     rows: Vec<Vec<SqlValue>>,
@@ -674,24 +661,75 @@ fn decode_sqlite_json_array(
     }
 }
 
-pub(super) fn with_savepoint<R>(
-    conn: &Connection,
-    name: &str,
-    f: impl FnOnce() -> Result<R, StorageError>,
-) -> Result<R, StorageError> {
-    conn.execute_batch(&format!("SAVEPOINT {name};"))
-        .map_err(engine)?;
-    match f() {
-        Ok(res) => {
-            conn.execute_batch(&format!("RELEASE SAVEPOINT {name};"))
-                .map_err(engine)?;
-            Ok(res)
-        }
-        Err(err) => {
-            let _ = conn.execute_batch(&format!(
+struct SavepointGuard<'a> {
+    session: &'a mut Session,
+    name: &'a str,
+    active: bool,
+}
+
+impl SavepointGuard<'_> {
+    fn rollback(&mut self) {
+        self.active = false;
+        let name = self.name;
+        if self
+            .session
+            .execute_batch(&format!(
                 "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
-            ));
-            Err(err)
+            ))
+            .is_err()
+        {
+            self.session.mark_tainted();
         }
     }
+}
+
+impl Drop for SavepointGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.rollback();
+        }
+    }
+}
+
+pub(super) fn with_savepoint<R>(
+    session: &mut Session,
+    name: &str,
+    f: impl FnOnce(&Connection) -> Result<R, StorageError>,
+) -> Result<R, StorageError> {
+    session
+        .execute_batch(&format!("SAVEPOINT {name};"))
+        .map_err(engine)?;
+    let mut guard = SavepointGuard {
+        session,
+        name,
+        active: true,
+    };
+    let result = f(guard.session).and_then(|value| {
+        guard
+            .session
+            .execute_batch(&format!("RELEASE SAVEPOINT {name};"))
+            .map_err(engine)?;
+        Ok(value)
+    });
+    if result.is_ok() {
+        guard.active = false;
+    } else {
+        guard.rollback();
+    }
+    result
+}
+
+#[test]
+fn savepoint_unwind_restores_autocommit() {
+    let mut session = Session::new(Connection::open_in_memory().unwrap());
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_savepoint::<()>(&mut session, "test", |conn| {
+            conn.execute_batch("CREATE TABLE lost(id);").unwrap();
+            panic!("abort write")
+        })
+    }));
+    assert!(result.is_err());
+    assert!(session.is_autocommit());
+    assert!(session.prepare("SELECT * FROM lost").is_err());
+    session.check_healthy().unwrap();
 }

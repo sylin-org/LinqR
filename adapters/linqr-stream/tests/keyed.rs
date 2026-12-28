@@ -954,7 +954,6 @@ fn untagged_refresh_keeps_stale_check_but_cannot_anchor_cdc() {
 
 #[test]
 fn invalid_complete_answers_after_cdc_discard_state_and_require_a_new_baseline() {
-    let mut state = KeyedView::new(2);
     let snapshot = CompleteSnapshot::with_revision;
     for (bad, error) in [
         (
@@ -973,6 +972,7 @@ fn invalid_complete_answers_after_cdc_discard_state_and_require_a_new_baseline()
             },
         ),
     ] {
+        let mut state = KeyedView::new(2);
         assert_eq!(
             state.refresh(snapshot(vec![], 1)),
             Ok(Some(KeyedChange::Baseline(vec![])))
@@ -985,7 +985,7 @@ fn invalid_complete_answers_after_cdc_discard_state_and_require_a_new_baseline()
         assert_eq!(
             state.unchanged(3),
             Err(KeyedError::HistoryLost {
-                expected: 0,
+                expected: 3,
                 observed: 3
             })
         );
@@ -1274,4 +1274,29 @@ fn modification_requires_a_present_key_in_the_staged_view() {
         );
         assert!(!view.has_baseline());
     }
+}
+
+#[test]
+fn history_loss_preserves_recovery_floor() {
+    let mut view = KeyedView::new(1);
+    let snapshot = |r| CompleteSnapshot::with_revision(vec![(1, 2)], r);
+    view.reset(snapshot(10)).unwrap();
+    assert!(matches!(
+        view.unchanged(13),
+        Err(KeyedError::HistoryLost { .. })
+    ));
+    assert!(!view.has_baseline());
+    assert_eq!(view.last_revision(), None);
+    assert!(matches!(
+        view.reset(snapshot(2)),
+        Err(KeyedError::StaleRevision {
+            previous: 10,
+            observed: 2
+        })
+    ));
+    assert!(matches!(
+        view.reset(snapshot(13)),
+        Ok(KeyedChange::Baseline(_))
+    ));
+    assert_eq!(view.last_revision(), Some(13));
 }

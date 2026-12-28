@@ -390,9 +390,8 @@ where
         self.len() == 0
     }
 
-    fn clear(&mut self) {
+    fn drop_baseline(&mut self) {
         self.state = None;
-        self.watermark = None;
         self.tagged = false;
     }
 
@@ -400,7 +399,7 @@ where
         if let (Some(previous), Some(observed)) = (self.watermark, revision)
             && observed < previous
         {
-            self.clear();
+            self.drop_baseline();
             return Err(KeyedError::StaleRevision { previous, observed });
         }
         Ok(())
@@ -428,19 +427,19 @@ where
     ) -> Result<KeyedChange<K, V>, KeyedError> {
         let rows = if self.preserve_order {
             if snapshot.rows.len() > self.max_rows {
-                self.clear();
+                self.drop_baseline();
                 return Err(KeyedError::CapacityExceeded {
                     max_rows: self.max_rows,
                 });
             }
             let mut seen = std::collections::BTreeSet::new();
             if snapshot.rows.iter().any(|(k, _)| !seen.insert(k)) {
-                self.clear();
+                self.drop_baseline();
                 return Err(KeyedError::DuplicateKey);
             }
             snapshot.rows
         } else {
-            ordered_snapshot(snapshot.rows, self.max_rows).inspect_err(|_| self.clear())?
+            ordered_snapshot(snapshot.rows, self.max_rows).inspect_err(|_| self.drop_baseline())?
         };
         if retain {
             self.state = Some(rows.iter().cloned().collect());
@@ -463,7 +462,7 @@ where
     /// Returns a baseline if uninitialized, one ordered batch on a visible
     /// change, or `None` when unchanged. A complete tagged answer can advance
     /// across a gap. An untagged answer cannot anchor subsequent CDC, even
-    /// when its values are unchanged. Invalid input clears the entire state.
+    /// when its values are unchanged. Invalid input drops the baseline but retains the last accepted revision as a floor.
     pub fn refresh(
         &mut self,
         snapshot: CompleteSnapshot<K, V>,
@@ -473,7 +472,7 @@ where
             return self.install(snapshot, true).map(Some);
         };
         let deltas =
-            reconcile(state, snapshot.rows, self.max_rows).inspect_err(|_| self.clear())?;
+            reconcile(state, snapshot.rows, self.max_rows).inspect_err(|_| self.drop_baseline())?;
         Ok(self.commit(snapshot.revision, deltas))
     }
 
@@ -501,14 +500,14 @@ where
     ) -> Result<Option<KeyedChange<K, V>>, KeyedError> {
         let (Some(prev_rev), Some(state)) = (self.last_revision(), &mut self.state) else {
             let expected = self.watermark.map_or(0, |rev| rev.saturating_add(1));
-            self.clear();
+            self.drop_baseline();
             return Err(KeyedError::HistoryLost {
                 expected,
                 observed: revision,
             });
         };
         if revision <= prev_rev {
-            self.clear();
+            self.drop_baseline();
             return Err(KeyedError::StaleRevision {
                 previous: prev_rev,
                 observed: revision,
@@ -517,7 +516,7 @@ where
         // A greater u64 exists, so the successor cannot overflow.
         let expected = prev_rev + 1;
         if revision > expected {
-            self.clear();
+            self.drop_baseline();
             return Err(KeyedError::HistoryLost {
                 expected,
                 observed: revision,
@@ -555,13 +554,13 @@ where
                     let moved = before_key != after_key;
                     if moved {
                         if !stage(before_key, None) {
-                            self.clear();
+                            self.drop_baseline();
                             return Err(KeyedError::MissingKey);
                         }
                         stage(after_key, Some(after_value))
                     } else {
                         if !stage(after_key, Some(after_value)) {
-                            self.clear();
+                            self.drop_baseline();
                             return Err(KeyedError::MissingKey);
                         }
                         false
@@ -569,13 +568,13 @@ where
                 }
             };
             if duplicate {
-                self.clear();
+                self.drop_baseline();
                 return Err(KeyedError::DuplicateKey);
             }
         }
 
         if len > self.max_rows {
-            self.clear();
+            self.drop_baseline();
             return Err(KeyedError::CapacityExceeded {
                 max_rows: self.max_rows,
             });

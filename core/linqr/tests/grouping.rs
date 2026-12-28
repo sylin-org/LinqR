@@ -947,3 +947,32 @@ fn per_group_top_bottom_and_window_stages_preserve_ties_nulls_and_downstream_ops
     // Author 7: 800, Author 3: 640, Author 9: 50
     assert_eq!(top_word_sum, (3, 1490));
 }
+
+#[test]
+fn measure_fold_rejects_rows_atomically() {
+    use linqr::group::MeasureFold;
+    #[derive(Queryable)]
+    struct Item {
+        id: i64,
+        x: f64,
+    }
+    let bad = Item {
+        id: i64::MAX,
+        x: f64::MAX,
+    };
+    let mut ints = MeasureFold::owned(Item::plan().aggregate(|g| (g.count(), (g.id + 1).sum())));
+    assert_eq!(
+        ints.push_row(&bad),
+        Err(linqr::EvalError::ArithmeticOverflow)
+    );
+    assert_eq!(ints.snapshot(), Ok((0, 0)));
+    ints.push_row(&Item { id: 1, x: 0.0 }).unwrap();
+    assert_eq!(ints.snapshot(), Ok((1, 2)));
+    let mut floats = MeasureFold::owned(Item::plan().aggregate(|g| (g.count(), g.x.sum())));
+    floats.push_row(&bad).unwrap();
+    assert_eq!(
+        floats.push_row(&bad),
+        Err(linqr::EvalError::ArithmeticOverflow)
+    );
+    assert_eq!(floats.snapshot(), Ok((1, f64::MAX)));
+}

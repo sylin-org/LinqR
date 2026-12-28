@@ -148,7 +148,7 @@ async fn postgres_native_values_bind_inside_a_caller_transaction() -> anyhow::Re
 
     let id = Uuid::from_u128((1 << 127) | 1);
     let due = Date::from_ymd(2000, 1, 1).unwrap();
-    let delivered = Timestamp::from_micros(due.start().micros() + 123_456);
+    let delivered = Timestamp::from_micros(due.start().unwrap().micros() + 123_456);
     let filter = Delivery::rule(|row| row.id == id && row.due == due && row.delivered == delivered);
     let statement = compile_postgres(&filter.select(|row| row.id))?;
     let mut builder = QueryBuilder::<sqlx::Postgres>::new("SELECT id FROM (");
