@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.0
+
+- SQLite and SQLx reject incomplete unique indexes as evidence for a key. SQLite also checks that keys cannot be null. SQLite history preserves secondary ordering and refuses seeks on repeated keys.
+- Managed SQLite, redb and Parquet reads check logical schemas before scanning. Parquet protects files behind external registrations. Use `unregister_named` to detach a registration before changing the underlying dataset.
+- Qdrant applies mandatory scopes before ranking and paging, keeps sealed filters out of read errors and retries only eligible reads. MongoDB validates the whole batch before replacement. Both remote replacement helpers can still expose partial writes.
+- The review queue checks shard completeness, current grants and delivery identity across revocation and restart. Live tests require explicit disposable service URIs. Provider certification now checks evidence for every capability.
+
+### Upgrading from 0.3.1
+
+The 0.3.2 tag did not reach crates.io. This release includes its API and storage changes.
+Update all LinqR crates together. Handle the optional result of `Date::start()` and the
+`Result` from Parquet clears. For keyed reads, use `answer.snapshot(source, epoch, revision)`
+and retain the selection identity for incremental changes. Export legacy SQLite histories
+with their original mapping before rebuilding. See the [migration notes](https://github.com/sylin-org/LinqR/blob/v0.4.0/docs/ROADMAP.md#invariant-hardening)
+for schema migration, custom compilers and keyed subscriptions.
+
 ## 0.3.2
 
 - Hardened managed schema safety across SQLite, Redb, and Parquet with versioned logical schema fingerprints persisted and verified across reads, writes, empty batches, `explain()`, and transactional SQLite history evolution (including nested optional-object boundaries and blocking live-table mutations on managed history tables).
