@@ -181,3 +181,22 @@ fn scope_admission_covers_both_join_inputs_before_any_connection() {
         std::io::ErrorKind::WouldBlock
     );
 }
+
+#[test]
+fn a_server_echo_cannot_reveal_a_sealed_filter_in_read_errors() {
+    let (uri, server) = serve_body(
+        &[400, 200],
+        r#"{"filter":{"must":[{"key":"id","match":{"value":7654321}}]}}"#,
+    );
+    let db = Qdrant::connect(uri);
+    let rows = db.collection_named::<Entry>("x");
+    let visible = rows.scoped(|r| r.id == 7654321);
+    let plan = visible.select(|r| r.id).explain().unwrap();
+    assert!(!format!("{plan:?}").contains("7654321"));
+    for context in ["HTTP 400", "scroll response"] {
+        let error = visible.count().unwrap_err();
+        assert!(error.to_string().contains(context));
+        assert!(!format!("{error:?}").contains("7654321"));
+    }
+    assert_eq!(server.join().unwrap().len(), 2);
+}

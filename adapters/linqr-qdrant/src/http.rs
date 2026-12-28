@@ -119,8 +119,9 @@ impl HttpClient {
         if (200..300).contains(&status) {
             Ok(json)
         } else {
+            // The server may echo the request, including a sealed predicate.
             Err(StorageError::engine(format!(
-                "qdrant {method} {path} failed with HTTP {status}: {json}"
+                "qdrant {method} {path} failed with HTTP {status}"
             )))
         }
     }

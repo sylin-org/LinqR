@@ -366,9 +366,7 @@ impl QdrantDriver {
         )?;
         resp.pointer("/result/count")
             .and_then(Value::as_u64)
-            .ok_or_else(|| {
-                StorageError::engine(format!("unexpected Qdrant count response: {resp}"))
-            })
+            .ok_or_else(|| StorageError::engine("unexpected Qdrant count response"))
     }
 
     fn scroll_relation(
@@ -411,9 +409,9 @@ impl QdrantDriver {
                 };
                 let Some(Value::Array(page)) = resp.pointer_mut("/result/points").map(Value::take)
                 else {
-                    return Some(Err(StorageError::engine(format!(
-                        "unexpected Qdrant scroll response: {resp}"
-                    ))));
+                    return Some(Err(StorageError::engine(
+                        "unexpected Qdrant scroll response",
+                    )));
                 };
                 let mut stats = driver
                     .inner
@@ -586,9 +584,7 @@ impl QdrantDriver {
             &Value::Object(body),
         )?;
         let Some(Value::Array(points)) = resp.pointer_mut("/result/points").map(Value::take) else {
-            return Err(StorageError::engine(format!(
-                "unexpected Qdrant query response: {resp}"
-            )));
+            return Err(StorageError::engine("unexpected Qdrant query response"));
         };
 
         {
