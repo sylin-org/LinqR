@@ -1,21 +1,10 @@
 use linqr::Queryable;
 use linqr_mongodb::{Collection, Db, MongoSync, MongoSyncDriver, StorageError};
-use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
 
 pub const URI_ENV: &str = "LINQR_TEST_MONGODB_URI";
-pub const LOCAL_URI: &str = "mongodb://127.0.0.1:27017";
 
 pub fn discover_uri() -> Option<String> {
-    if let Ok(uri) = std::env::var(URI_ENV)
-        && !uri.trim().is_empty()
-    {
-        return Some(uri);
-    }
-    let local = SocketAddr::from(([127, 0, 0, 1], 27017));
-    TcpStream::connect_timeout(&local, Duration::from_millis(150))
-        .ok()
-        .map(|_| LOCAL_URI.to_owned())
+    crate::endpoint(URI_ENV, &["LINQR_REQUIRE_LIVE_DATABASES"])
 }
 
 fn sync_call<R: Send>(f: impl FnOnce() -> R + Send) -> R {
@@ -26,7 +15,7 @@ fn sync_call<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 pub fn scratch_database(uri: &str) -> Result<mongodb::sync::Database, String> {
     sync_call(|| {
         let client = mongodb::sync::Client::with_uri_str(uri).map_err(|e| e.to_string())?;
-        let db = client.database(&format!("linqr_test_{}", std::process::id()));
+        let db = client.database(&crate::unique_name("mongo"));
         db.run_command(mongodb::bson::doc! { "ping": 1 })
             .run()
             .map_err(|e| e.to_string())?;
@@ -73,7 +62,7 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         let coll = self.db.raw_collection(&self.name);
-        let _ = sync_call(move || coll.drop().run());
+        crate::check_cleanup(sync_call(move || coll.drop().run()));
     }
 }
 
@@ -93,10 +82,7 @@ impl<T: Queryable> Scratch<T> {
 pub fn database() -> Option<&'static mongodb::sync::Database> {
     static DB: std::sync::OnceLock<Option<mongodb::sync::Database>> = std::sync::OnceLock::new();
     DB.get_or_init(|| {
-        let Some(uri) = discover_uri() else {
-            eprintln!("SKIPPED: no MongoDB at {LOCAL_URI} and {URI_ENV} is not set");
-            return None;
-        };
+        let uri = discover_uri()?;
         Some(scratch_database(&uri).unwrap_or_else(|why| panic!("MongoDB is unusable: {why}")))
     })
     .as_ref()

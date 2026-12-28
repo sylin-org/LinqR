@@ -1,7 +1,7 @@
 //! Live Qdrant certification, pre-filtered Top-K vector search pushdown,
 //! exact vs approximate mode verification, and cross-engine `locally` tests.
 //!
-//! Discovers Qdrant via `LINQR_TEST_QDRANT_URI` (or `http://127.0.0.1:6333` if reachable).
+//! Discovers Qdrant via `LINQR_TEST_QDRANT_URI`.
 //! Without a server, normal `cargo test` skips cleanly; run with `--include-ignored` to enforce
 //! that a live Qdrant server is reachable.
 
@@ -12,39 +12,12 @@ use linqr::Vector;
 use linqr::prelude::*;
 use linqr_conformance::fixture::EmbeddingDoc;
 use linqr_conformance::*;
+use linqr_live::{qdrant_uri as discover_qdrant_uri, unique_name as next_collection_name};
 use linqr_qdrant::{Qdrant, QdrantDriver, QdrantExactness, QdrantSearchMode};
 use linqr_sqlite::Sqlite;
 use linqr_store::{Db, StepKind, StorageError, SyncDriver};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-const QDRANT_URI_ENV: &str = "LINQR_TEST_QDRANT_URI";
-const DEFAULT_LOCAL_URI: &str = "http://127.0.0.1:6333";
-
-fn discover_qdrant_uri() -> Option<String> {
-    if let Ok(uri) = std::env::var(QDRANT_URI_ENV) {
-        let trimmed = uri.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_owned());
-        }
-    }
-    let probe = Qdrant::connect(DEFAULT_LOCAL_URI);
-    probe
-        .health_check()
-        .ok()
-        .map(|()| DEFAULT_LOCAL_URI.to_owned())
-}
-
-fn next_collection_name(tag: &str) -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    format!(
-        "linqr_test_{}_{}_{}",
-        std::process::id(),
-        tag,
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )
-}
 
 /// Reuses one Qdrant collection per `(slot, entity)` across all conformance cases and mutants,
 /// dropping all created collections on teardown.
@@ -79,8 +52,14 @@ impl QdrantFixture {
 
 impl Drop for QdrantFixture {
     fn drop(&mut self) {
+        let mut failures = Vec::new();
         for name in self.collections.borrow().values() {
-            let _ = self.db.drop_collection(name);
+            if let Err(error) = self.db.drop_collection(name) {
+                failures.push(format!("{name}: {error}"));
+            }
+        }
+        if !failures.is_empty() {
+            linqr_live::check_cleanup(Err(failures.join(", ")));
         }
     }
 }
@@ -107,9 +86,7 @@ impl StoreFixture for QdrantFixture {
 #[test]
 #[ignore = "fails when no Qdrant server is reachable; run with --include-ignored to enforce live certification"]
 fn a_qdrant_server_is_reachable() {
-    let uri = discover_qdrant_uri().unwrap_or_else(|| {
-        panic!("no Qdrant at {DEFAULT_LOCAL_URI} and {QDRANT_URI_ENV} is not set")
-    });
+    let uri = discover_qdrant_uri().expect("set LINQR_TEST_QDRANT_URI");
     let db = Qdrant::connect(uri);
     db.health_check()
         .unwrap_or_else(|why| panic!("Qdrant is unusable: {why}"));
@@ -118,12 +95,6 @@ fn a_qdrant_server_is_reachable() {
 #[test]
 fn qdrant_is_certified_across_all_capabilities_and_every_mutant_is_caught() {
     let Some(uri) = discover_qdrant_uri() else {
-        assert!(
-            std::env::var("LINQR_REQUIRE_QDRANT").as_deref() != Ok("1"),
-            "required certification service unavailable"
-        );
-        eprintln!("service unavailable, certification not run");
-
         return;
     };
     let fixture = QdrantFixture::new(&uri);
@@ -201,12 +172,8 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
     let Some(uri) = discover_qdrant_uri() else {
         return;
     };
-    let db = Qdrant::connect(&uri);
-    let coll_name = next_collection_name("search_and_seam");
-    let docs = db
-        .create_collection_named::<EmbeddingDoc>(&coll_name)
-        .unwrap();
-
+    let fixture = QdrantFixture::new(&uri);
+    let db = &fixture.db;
     let seed = vec![
         EmbeddingDoc {
             id: 1,
@@ -233,7 +200,8 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
             backup: None,
         },
     ];
-    db.replace_named(&coll_name, &seed).unwrap();
+    let coll_name = fixture.load(0, &seed).unwrap();
+    let docs = db.collection_named::<EmbeddingDoc>(&coll_name);
     db.reset_scan_stats();
 
     let probe = Vector::new([1.0, 0.0, 0.0]);
@@ -425,6 +393,23 @@ fn qdrant_pushes_prefiltered_vector_search_exact_and_approximate_and_joins_via_s
             (3, "Close neighbor".to_owned()),
         ]
     );
+}
 
-    let _ = db.drop_collection(&coll_name);
+#[path = "../src/tests/stub.rs"]
+mod stub;
+
+#[test]
+fn failed_seed_cleans_its_own_collection_and_reports_failed_cleanup() {
+    for status in [200, 400] {
+        // Create succeeds, then replacement fails before the clear.
+        let (uri, server) = stub::serve(&[200, 400, status, 200]);
+        let fixture = QdrantFixture::new(&uri);
+        assert!(fixture.load::<EmbeddingDoc>(0, &[]).is_err());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(fixture)));
+        assert_eq!(result.is_err(), status == 400);
+        Qdrant::connect(uri).health_check().unwrap();
+        let paths = server.join().unwrap();
+        assert!(paths[0].starts_with("PUT /collections/lr_"));
+        assert_eq!(paths[2], paths[0].replacen("PUT", "DELETE", 1));
+    }
 }

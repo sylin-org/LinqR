@@ -47,7 +47,6 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
 
     let pg = linqr_live::postgres::discover_uri()
         .map(|uri| linqr_live::postgres::Fixture::connect(&rt, &uri).unwrap());
-    assert!(pg.is_some() || std::env::var_os("LINQR_REQUIRE_LIVE_DATABASES").is_none());
     let table = pg.as_ref().map(|f| f.load(0, &rows).unwrap());
     let mongo = mongo_database().map(|db| live::Fixture::new(&db));
     let coll = mongo.as_ref().map(|f| f.load(&rows).unwrap());

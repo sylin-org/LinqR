@@ -11,6 +11,8 @@ use linqr::Vector;
 use linqr::prelude::*;
 use linqr_conformance::fixture::EmbeddingDoc;
 use linqr_conformance::*;
+use linqr_live::pgvector_uri as discover_pgvector_uri;
+use linqr_live::unique_name as next_table_name;
 use linqr_sqlx::{Db, Postgres, PostgresDriver, StorageError};
 use linqr_store::SchemaDrift;
 use linqr_store::sql::IndexDialect;
@@ -18,26 +20,6 @@ use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-const PGVECTOR_URI_ENV: &str = "LINQR_TEST_PGVECTOR_URI";
-
-fn discover_pgvector_uri() -> Option<String> {
-    std::env::var(PGVECTOR_URI_ENV)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-}
-
-fn next_table_name(tag: &str) -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    format!(
-        "_linqr_pgv_{}_{}_{}",
-        std::process::id(),
-        tag,
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )
-}
 
 struct PgVectorFixture<'a> {
     rt: &'a tokio::runtime::Runtime,
@@ -138,10 +120,6 @@ impl AsyncStoreFixture for PgVectorFixture<'_> {
 #[ignore = "checks pgvector reachability when LINQR_TEST_PGVECTOR_URI or LINQR_REQUIRE_PGVECTOR is set"]
 fn a_pgvector_server_is_reachable() {
     let Some(uri) = discover_pgvector_uri() else {
-        assert!(
-            std::env::var_os("LINQR_REQUIRE_PGVECTOR").is_none(),
-            "{PGVECTOR_URI_ENV} is required when LINQR_REQUIRE_PGVECTOR is set"
-        );
         return;
     };
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -154,12 +132,6 @@ fn a_pgvector_server_is_reachable() {
 #[test]
 fn pgvector_is_certified_across_vector_distance_and_every_mutant_is_caught() {
     let Some(uri) = discover_pgvector_uri() else {
-        assert!(
-            std::env::var("LINQR_REQUIRE_PGVECTOR").as_deref() != Ok("1"),
-            "required certification service unavailable"
-        );
-        eprintln!("service unavailable, certification not run");
-
         return;
     };
     let rt = tokio::runtime::Builder::new_current_thread()

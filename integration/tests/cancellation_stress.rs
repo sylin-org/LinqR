@@ -116,13 +116,12 @@ async fn sqlite_concurrent_cancellation_recovers_cleanly() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_postgres_concurrent_cancellation_recovers_cleanly() {
-    let Ok(uri) = std::env::var("LINQR_TEST_POSTGRES_URI") else {
+    let Some(uri) = linqr_live::postgres::discover_uri() else {
         return;
     };
     let db = Arc::new(Postgres::connect(&uri).await.unwrap());
-    let table_name = format!("linqr_cancel_stress_{}", std::process::id());
+    let table_name = linqr_live::unique_name("linqr_cancel_stress");
     let rows = seed_rows(120);
-    let _ = db.drop_table(&table_name).await;
     db.create_table_named::<StressRow>(&table_name, &rows)
         .await
         .unwrap();
@@ -153,20 +152,19 @@ async fn live_postgres_concurrent_cancellation_recovers_cleanly() {
 
     let tbl = db.table_named::<StressRow>(&table_name);
     let recovered = tbl.order_by(|r| r.id).all().await.unwrap();
-    let _ = db.drop_table(&table_name).await;
+    db.drop_table(&table_name).await.unwrap();
     assert_eq!(recovered, rows);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_mongodb_concurrent_cancellation_recovers_cleanly() {
-    let Ok(uri) = std::env::var("LINQR_TEST_MONGODB_URI") else {
+    let Some(uri) = linqr_live::mongo::discover_uri() else {
         return;
     };
     let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
     let db = client.database("linqr_cancel_stress");
-    let coll_name = format!("stress_rows_{}", std::process::id());
+    let coll_name = linqr_live::unique_name("stress_rows");
     let raw_coll = db.collection::<mongodb::bson::Document>(&coll_name);
-    let _ = raw_coll.drop().await;
 
     let rows = seed_rows(120);
     let docs: Vec<_> = rows
@@ -204,18 +202,17 @@ async fn live_mongodb_concurrent_cancellation_recovers_cleanly() {
     let mongo = linqr_mongodb::Mongo::db(&db);
     let coll = mongo.collection_named::<StressRow>(&coll_name);
     let recovered = coll.order_by(|r| r.id).all().await.unwrap();
-    let _ = raw_coll.drop().await;
+    raw_coll.drop().await.unwrap();
     assert_eq!(recovered, rows);
 }
 
 #[test]
 fn live_qdrant_concurrent_cursor_drop_recovers_cleanly() {
-    let Ok(uri) = std::env::var("LINQR_TEST_QDRANT_URI") else {
+    let Some(uri) = linqr_live::qdrant_uri() else {
         return;
     };
     let db = Arc::new(Qdrant::connect(uri));
-    let coll_name = format!("linqr_cancel_stress_{}", std::process::id());
-    let _ = db.drop_collection(&coll_name);
+    let coll_name = linqr_live::unique_name("linqr_cancel_stress");
     db.create_collection_named::<StressRow>(&coll_name).unwrap();
 
     let rows = seed_rows(64);
@@ -243,6 +240,6 @@ fn live_qdrant_concurrent_cursor_drop_recovers_cleanly() {
 
     let coll = db.collection_named::<StressRow>(&coll_name);
     let recovered = coll.order_by(|r| r.id).all().unwrap();
-    let _ = db.drop_collection(&coll_name);
+    db.drop_collection(&coll_name).unwrap();
     assert_eq!(recovered, rows);
 }

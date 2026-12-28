@@ -443,6 +443,6 @@ fn an_expression_that_fails_never_runs_on_a_row_outside_the_scope() {
         let mongodb = probes!(&order_docs, &line_docs, run_sync);
         judge("MongoDB", &expected, &mongodb);
     } else {
-        eprintln!("SKIPPED MongoDB: no server at LINQR_TEST_MONGODB_URI or 127.0.0.1:27017");
+        eprintln!("SKIPPED MongoDB: no server at LINQR_TEST_MONGODB_URI");
     }
 }

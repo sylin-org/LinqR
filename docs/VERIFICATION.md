@@ -170,8 +170,9 @@ report a vulnerability in LinqR, see the [security policy](../SECURITY.md).
 PostgreSQL reuses temporary tables per session. MongoDB reuses collections
 within each suite. The product, nested, grouped and join properties also
 run on Parquet and redb. Qdrant uses a private collection for nearest
-neighbors, cosine errors and optional vectors. Absent explicit URIs, the
-suite probes local MongoDB on port 27017 and Qdrant on port 6333.
+neighbors, cosine errors and optional vectors. Only explicit, nonblank test URIs authorize access.
+An unselected optional service receives no probes. A selected service must work.
+Fixture names include a random run identifier. Cleanup errors fail the suite.
 `LINQR_REQUIRE_LIVE_DATABASES=1` requires PostgreSQL, MongoDB and Qdrant
 for the complete algebra run. Use `--include-ignored` for adapter
 reachability checks. Run the [SQLx checks](../adapters/linqr-sqlx/tests/live_pg.rs) to measure

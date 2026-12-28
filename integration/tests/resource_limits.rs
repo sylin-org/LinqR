@@ -221,22 +221,21 @@ async fn wide_64_column_entity_matches_across_all_engines() {
     redb.replace_named("wide64", &rows).unwrap();
     assert_eq!(plan.on(&rb).all().unwrap(), expected);
 
-    if let Ok(uri) = std::env::var("LINQR_TEST_POSTGRES_URI") {
+    if let Some(uri) = linqr_live::postgres::discover_uri() {
         let db = Postgres::connect(&uri).await.unwrap();
-        let tname = format!("linqr_wide64_{}", std::process::id());
-        let _ = db.drop_table(&tname).await;
+        let tname = linqr_live::unique_name("linqr_wide64");
         let tbl = db.create_table_named(&tname, &rows).await.unwrap();
         assert_eq!(plan.on(&tbl).all().await.unwrap(), expected);
-        let _ = db.drop_table(&tname).await;
+        db.drop_table(&tname).await.unwrap();
     }
 
-    if let Ok(uri) = std::env::var("LINQR_TEST_MONGODB_URI") {
-        let db_name = format!("linqr_wide64_{}", std::process::id());
+    if let Some(uri) = linqr_live::mongo::discover_uri() {
+        let db_name = linqr_live::unique_name("linqr_wide64");
         let db = linqr_mongodb::Mongo::connect(&uri, &db_name).await.unwrap();
         db.replace_ordered_named("wide64", &rows).await.unwrap();
         let coll = db.collection_named::<WideRecord>("wide64");
         assert_eq!(plan.on(&coll).all().await.unwrap(), expected);
-        let _ = db.database().drop().await;
+        db.database().drop().await.unwrap();
     }
 }
 
@@ -280,26 +279,25 @@ async fn high_cardinality_10k_groups_and_analytic_windows() {
     assert_eq!(grp_top_plan.on(&sq).all().unwrap(), expected_top);
     assert_eq!(win_top_plan.on(&sq).all().unwrap(), expected_win);
 
-    if let Ok(uri) = std::env::var("LINQR_TEST_POSTGRES_URI") {
+    if let Some(uri) = linqr_live::postgres::discover_uri() {
         let db = Postgres::connect(&uri).await.unwrap();
-        let tname = format!("linqr_high_card_{}", std::process::id());
-        let _ = db.drop_table(&tname).await;
+        let tname = linqr_live::unique_name("linqr_high_card");
         let tbl = db.create_table_named(&tname, &rows).await.unwrap();
         assert_eq!(grp_count_plan.on(&tbl).count().await.unwrap(), 10_000);
         assert_eq!(grp_top_plan.on(&tbl).all().await.unwrap(), expected_top);
         assert_eq!(win_top_plan.on(&tbl).all().await.unwrap(), expected_win);
-        let _ = db.drop_table(&tname).await;
+        db.drop_table(&tname).await.unwrap();
     }
 
-    if let Ok(uri) = std::env::var("LINQR_TEST_MONGODB_URI") {
-        let db_name = format!("linqr_high_card_{}", std::process::id());
+    if let Some(uri) = linqr_live::mongo::discover_uri() {
+        let db_name = linqr_live::unique_name("linqr_high_card");
         let db = linqr_mongodb::Mongo::connect(&uri, &db_name).await.unwrap();
         db.replace_ordered_named("high_card", &rows).await.unwrap();
         let coll = db.collection_named::<HighCardRow>("high_card");
         assert_eq!(grp_count_plan.on(&coll).count().await.unwrap(), 10_000);
         assert_eq!(grp_top_plan.on(&coll).all().await.unwrap(), expected_top);
         assert_eq!(win_top_plan.on(&coll).all().await.unwrap(), expected_win);
-        let _ = db.database().drop().await;
+        db.database().drop().await.unwrap();
     }
 }
 
@@ -340,12 +338,11 @@ async fn sqlite_and_postgres_concurrent_window_cancellation_recovers_cleanly() {
     join_all(futs).await;
     assert_eq!(sqlite.table::<HighCardRow>().count().await.unwrap(), 400);
 
-    let Ok(uri) = std::env::var("LINQR_TEST_POSTGRES_URI") else {
+    let Some(uri) = linqr_live::postgres::discover_uri() else {
         return;
     };
     let db = Arc::new(Postgres::connect(&uri).await.unwrap());
-    let tname = format!("linqr_win_cancel_{}", std::process::id());
-    let _ = db.drop_table(&tname).await;
+    let tname = linqr_live::unique_name("linqr_win_cancel");
     db.create_table_named(&tname, &rows).await.unwrap();
 
     let futs = (0..24usize).map(|worker| {
@@ -374,6 +371,6 @@ async fn sqlite_and_postgres_concurrent_window_cancellation_recovers_cleanly() {
 
     let tbl = db.table_named::<HighCardRow>(&tname);
     let recovered = tbl.count().await.unwrap();
-    let _ = db.drop_table(&tname).await;
+    db.drop_table(&tname).await.unwrap();
     assert_eq!(recovered, 400);
 }

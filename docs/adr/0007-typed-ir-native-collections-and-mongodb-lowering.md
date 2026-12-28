@@ -60,7 +60,7 @@ strings are reinterpreted as paths, and integer operators change type.
      `DataDomainError`s at bind or at `to_document`.
 
 5. **Two tiers of MongoDB tests.** Compiler tests need no server. Live tests find one through
-   `LINQR_TEST_MONGODB_URI` or `127.0.0.1:27017`, print `SKIPPED` and pass without one, and an
+   `LINQR_TEST_MONGODB_URI`, print `SKIPPED` and pass without one, and an
    ignored test fails without one so that CI can require it.
 
 ## Consequences

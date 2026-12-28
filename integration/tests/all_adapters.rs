@@ -536,7 +536,7 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
     // 5. Live PostgreSQL (`linqr_sqlx::Postgres`) when reachable
     if let Some(pg_uri) = pg_live::discover_uri() {
         let pg_db = Postgres::connect(&pg_uri).await.unwrap();
-        let prefix = format!("all_adapters_pg_{}", std::process::id());
+        let prefix = linqr_live::unique_name("all_adapters_pg");
         let ord_tbl = format!("{prefix}_orders");
         let lin_tbl = format!("{prefix}_lines");
         let ref_tbl = format!("{prefix}_refunds");
@@ -606,7 +606,7 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
 
     // 6. Live MongoDB (`MongoSync` & `Mongo`) when reachable
     if let Some(mongo_uri) = mongo_live::discover_uri() {
-        let db_name = format!("linqr_all_adapters_{}", std::process::id());
+        let db_name = linqr_live::unique_name("linqr_all_adapters");
         let sync_db = MongoSync::connect(&mongo_uri, &db_name).unwrap();
         sync_db.replace_ordered_named("orders", &orders).unwrap();
         sync_db.replace_ordered_named("lines", &lines).unwrap();

@@ -259,12 +259,7 @@ fn arb_step() -> impl Strategy<Value = OpStep> {
 }
 
 fn mongo_database() -> Option<Db<'static, MongoSyncDriver<'static>>> {
-    let db = live::database().cloned().map(MongoSync::from_db);
-    assert!(
-        db.is_some() || std::env::var_os("LINQR_REQUIRE_LIVE_DATABASES").is_none(),
-        "the live property gate requires MongoDB"
-    );
-    db
+    live::database().cloned().map(MongoSync::from_db)
 }
 
 // Create one private collection per test. Keep it across proptest cases
@@ -273,26 +268,9 @@ struct LiveVectors(linqr_qdrant::QdrantDb, String);
 
 impl LiveVectors {
     fn discover() -> Option<Self> {
-        let uri = std::env::var("LINQR_TEST_QDRANT_URI")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        let required = uri.is_some()
-            || std::env::var_os("LINQR_REQUIRE_QDRANT").is_some()
-            || std::env::var_os("LINQR_REQUIRE_LIVE_DATABASES").is_some();
-        let db = linqr_qdrant::Qdrant::connect(uri.as_deref().unwrap_or("http://127.0.0.1:6333"));
-        if let Err(err) = db.health_check() {
-            assert!(!required, "the live property gate requires Qdrant: {err}");
-            eprintln!("SKIPPED Qdrant vector comparisons (set LINQR_TEST_QDRANT_URI)");
-            return None;
-        }
-        let name = format!(
-            "linqr_algebra_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
+        let db = linqr_qdrant::Qdrant::connect(linqr_live::qdrant_uri()?);
+        db.health_check().unwrap();
+        let name = linqr_live::unique_name("algebra");
         db.create_collection_named::<VecDoc>(&name).unwrap();
         Some(Self(db, name))
     }
@@ -305,9 +283,7 @@ impl LiveVectors {
 
 impl Drop for LiveVectors {
     fn drop(&mut self) {
-        if let Err(err) = self.0.drop_collection(&self.1) {
-            eprintln!("failed to drop {}: {err}", self.1);
-        }
+        linqr_live::check_cleanup(self.0.drop_collection(&self.1));
     }
 }
 
@@ -1494,10 +1470,6 @@ fn proptest_cross_topology_oracles() {
         linqr_live::postgres::Fixture::connect(&rt, &uri)
             .expect("reachable PostgreSQL must open a test pool")
     });
-    assert!(
-        pg.is_some() || std::env::var_os("LINQR_REQUIRE_LIVE_DATABASES").is_none(),
-        "the live property gate requires PostgreSQL"
-    );
 
     let sqlite_db = Sqlite::in_memory().unwrap();
     let sq_orders_owned = sqlite_db
@@ -1700,10 +1672,6 @@ fn proptest_rebuild_operators_and_left_join_across_oracles() {
         linqr_live::postgres::Fixture::connect(&rt, &uri)
             .expect("reachable PostgreSQL must open a test pool")
     });
-    assert!(
-        pg.is_some() || std::env::var_os("LINQR_REQUIRE_LIVE_DATABASES").is_none(),
-        "the live property gate requires PostgreSQL"
-    );
 
     let sqlite_db = Sqlite::in_memory().unwrap().blocking();
     let sq_orders_owned = sqlite_db
@@ -2712,10 +2680,6 @@ fn proptest_analytic_window_oracles_agree() {
         linqr_live::postgres::Fixture::connect(&rt, &uri)
             .expect("reachable PostgreSQL must open a test pool")
     });
-    assert!(
-        pg.is_some() || std::env::var_os("LINQR_REQUIRE_LIVE_DATABASES").is_none(),
-        "the live property gate requires PostgreSQL"
-    );
 
     let row_strat = (prop_oneof![Just("A"), Just("B"), Just("C")], -500i64..=500);
 

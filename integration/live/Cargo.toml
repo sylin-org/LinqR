@@ -2,9 +2,9 @@
 name = "linqr-live"
 version.workspace = true
 edition.workspace = true
-# The postgres fixture requires SQLx's compiler. Enabling mongo raises
-# the minimum to the MongoDB driver's 1.94.1 (checked separately in CI).
-rust-version = "1.94"
+# Endpoint selection uses only std. CI checks postgres on SQLx's 1.94
+# and mongo on the MongoDB driver's 1.94.1.
+rust-version = "1.89"
 publish = false
 license.workspace = true
 

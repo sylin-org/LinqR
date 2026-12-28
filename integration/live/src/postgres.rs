@@ -70,14 +70,5 @@ impl<'a> Fixture<'a> {
 pub const URI_ENV: &str = "LINQR_TEST_POSTGRES_URI";
 
 pub fn discover_uri() -> Option<String> {
-    let uri = std::env::var(URI_ENV).ok().filter(|s| !s.trim().is_empty());
-    if uri.is_none() {
-        assert_ne!(
-            std::env::var("LINQR_REQUIRE_LIVE_DATABASES").as_deref(),
-            Ok("1"),
-            "{URI_ENV} is required"
-        );
-        eprintln!("SKIPPED PostgreSQL tests because {URI_ENV} is unset");
-    }
-    uri
+    crate::endpoint(URI_ENV, &["LINQR_REQUIRE_LIVE_DATABASES"])
 }

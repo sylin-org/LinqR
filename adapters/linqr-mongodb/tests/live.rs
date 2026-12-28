@@ -1,6 +1,6 @@
 //! Live MongoDB certification and end-to-end async (`Mongo::db`) + sync (`MongoSync::db`) tests.
 //!
-//! Discovers MongoDB via `LINQR_TEST_MONGODB_URI` or `127.0.0.1:27017`. Without a server, normal
+//! Discovers MongoDB via `LINQR_TEST_MONGODB_URI`. Without a server, normal
 //! `cargo test` prints `SKIPPED` and passes; `cargo test -p linqr-mongodb --test live -- --include-ignored`
 //! enforces that a live MongoDB server is reachable.
 
@@ -51,15 +51,8 @@ impl StoreFixture for MongoTarget {
 #[test]
 #[ignore = "fails when no MongoDB server is reachable; run with --include-ignored to enforce the live suite"]
 fn a_mongodb_server_is_reachable() {
-    let uri = discover_uri().unwrap_or_else(|| {
-        panic!(
-            "no MongoDB at {} and {} is not set",
-            live::LOCAL_URI,
-            live::URI_ENV
-        )
-    });
-    live::scratch_database(&uri)
-        .unwrap_or_else(|why| panic!("MongoDB at {uri} is unusable: {why}"));
+    let uri = discover_uri().expect("set LINQR_TEST_MONGODB_URI");
+    live::scratch_database(&uri).unwrap_or_else(|why| panic!("MongoDB is unusable: {why}"));
 }
 
 #[tokio::test]
@@ -124,11 +117,6 @@ async fn direct_cursor_stops_after_a_malformed_document() -> anyhow::Result<()> 
 #[test]
 fn mongodb_is_certified_across_its_supported_capabilities_and_every_mutant_is_caught() {
     let Some(raw_db) = database() else {
-        assert!(
-            std::env::var("LINQR_REQUIRE_LIVE_DATABASES").as_deref() != Ok("1"),
-            "required certification service unavailable"
-        );
-        eprintln!("service unavailable, certification not run");
         return;
     };
     let db = MongoSync::from_db(raw_db.clone());
@@ -458,7 +446,6 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
     // 4. Case-insensitive collection collation still obeys LinqR binary string semantics, and
     //    `$expr` server collection validator rejects violating writes with code 121:
     let ci_coll_name = "ci_collation_check";
-    let _ = async_db.raw_collection(ci_coll_name).drop().await;
     let collation = Collation::builder()
         .locale("en")
         .strength(CollationStrength::Secondary)
@@ -476,7 +463,6 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
     async_db.raw_collection(ci_coll_name).drop().await?;
 
     let val_coll_name = "validator_check";
-    let _ = async_db.raw_collection(val_coll_name).drop().await;
     let rule = Product::plan().query(|p| p.price > 0);
     let validator = MongoArtifact::validator(&rule)?;
     async_db
@@ -691,13 +677,12 @@ async fn live_mongo_non_default_collation_and_replica_set_topology() -> anyhow::
         score: i64,
     }
 
-    let uri = std::env::var("LINQR_TEST_MONGODB_RS_URI")
-        .ok()
-        .or_else(discover_uri);
+    let replica = linqr_live::endpoint("LINQR_TEST_MONGODB_RS_URI", &[]);
+    let uri = replica.clone().or_else(discover_uri);
     let Some(uri) = uri else {
         return Ok(());
     };
-    let db_name = format!("linqr_m13_topo_{}", std::process::id());
+    let db_name = linqr_live::unique_name("linqr_m13_topo");
     let db = Mongo::connect(&uri, &db_name).await?;
 
     let rows = vec![
@@ -725,7 +710,6 @@ async fn live_mongo_non_default_collation_and_replica_set_topology() -> anyhow::
 
     // Create a collection with a case-insensitive English collation (`strength: 2`).
     let coll_name = "ci_tokens";
-    let _ = db.raw_collection(coll_name).drop().await;
     let ci = Collation::builder()
         .locale("en")
         .strength(CollationStrength::Secondary)
@@ -759,14 +743,13 @@ async fn live_mongo_non_default_collation_and_replica_set_topology() -> anyhow::
     // If connected to a replica set (e.g. `LINQR_TEST_MONGODB_RS_URI` with `rs0`), verify
     // `hello` reports the replica set and multi-collection `$lookup` + `$setWindowFields` succeed.
     let hello = db.database().run_command(doc! { "hello": 1 }).await?;
-    if std::env::var_os("LINQR_TEST_MONGODB_RS_URI").is_some() {
+    if replica.is_some() {
         assert!(
             hello.get_str("setName").is_ok(),
             "LINQR_TEST_MONGODB_RS_URI must target an initialized replica set, got {hello:?}"
         );
     }
     let join_coll_name = "rs_right";
-    let _ = db.raw_collection(join_coll_name).drop().await;
     db.insert_ordered_named(join_coll_name, &rows).await?;
     let right = db.collection_named::<Token>(join_coll_name);
     let theta_cnt = (&coll)
@@ -780,6 +763,6 @@ async fn live_mongo_non_default_collation_and_replica_set_topology() -> anyhow::
         .count()?;
     assert_eq!(theta_cnt, expected_cnt);
 
-    let _ = db.database().drop().await;
+    db.database().drop().await?;
     Ok(())
 }

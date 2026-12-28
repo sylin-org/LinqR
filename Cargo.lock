@@ -2046,6 +2046,7 @@ dependencies = [
  "linqr",
  "linqr-conformance",
  "linqr-fixture",
+ "linqr-live",
  "linqr-sqlite",
  "linqr-store",
  "percent-encoding",

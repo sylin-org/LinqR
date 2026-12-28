@@ -5,18 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::thread;
 
-fn qdrant_uri() -> Option<String> {
-    let uri = std::env::var("LINQR_TEST_QDRANT_URI").unwrap_or_default();
-    let uri = uri.trim();
-    if !uri.is_empty() {
-        return Some(uri.to_owned());
-    }
-    assert!(
-        std::env::var("LINQR_REQUIRE_QDRANT").as_deref() != Ok("1"),
-        "LINQR_REQUIRE_QDRANT=1 requires a non-empty LINQR_TEST_QDRANT_URI"
-    );
-    None
-}
+use linqr_live::qdrant_uri;
 
 #[derive(Queryable, Debug, PartialEq, Clone)]
 struct Number {
@@ -47,7 +36,7 @@ fn loopback<T: Queryable + PartialEq + std::fmt::Debug>(
     let server = thread::spawn(move || {
         let mut points = Value::Null;
         let mut filters = Vec::new();
-        while filters.len() < count {
+        loop {
             let (mut conn, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(&conn);
             let mut lines = reader.by_ref().lines().map(Result::unwrap);
@@ -77,6 +66,10 @@ fn loopback<T: Queryable + PartialEq + std::fmt::Debug>(
                 reply.len()
             )
             .unwrap();
+            if path.starts_with("DELETE ") {
+                assert_eq!(filters.len(), count);
+                break;
+            }
         }
         filters
     });
@@ -89,7 +82,7 @@ fn check<T: Queryable + PartialEq + std::fmt::Debug>(
     rows: &[T],
     rules: &[Rule<T>],
 ) {
-    let name = format!("numeric_{}_{}", T::schema().entity, std::process::id());
+    let name = linqr_live::unique_name(T::schema().entity);
     db.replace_named(&name, rows).unwrap();
     let source = db.collection_named::<T>(&name);
     for rule in rules {
@@ -103,6 +96,7 @@ fn check<T: Queryable + PartialEq + std::fmt::Debug>(
             rows.query(rule.test()).all().unwrap()
         );
     }
+    db.drop_collection(&name).unwrap();
 }
 
 fn unsigned() -> Vec<Rule<Number>> {
@@ -134,8 +128,6 @@ fn unsigned_live() {
     if let Some(uri) = qdrant_uri() {
         let db = Qdrant::connect(uri);
         check(&db, &numbers(), &unsigned());
-        db.drop_collection(&format!("numeric_Number_{}", std::process::id()))
-            .unwrap();
     }
 }
 
@@ -172,8 +164,6 @@ fn float_filters_use_the_exact_bits_and_preserve_order() {
     if let Some(uri) = qdrant_uri() {
         let db = Qdrant::connect(uri);
         check(&db, &rows, &rules);
-        db.drop_collection(&format!("numeric_Ratio_{}", std::process::id()))
-            .unwrap();
     }
 }
 
@@ -183,7 +173,7 @@ fn create_refuses_existing_collection() {
         return;
     };
     let db = Qdrant::connect(uri);
-    let name = format!("create_{}", std::process::id());
+    let name = linqr_live::unique_name("create");
     let source = db.create_collection_named::<Number>(&name).unwrap();
     db.insert_named(&name, &numbers()).unwrap();
     let result = db.create_collection_named::<Number>(&name);
@@ -198,7 +188,7 @@ fn insert_after_reconnect_appends() {
     let Some(uri) = qdrant_uri() else {
         return;
     };
-    let name = format!("append_{}", std::process::id());
+    let name = linqr_live::unique_name("append");
     let rows = numbers();
     let db = Qdrant::connect(&uri);
     db.insert_named(&name, &rows[..3]).unwrap();
