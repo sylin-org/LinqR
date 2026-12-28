@@ -62,7 +62,21 @@ fn sqlx_sqlite_certifies_the_headless_subset() -> anyhow::Result<()> {
         reader: SqlxSqlite::from_pool(pool),
         tables: RefCell::default(),
     };
-    let report = certify_async(&fixture).unwrap_or_else(|e| panic!("{e}"));
+    let report = certify_async(&fixture);
+    // Dropping the pool can leave its SQLite worker holding the file on
+    // Windows. Wait for release while the runtime can still drive cleanup.
+    rt.block_on(async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fixture.reader.pool().unwrap().close(),
+        )
+        .await
+    })?;
+    let path = file.path().to_owned();
+    drop(fixture);
+    file.close()?;
+    assert!(!path.try_exists()?);
+    let report = report.unwrap_or_else(|e| panic!("{e}"));
     matrix::check(&report);
     assert!(report.is_compliant(), "{:?}", report.outcomes);
     use CapabilityTag::*;
