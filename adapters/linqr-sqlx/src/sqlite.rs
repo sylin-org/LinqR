@@ -340,9 +340,7 @@ impl SqlxSqliteDriver<'_> {
                 return Ok(rows);
             }
             if let Target::Tx(tx) = &self.target {
-                return self
-                    .fetch_checked(&mut *tx.lock().await, builder, tables)
-                    .await;
+                return self.fetch_checked(*tx.lock().await, builder, tables).await;
             }
         }
         on_target!(self.target, |executor| {
@@ -557,7 +555,7 @@ impl<'a> linqr_store::VerifySchema for SqlxSqliteDriver<'a> {
     fn verify_schema(self, schema: &'static Schema, relation: String) -> Self::Verification {
         Box::pin(async move {
             match &self.target {
-                Target::Tx(tx) => verify_on(&mut *tx.lock().await, schema, &relation).await,
+                Target::Tx(tx) => verify_on(*tx.lock().await, schema, &relation).await,
                 _ => {
                     let mut tx = self.pool().unwrap().begin().await.map_err(map_sqlx_error)?;
                     verify_on(&mut tx, schema, &relation).await?;
