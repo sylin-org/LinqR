@@ -1,7 +1,7 @@
 //! Bounded, once-per-episode alerts driven entirely by explicit time.
 use crate::{
     Feed, FeedError, PollBudgetGuard, RowStream, TimeWindowError as Error, TimedInput,
-    window::validate_window_micros,
+    window::{TickClock, validate_window_micros},
 };
 use futures_core::Stream;
 use linqr::{Queryable, entity::HasKey, ir::Rule, value::Timestamp};
@@ -35,8 +35,7 @@ pub struct SustainedTracker<K, T: Queryable> {
     capacity: usize,
     rule: Rule<T>,
     active: BTreeMap<K, Episode<T>>,
-    last_tick: Option<Timestamp>,
-    last_arrival: Option<Timestamp>,
+    clock: TickClock,
 }
 
 impl<K: Ord + Clone, T: Queryable + Clone> SustainedTracker<K, T> {
@@ -56,32 +55,12 @@ impl<K: Ord + Clone, T: Queryable + Clone> SustainedTracker<K, T> {
             capacity,
             rule,
             active: BTreeMap::new(),
-            last_tick: None,
-            last_arrival: None,
+            clock: TickClock::default(),
         })
-    }
-    fn check_time(&self, at: Timestamp) -> Result<(), Error> {
-        if let Some(completed_tick) = self.last_tick
-            && at <= completed_tick
-        {
-            return Err(Error::LateArrival {
-                completed_tick,
-                arrival: at,
-            });
-        }
-        if let Some(previous) = self.last_arrival
-            && at < previous
-        {
-            return Err(Error::ClockRegression {
-                previous,
-                observed: at,
-            });
-        }
-        Ok(())
     }
     /// Update one key, resetting it immediately on recovery.
     pub fn push_arrival(&mut self, at: Timestamp, key: K, row: T) -> Result<(), Error> {
-        self.check_time(at)?;
+        let next = self.clock.arrival(at)?;
         if !self
             .rule
             .matches(&row)
@@ -106,27 +85,19 @@ impl<K: Ord + Clone, T: Queryable + Clone> SustainedTracker<K, T> {
                 },
             );
         }
-        self.last_arrival = Some(at);
+        self.clock = next;
         Ok(())
     }
     /// Clear a missing key before completing its snapshot tick.
     pub fn mark_absent(&mut self, at: Timestamp, key: &K) -> Result<(), Error> {
-        self.check_time(at)?;
+        let next = self.clock.arrival(at)?;
         self.active.remove(key);
-        self.last_arrival = Some(at);
+        self.clock = next;
         Ok(())
     }
     /// Complete a tick and return newly triggered episodes in ascending key order.
     pub fn advance_tick(&mut self, at: Timestamp) -> Result<Vec<SustainedMatch<K, T>>, Error> {
-        if let Some(previous) = self.last_tick.max(self.last_arrival)
-            && at < previous
-        {
-            return Err(Error::ClockRegression {
-                previous,
-                observed: at,
-            });
-        }
-        self.last_tick = Some(at);
+        self.clock = self.clock.tick(at)?;
         let mut ready = Vec::new();
         for (key, ep) in &mut self.active {
             if !ep.fired
@@ -146,13 +117,7 @@ impl<K: Ord + Clone, T: Queryable + Clone> SustainedTracker<K, T> {
     }
     /// Check that an explicit tick closed the last batch.
     pub fn finish(&self) -> Result<(), Error> {
-        if self.last_tick.is_none() || self.last_tick < self.last_arrival {
-            Err(Error::MissingFinalTick {
-                last_arrival: self.last_arrival,
-            })
-        } else {
-            Ok(())
-        }
+        self.clock.finish()
     }
 }
 

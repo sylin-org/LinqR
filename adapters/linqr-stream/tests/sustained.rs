@@ -166,3 +166,87 @@ fn fair_and_cancellable() {
     drop(alerts);
     assert_eq!(std::rc::Rc::strong_count(&guard), 1);
 }
+
+#[tokio::test]
+async fn sliding_and_sustained_share_the_first_time_error_on_live_and_replay() {
+    use futures_util::stream;
+    let late = E::LateArrival {
+        completed_tick: t(2),
+        arrival: t(2),
+    };
+    let regression = E::ClockRegression {
+        previous: t(4),
+        observed: t(3),
+    };
+    for (events, expected) in [
+        (vec![], Some(E::MissingFinalTick { last_arrival: None })),
+        (vec![a(1, 1, 1), a(1, 1, 1), tick(1), tick(1)], None),
+        (vec![tick(2), a(4, 1, 1), a(2, 2, 1), tick(1)], Some(late)),
+        (
+            vec![a(4, 1, 1), a(3, 2, 1), tick(4)],
+            Some(regression.clone()),
+        ),
+        (vec![tick(2), a(4, 1, 1), tick(3)], Some(regression.clone())),
+        (vec![a(2, 1, 1), tick(4), tick(3)], Some(regression)),
+        (
+            vec![tick(2), a(4, 1, 0)],
+            Some(E::MissingFinalTick {
+                last_arrival: Some(t(4)),
+            }),
+        ),
+        (
+            vec![a(i64::MIN, 1, 1), tick(i64::MIN), tick(i64::MAX)],
+            None,
+        ),
+    ] {
+        let count = rule().count();
+        let replay = Feed::replay(events.clone()).window(D, 4).ask(&count).await;
+        let live = Feed::new(stream::iter(events.clone()))
+            .window(D, 4)
+            .ask(&count)
+            .await;
+        assert_eq!(live, replay);
+        assert_eq!(live.err(), expected);
+        let replay = Feed::replay(events.clone())
+            .sustained_by_key(D, 4)
+            .stream(rule())
+            .await;
+        let live = Feed::new(stream::iter(events))
+            .sustained_by_key(D, 4)
+            .stream(rule())
+            .await;
+        assert_eq!(live, replay);
+        assert_eq!(live.err(), expected);
+    }
+}
+
+#[test]
+fn rejected_business_transitions_do_not_advance_the_clock() {
+    let mut state = SustainedTracker::new(D, 1, Metric::rule(|m| 10 / m.value > 0)).unwrap();
+    let row = |id, value| Metric { id, value };
+    state.push_arrival(t(1), 1, row(1, 1)).unwrap();
+    state.advance_tick(t(2)).unwrap();
+    assert!(matches!(
+        state.push_arrival(t(9), 2, row(2, 1)),
+        Err(E::CapacityExceeded { .. })
+    ));
+    assert!(matches!(
+        state.push_arrival(t(8), 1, row(1, 0)),
+        Err(E::Feed(_))
+    ));
+    state.finish().unwrap();
+    assert_eq!(state.advance_tick(t(6)).unwrap()[0].started_at, t(1));
+    assert!(matches!(
+        state.mark_absent(t(6), &1),
+        Err(E::LateArrival { .. })
+    ));
+    state.mark_absent(t(7), &1).unwrap();
+    assert_eq!(
+        state.finish(),
+        Err(E::MissingFinalTick {
+            last_arrival: Some(t(7))
+        })
+    );
+    state.advance_tick(t(7)).unwrap();
+    state.finish().unwrap();
+}

@@ -76,6 +76,64 @@ pub enum TimeWindowError {
     Feed(FeedError),
 }
 
+// Only consumers of explicit ticks use this clock. Propose the next state
+// by value so a rejected predicate or capacity check cannot advance it.
+#[derive(Clone, Copy, Default)]
+pub(super) struct TickClock {
+    last_tick: Option<Timestamp>,
+    last_arrival: Option<Timestamp>,
+}
+
+impl TickClock {
+    pub(super) fn arrival(self, at: Timestamp) -> Result<Self, TimeWindowError> {
+        if let Some(completed_tick) = self.last_tick
+            && at <= completed_tick
+        {
+            return Err(TimeWindowError::LateArrival {
+                completed_tick,
+                arrival: at,
+            });
+        }
+        if let Some(previous) = self.last_arrival
+            && at < previous
+        {
+            return Err(TimeWindowError::ClockRegression {
+                previous,
+                observed: at,
+            });
+        }
+        Ok(Self {
+            last_arrival: Some(at),
+            ..self
+        })
+    }
+
+    pub(super) fn tick(self, at: Timestamp) -> Result<Self, TimeWindowError> {
+        if let Some(previous) = self.last_tick.max(self.last_arrival)
+            && at < previous
+        {
+            return Err(TimeWindowError::ClockRegression {
+                previous,
+                observed: at,
+            });
+        }
+        Ok(Self {
+            last_tick: Some(at),
+            ..self
+        })
+    }
+
+    pub(super) fn finish(self) -> Result<(), TimeWindowError> {
+        if self.last_tick.is_none() || self.last_tick < self.last_arrival {
+            Err(TimeWindowError::MissingFinalTick {
+                last_arrival: self.last_arrival,
+            })
+        } else {
+            Ok(())
+        }
+    }
+}
+
 impl fmt::Display for TimeWindowError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -247,9 +305,7 @@ where
             window_micros,
             max_rows: input.capacity,
             active: VecDeque::new(),
-            last_arrival: None,
-            last_tick: None,
-            unclosed_arrivals: false,
+            clock: TickClock::default(),
             remaining: None,
         }
     }
@@ -267,9 +323,7 @@ pub struct SlidingWindowCount<S, T: Queryable> {
     window_micros: i64,
     max_rows: usize,
     active: VecDeque<Timestamp>,
-    last_arrival: Option<Timestamp>,
-    last_tick: Option<Timestamp>,
-    unclosed_arrivals: bool,
+    clock: TickClock,
     remaining: Option<usize>,
 }
 
@@ -343,37 +397,17 @@ where
                     return Poll::Ready(Some(Err(TimeWindowError::Feed(err))));
                 }
                 Ok(None) => {
-                    let missing_tick = this.last_tick.is_none() || this.unclosed_arrivals;
-                    let last_arrival = this.last_arrival;
                     this.close_state();
-                    if missing_tick {
-                        return Poll::Ready(Some(Err(TimeWindowError::MissingFinalTick {
-                            last_arrival,
-                        })));
-                    }
-                    return Poll::Ready(None);
+                    return Poll::Ready(this.clock.finish().err().map(Err));
                 }
                 Ok(Some(TimedInput::Arrival { at, row })) => {
-                    if let Some(completed_tick) = this.last_tick
-                        && at <= completed_tick
-                    {
-                        this.close_state();
-                        return Poll::Ready(Some(Err(TimeWindowError::LateArrival {
-                            completed_tick,
-                            arrival: at,
-                        })));
-                    }
-                    if let Some(previous) = this.last_arrival
-                        && at < previous
-                    {
-                        this.close_state();
-                        return Poll::Ready(Some(Err(TimeWindowError::ClockRegression {
-                            previous,
-                            observed: at,
-                        })));
-                    }
-                    this.last_arrival = Some(at);
-                    this.unclosed_arrivals = true;
+                    let next = match this.clock.arrival(at) {
+                        Ok(next) => next,
+                        Err(err) => {
+                            this.close_state();
+                            return Poll::Ready(Some(Err(err)));
+                        }
+                    };
 
                     // Monotonic ticks can never evaluate at t < at, so entries with
                     // entry_at <= at - window can never enter any future (t - window, t].
@@ -399,25 +433,16 @@ where
                             )))));
                         }
                     }
+                    this.clock = next;
                 }
                 Ok(Some(TimedInput::Tick(at))) => {
-                    let high_water = match (this.last_tick, this.last_arrival) {
-                        (Some(a), Some(b)) => Some(a.max(b)),
-                        (Some(a), None) => Some(a),
-                        (None, Some(b)) => Some(b),
-                        (None, None) => None,
+                    this.clock = match this.clock.tick(at) {
+                        Ok(next) => next,
+                        Err(err) => {
+                            this.close_state();
+                            return Poll::Ready(Some(Err(err)));
+                        }
                     };
-                    if let Some(previous) = high_water
-                        && at < previous
-                    {
-                        this.close_state();
-                        return Poll::Ready(Some(Err(TimeWindowError::ClockRegression {
-                            previous,
-                            observed: at,
-                        })));
-                    }
-                    this.last_tick = Some(at);
-                    this.unclosed_arrivals = false;
                     this.expire_through(at);
                     let count = this.active.len();
                     if let Some(left) = &mut this.remaining {
