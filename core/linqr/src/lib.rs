@@ -125,6 +125,7 @@ pub mod rows;
 pub mod scoped;
 pub mod seam;
 pub mod seek;
+pub mod snapshot;
 pub mod streaming;
 pub mod value;
 #[cfg(feature = "verify")]

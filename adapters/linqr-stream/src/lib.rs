@@ -35,7 +35,8 @@ pub use fold::Running;
 mod changes;
 pub use changes::{Changes, Follow, Following};
 mod keyed;
-pub use keyed::{CompleteSnapshot, KeyedChange, KeyedEdit, KeyedError, KeyedView, Track};
+pub use keyed::{KeyedChange, KeyedEdit, KeyedError, KeyedView, Track};
+pub use linqr::snapshot::{CompleteSnapshot, SnapshotIdentity};
 mod preroll;
 pub use preroll::{
     PreRoll, PreRollBatch, PreRollEvent, PreRollInput, PreRollPhase, PreRollTracker,

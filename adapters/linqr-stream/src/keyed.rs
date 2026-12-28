@@ -27,56 +27,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-/// One authoritative, complete keyed snapshot returned by a source refresh within the caller's
-/// scope.
-///
-/// Constructing a `CompleteSnapshot` is the **host's assertion** that `rows` contains every
-/// matching row visible under the active scope and projection—never a truncated page, partial
-/// subtree, or capped prefix. Partial reads cannot establish deletions because missing keys would
-/// be misclassified as [`Delta::Exited`].
-///
-/// ## Revision semantics
-///
-/// `revision` is an optional **nondecreasing monotonic hint** for complete current state (not an
-/// immutable snapshot identity and not proof of complete intermediate event history):
-///
-/// - A regression (`observed < previous`) is refused with [`KeyedError::StaleRevision`] and emits
-///   zero partial deltas.
-/// - Equal revisions (`5 -> 5`) with changed visible values are accepted and reconciled.
-/// - Forward gaps (`5 -> 8`) are accepted as complete current state; intermediate transitions
-///   between `5` and `8` are not reconstructed.
-/// - Across mixed tagged/untagged sequences (`Some(5) -> None -> Some(obs)`), the last accepted
-///   revision (`5`) is retained so a later regression (`obs < 5`) is still refused.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompleteSnapshot<K, V> {
-    pub rows: Vec<(K, V)>,
-    /// Optional nondecreasing monotonic source revision hint.
-    pub revision: Option<u64>,
-}
-
-impl<K, V> CompleteSnapshot<K, V> {
-    /// Creates a complete snapshot with no revision metadata.
-    pub fn new(rows: Vec<(K, V)>) -> Self {
-        Self {
-            rows,
-            revision: None,
-        }
-    }
-
-    /// Creates a complete snapshot tagged with a monotonic source revision.
-    pub fn with_revision(rows: Vec<(K, V)>, revision: u64) -> Self {
-        Self {
-            rows,
-            revision: Some(revision),
-        }
-    }
-}
-
-impl<K, V> From<Vec<(K, V)>> for CompleteSnapshot<K, V> {
-    fn from(rows: Vec<(K, V)>) -> Self {
-        Self::new(rows)
-    }
-}
+use crate::{CompleteSnapshot, SnapshotIdentity};
 
 /// Output delivered by [`KeyedView::snapshots`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,6 +97,8 @@ pub enum KeyedError<E = Infallible> {
     Source(E),
     /// The captured question was invalid before any source was opened.
     InvalidPlan(linqr::EvalError),
+    /// The source, selection or grant changed. Start a new view with a fresh baseline.
+    IdentityMismatch,
     /// Two rows in the same complete snapshot carried the same key.
     DuplicateKey,
     /// A modification referred to a key absent from the current or staged view.
@@ -170,6 +123,7 @@ impl KeyedError {
             Self::HistoryLost { expected, observed } => {
                 KeyedError::HistoryLost { expected, observed }
             }
+            Self::IdentityMismatch => KeyedError::IdentityMismatch,
             Self::DuplicateKey => KeyedError::DuplicateKey,
             Self::MissingKey => KeyedError::MissingKey,
             Self::CapacityExceeded { max_rows } => KeyedError::CapacityExceeded { max_rows },
@@ -189,6 +143,9 @@ impl<E: fmt::Display> fmt::Display for KeyedError<E> {
             Self::HistoryLost { expected, observed } => write!(
                 f,
                 "missing keyed history at revision {observed} (expected {expected}), reset from a complete answer"
+            ),
+            Self::IdentityMismatch => f.write_str(
+                "different keyed subscription, start a new view with a complete baseline",
             ),
             Self::MissingKey => f.write_str("modified key missing from visible result"),
             Self::DuplicateKey => f.write_str("duplicate key in visible result"),
@@ -214,6 +171,7 @@ impl<E: std::error::Error + 'static> std::error::Error for KeyedError<E> {
             Self::Source(err) => Some(err),
             Self::InvalidPlan(err) => Some(err),
             Self::DuplicateKey
+            | Self::IdentityMismatch
             | Self::MissingKey
             | Self::CapacityExceeded { .. }
             | Self::HistoryLost { .. }
@@ -336,6 +294,7 @@ impl<K, V> From<Delta<(K, V)>> for KeyedEdit<K, V> {
 /// projection or authority changes. Never compare across permission boundaries.
 #[derive(Clone, Debug)]
 pub struct KeyedView<K, V> {
+    identity: Option<SnapshotIdentity>,
     state: Option<BTreeMap<K, V>>,
     // An untagged snapshot preserves the stale-read check, but cannot anchor CDC.
     watermark: Option<u64>,
@@ -352,6 +311,7 @@ where
     /// Creates an uninitialized subscription bounded by `max_rows`.
     pub fn new(max_rows: usize) -> Self {
         Self {
+            identity: None,
             state: None,
             watermark: None,
             tagged: false,
@@ -395,6 +355,18 @@ where
         self.tagged = false;
     }
 
+    fn check_identity(&mut self, identity: &SnapshotIdentity) -> Result<(), KeyedError> {
+        if self
+            .identity
+            .as_ref()
+            .is_some_and(|bound| bound != identity)
+        {
+            self.drop_baseline();
+            return Err(KeyedError::IdentityMismatch);
+        }
+        Ok(())
+    }
+
     fn check_revision(&mut self, revision: Option<u64>) -> Result<(), KeyedError> {
         if let (Some(previous), Some(observed)) = (self.watermark, revision)
             && observed < previous
@@ -416,7 +388,6 @@ where
         &mut self,
         snapshot: CompleteSnapshot<K, V>,
     ) -> Result<KeyedChange<K, V>, KeyedError> {
-        self.check_revision(snapshot.revision)?;
         self.install(snapshot, true)
     }
 
@@ -425,25 +396,31 @@ where
         snapshot: CompleteSnapshot<K, V>,
         retain: bool,
     ) -> Result<KeyedChange<K, V>, KeyedError> {
+        self.check_identity(snapshot.identity())?;
+        self.check_revision(snapshot.revision())?;
+        let revision = snapshot.revision();
+        let identity = snapshot.identity().clone();
+        let incoming = snapshot.into_rows();
         let rows = if self.preserve_order {
-            if snapshot.rows.len() > self.max_rows {
+            if incoming.len() > self.max_rows {
                 self.drop_baseline();
                 return Err(KeyedError::CapacityExceeded {
                     max_rows: self.max_rows,
                 });
             }
             let mut seen = std::collections::BTreeSet::new();
-            if snapshot.rows.iter().any(|(k, _)| !seen.insert(k)) {
+            if incoming.iter().any(|(k, _)| !seen.insert(k)) {
                 self.drop_baseline();
                 return Err(KeyedError::DuplicateKey);
             }
-            snapshot.rows
+            incoming
         } else {
-            ordered_snapshot(snapshot.rows, self.max_rows).inspect_err(|_| self.drop_baseline())?
+            ordered_snapshot(incoming, self.max_rows).inspect_err(|_| self.drop_baseline())?
         };
         if retain {
             self.state = Some(rows.iter().cloned().collect());
-            self.accept_revision(snapshot.revision);
+            self.identity = Some(identity);
+            self.accept_revision(revision);
         }
         Ok(KeyedChange::Baseline(rows))
     }
@@ -467,18 +444,25 @@ where
         &mut self,
         snapshot: CompleteSnapshot<K, V>,
     ) -> Result<Option<KeyedChange<K, V>>, KeyedError> {
-        self.check_revision(snapshot.revision)?;
-        let Some(state) = self.state.as_mut() else {
+        if self.state.is_none() {
             return self.install(snapshot, true).map(Some);
-        };
-        let deltas =
-            reconcile(state, snapshot.rows, self.max_rows).inspect_err(|_| self.drop_baseline())?;
-        Ok(self.commit(snapshot.revision, deltas))
+        }
+        self.check_identity(snapshot.identity())?;
+        let revision = snapshot.revision();
+        self.check_revision(revision)?;
+        let state = self.state.as_mut().expect("validated baseline");
+        let deltas = reconcile(state, snapshot.into_rows(), self.max_rows)
+            .inspect_err(|_| self.drop_baseline())?;
+        Ok(self.commit(revision, deltas))
     }
 
     /// Accept a consecutive log revision known to contain no visible edits.
-    pub fn unchanged(&mut self, revision: u64) -> Result<(), KeyedError> {
-        self.advance(revision, std::iter::empty::<KeyedEdit<K, V>>())
+    pub fn unchanged(
+        &mut self,
+        identity: &SnapshotIdentity,
+        revision: u64,
+    ) -> Result<(), KeyedError> {
+        self.advance(identity, revision, std::iter::empty::<KeyedEdit<K, V>>())
             .map(|_| ())
     }
 
@@ -495,9 +479,11 @@ where
     ///   zero partial deltas and clear incremental state.
     pub fn advance(
         &mut self,
+        identity: &SnapshotIdentity,
         revision: u64,
         ops: impl IntoIterator<Item = impl Into<KeyedEdit<K, V>>>,
     ) -> Result<Option<KeyedChange<K, V>>, KeyedError> {
+        self.check_identity(identity)?;
         let (Some(prev_rev), Some(state)) = (self.last_revision(), &mut self.state) else {
             let expected = self.watermark.map_or(0, |rev| rev.saturating_add(1));
             self.drop_baseline();
@@ -732,9 +718,11 @@ where
             question.clone().exec_async(source.clone(), ())
         });
         use futures_util::TryStreamExt;
+        // This stream owns a single fixed source, selection and key function.
+        let identity = SnapshotIdentity::new(0, 0);
         Ok(
             KeyedView::new(capacity).snapshots(snapshots.map_ok(move |(rows, _)| {
-                CompleteSnapshot::new(rows.into_iter().map(|r| (key(&r), r)).collect())
+                identity.assert_complete(rows.into_iter().map(|r| (key(&r), r)).collect(), None)
             })),
         )
     }

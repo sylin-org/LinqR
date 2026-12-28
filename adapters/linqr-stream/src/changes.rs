@@ -278,7 +278,7 @@ mod tests {
 
     #[test]
     fn collecting_all_three_streams_yields_and_resumes_at_the_same_boundary() {
-        use crate::{Changes, CompleteSnapshot, Feed, KeyedView, ROWS_PER_POLL, TimedInput};
+        use crate::{Changes, Feed, KeyedView, ROWS_PER_POLL, TimedInput};
         use futures_util::stream;
         use linqr::value::Timestamp;
         use std::time::Duration;
@@ -296,9 +296,10 @@ mod tests {
 
         let inputs = 0..=ROWS_PER_POLL;
         check(Changes::new(stream::iter(inputs.clone().map(Ok::<_, ()>))).into_future());
+        let identity = crate::SnapshotIdentity::new(1, 1);
         let snapshots = inputs
             .clone()
-            .map(|i| Ok::<_, ()>(CompleteSnapshot::new(vec![(1, i)])));
+            .map(|i| Ok::<_, ()>(identity.assert_complete(vec![(1, i)], None)));
         check(
             KeyedView::new(1)
                 .snapshots(stream::iter(snapshots))

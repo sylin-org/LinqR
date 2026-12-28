@@ -106,30 +106,41 @@ If a source can supply both a complete answer and ordered changes, keep one
 `KeyedView` per subscription. The host chooses which input to supply.
 Both must describe the same authorized projection on the same revision timeline.
 
+A wire read returns a `KeyedAnswer`. Use `answer.snapshot(source, epoch, Some(revision))`
+and `let identity = selection.identity(source, epoch);` for its log. The host
+assigns a stable logical source ID and rotates the epoch when any grant changes.
+Recompiling a selection gives it a new identity, even for identical text.
+A mismatched snapshot or log batch clears the baseline and returns `IdentityMismatch`.
+Discard the consumer map and start a new view. A history gap retains the binding.
+
+For a manual read, keep the same `SnapshotIdentity`. Call `assert_complete` only
+after a successful consistent read of the entire permitted result. Do not pass a page.
+
 Pass a single selection’s answer directly to
-`state.advance(revision, selection.change(before, after)?)?`. For several
+`state.advance(&identity, revision, selection.change(before, after)?)?`. For several
 edits, collect the visible deltas and advance once for the entire revision.
 Use `KeyedEdit` when the log supplies only the previous key. The view
 delivers the previous value that the listener saw. A known empty revision
-can use `state.unchanged(revision)?`.
+can use `state.unchanged(&identity, revision)?`.
 
 ```rust
-use linqr_stream::{CompleteSnapshot, KeyedEdit, KeyedView};
+use linqr_stream::{SnapshotIdentity, KeyedEdit, KeyedView};
 use std::collections::BTreeMap;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut state = KeyedView::new(16);
     let mut visible = BTreeMap::new();
-    let start = CompleteSnapshot::with_revision(vec![(41, 3), (43, 13)], 10);
+    let identity = SnapshotIdentity::new(1, 1);
+    let start = identity.assert_complete(vec![(41, 3), (43, 13)], Some(10));
     state.reset(start)?.apply(&mut visible);
 
     // A complete read at 15 covers the intervening revisions.
-    let current = CompleteSnapshot::with_revision(vec![(43, 21)], 15);
+    let current = identity.assert_complete(vec![(43, 21)], Some(15));
     if let Some(change) = state.refresh(current)? {
         assert!(change.is_batch());
         change.apply(&mut visible);
     }
-    let Some(batch) = state.advance(16, [KeyedEdit::Entered(45, 8)])? else {
+    let Some(batch) = state.advance(&identity, 16, [KeyedEdit::Entered(45, 8)])? else {
         panic!("expected ticket 45 to enter");
     };
     batch.apply(&mut visible);
@@ -183,7 +194,7 @@ Capacity counts active keys, including those that already fired.
 ```rust
 use linqr::prelude::*;
 use linqr::value::Timestamp;
-use linqr_stream::{Feed, TimedInput, KeyedView, CompleteSnapshot, KeyedChange};
+use linqr_stream::{Feed, TimedInput, KeyedView, SnapshotIdentity, KeyedChange};
 use std::time::Duration;
 
 #[derive(Queryable, Clone)]
@@ -201,7 +212,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut view = KeyedView::preserving_baseline_order(2);
     let rows = vec![(2, 90), (1, 70)];
-    assert_eq!(view.reset(CompleteSnapshot::new(rows.clone()))?, KeyedChange::Baseline(rows));
+    let identity = SnapshotIdentity::new(1, 1);
+    assert_eq!(view.reset(identity.assert_complete(rows.clone(), None))?, KeyedChange::Baseline(rows));
     Ok(())
 }
 ```

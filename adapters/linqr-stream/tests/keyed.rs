@@ -108,7 +108,7 @@ async fn roadmap_worked_trace_keyed_reconciliation_vs_scalar_count() {
             let rows = store.current()?;
             let projected: Vec<(u64, i64)> =
                 plan.on(&rows).take(17).all().map_err(|_| "eval error")?;
-            Ok::<_, &'static str>(CompleteSnapshot::new(
+            Ok::<_, &'static str>(manual_snapshot(
                 projected
                     .into_iter()
                     .map(|(id, pts)| (id, (id, pts)))
@@ -207,10 +207,10 @@ async fn empty_baseline_composite_keys_key_change_duplicates_capacity_and_revisi
     let prev: BTreeMap<(u64, u64), &str> =
         BTreeMap::from([((1, 20), "b"), ((1, 10), "a"), ((2, 5), "stay")]);
     let mut view = KeyedView::new(8);
-    view.reset(CompleteSnapshot::new(prev.into_iter().collect()))
+    view.reset(manual_snapshot(prev.into_iter().collect()))
         .unwrap();
     let change = view
-        .refresh(CompleteSnapshot::new(vec![
+        .refresh(manual_snapshot(vec![
             ((2, 5), "stay"),
             ((1, 10), "a_updated"),
             ((1, 21), "b"), // key changed from (1, 20) -> (1, 21)
@@ -234,10 +234,10 @@ async fn empty_baseline_composite_keys_key_change_duplicates_capacity_and_revisi
 
     // 2. Empty initial baseline, then growth, then back to empty, all via IntoFuture.
     let finite: Vec<Result<CompleteSnapshot<u64, i64>, ()>> = vec![
-        Ok(CompleteSnapshot::with_revision(vec![], 1)),
-        Ok(CompleteSnapshot::with_revision(vec![], 2)), // unchanged -> suppressed
-        Ok(CompleteSnapshot::with_revision(vec![(2, 20), (1, 10)], 3)),
-        Ok(CompleteSnapshot::with_revision(vec![], 4)),
+        Ok(tagged_snapshot(vec![], 1)),
+        Ok(tagged_snapshot(vec![], 2)), // unchanged -> suppressed
+        Ok(tagged_snapshot(vec![(2, 20), (1, 10)], 3)),
+        Ok(tagged_snapshot(vec![], 4)),
     ];
     let changes = KeyedView::new(4)
         .snapshots(stream::iter(finite))
@@ -254,15 +254,15 @@ async fn empty_baseline_composite_keys_key_change_duplicates_capacity_and_revisi
 
     // 3. Duplicate key refused on baseline and on refresh (no partial delivery).
     let dup_base: Vec<Result<CompleteSnapshot<u64, i64>, ()>> =
-        vec![Ok(CompleteSnapshot::new(vec![(1, 10), (1, 20)]))];
+        vec![Ok(manual_snapshot(vec![(1, 10), (1, 20)]))];
     assert_eq!(
         KeyedView::new(8).snapshots(stream::iter(dup_base)).await,
         Err(KeyedError::DuplicateKey)
     );
 
     let dup_refresh: Vec<Result<CompleteSnapshot<u64, i64>, ()>> = vec![
-        Ok(CompleteSnapshot::new(vec![(1, 10)])),
-        Ok(CompleteSnapshot::new(vec![(1, 10), (1, 10)])),
+        Ok(manual_snapshot(vec![(1, 10)])),
+        Ok(manual_snapshot(vec![(1, 10), (1, 10)])),
     ];
     let mut dup_stream = KeyedView::new(8).snapshots(stream::iter(dup_refresh));
     assert_eq!(
@@ -274,8 +274,8 @@ async fn empty_baseline_composite_keys_key_change_duplicates_capacity_and_revisi
 
     // 4. Capacity limit: `max_rows` succeeds, `max_rows + 1` fails with zero false exits.
     let cap_exceed: Vec<Result<CompleteSnapshot<u64, i64>, ()>> = vec![
-        Ok(CompleteSnapshot::new(vec![(1, 10), (2, 20)])),
-        Ok(CompleteSnapshot::new(vec![(1, 10), (2, 20), (3, 30)])),
+        Ok(manual_snapshot(vec![(1, 10), (2, 20)])),
+        Ok(manual_snapshot(vec![(1, 10), (2, 20), (3, 30)])),
     ];
     let mut cap_stream = KeyedView::new(2).snapshots(stream::iter(cap_exceed));
     assert_eq!(
@@ -290,8 +290,8 @@ async fn empty_baseline_composite_keys_key_change_duplicates_capacity_and_revisi
 
     // Capacity 0 allows empty snapshots and refuses 1 row.
     let cap_zero: Vec<Result<CompleteSnapshot<u64, i64>, ()>> = vec![
-        Ok(CompleteSnapshot::new(vec![])),
-        Ok(CompleteSnapshot::new(vec![(1, 1)])),
+        Ok(manual_snapshot(vec![])),
+        Ok(manual_snapshot(vec![(1, 1)])),
     ];
     let mut cap_zero_stream = KeyedView::new(0).snapshots(stream::iter(cap_zero));
     assert_eq!(
@@ -305,9 +305,9 @@ async fn empty_baseline_composite_keys_key_change_duplicates_capacity_and_revisi
 
     // 5. Monotonic revision regression is refused immediately without partial changes.
     let stale: Vec<Result<CompleteSnapshot<u64, i64>, ()>> = vec![
-        Ok(CompleteSnapshot::with_revision(vec![(1, 10)], 5)),
-        Ok(CompleteSnapshot::with_revision(vec![(1, 10)], 5)), // equal revision ok, suppressed
-        Ok(CompleteSnapshot::with_revision(vec![(2, 20)], 4)), // backward -> refused!
+        Ok(tagged_snapshot(vec![(1, 10)], 5)),
+        Ok(tagged_snapshot(vec![(1, 10)], 5)), // equal revision ok, suppressed
+        Ok(tagged_snapshot(vec![(2, 20)], 4)), // backward -> refused!
     ];
     let mut stale_stream = KeyedView::new(8).snapshots(stream::iter(stale));
     assert_eq!(
@@ -429,9 +429,9 @@ fn take_zero_poll_budget_fairness_mid_read_signal_retention_and_cancellation() {
     let polls_clone = polls.clone();
     let never_polled = stream::poll_fn(move |_| {
         polls_clone.fetch_add(1, Ordering::SeqCst);
-        Poll::Ready(Some(Ok::<CompleteSnapshot<u64, i64>, ()>(
-            CompleteSnapshot::new(vec![(1, 1)]),
-        )))
+        Poll::Ready(Some(Ok::<CompleteSnapshot<u64, i64>, ()>(manual_snapshot(
+            vec![(1, 1)],
+        ))))
     });
     let mut zero = KeyedView::new(8).snapshots(never_polled).take(0);
     assert_send(&zero);
@@ -444,9 +444,9 @@ fn take_zero_poll_budget_fairness_mid_read_signal_retention_and_cancellation() {
     let rp = repeat_polls.clone();
     let infinite_unchanged = stream::poll_fn(move |_| {
         rp.fetch_add(1, Ordering::SeqCst);
-        Poll::Ready(Some(Ok::<CompleteSnapshot<u64, i64>, ()>(
-            CompleteSnapshot::new(vec![(1, 42)]),
-        )))
+        Poll::Ready(Some(Ok::<CompleteSnapshot<u64, i64>, ()>(manual_snapshot(
+            vec![(1, 42)],
+        ))))
     });
     let mut kc = KeyedView::new(8).snapshots(infinite_unchanged);
     assert_eq!(
@@ -493,7 +493,7 @@ fn take_zero_poll_budget_fairness_mid_read_signal_retention_and_cancellation() {
         async move {
             let rows = rx.await.unwrap();
             ar_done.fetch_sub(1, Ordering::SeqCst);
-            Ok::<_, ()>(CompleteSnapshot::new(rows))
+            Ok::<_, ()>(manual_snapshot(rows))
         }
     });
     assert_send(&sub);
@@ -686,7 +686,7 @@ async fn scalar_every_signal_vs_keyed_coalesce_pending_schedules() {
     let immediate_changes = KeyedView::new(8)
         .follow(stream::iter([(), (), ()]), move || {
             let n = ir.fetch_add(1, Ordering::SeqCst) as i64 + 1;
-            async move { Ok::<_, ()>(CompleteSnapshot::new(vec![(1u64, n)])) }
+            async move { Ok::<_, ()>(manual_snapshot(vec![(1u64, n)])) }
         })
         .await
         .unwrap();
@@ -701,7 +701,7 @@ async fn scalar_every_signal_vs_keyed_coalesce_pending_schedules() {
             async move {
                 let n = pr.fetch_add(1, Ordering::SeqCst) as i64 + 1;
                 tokio::task::yield_now().await;
-                Ok::<_, ()>(CompleteSnapshot::new(vec![(1u64, n)]))
+                Ok::<_, ()>(manual_snapshot(vec![(1u64, n)]))
             }
         })
         .await
@@ -724,11 +724,11 @@ async fn revision_semantics_regression_equal_gap_and_mixed_untagged() {
     // 1. 5 -> 5 with changed values is accepted; 5 -> 8 gap is accepted as complete current state;
     //    tagged(8) -> untagged(None) -> tagged(9) is accepted.
     let valid: Vec<Result<CompleteSnapshot<u64, i64>, ()>> = vec![
-        Ok(CompleteSnapshot::with_revision(vec![(1, 10)], 5)),
-        Ok(CompleteSnapshot::with_revision(vec![(1, 20)], 5)), // equal rev, changed value -> ok
-        Ok(CompleteSnapshot::with_revision(vec![(1, 30)], 8)), // forward gap -> ok
-        Ok(CompleteSnapshot::new(vec![(1, 40)])),              // untagged -> ok (keeps last rev 8)
-        Ok(CompleteSnapshot::with_revision(vec![(1, 50)], 9)), // >= 8 -> ok
+        Ok(tagged_snapshot(vec![(1, 10)], 5)),
+        Ok(tagged_snapshot(vec![(1, 20)], 5)), // equal rev, changed value -> ok
+        Ok(tagged_snapshot(vec![(1, 30)], 8)), // forward gap -> ok
+        Ok(manual_snapshot(vec![(1, 40)])),    // untagged -> ok (keeps last rev 8)
+        Ok(tagged_snapshot(vec![(1, 50)], 9)), // >= 8 -> ok
     ];
     let changes = KeyedView::new(8)
         .snapshots(stream::iter(valid))
@@ -738,9 +738,9 @@ async fn revision_semantics_regression_equal_gap_and_mixed_untagged() {
 
     // 2. tagged(5) -> untagged(None) -> tagged(4) still refuses regression against last known 5!
     let mixed_regress: Vec<Result<CompleteSnapshot<u64, i64>, ()>> = vec![
-        Ok(CompleteSnapshot::with_revision(vec![(1, 10)], 5)),
-        Ok(CompleteSnapshot::new(vec![(1, 20)])),
-        Ok(CompleteSnapshot::with_revision(vec![(1, 30)], 4)),
+        Ok(tagged_snapshot(vec![(1, 10)], 5)),
+        Ok(manual_snapshot(vec![(1, 20)])),
+        Ok(tagged_snapshot(vec![(1, 30)], 4)),
     ];
     let mut s = KeyedView::new(8).snapshots(stream::iter(mixed_regress));
     assert_eq!(
@@ -772,7 +772,8 @@ fn keyed_cdc_state_reconciles_suppresses_hidden_detects_gaps_and_enforces_limits
 
     // Calling advance before any baseline reports HistoryLost explicitly.
     assert_eq!(
-        cdc.advance(1, [KeyedEdit::Entered(1, 10)]).unwrap_err(),
+        cdc.advance(&IDENTITY, 1, [KeyedEdit::Entered(1, 10)])
+            .unwrap_err(),
         KeyedError::HistoryLost {
             expected: 0,
             observed: 1,
@@ -781,7 +782,7 @@ fn keyed_cdc_state_reconciles_suppresses_hidden_detects_gaps_and_enforces_limits
 
     // Install baseline at revision 1.
     let base = cdc
-        .reset(CompleteSnapshot::with_revision(vec![(42, 8), (43, 13)], 1))
+        .reset(tagged_snapshot(vec![(42, 8), (43, 13)], 1))
         .unwrap();
     assert_eq!(base, KeyedChange::Baseline(vec![(42, 8), (43, 13)]));
     assert!(cdc.has_baseline());
@@ -790,6 +791,7 @@ fn keyed_cdc_state_reconciles_suppresses_hidden_detects_gaps_and_enforces_limits
     // Hidden-field / no-op modification is suppressed while advancing revision.
     assert_eq!(
         cdc.advance(
+            &IDENTITY,
             2,
             [KeyedEdit::Modified {
                 before_key: 42,
@@ -804,14 +806,19 @@ fn keyed_cdc_state_reconciles_suppresses_hidden_detects_gaps_and_enforces_limits
 
     // Enter + exit of same key in one batch cancels cleanly.
     assert_eq!(
-        cdc.advance(3, [KeyedEdit::Entered(99, 100), KeyedEdit::Exited(99)],)
-            .unwrap(),
+        cdc.advance(
+            &IDENTITY,
+            3,
+            [KeyedEdit::Entered(99, 100), KeyedEdit::Exited(99)],
+        )
+        .unwrap(),
         None
     );
 
     // Key change emits Exited(old) before Entered(new) in deterministic order.
     let batch = cdc
         .advance(
+            &IDENTITY,
             4,
             [KeyedEdit::Modified {
                 before_key: 42,
@@ -830,7 +837,8 @@ fn keyed_cdc_state_reconciles_suppresses_hidden_detects_gaps_and_enforces_limits
 
     // Revision gap (4 -> 7) discards incremental state and explicitly reports HistoryLost.
     assert_eq!(
-        cdc.advance(7, [KeyedEdit::Entered(50, 20)]).unwrap_err(),
+        cdc.advance(&IDENTITY, 7, [KeyedEdit::Entered(50, 20)])
+            .unwrap_err(),
         KeyedError::HistoryLost {
             expected: 5,
             observed: 7,
@@ -841,13 +849,13 @@ fn keyed_cdc_state_reconciles_suppresses_hidden_detects_gaps_and_enforces_limits
 
     // Host recovers by installing a fresh complete baseline at revision 7.
     let recovered = cdc
-        .reset(CompleteSnapshot::with_revision(vec![(41, 9), (43, 13)], 7))
+        .reset(tagged_snapshot(vec![(41, 9), (43, 13)], 7))
         .unwrap();
     assert_eq!(recovered, KeyedChange::Baseline(vec![(41, 9), (43, 13)]));
 
     // Stale revision (7 -> 6) fails with StaleRevision and clears state.
     assert_eq!(
-        cdc.unchanged(6),
+        cdc.unchanged(&IDENTITY, 6),
         Err(KeyedError::StaleRevision {
             previous: 7,
             observed: 6,
@@ -856,19 +864,22 @@ fn keyed_cdc_state_reconciles_suppresses_hidden_detects_gaps_and_enforces_limits
     assert!(!cdc.has_baseline());
 
     // Duplicate key refusal is atomic and clears state.
-    cdc.reset(CompleteSnapshot::with_revision(vec![(1, 10)], 10))
-        .unwrap();
+    cdc.reset(tagged_snapshot(vec![(1, 10)], 10)).unwrap();
     assert_eq!(
-        cdc.advance(11, [KeyedEdit::Entered(1, 20)]),
+        cdc.advance(&IDENTITY, 11, [KeyedEdit::Entered(1, 20)]),
         Err(KeyedError::DuplicateKey)
     );
     assert!(!cdc.has_baseline());
 
     // Capacity overflow (max_rows = 3) is atomic and clears state.
-    cdc.reset(CompleteSnapshot::with_revision(vec![(1, 10), (2, 20)], 12))
+    cdc.reset(tagged_snapshot(vec![(1, 10), (2, 20)], 12))
         .unwrap();
     assert_eq!(
-        cdc.advance(13, [KeyedEdit::Entered(3, 30), KeyedEdit::Entered(4, 40)],),
+        cdc.advance(
+            &IDENTITY,
+            13,
+            [KeyedEdit::Entered(3, 30), KeyedEdit::Entered(4, 40)],
+        ),
         Err(KeyedError::CapacityExceeded { max_rows: 3 })
     );
     assert!(!cdc.has_baseline());
@@ -877,13 +888,13 @@ fn keyed_cdc_state_reconciles_suppresses_hidden_detects_gaps_and_enforces_limits
 #[test]
 fn snapshots_and_cdc_continue_one_ordered_view() {
     let mut state = KeyedView::new(3);
-    let snapshot = CompleteSnapshot::with_revision;
+    let snapshot = tagged_snapshot;
     assert_eq!(
         state.refresh(snapshot(vec![(3, 30), (1, 10)], 1)),
         Ok(Some(KeyedChange::Baseline(vec![(1, 10), (3, 30)])))
     );
     assert_eq!(
-        state.advance(2, [KeyedEdit::Entered(4, 40)]),
+        state.advance(&IDENTITY, 2, [KeyedEdit::Entered(4, 40)]),
         Ok(Some(KeyedChange::Batch(vec![Delta::Entered((4, 40))])))
     );
     // A complete answer bridges revisions 3..6 and sees the preceding log edit.
@@ -907,7 +918,7 @@ fn snapshots_and_cdc_continue_one_ordered_view() {
         assert_eq!(state.last_revision(), Some(revision));
     }
     assert_eq!(
-        state.advance(9, [KeyedEdit::Exited(3)]),
+        state.advance(&IDENTITY, 9, [KeyedEdit::Exited(3)]),
         Ok(Some(KeyedChange::Batch(vec![Delta::Exited((3, 33))])))
     );
     assert_eq!(
@@ -919,12 +930,9 @@ fn snapshots_and_cdc_continue_one_ordered_view() {
 #[test]
 fn untagged_refresh_keeps_stale_check_but_cannot_anchor_cdc() {
     let mut state = KeyedView::new(1);
-    let tagged = |rev| CompleteSnapshot::with_revision(vec![(1, 10)], rev);
+    let tagged = |rev| tagged_snapshot(vec![(1, 10)], rev);
     state.reset(tagged(7)).unwrap();
-    assert_eq!(
-        state.refresh(CompleteSnapshot::new(vec![(1, 10)])),
-        Ok(None)
-    );
+    assert_eq!(state.refresh(manual_snapshot(vec![(1, 10)])), Ok(None));
     assert!(state.has_baseline());
     assert_eq!(state.last_revision(), None);
     let mut stale = state.clone();
@@ -938,11 +946,11 @@ fn untagged_refresh_keeps_stale_check_but_cannot_anchor_cdc() {
     assert!(!stale.has_baseline());
     let mut resumed = state.clone();
     assert_eq!(resumed.refresh(tagged(10)), Ok(None));
-    assert_eq!(resumed.unchanged(11), Ok(()));
+    assert_eq!(resumed.unchanged(&IDENTITY, 11), Ok(()));
     for observed in [6, 8] {
         let mut untagged = state.clone();
         assert_eq!(
-            untagged.unchanged(observed),
+            untagged.unchanged(&IDENTITY, observed),
             Err(KeyedError::HistoryLost {
                 expected: 8,
                 observed
@@ -954,7 +962,7 @@ fn untagged_refresh_keeps_stale_check_but_cannot_anchor_cdc() {
 
 #[test]
 fn invalid_complete_answers_after_cdc_discard_state_and_require_a_new_baseline() {
-    let snapshot = CompleteSnapshot::with_revision;
+    let snapshot = tagged_snapshot;
     for (bad, error) in [
         (
             snapshot(vec![(1, 11), (1, 12)], 3),
@@ -977,13 +985,15 @@ fn invalid_complete_answers_after_cdc_discard_state_and_require_a_new_baseline()
             state.refresh(snapshot(vec![], 1)),
             Ok(Some(KeyedChange::Baseline(vec![])))
         );
-        state.advance(2, [KeyedEdit::Entered(1, 10)]).unwrap();
+        state
+            .advance(&IDENTITY, 2, [KeyedEdit::Entered(1, 10)])
+            .unwrap();
         assert_eq!(state.refresh(bad), Err(error));
         assert!(!state.has_baseline());
         assert!(state.is_empty());
         assert_eq!(state.last_revision(), None);
         assert_eq!(
-            state.unchanged(3),
+            state.unchanged(&IDENTITY, 3),
             Err(KeyedError::HistoryLost {
                 expected: 3,
                 observed: 3
@@ -1004,7 +1014,7 @@ async fn one_shot_baselines_and_unchanged_refreshes_do_not_clone_values() {
     }
 
     let clones = std::cell::Cell::new(0);
-    let snapshot = |rev| CompleteSnapshot::with_revision(vec![(1, Counted(&clones, 1))], rev);
+    let snapshot = |rev| tagged_snapshot(vec![(1, Counted(&clones, 1))], rev);
     let input = stream::iter([Ok::<_, ()>(snapshot(1))]);
     let changes = KeyedView::new(1).snapshots(input).take(1).await.unwrap();
     assert!(changes[0].is_baseline());
@@ -1020,26 +1030,24 @@ async fn one_shot_baselines_and_unchanged_refreshes_do_not_clone_values() {
         after_key: 1,
         after_value: Counted(&clones, v),
     };
-    assert_eq!(state.advance(3, [update(1)]).unwrap(), None);
+    assert_eq!(state.advance(&IDENTITY, 3, [update(1)]).unwrap(), None);
     assert_eq!(clones.get(), 1);
-    state.advance(4, [update(2)]).unwrap();
+    state.advance(&IDENTITY, 4, [update(2)]).unwrap();
     assert_eq!(clones.get(), 2, "only the new value needs a second owner");
-    state.advance(5, [KeyedEdit::Exited(1)]).unwrap();
+    state.advance(&IDENTITY, 5, [KeyedEdit::Exited(1)]).unwrap();
     assert_eq!(clones.get(), 2, "an exit moves the previous value");
 }
 
 #[test]
 fn full_edits_deliver_only_the_net_change_from_the_last_visible_answer() {
     let mut view = KeyedView::new(2);
-    view.reset(CompleteSnapshot::with_revision(
-        vec![(1, "one"), (3, "three")],
-        1,
-    ))
-    .unwrap();
+    view.reset(tagged_snapshot(vec![(1, "one"), (3, "three")], 1))
+        .unwrap();
     let mut refresh = view.clone();
     let edit = |before, after| Delta::Modified { before, after };
     let moved = view
         .advance(
+            &IDENTITY,
             2,
             [
                 edit((3, "ignored"), (2, "two")),
@@ -1056,17 +1064,21 @@ fn full_edits_deliver_only_the_net_change_from_the_last_visible_answer() {
             Delta::Entered((2, "two")),
         ]))
     );
-    let snapshot = CompleteSnapshot::with_revision(vec![(2, "two"), (1, "final")], 2);
+    let snapshot = tagged_snapshot(vec![(2, "two"), (1, "final")], 2);
     assert_eq!(refresh.refresh(snapshot).unwrap(), moved);
     let cancelled = [edit((2, "two"), (4, "temp")), edit((4, "temp"), (2, "two"))];
-    assert_eq!(view.advance(3, cancelled), Ok(None));
+    assert_eq!(view.advance(&IDENTITY, 3, cancelled), Ok(None));
     assert_eq!(
-        view.advance(4, Delta::between(Some((2, "two")), Some((2, "two")))),
+        view.advance(
+            &IDENTITY,
+            4,
+            Delta::between(Some((2, "two")), Some((2, "two")))
+        ),
         Ok(None)
     );
     assert_eq!(view.last_revision(), Some(4));
     assert_eq!(
-        view.advance(5, [Delta::Exited((1, "ignored"))]),
+        view.advance(&IDENTITY, 5, [Delta::Exited((1, "ignored"))]),
         Ok(Some(KeyedChange::Batch(vec![Delta::Exited((1, "final"))])))
     );
 }
@@ -1079,7 +1091,7 @@ fn sparse_snapshot_moves_multiple_rows_and_keeps_the_next_log_consistent() {
     let mut state = KeyedView::new(24);
     let mut view = BTreeMap::new();
     state
-        .reset(CompleteSnapshot::with_revision(rows, 1))
+        .reset(tagged_snapshot(rows, 1))
         .unwrap()
         .apply(&mut view);
     let mut next: Vec<_> = (0..23).map(|k| (k, k)).collect();
@@ -1100,15 +1112,12 @@ fn sparse_snapshot_moves_multiple_rows_and_keeps_the_next_log_consistent() {
         },
         Delta::Entered((25, 125)),
     ];
-    let change = state
-        .refresh(CompleteSnapshot::with_revision(next, 2))
-        .unwrap()
-        .unwrap();
+    let change = state.refresh(tagged_snapshot(next, 2)).unwrap().unwrap();
     assert_eq!(change, KeyedChange::Batch(deltas));
     change.apply(&mut view);
     assert_eq!(view, expected);
     assert_eq!(
-        state.advance(3, [25, 11, 0].map(KeyedEdit::Exited)),
+        state.advance(&IDENTITY, 3, [25, 11, 0].map(KeyedEdit::Exited)),
         Ok(Some(KeyedChange::Batch(vec![
             Delta::Exited((0, 100)),
             Delta::Exited((11, 111)),
@@ -1117,7 +1126,7 @@ fn sparse_snapshot_moves_multiple_rows_and_keeps_the_next_log_consistent() {
     );
     assert_eq!(state.len(), 21);
     assert_eq!(
-        state.refresh(CompleteSnapshot::with_revision(
+        state.refresh(tagged_snapshot(
             (1..23).filter(|k| *k != 11).map(|k| (k, k)).collect(),
             4,
         )),
@@ -1130,7 +1139,7 @@ fn cdc_capacity_and_collisions_follow_staged_membership() {
     use KeyedEdit::{Entered, Exited, Modified};
     let mut state = KeyedView::new(2);
     state
-        .reset(CompleteSnapshot::with_revision(vec![(1, 10), (2, 20)], 1))
+        .reset(tagged_snapshot(vec![(1, 10), (2, 20)], 1))
         .unwrap();
     // Temporarily over capacity. A move can enter a key vacated earlier in this batch.
     let ops = [
@@ -1145,7 +1154,7 @@ fn cdc_capacity_and_collisions_follow_staged_membership() {
         Entered(1, 10),
     ];
     assert_eq!(
-        state.advance(2, ops),
+        state.advance(&IDENTITY, 2, ops),
         Ok(Some(KeyedChange::Batch(vec![Delta::Modified {
             before: (2, 20),
             after: (2, 21)
@@ -1153,12 +1162,13 @@ fn cdc_capacity_and_collisions_follow_staged_membership() {
     );
     let mut overflow = state.clone();
     assert_eq!(
-        overflow.advance(3, [Exited(1), Entered(3, 30), Entered(1, 11)]),
+        overflow.advance(&IDENTITY, 3, [Exited(1), Entered(3, 30), Entered(1, 11)]),
         Err(KeyedError::CapacityExceeded { max_rows: 2 })
     );
     assert!(!overflow.has_baseline());
     assert_eq!(
         state.advance(
+            &IDENTITY,
             3,
             [
                 Exited(2),
@@ -1179,17 +1189,16 @@ fn cdc_capacity_and_collisions_follow_staged_membership() {
 fn a_snapshot_may_repeat_a_revision_but_a_log_must_advance_exactly_once() {
     for rev in [3, u64::MAX] {
         let mut view = KeyedView::new(1);
-        view.reset(CompleteSnapshot::with_revision(vec![(1, 8)], rev))
-            .unwrap();
+        view.reset(tagged_snapshot(vec![(1, 8)], rev)).unwrap();
         assert_eq!(
-            view.refresh(CompleteSnapshot::with_revision(vec![(1, 9)], rev)),
+            view.refresh(tagged_snapshot(vec![(1, 9)], rev)),
             Ok(Some(KeyedChange::Batch(vec![Delta::Modified {
                 before: (1, 8),
                 after: (1, 9),
             }])))
         );
         assert_eq!(
-            view.advance(rev, [KeyedEdit::Exited(1)]),
+            view.advance(&IDENTITY, rev, [KeyedEdit::Exited(1)]),
             Err(KeyedError::StaleRevision {
                 previous: rev,
                 observed: rev
@@ -1202,15 +1211,14 @@ fn a_snapshot_may_repeat_a_revision_but_a_log_must_advance_exactly_once() {
 #[tokio::test]
 async fn a_seeded_view_continues_across_silent_snapshots_until_one_delivery() {
     let mut view = KeyedView::new(2);
-    view.reset(CompleteSnapshot::with_revision(vec![(1, 8)], 1))
-        .unwrap();
+    view.reset(tagged_snapshot(vec![(1, 8)], 1)).unwrap();
     assert_eq!(
-        view.advance(2, [KeyedEdit::Entered(2, 13)]),
+        view.advance(&IDENTITY, 2, [KeyedEdit::Entered(2, 13)]),
         Ok(Some(KeyedChange::Batch(vec![Delta::Entered((2, 13))])))
     );
     let snapshots = stream::iter([
-        Ok::<_, ()>(CompleteSnapshot::with_revision(vec![(2, 13), (1, 8)], 3)),
-        Ok(CompleteSnapshot::with_revision(vec![(2, 13)], 4)),
+        Ok::<_, ()>(tagged_snapshot(vec![(2, 13), (1, 8)], 3)),
+        Ok(tagged_snapshot(vec![(2, 13)], 4)),
         Err(()),
     ]);
     assert_eq!(
@@ -1261,15 +1269,14 @@ async fn the_declared_composite_key_identifies_each_borrowed_row_in_field_order(
 fn modification_requires_a_present_key_in_the_staged_view() {
     for after_key in [1, 2] {
         let mut view = KeyedView::new(2);
-        view.reset(CompleteSnapshot::with_revision(vec![(1, 10)], 7))
-            .unwrap();
+        view.reset(tagged_snapshot(vec![(1, 10)], 7)).unwrap();
         let update = KeyedEdit::Modified {
             before_key: 1,
             after_key,
             after_value: 11,
         };
         assert_eq!(
-            view.advance(8, [KeyedEdit::Exited(1), update]),
+            view.advance(&IDENTITY, 8, [KeyedEdit::Exited(1), update]),
             Err(KeyedError::MissingKey)
         );
         assert!(!view.has_baseline());
@@ -1279,10 +1286,10 @@ fn modification_requires_a_present_key_in_the_staged_view() {
 #[test]
 fn history_loss_preserves_recovery_floor() {
     let mut view = KeyedView::new(1);
-    let snapshot = |r| CompleteSnapshot::with_revision(vec![(1, 2)], r);
+    let snapshot = |r| tagged_snapshot(vec![(1, 2)], r);
     view.reset(snapshot(10)).unwrap();
     assert!(matches!(
-        view.unchanged(13),
+        view.unchanged(&IDENTITY, 13),
         Err(KeyedError::HistoryLost { .. })
     ));
     assert!(!view.has_baseline());
@@ -1299,4 +1306,42 @@ fn history_loss_preserves_recovery_floor() {
         Ok(KeyedChange::Baseline(_))
     ));
     assert_eq!(view.last_revision(), Some(13));
+}
+
+static IDENTITY: std::sync::LazyLock<linqr_stream::SnapshotIdentity> =
+    std::sync::LazyLock::new(|| linqr_stream::SnapshotIdentity::new(1, 1));
+fn manual_snapshot<K, V>(rows: Vec<(K, V)>) -> CompleteSnapshot<K, V> {
+    IDENTITY.assert_complete(rows, None)
+}
+fn tagged_snapshot<K, V>(rows: Vec<(K, V)>, revision: u64) -> CompleteSnapshot<K, V> {
+    IDENTITY.assert_complete(rows, Some(revision))
+}
+
+#[tokio::test]
+async fn final_snapshot_after_history_loss_checks_identity_and_floor() {
+    let mut view = KeyedView::new(2);
+    view.reset(tagged_snapshot(vec![(1, 10)], 7)).unwrap();
+    assert!(matches!(
+        view.unchanged(&IDENTITY, 9),
+        Err(KeyedError::HistoryLost { .. })
+    ));
+    for (snapshot, error) in [
+        (
+            tagged_snapshot(vec![], 6),
+            KeyedError::StaleRevision {
+                previous: 7,
+                observed: 6,
+            },
+        ),
+        (
+            linqr_stream::SnapshotIdentity::new(1, 1).assert_complete(vec![], Some(10)),
+            KeyedError::IdentityMismatch,
+        ),
+    ] {
+        let mut changes = view
+            .clone()
+            .snapshots(stream::iter([Ok::<_, ()>(snapshot)]));
+        assert_eq!(changes.next().await, Some(Err(error)));
+        assert!(changes.next().await.is_none());
+    }
 }

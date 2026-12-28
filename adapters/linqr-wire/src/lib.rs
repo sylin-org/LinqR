@@ -704,8 +704,8 @@ mod schema;
 
 use compile::ColumnAccess;
 pub use exec::{
-    AuthorizedRule, Fields, KeyedRow, KeyedSelection, PreparedAnswer, Questions, Requests,
-    SelectFields,
+    AuthorizedRule, Fields, KeyedAnswer, KeyedRow, KeyedSelection, PreparedAnswer, Questions,
+    Requests, SelectFields,
 };
 use present::{present_row, scalar_to_json};
 pub use schema::OfferedField;

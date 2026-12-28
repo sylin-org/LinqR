@@ -39,8 +39,8 @@ use linqr::ir::{Delta, Scalar};
 use linqr::prelude::*;
 use linqr::router::{Router, SubId};
 use linqr_sqlite::Sqlite;
-use linqr_stream::{Changes, CompleteSnapshot, KeyedChange, KeyedEdit, KeyedError, KeyedView};
-use linqr_wire::{AllOrError, KeyedRow, KeyedSelection, Questions, WireQuery};
+use linqr_stream::{Changes, KeyedChange, KeyedEdit, KeyedError, KeyedView};
+use linqr_wire::{AllOrError, KeyedSelection, Questions, WireQuery};
 use serde_json::{Value, json};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -894,10 +894,12 @@ fn run_typed_full_refresh_once(
         let (tx, rx) = signal_channel();
         let current_ref = Arc::clone(&current);
         let reads_ref = Arc::clone(&reads);
+        let identity = linqr_stream::SnapshotIdentity::new(1, 1);
         let stream = KeyedView::new(max_rows).follow(rx, move || {
             let plan = plan.clone();
             let current_ref = Arc::clone(&current_ref);
             let reads_ref = Arc::clone(&reads_ref);
+            let identity = identity.clone();
             async move {
                 reads_ref.fetch_add(1, Relaxed);
                 let (rev, sample) = {
@@ -906,7 +908,7 @@ fn run_typed_full_refresh_once(
                 };
                 let rows: Vec<TypedValue> = plan.on(sample.as_slice()).take(max_rows + 1).all()?;
                 let pairs = rows.into_iter().map(|r| (r.0, r)).collect();
-                Ok::<_, EvalError>(CompleteSnapshot::with_revision(pairs, rev))
+                Ok::<_, EvalError>(identity.assert_complete(pairs, Some(rev)))
             }
         });
         senders.push(tx);
@@ -1076,20 +1078,21 @@ fn run_sqlite_full_refresh_once(
         let db_ref = Arc::clone(&db);
         let rev_ref = Arc::clone(&rev);
         let reads_ref = Arc::clone(&reads);
-        let stream = KeyedView::new(max_rows).follow(rx, move || {
-            let compiled = Arc::clone(&compiled);
-            let db_ref = Arc::clone(&db_ref);
-            let rev_ref = Arc::clone(&rev_ref);
-            let reads_ref = Arc::clone(&reads_ref);
-            async move {
-                reads_ref.fetch_add(1, Relaxed);
-                let table = db_ref.table::<Ticket>();
-                let keyed_rows: Vec<KeyedRow> = (&table).ask(compiled.as_ref())?;
-                Ok::<_, linqr_wire::WireExecError<linqr_store::StorageError>>(
-                    CompleteSnapshot::with_revision(keyed_rows, rev_ref.load(Relaxed) as u64),
-                )
-            }
-        });
+        let stream =
+            KeyedView::new(max_rows).follow(rx, move || {
+                let compiled = Arc::clone(&compiled);
+                let db_ref = Arc::clone(&db_ref);
+                let rev_ref = Arc::clone(&rev_ref);
+                let reads_ref = Arc::clone(&reads_ref);
+                async move {
+                    reads_ref.fetch_add(1, Relaxed);
+                    let table = db_ref.table::<Ticket>();
+                    let keyed_rows = (&table).ask(compiled.as_ref())?;
+                    Ok::<_, linqr_wire::WireExecError<linqr_store::StorageError>>(
+                        keyed_rows.snapshot(1, 1, Some(rev_ref.load(Relaxed) as u64)),
+                    )
+                }
+            });
         senders.push(tx);
         streams.push(stream);
         states.push(BTreeMap::new());
@@ -1300,7 +1303,7 @@ fn wire_watch(
                     .map_err(linqr_wire::WireExecError::Source)?,
             };
             let pairs = sample.as_slice().ask(compiled.as_ref())?;
-            Ok(CompleteSnapshot::with_revision(pairs, rev))
+            Ok(pairs.snapshot(1, 1, Some(rev)))
         }
     })
 }
@@ -1549,38 +1552,39 @@ fn run_sqlite_shared_sample_once(
         let rev_ref = Arc::clone(&rev);
         let reads_ref = Arc::clone(&reads);
         let handle = Arc::new(hub.subscribe());
-        let stream = KeyedView::new(max_rows).follow(rx, move || {
-            let compiled = Arc::clone(&compiled);
-            let db_ref = Arc::clone(&db_ref);
-            let rev_ref = Arc::clone(&rev_ref);
-            let reads_ref = Arc::clone(&reads_ref);
-            let handle = Arc::clone(&handle);
-            async move {
-                let r = rev_ref.load(Relaxed) as u64;
-                let sample = handle
-                    .get_or_acquire::<linqr_store::StorageError>(r, || {
-                        reads_ref.fetch_add(1, Relaxed);
-                        let table = db_ref.table::<Ticket>();
-                        table.query(|t| t.tenant == 0).all()
-                    })
-                    .map_err(linqr_wire::WireExecError::Source)?;
-                let keyed_rows =
-                    sample
-                        .as_slice()
-                        .ask(compiled.as_ref())
-                        .map_err(|err| match err {
-                            linqr_wire::WireExecError::Wire(w) => {
-                                linqr_wire::WireExecError::Wire(w)
-                            }
-                            linqr_wire::WireExecError::Source(e) => {
-                                panic!("eval error over sampled rows: {e}")
-                            }
-                        })?;
-                Ok::<_, linqr_wire::WireExecError<linqr_store::StorageError>>(
-                    CompleteSnapshot::with_revision(keyed_rows, r),
-                )
-            }
-        });
+        let stream =
+            KeyedView::new(max_rows).follow(rx, move || {
+                let compiled = Arc::clone(&compiled);
+                let db_ref = Arc::clone(&db_ref);
+                let rev_ref = Arc::clone(&rev_ref);
+                let reads_ref = Arc::clone(&reads_ref);
+                let handle = Arc::clone(&handle);
+                async move {
+                    let r = rev_ref.load(Relaxed) as u64;
+                    let sample = handle
+                        .get_or_acquire::<linqr_store::StorageError>(r, || {
+                            reads_ref.fetch_add(1, Relaxed);
+                            let table = db_ref.table::<Ticket>();
+                            table.query(|t| t.tenant == 0).all()
+                        })
+                        .map_err(linqr_wire::WireExecError::Source)?;
+                    let keyed_rows =
+                        sample
+                            .as_slice()
+                            .ask(compiled.as_ref())
+                            .map_err(|err| match err {
+                                linqr_wire::WireExecError::Wire(w) => {
+                                    linqr_wire::WireExecError::Wire(w)
+                                }
+                                linqr_wire::WireExecError::Source(e) => {
+                                    panic!("eval error over sampled rows: {e}")
+                                }
+                            })?;
+                    Ok::<_, linqr_wire::WireExecError<linqr_store::StorageError>>(
+                        keyed_rows.snapshot(1, 1, Some(r)),
+                    )
+                }
+            });
         senders.push(tx);
         streams.push(stream);
         states.push(BTreeMap::new());
@@ -1878,9 +1882,12 @@ where
     }
     let mut baselines = 0usize;
     let mut baseline_lens = Vec::with_capacity(subs);
+    let identities: Vec<_> = (0..subs)
+        .map(|_| linqr_stream::SnapshotIdentity::new(1, 1))
+        .collect();
     for (i, rows_vec) in baseline_rows.into_iter().enumerate() {
         let base = cdc_states[i]
-            .reset(CompleteSnapshot::with_revision(rows_vec, 0))
+            .reset(identities[i].assert_complete(rows_vec, Some(0)))
             .expect("baseline");
         base.apply(&mut materialized[i]);
         baseline_lens.push(materialized[i].len());
@@ -1905,7 +1912,7 @@ where
         let mut tick_changes = Vec::with_capacity(subs);
         for (idx, state) in cdc_states.iter_mut().enumerate() {
             if let Some(change) = state
-                .advance(step as u64, per_sub_ops[idx].drain(..))
+                .advance(&identities[idx], step as u64, per_sub_ops[idx].drain(..))
                 .unwrap()
             {
                 change.apply(&mut materialized[idx]);
@@ -2023,9 +2030,11 @@ fn run_slow_reader_once(
                         let g = current_ref.lock().unwrap();
                         (g.0, Arc::clone(&g.1))
                     };
-                    let keyed_rows: Vec<KeyedRow> = sample.as_slice().ask(compiled.as_ref())?;
-                    Ok::<_, linqr_wire::WireExecError<EvalError>>(CompleteSnapshot::with_revision(
-                        keyed_rows, rev,
+                    let keyed_rows = sample.as_slice().ask(compiled.as_ref())?;
+                    Ok::<_, linqr_wire::WireExecError<EvalError>>(keyed_rows.snapshot(
+                        1,
+                        1,
+                        Some(rev),
                     ))
                 }),
             }
@@ -2418,11 +2427,8 @@ fn run_steady_validation() {
                 assert_eq!(*map, oracle_maps[i]);
             }
 
-            let fresh: Vec<(Vec<Scalar>, Value)> =
-                driver.rows().ask(selections[i].as_ref()).unwrap();
-            let base = cdc_states[i]
-                .reset(CompleteSnapshot::with_revision(fresh, 0))
-                .unwrap();
+            let fresh = driver.rows().ask(selections[i].as_ref()).unwrap();
+            let base = cdc_states[i].reset(fresh.snapshot(1, 1, Some(0))).unwrap();
             base.apply(&mut cdc_maps[i]);
             assert_eq!(cdc_maps[i], oracle_maps[i]);
         }
@@ -2506,7 +2512,11 @@ fn run_steady_validation() {
 
                 // Check CDC batch matches oracle byte-for-byte.
                 let Some(cdc_change) = cdc_states[i]
-                    .advance(step as u64, per_sub_ops[i].drain(..))
+                    .advance(
+                        &selections[i].identity(1, 1),
+                        step as u64,
+                        per_sub_ops[i].drain(..),
+                    )
                     .unwrap()
                 else {
                     panic!("expected CDC Batch");
@@ -2516,7 +2526,11 @@ fn run_steady_validation() {
                 };
                 assert_eq!(c_deltas, &expected_deltas);
                 let full = full_states[i]
-                    .advance(step as u64, full_ops[i].drain(..))
+                    .advance(
+                        &selections[i].identity(1, 1),
+                        step as u64,
+                        full_ops[i].drain(..),
+                    )
                     .unwrap();
                 assert_eq!(full.as_ref(), Some(&cdc_change));
                 cdc_change.apply(&mut cdc_maps[i]);

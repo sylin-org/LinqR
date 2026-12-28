@@ -418,10 +418,7 @@ The application numbers each inventory. At revision 10 we have `[1, 5]`. We keep
 let mut state = KeyedView::new(selection.max_rows());
 let mut visible = BTreeMap::new();
 state
-    .reset(CompleteSnapshot::with_revision(
-        volumes.ask(&selection)?,
-        10,
-    ))?
+    .reset(volumes.ask(&selection)?.snapshot(1, 1, Some(10)))?
     .apply(&mut visible);
 ```
 
@@ -434,7 +431,7 @@ for i in [0, 1] {
 }
 assert_eq!(edits.len(), 2);
 state
-    .advance(11, edits)?
+    .advance(&selection.identity(1, 1), 11, edits)?
     .context("expected a swap")?
     .apply(&mut visible);
 ```
@@ -448,7 +445,11 @@ let lower = Volume {
 };
 let quiet = selection.change(Some(&swapped[1]), Some(&lower))?;
 assert!(quiet.is_none());
-assert!(state.advance(12, quiet)?.is_none());
+assert!(
+    state
+        .advance(&selection.identity(1, 1), 12, quiet)?
+        .is_none()
+);
 ```
 
 No update. Volume 2 still belongs on the list, and the only thing we asked to see was its ID.
@@ -457,7 +458,7 @@ Then we miss revision 13. When 14 arrives, LinqR reports `HistoryLost`. Even if 
 
 ```rust
 state
-    .reset(CompleteSnapshot::with_revision(latest.ask(&selection)?, 14))?
+    .reset(latest.ask(&selection)?.snapshot(1, 1, Some(14)))?
     .apply(&mut visible);
 ```
 

@@ -26,17 +26,18 @@ A change to anything else should stay quiet.
 ```rust
 use futures_util::{stream, TryStreamExt};
 use linqr::prelude::*;
-use linqr_stream::{CompleteSnapshot, KeyedChange, KeyedView, KeyedError};
+use linqr_stream::{SnapshotIdentity, KeyedChange, KeyedView, KeyedError};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let a = (1_u64, 7_u64);
     let b = (2, 7);
+    let identity = SnapshotIdentity::new(1, 1);
     let polls = stream::iter([
-        Ok(CompleteSnapshot::new(vec![(a, 900)])),
-        Ok(CompleteSnapshot::new(vec![(a, 900)])),
-        Ok(CompleteSnapshot::new(vec![(b, 800)])),
-        Ok(CompleteSnapshot::new(vec![(b, 700)])),
+        Ok(identity.assert_complete(vec![(a, 900)], None)),
+        Ok(identity.assert_complete(vec![(a, 900)], None)),
+        Ok(identity.assert_complete(vec![(b, 800)], None)),
+        Ok(identity.assert_complete(vec![(b, 700)], None)),
         Err(std::io::Error::other("incomplete inventory")),
     ]);
     let mut changes = KeyedView::new(64).snapshots(polls);
@@ -55,26 +56,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Recover from a missing revision
 
-Start from a complete authorized baseline. Use `state.unchanged(revision)?` for a known revision with no relevant changes. If a revision is missing, fetch another complete baseline at a known revision and replace the consumer's view. The missing transitions cannot be reconstructed from current state.
+Start from a complete authorized baseline. Use `state.unchanged(&identity, revision)?` for a known revision with no relevant changes. If a revision is missing, fetch another complete baseline at a known revision and replace the consumer's view. The missing transitions cannot be reconstructed from current state.
 
 ```rust
-use linqr_stream::{CompleteSnapshot, KeyedEdit, KeyedError, KeyedView};
+use linqr_stream::{SnapshotIdentity, KeyedEdit, KeyedError, KeyedView};
 use std::collections::BTreeMap;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut state = KeyedView::new(64);
     let mut view = BTreeMap::new();
-    state.reset(CompleteSnapshot::with_revision(vec![(7, 900)], 10))?
+    let identity = SnapshotIdentity::new(1, 1);
+    state.reset(identity.assert_complete(vec![(7, 900)], Some(10)))?
         .apply(&mut view);
-    state.unchanged(11)?;
+    state.unchanged(&identity, 11)?;
     assert_eq!(
-        state.advance(13, [KeyedEdit::Exited(7)]),
+        state.advance(&identity, 13, [KeyedEdit::Exited(7)]),
         Err(KeyedError::HistoryLost { expected: 12, observed: 13 })
     );
     assert!(!state.has_baseline());
 
     // A successful full inventory at revision 14 replaces the stale view.
-    state.reset(CompleteSnapshot::with_revision(vec![(8, 700)], 14))?
+    state.reset(identity.assert_complete(vec![(8, 700)], Some(14)))?
         .apply(&mut view);
     assert_eq!(view, BTreeMap::from([(8, 700)]));
     Ok(())

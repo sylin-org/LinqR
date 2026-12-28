@@ -3,7 +3,7 @@
 use linqr::ir::Delta;
 use linqr::prelude::*;
 use linqr_codec::{CodecError, Console};
-use linqr_stream::{CompleteSnapshot, KeyedError, KeyedView};
+use linqr_stream::{KeyedError, KeyedView};
 use linqr_wire::{AllOrError, Questions, WireError};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -50,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("{}", selection.plan().describe());
     let snapshot = |rows: &[Ticket], revision| -> Result<_, Box<dyn std::error::Error>> {
         let answer = rows.ask(&selection)?;
-        Ok(CompleteSnapshot::with_revision(answer, revision))
+        Ok(answer.snapshot(1, 1, Some(revision)))
     };
     let ticket = |id, tenant, points| Ticket {
         id,
@@ -72,14 +72,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut next = ticket(3, 1, 8);
     let entered = selection.change(Some(&source[2]), Some(&next))?;
     assert!(matches!(entered, Some(Delta::Entered(..))));
-    state.advance(2, entered)?.unwrap().apply(&mut visible);
+    state
+        .advance(&selection.identity(1, 1), 2, entered)?
+        .unwrap()
+        .apply(&mut visible);
     assert_eq!(visible.len(), 2);
     source[2] = next;
 
     next = ticket(3, 1, 13);
     let modified = selection.change(Some(&source[2]), Some(&next))?;
     assert!(matches!(modified, Some(Delta::Modified { .. })));
-    state.advance(3, modified)?.unwrap().apply(&mut visible);
+    state
+        .advance(&selection.identity(1, 1), 3, modified)?
+        .unwrap()
+        .apply(&mut visible);
     assert_eq!(visible.values().last().unwrap()["points"], 13);
     source[2] = next;
 
@@ -87,14 +93,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     next.note.clear();
     let hidden = selection.change(Some(&source[2]), Some(&next))?;
     assert!(hidden.is_none());
-    assert!(state.advance(4, hidden)?.is_none());
+    assert!(
+        state
+            .advance(&selection.identity(1, 1), 4, hidden)?
+            .is_none()
+    );
     source[2] = next;
     assert!(state.refresh(snapshot(&source, 5)?)?.is_none());
 
     next = ticket(1, 2, 9);
     let exited = selection.change(Some(&source[0]), Some(&next))?;
     assert!(matches!(exited, Some(Delta::Exited(_))));
-    state.advance(6, exited)?.unwrap().apply(&mut visible);
+    state
+        .advance(&selection.identity(1, 1), 6, exited)?
+        .unwrap()
+        .apply(&mut visible);
     assert_eq!(visible.len(), 1);
     source[0] = next;
 
@@ -102,7 +115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     source[2].open = false;
     source.push(ticket(5, 1, 8));
     assert!(matches!(
-        state.unchanged(8),
+        state.unchanged(&selection.identity(1, 1), 8),
         Err(KeyedError::HistoryLost {
             expected: 7,
             observed: 8
@@ -115,6 +128,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         visible.values().collect::<Vec<_>>(),
         [&json!({"id":5, "points":8})]
     );
-    state.unchanged(9)?;
+    state.unchanged(&selection.identity(1, 1), 9)?;
     Ok(())
 }

@@ -2245,7 +2245,7 @@ fn m1_reusable_prepared_answer_and_keyed_selection_enforce_current_authority_and
     // Exact 2 rows for tenant 1 succeeds, preserving declared `HasKey` order `(tenant_id, id)`.
     let got_a = (&snap_a).under(&tenant1).ask(&keyed).unwrap();
     assert_eq!(
-        got_a,
+        &got_a[..],
         vec![
             (
                 vec![Scalar::U64(1), Scalar::U64(42)],
@@ -2292,7 +2292,7 @@ fn m1_reusable_prepared_answer_and_keyed_selection_enforce_current_authority_and
         .unwrap();
     let expected = snap_a.under(&narrower).ask(&all).unwrap();
     let queue = all.under(&narrower).unwrap();
-    assert_eq!(snap_a.ask(&queue).unwrap(), expected);
+    assert_eq!(&snap_a.ask(&queue).unwrap()[..], &expected[..]);
     assert_eq!(
         queue.present(&snap_a[0]).unwrap().as_ref(),
         expected.first()

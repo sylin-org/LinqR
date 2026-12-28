@@ -676,7 +676,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let keyed_rows = provider
                 .ask(keyed.as_ref())
                 .map_err(std::io::Error::other)?;
-            Ok::<_, std::io::Error>(CompleteSnapshot::new(keyed_rows))
+            Ok::<_, std::io::Error>(keyed_rows.snapshot(1, 1, None))
         }
     });
 
@@ -775,7 +775,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 prov.ask(keyed.as_ref())?
             };
-            Ok::<_, WireExecError<linqr::EvalError>>(CompleteSnapshot::new(keyed_rows))
+            Ok::<_, WireExecError<linqr::EvalError>>(keyed_rows.snapshot(1, 1, None))
         }
     });
 
@@ -840,7 +840,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ks = ks.clone();
         async move {
             let keyed_rows = prov.ask(ks.as_ref()).await.unwrap();
-            Ok::<_, ()>(CompleteSnapshot::new(keyed_rows))
+            Ok::<_, ()>(keyed_rows.snapshot(1, 1, None))
         }
     });
     let gen1_base = race_sub.next().await.unwrap().unwrap();
@@ -894,7 +894,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let k = keyed_gen2.clone();
         async move {
             let rows = p.ask(k.as_ref()).await.unwrap();
-            Ok::<_, ()>(CompleteSnapshot::new(rows))
+            Ok::<_, ()>(rows.snapshot(1, 2, None))
         }
     });
     let gen2_base = sub_gen2.next().await.unwrap().unwrap();

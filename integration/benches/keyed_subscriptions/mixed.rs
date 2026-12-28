@@ -7,7 +7,7 @@ use super::*;
 use policy::{Input, Layout};
 use std::borrow::Cow;
 
-type Snapshot = CompleteSnapshot<Vec<Scalar>, Value>;
+type Snapshot = linqr_stream::CompleteSnapshot<Vec<Scalar>, Value>;
 type Change = KeyedChange<Vec<Scalar>, Value>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,18 +49,18 @@ struct Subscriber {
 
 fn snapshot(selection: &KeyedSelection<Ticket>, input: &[Ticket], rev: u64) -> Snapshot {
     let rows = input.ask(selection).unwrap();
-    CompleteSnapshot::with_revision(rows, rev)
+    rows.snapshot(1, 1, Some(rev))
 }
 
 impl Subscriber {
     // Only the M6.2 transfer control pays for a second private baseline.
     fn reseed(&mut self, previous: u64) {
-        let seed = CompleteSnapshot::with_revision(
+        let seed = self.selection.identity(1, 1).assert_complete(
             self.view
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
-            previous,
+            Some(previous),
         );
         let base = self.state.reset(seed).unwrap();
         assert!(base.is_baseline());
@@ -73,7 +73,9 @@ impl Subscriber {
                 .refresh(snapshot(&self.selection, rows, rev))
                 .unwrap();
         }
-        self.state.advance(rev, self.ops.drain(..)).unwrap()
+        self.state
+            .advance(&self.selection.identity(1, 1), rev, self.ops.drain(..))
+            .unwrap()
     }
 }
 
@@ -315,7 +317,9 @@ fn replay(case: Case, policy: Policy, pass: Pass) -> Cost {
                 // history regardless of what the size heuristic recommends.
                 if log {
                     assert_eq!(
-                        sub.state.unchanged(rev).unwrap_err(),
+                        sub.state
+                            .unchanged(&sub.selection.identity(1, 1), rev)
+                            .unwrap_err(),
                         KeyedError::HistoryLost {
                             expected: previous + 1,
                             observed: rev

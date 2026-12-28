@@ -96,11 +96,11 @@ could omit. A single listener can skip routing entirely.
 
 [`Delta::between`](../core/linqr/src/ir/plan.rs) classifies absence, entry,
 exit and modification. For one source edit, pass the result directly to
-`view.advance(rev, selection.change(before, after)?)?`. For a transaction,
+`view.advance(&selection.identity(source, epoch), rev, selection.change(before, after)?)?`. For a transaction,
 collect the changes per listener and advance every view once. The final
 comparison per key suppresses edits that cancel and splits key moves into
 an exit and an entry. A view with no matching edits still accepts the
-revision via `view.unchanged(rev)?`.
+revision via `view.unchanged(&selection.identity(source, epoch), rev)?`.
 
 For a keyed subscription the host chooses the read **before acquisition**. Only the
 host knows whether a complete answer is already available, whether the log covers

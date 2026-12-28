@@ -5,6 +5,7 @@ type RowOp = AllOp<ScalarRow, Projected>;
 type PageOp = SeekOp<ScalarRow>;
 use linqr::exec::{Answer, AnswerOf};
 use linqr::guard::Restricted;
+use linqr::snapshot::{CompleteSnapshot, SelectionId, SnapshotIdentity};
 use std::{
     future::Future,
     pin::Pin,
@@ -611,8 +612,47 @@ impl<T: Queryable> PreparedAnswer<T> {
 /// A presented row and its visible, unmasked key in declaration order.
 pub type KeyedRow = (Vec<Scalar>, Value);
 
+/// Complete result of a successful capacity-probed selection. The rows can be
+/// inspected but cannot be edited or truncated while retaining their provenance.
+#[derive(Debug, Clone)]
+pub struct KeyedAnswer {
+    selection: SelectionId,
+    rows: Vec<KeyedRow>,
+}
+
+impl KeyedAnswer {
+    /// Attach the host's logical source, policy epoch and revision from this read.
+    /// Rotate the epoch for any change of authority, including a source-side grant.
+    pub fn snapshot(
+        self,
+        source: u64,
+        policy_epoch: u64,
+        revision: Option<u64>,
+    ) -> CompleteSnapshot<Vec<Scalar>, Value> {
+        self.selection
+            .bind(source, policy_epoch)
+            .assert_complete(self.rows, revision)
+    }
+}
+
+impl std::ops::Deref for KeyedAnswer {
+    type Target = [KeyedRow];
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+impl IntoIterator for KeyedAnswer {
+    type Item = KeyedRow;
+    type IntoIter = std::vec::IntoIter<KeyedRow>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.rows.into_iter()
+    }
+}
+
 /// A complete view, bounded by a capacity probe and identified by visible keys.
 pub struct KeyedSelection<T: Queryable> {
+    selection: SelectionId,
     rule: AuthorizedRule<T>,
     demands: Vec<WireColumnDemand>,
     fields: Projection,
@@ -692,6 +732,7 @@ impl<T: Queryable> Questions for Requests<T, AllOrError> {
         };
         let question = fields.snapshot(&filter, self.limit, &order)?;
         Ok(KeyedSelection {
+            selection: SelectionId::default(),
             order,
             rule: AuthorizedRule {
                 permit: self.permit.clone(),
@@ -706,6 +747,11 @@ impl<T: Queryable> Questions for Requests<T, AllOrError> {
 }
 
 impl<T: Queryable> KeyedSelection<T> {
+    /// Identify log edits from this selection under the same source and grant as the read.
+    pub fn identity(&self, source: u64, policy_epoch: u64) -> SnapshotIdentity {
+        self.selection.bind(source, policy_epoch)
+    }
+
     pub fn plan(&self) -> &linqr::ir::LogicalPlan<T> {
         self.question.plan()
     }
@@ -714,12 +760,14 @@ impl<T: Queryable> KeyedSelection<T> {
     }
 
     pub fn nested(mut self) -> Self {
+        self.selection = SelectionId::default();
         self.fields.nested = true;
         self
     }
 
     /// Seal the source grant before using the same selection for snapshots and edits.
     pub fn under(mut self, source: &Permit<'static, T>) -> Result<Self, WireError> {
+        self.selection = SelectionId::default();
         self.rule.permit = source.and(&self.rule.permit);
         if let Some(fields) = self.narrow(self.rule.permit.columns())? {
             self.question = fields.snapshot(&self.rule.filter, self.limit, &self.order)?;
@@ -1202,18 +1250,22 @@ pub struct ProjectedRows<'g, T: Queryable, F, K> {
     kind: K,
 }
 
-impl<T: Queryable, E> ProjectedRows<'_, T, Raw<Vec<ScalarRow>, E>, AllOrError> {
-    fn finish(self) -> Delivered<Vec<KeyedRow>, E> {
+impl<T: Queryable, E> ProjectedRows<'_, T, Raw<Vec<ScalarRow>, E>, (AllOrError, SelectionId)> {
+    fn finish(self) -> Delivered<KeyedAnswer, E> {
         let (rows, report) = self.rows.map_err(failure)?;
-        let AllOrError { max_rows } = self.kind;
+        let (AllOrError { max_rows }, selection) = self.kind;
         if rows.len() > max_rows {
             return Err(WireError::SnapshotCapacityExceeded { max_rows }.into());
         }
         let veil = self.presenter.projected();
         Ok((
-            rows.iter()
-                .map(|row| self.fields.keyed(row, &veil))
-                .collect(),
+            KeyedAnswer {
+                selection,
+                rows: rows
+                    .iter()
+                    .map(|row| self.fields.keyed(row, &veil))
+                    .collect(),
+            },
             report,
         ))
     }
@@ -1253,7 +1305,7 @@ macro_rules! row_read {
         where
             F: Future<Output = Raw<Vec<ScalarRow>, E>> + Unpin,
         {
-            type Output = Delivered<Vec<$item>, E>;
+            type Output = Delivered<$item, E>;
             fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
                 let p = self.get_mut().0.as_mut().map_err(|e| e.clone())?;
                 let rows = ready!(Pin::new(&mut p.rows).poll(cx));
@@ -1262,7 +1314,7 @@ macro_rules! row_read {
                         rows,
                         presenter: p.presenter.clone(),
                         fields: p.fields.clone(),
-                        kind: p.kind,
+                        kind: p.kind.clone(),
                     }
                     .finish(),
                 )
@@ -1274,9 +1326,9 @@ macro_rules! row_read {
             Question<T, RowOp>: ExecSync<OwnedRestricted<'g, B>, Output = Vec<ScalarRow>, Error = GuardedError<E>>,
         {
             type Item = ();
-            type Output = Vec<$item>;
+            type Output = $item;
             type Error = WireExecError<E>;
-            fn exec_sync(self, source: $input, _: ()) -> Delivered<Vec<$item>, E> {
+            fn exec_sync(self, source: $input, _: ()) -> Delivered<$item, E> {
                 let ($this, $source) = (self, source);
                 let (source, (question, fields, kind)): (OwnedRestricted<'g, B>, _) = $prepare;
                 let presenter = source.columns().clone();
@@ -1289,7 +1341,7 @@ macro_rules! row_read {
             Question<T, RowOp>: ExecAsync<OwnedRestricted<'g, B>, Output = Vec<ScalarRow>, Error = GuardedError<E>>,
         {
             type Item = ();
-            type Output = Vec<$item>;
+            type Output = $item;
             type Error = WireExecError<E>;
             type Fut = Pending<ProjectedRows<'g, T, <Question<T, RowOp> as ExecAsync<OwnedRestricted<'g, B>>>::Fut, $kind>>;
             fn exec_async(self, source: $input, _: ()) -> Self::Fut {
@@ -1308,12 +1360,12 @@ row_read!(
     S,
     [S: Under<&'g Permit<'g, T>, Output = Restricted<'g, B>> + 'g],
     &'g KeyedSelection<T>,
-    AllOrError,
-    KeyedRow,
+    (AllOrError, SelectionId),
+    KeyedAnswer,
     |selection, source| {
         let source = source.under(&selection.rule.permit).into_owned();
-        let read = selection.read(source.columns())?;
-        (source, read)
+        let (q, fields, limit) = selection.read(source.columns())?;
+        (source, (q, fields, (limit, selection.selection.clone())))
     }
 );
 
@@ -1322,7 +1374,7 @@ row_read!(
     [],
     Projection,
     (),
-    Value,
+    Vec<Value>,
     |fields, source| {
         (
             source,

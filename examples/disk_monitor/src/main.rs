@@ -6,7 +6,7 @@ use futures_util::{TryStreamExt, stream};
 use linqr::prelude::*;
 use linqr_codec::Console;
 use linqr_sqlite::Sqlite;
-use linqr_stream::{CompleteSnapshot, Feed, Follow, KeyedError, KeyedView, TimedInput};
+use linqr_stream::{Feed, Follow, KeyedError, KeyedView, TimedInput};
 use linqr_wire::{AllOrError, Questions, WireLimits, WireResponse};
 use std::{collections::BTreeMap, time::Duration};
 
@@ -299,10 +299,7 @@ async fn main() -> Result<()> {
     let mut state = KeyedView::new(selection.max_rows());
     let mut visible = BTreeMap::new();
     state
-        .reset(CompleteSnapshot::with_revision(
-            volumes.ask(&selection)?,
-            10,
-        ))?
+        .reset(volumes.ask(&selection)?.snapshot(1, 1, Some(10)))?
         .apply(&mut visible);
     assert_eq!(
         visible
@@ -317,7 +314,7 @@ async fn main() -> Result<()> {
     }
     assert_eq!(edits.len(), 2);
     state
-        .advance(11, edits)?
+        .advance(&selection.identity(1, 1), 11, edits)?
         .context("expected a swap")?
         .apply(&mut visible);
     let ids: Vec<_> = visible
@@ -331,9 +328,13 @@ async fn main() -> Result<()> {
     };
     let quiet = selection.change(Some(&swapped[1]), Some(&lower))?;
     assert!(quiet.is_none());
-    assert!(state.advance(12, quiet)?.is_none());
+    assert!(
+        state
+            .advance(&selection.identity(1, 1), 12, quiet)?
+            .is_none()
+    );
     assert!(matches!(
-        state.unchanged(14),
+        state.unchanged(&selection.identity(1, 1), 14),
         Err(KeyedError::HistoryLost {
             expected: 13,
             observed: 14
@@ -344,7 +345,7 @@ async fn main() -> Result<()> {
     latest[1] = lower.clone();
     latest[4].free_mib = 1600;
     state
-        .reset(CompleteSnapshot::with_revision(latest.ask(&selection)?, 14))?
+        .reset(latest.ask(&selection)?.snapshot(1, 1, Some(14)))?
         .apply(&mut visible);
     assert_eq!(visible.len(), 1);
     assert_eq!(visible.values().next().unwrap()["id"], 2);

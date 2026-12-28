@@ -73,14 +73,15 @@ Add `linqr-stream` with `cargo add linqr-stream`. Continue the ticket example us
 
 <!-- example: wiki_queue_cdc -->
 ```rust
-use linqr_stream::{CompleteSnapshot, KeyedView, KeyedChange};
+use linqr_stream::{SnapshotIdentity, KeyedView, KeyedChange};
 
 let mut state = KeyedView::new(64);
-let baseline = CompleteSnapshot::with_revision(vec![(41_i64, 3), (43, 13)], 10);
+let identity = SnapshotIdentity::new(1, 1);
+let baseline = identity.assert_complete(vec![(41_i64, 3), (43, 13)], Some(10));
 let mut visible = std::collections::BTreeMap::new();
 state.reset(baseline)?.apply(&mut visible);
 
-let Some(batch) = state.advance(11, edit)? else {
+let Some(batch) = state.advance(&identity, 11, edit)? else {
     panic!("expected ticket 41 to leave");
 };
 assert_eq!(batch, KeyedChange::Batch(vec![Delta::Exited((41, 3))]));
@@ -88,7 +89,7 @@ batch.apply(&mut visible);
 assert_eq!(visible.into_keys().collect::<Vec<_>>(), [43]);
 ```
 
-If the log supplies just the previous key, use `state.advance(11, [linqr_stream::KeyedEdit::Exited(41)])?` in place of the full edit. For one edit in a revision, pass the [selection’s answer](../../examples/review_queue/examples/follow.rs) straight to `state.advance(rev, selection.change(before, after)?)?`. For several, collect all the visible edits for that listener first. If the listener has no edits for a known revision, call `state.unchanged(rev)?`.
+If the log supplies just the previous key, use `state.advance(&identity, 11, [linqr_stream::KeyedEdit::Exited(41)])?` in place of the full edit. For one edit in a revision, pass the [selection’s answer](../../examples/review_queue/examples/follow.rs) straight to `state.advance(&identity, rev, selection.change(before, after)?)?`. For several, collect all the visible edits for that listener first. If the listener has no edits for a known revision, call `state.unchanged(&identity, rev)?`.
 
 If revision 13 arrives before 12, `HistoryLost` tells you to read a fresh complete queue. `state.refresh(snapshot)?` now returns a replacement baseline. Replace the listener's old view with that baseline. Never treat a failed read as an empty queue. A change of permissions also requires a fresh authorized baseline.
 

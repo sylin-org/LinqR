@@ -142,10 +142,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+The capacity probe returns an immutable `KeyedAnswer` only after a successful
+complete read. Use `answer.snapshot(source, epoch, Some(revision))` to carry
+the compiled selection into a keyed view. Obtain the revision from the same
+consistent read. The host identifies the logical source and updates the epoch
+on every grant change, including source-side restrictions. Use
+`let identity = selection.identity(source, epoch);` for the same log.
+
 For one listener, `selection.change(before, after)?` compares the authorized
 key and presented values. An edit hidden by the projection or a veil is
 silent. With `linqr-stream`, pass that result directly to
-`view.advance(revision, change)?` for a single-edit revision.
+`view.advance(&identity, revision, change)?` for a single-edit revision.
 
 For many listeners enable `router`, register each selection with
 `selection.subscribe(&mut router)?` and iterate

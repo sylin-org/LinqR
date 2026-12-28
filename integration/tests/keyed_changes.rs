@@ -166,11 +166,11 @@ fn one_grant_describes_and_checks_each_delivery_without_exposing_other_uses() {
         "select":["id","assignee"]}))
         .unwrap();
     let result = rows.ask(&select).unwrap();
-    assert_eq!(result, rows.ask(&json).unwrap());
+    assert_eq!(&result[..], &rows.ask(&json).unwrap()[..]);
     let raw = watch
         .json(r#"{"filter":{"field":"open","op":"eq","value":true},"select":["id","assignee"]}"#)
         .unwrap();
-    assert_eq!(result, rows.ask(&raw).unwrap());
+    assert_eq!(&result[..], &rows.ask(&raw).unwrap()[..]);
     for malformed in ["{", r#"{"take":1,"take":2}"#] {
         assert!(matches!(answers.json(malformed), Err(WireError::Json(_))));
     }
@@ -509,7 +509,7 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
         }))
     ));
 
-    let to_pairs = |rows: Vec<linqr_wire::KeyedRow>| {
+    let to_pairs = |rows: linqr_wire::KeyedAnswer| {
         canonical_sorted_pairs(
             rows.into_iter()
                 .map(|(_, value)| {
@@ -690,7 +690,7 @@ async fn revocation_mid_subscription_and_zero_reads_on_refused_queries() {
             } else {
                 scoped.ask(prep.as_ref()).await?
             };
-            Ok::<_, WireExecError<linqr::EvalError>>(CompleteSnapshot::new(keyed_rows))
+            Ok::<_, WireExecError<linqr::EvalError>>(keyed_rows.snapshot(1, 1, None))
         }
     });
 
@@ -807,12 +807,12 @@ fn mutation_checks_catch_dropped_operator_false_exit_and_hidden_leak() {
         .answers(AllOrError { max_rows: 8 })
         .compile(&WireQuery::try_from(json!({ "select": ["id", "points"] })).unwrap())
         .unwrap();
-    let snap1: Vec<(Vec<Scalar>, Value)> = (&rows).ask(&keyed_big).unwrap();
-    let snap2: Vec<(Vec<Scalar>, Value)> = (&rows_hidden_change).ask(&keyed_big).unwrap();
+    let snap1 = (&rows).ask(&keyed_big).unwrap();
+    let snap2 = (&rows_hidden_change).ask(&keyed_big).unwrap();
     let mut view = KeyedView::new(8);
-    view.reset(snap1.into()).unwrap();
+    view.reset(snap1.snapshot(1, 1, None)).unwrap();
     assert!(
-        view.refresh(snap2.into()).unwrap().is_none(),
+        view.refresh(snap2.snapshot(1, 1, None)).unwrap().is_none(),
         "hidden-field mutation must not emit a batch"
     );
 
@@ -1133,7 +1133,7 @@ async fn deterministic_revocation_races_mid_pending_read_and_in_hand_delivery() 
         };
         async move {
             let keyed_rows = provider.ask(prep.as_ref()).await.unwrap();
-            Ok::<_, ()>(CompleteSnapshot::new(keyed_rows))
+            Ok::<_, ()>(keyed_rows.snapshot(1, 1, None))
         }
     });
 
@@ -1191,7 +1191,7 @@ async fn deterministic_revocation_races_mid_pending_read_and_in_hand_delivery() 
         };
         async move {
             let keyed_rows = provider.ask(prep.as_ref()).await.unwrap();
-            Ok::<_, ()>(CompleteSnapshot::new(keyed_rows))
+            Ok::<_, ()>(keyed_rows.snapshot(1, 2, None))
         }
     });
     let base_b = sub_b.next().await.unwrap().unwrap();
@@ -1297,13 +1297,14 @@ proptest! {
                     .iter()
                     .map(|snap| {
                         snap.ask(&keyed).map(|rows| {
-                            CompleteSnapshot::new(rows)
+                            rows.snapshot(1, 1, None)
                         })
                     })
                     .collect();
             let mut wire_stream = KeyedView::new(max_rows).snapshots(stream::iter(wire_snaps));
 
             // 2. Keyed stream via typed `Plan` with `max_rows + 1` completeness probe.
+            let typed_identity = linqr_stream::SnapshotIdentity::new(1, 1);
             let typed_snaps: Vec<Result<CompleteSnapshot<u64, i64>, linqr::guard::GuardedError<linqr::EvalError>>> =
                 history
                     .iter()
@@ -1311,7 +1312,7 @@ proptest! {
                         typed_plan.on(&snap.under(&permit))
                             .take(max_rows.saturating_add(1))
                             .all()
-                            .map(CompleteSnapshot::new)
+                            .map(|rows| typed_identity.assert_complete(rows,None))
                     })
                     .collect();
             let mut typed_stream = KeyedView::new(max_rows).snapshots(stream::iter(typed_snaps));
@@ -1537,7 +1538,7 @@ async fn m4_shared_sample_hub_reduces_reads_isolates_grants_and_tears_down_on_la
                     }
                 };
                 let rows = sample.as_slice().ask(sel.as_ref())?;
-                Ok::<_, WireExecError<EvalError>>(CompleteSnapshot::with_revision(rows, rev))
+                Ok::<_, WireExecError<EvalError>>(rows.snapshot(1, 1, Some(rev)))
             }
         })
     };
@@ -1672,8 +1673,7 @@ fn the_same_routed_edit_can_be_visible_to_only_one_listener() {
         let id = selection.subscribe(&mut router).unwrap();
         let mut view = KeyedView::new(1);
         let rows = std::slice::from_ref(&before).ask(&selection).unwrap();
-        view.reset(CompleteSnapshot::with_revision(rows, 1))
-            .unwrap();
+        view.reset(rows.snapshot(1, 1, Some(1))).unwrap();
         listeners.insert(id, (selection, view, sees_edit));
     }
     let hits = router.route_pair(Some(&before), Some(&after)).unwrap();
@@ -1683,14 +1683,9 @@ fn the_same_routed_edit_can_be_visible_to_only_one_listener() {
         let change = selection.change(was, now).unwrap();
         assert_eq!(change.is_some(), sees_edit);
         let mut fresh = view.clone();
-        let batch = view.advance(2, change).unwrap();
+        let batch = view.advance(&selection.identity(1, 1), 2, change).unwrap();
         let rows = std::slice::from_ref(&after).ask(&selection).unwrap();
-        assert_eq!(
-            batch,
-            fresh
-                .refresh(CompleteSnapshot::with_revision(rows, 2))
-                .unwrap()
-        );
+        assert_eq!(batch, fresh.refresh(rows.snapshot(1, 1, Some(2))).unwrap());
         assert_eq!(batch.is_some(), sees_edit);
         assert_eq!(view.last_revision(), Some(2));
     }
@@ -1765,9 +1760,7 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
 
             // Baseline at rev 0.
             let initial_rows = (&snapshots[0]).ask(&sel).unwrap();
-            let base = cdc
-                .reset(CompleteSnapshot::with_revision(initial_rows, 0))
-                .unwrap();
+            let base = cdc.reset(initial_rows.snapshot(1, 1, Some(0))).unwrap();
             base.apply(&mut cdc_map);
 
             // A second consumer deliberately alternates inputs. One source revision
@@ -1788,7 +1781,7 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
                 // First cover CDC -> snapshot -> CDC. Then lose history and resume.
                 if step == 4 {
                     let gap_rev = rev + 3;
-                    let outcome = cdc.unchanged(gap_rev).unwrap_err();
+                    let outcome = cdc.unchanged(&sel.identity(1, 1), gap_rev).unwrap_err();
                     prop_assert_eq!(
                         &outcome,
                         &KeyedError::HistoryLost {
@@ -1796,10 +1789,13 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
                             observed: gap_rev,
                         }
                     );
-                    prop_assert_eq!(mixed.unchanged(gap_rev).unwrap_err(), outcome);
+                    prop_assert_eq!(
+                        mixed.unchanged(&sel.identity(1, 1), gap_rev).unwrap_err(),
+                        outcome
+                    );
                     prop_assert!(!cdc.has_baseline() && !mixed.has_baseline());
                     let recovered_rows = snap.ask(&sel).unwrap();
-                    let snapshot = CompleteSnapshot::with_revision(recovered_rows, gap_rev);
+                    let snapshot = recovered_rows.snapshot(1, 1, Some(gap_rev));
                     let replacement = mixed.refresh(snapshot.clone()).unwrap().unwrap();
                     prop_assert_eq!(
                         cdc.refresh(snapshot.clone()).unwrap(),
@@ -1833,14 +1829,16 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
                         ops.extend(routed);
                     }
 
-                    let snapshot = CompleteSnapshot::with_revision(snap.ask(&sel).unwrap(), rev);
+                    let snapshot = snap.ask(&sel).unwrap().snapshot(1, 1, Some(rev));
                     let expected = refreshed.refresh(snapshot.clone()).unwrap();
                     let observed = if step % 2 == 0 {
                         mixed.refresh(snapshot).unwrap()
                     } else {
-                        mixed.advance(rev, ops.clone()).unwrap()
+                        mixed
+                            .advance(&sel.identity(1, 1), rev, ops.clone())
+                            .unwrap()
                     };
-                    let control = cdc.advance(rev, ops).unwrap();
+                    let control = cdc.advance(&sel.identity(1, 1), rev, ops).unwrap();
                     prop_assert_eq!(&observed, &expected);
                     prop_assert_eq!(&control, &expected);
                     if let Some(change) = observed {
@@ -1863,4 +1861,75 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn only_a_complete_read_of_the_same_subscription_can_report_exits() {
+    let permit = Permit::from(Ticket::rule(|t| t.tenant_id == 1));
+    let family = permit.answers(AllOrError { max_rows: 2 });
+    let query = WireQuery::default();
+    let selection = family.compile(&query).unwrap();
+    let rows = [1, 2, 3].map(|id| Ticket {
+        id,
+        tenant_id: 1,
+        open: true,
+        points: 7,
+        assignee: String::new(),
+        secret_note: String::new(),
+    });
+    let answer = rows[..2].ask(&selection).unwrap();
+    let mut view = KeyedView::new(2);
+    view.reset(answer.clone().snapshot(42, 3, Some(7))).unwrap();
+    // A capped prefix is never returned as an answer, even at the same revision.
+    assert!(matches!(
+        rows.as_slice().ask(&selection),
+        Err(WireExecError::Wire(WireError::SnapshotCapacityExceeded {
+            max_rows: 2
+        }))
+    ));
+    assert!(
+        family
+            .compile(&WireQuery {
+                take: Some(1),
+                ..query.clone()
+            })
+            .is_err()
+    );
+    assert_eq!(view.len(), 2);
+    let other = family.compile(&query).unwrap();
+    let narrowed = family
+        .compile(&query)
+        .unwrap()
+        .under(&Permit::from(Ticket::rule(|t| t.id == 1)))
+        .unwrap();
+    for foreign in [
+        answer.clone().snapshot(43, 3, Some(7)),
+        answer.clone().snapshot(42, 4, Some(7)),
+        rows[..1].ask(&other).unwrap().snapshot(42, 3, Some(7)),
+        rows[..2].ask(&narrowed).unwrap().snapshot(42, 3, Some(7)),
+    ] {
+        let mut old = view.clone();
+        assert_eq!(
+            old.refresh(foreign.clone()),
+            Err(KeyedError::IdentityMismatch)
+        );
+        assert!(!old.has_baseline());
+        assert_eq!(
+            old.reset(foreign.clone()),
+            Err(KeyedError::IdentityMismatch)
+        );
+        assert!(KeyedView::new(2).reset(foreign).unwrap().is_baseline());
+    }
+    let mut log = view.clone();
+    assert_eq!(
+        log.unchanged(&other.identity(42, 3), 8),
+        Err(KeyedError::IdentityMismatch)
+    );
+    assert!(!log.has_baseline());
+    // A real, exhaustive replacement at the same revision still proves absence.
+    let replacement = rows[..1].ask(&selection).unwrap().snapshot(42, 3, Some(7));
+    assert_eq!(
+        view.refresh(replacement).unwrap(),
+        Some(KeyedChange::Batch(vec![Delta::Exited(answer[1].clone())]))
+    );
 }
