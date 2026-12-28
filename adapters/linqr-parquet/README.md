@@ -45,6 +45,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Registrations and writes
 
+Default names use the first available schema note in this order, independent
+of declaration order. `columnar.dataset` takes precedence over `parquet.dataset`,
+then `relational.table`. With none present, `UserAccount` maps to `user_accounts`.
+
 File, byte and batch registrations take precedence on reads. If a registration
 shadows an existing `<name>.parquet` entry, clear and replacement refuse and
 preserve both sources. This includes registering that very file. Call

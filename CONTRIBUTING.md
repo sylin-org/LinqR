@@ -35,9 +35,10 @@ cargo test --locked --doc -p linqr
 cargo test --locked -p linqr-doc-tests
 cargo test --locked -p linqr-doc-tests --doc
 RUSTFLAGS=-Dwarnings cargo build --locked --workspace --all-targets
-cargo clippy --locked --workspace --all-targets -- -D clippy::suspicious
+cargo clippy --locked --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace --no-deps
 RUSTDOCFLAGS=-Dwarnings cargo doc --locked -p linqr -p linqr-store --all-features --no-deps
+python -B .github/check_guidance.py
 python -B .github/check_rust_versions.py
 python -B .github/render_wiki.py target/wiki
 python -B .github/check_packages.py --allow-dirty
@@ -51,10 +52,10 @@ cargo audit --file examples/disk_monitor/Cargo.lock
 for example in tickets eligibility review_queue artifact_watch disk_monitor; do
     manifest="examples/$example/Cargo.toml"
     RUSTFLAGS=-Dwarnings cargo check --locked --manifest-path "$manifest" --all-targets
-    cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D clippy::suspicious
+    cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D warnings
 done
 RUSTFLAGS=-Dwarnings cargo check --locked --manifest-path examples/tickets/Cargo.toml --all-targets --all-features
-cargo clippy --locked --manifest-path examples/tickets/Cargo.toml --all-targets --all-features -- -D clippy::suspicious
+cargo clippy --locked --manifest-path examples/tickets/Cargo.toml --all-targets --all-features -- -D warnings
 cargo run --locked --manifest-path examples/tickets/Cargo.toml
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --example rule_change --features rule-change

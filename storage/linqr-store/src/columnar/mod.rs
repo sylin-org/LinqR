@@ -739,4 +739,36 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn dataset_notes_have_fixed_precedence_independent_of_declaration_order() {
+        use linqr::entity::Note;
+        const GENERIC: Note = Note {
+            owner: "columnar",
+            key: "dataset",
+            value: "general",
+        };
+        const PARQUET: Note = Note {
+            owner: "parquet",
+            key: "dataset",
+            value: "specific",
+        };
+        const TABLE: Note = Note {
+            owner: "relational",
+            key: "table",
+            value: "legacy",
+        };
+        let name = |notes| {
+            dataset_name(&Schema {
+                entity: "UserAccount",
+                columns: vec![],
+                key: &[],
+                notes,
+            })
+        };
+        assert_eq!(name(&[GENERIC, PARQUET, TABLE]), "general");
+        assert_eq!(name(&[TABLE, PARQUET, GENERIC]), "general");
+        assert_eq!(name(&[TABLE, PARQUET]), "specific");
+        assert_eq!(name(&[TABLE]), "legacy");
+        assert_eq!(name(&[]), "user_accounts");
+    }
 }

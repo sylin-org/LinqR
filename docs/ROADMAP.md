@@ -10,6 +10,11 @@ adoption. Earlier milestones include migration examples and superseded syntax.
 
 ## Invariant hardening
 
+- Keep the public columnar `dataset_name` fallback for `parquet.dataset`.
+  The Parquet adapter re-exports this helper and uses it for default reads,
+  writes and clears. Moving the spelling into the adapter would change direct
+  callers' bindings. The generic `columnar.dataset` note always wins.
+
 - `TckReport::is_compliant()` previously checked failures and the mandatory baseline. It now also requires evidence for every optional capability and checks the reported verified set against the outcomes.
 
 - Managed SQLite, Parquet and Redb datasets now retain versioned logical schemas. Shared physical types alone no longer establish compatibility. Export legacy SQLite histories with their original mapping before rebuilding. Register untagged Parquet inputs with an explicit entity type and use `assert_schema::<T>` for independently verified legacy Redb buckets.

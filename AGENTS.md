@@ -10,7 +10,8 @@ Rules for contributors and coding agents. Read [README.md](README.md) and
 intent for engines: `linqr-store` (`linqr-store-macros`) and `linqr-conformance`. `adapters/`
 holds one crate per database, live source, or boundary bridge (`linqr-sqlite`, `linqr-sqlx`,
 `linqr-jsondoc`, `linqr-mongodb`, `linqr-stream`, `linqr-fs`, `linqr-cedar`, `linqr-garde`,
-`linqr-wire`, `linqr-parquet`, `linqr-redb`, `linqr-qdrant`, `linqr-codec`). Database adapters depend on `linqr-store` and `linqr`. A stream source or wire
+`linqr-wire`, `linqr-parquet`, `linqr-redb`, `linqr-qdrant`, `linqr-codec`, `linqr-tracing`).
+Database adapters depend on `linqr-store` and `linqr`. A stream source or wire
 bridge can use `linqr` directly. The core is what the project is measured by.
 
 - **The core speaks only LinqR.** It describes what is asked for and what that means, verifies
@@ -47,7 +48,7 @@ bridge can use `linqr` directly. The core is what the project is measured by.
 ## Invariants
 
 1. **`linqr` and `linqr-store` stay dependency-light.** `linqr`'s only normal dependency is
-   `linqr-macros` (unless optional external type bridges `uuid`, `chrono`, `time`, or
+   `linqr-macros` (unless optional external type bridges `uuid`, `chrono`, `time`, `jiff`, or
    `rust_decimal` are enabled). `linqr-store` depends only on `linqr` and optional
    `linqr-store-macros`. No storage engine, no C library, no `serde`, no `serde_json`, no async
    runtime. Checks: `cargo tree -p linqr -e normal` and
@@ -193,9 +194,10 @@ cargo test --locked --doc -p linqr
 cargo test --locked -p linqr-doc-tests
 cargo test --locked -p linqr-doc-tests --doc
 RUSTFLAGS=-Dwarnings cargo build --locked --workspace --all-targets
-cargo clippy --locked --workspace --all-targets -- -D clippy::suspicious
+cargo clippy --locked --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace --no-deps
 RUSTDOCFLAGS=-Dwarnings cargo doc --locked -p linqr -p linqr-store --all-features --no-deps
+python -B .github/check_guidance.py
 python -B .github/check_rust_versions.py
 python -B .github/render_wiki.py target/wiki
 python -B .github/check_packages.py --allow-dirty
@@ -209,10 +211,10 @@ cargo audit --file examples/disk_monitor/Cargo.lock
 for example in tickets eligibility review_queue artifact_watch disk_monitor; do
     manifest="examples/$example/Cargo.toml"
     RUSTFLAGS=-Dwarnings cargo check --locked --manifest-path "$manifest" --all-targets
-    cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D clippy::suspicious
+    cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D warnings
 done
 RUSTFLAGS=-Dwarnings cargo check --locked --manifest-path examples/tickets/Cargo.toml --all-targets --all-features
-cargo clippy --locked --manifest-path examples/tickets/Cargo.toml --all-targets --all-features -- -D clippy::suspicious
+cargo clippy --locked --manifest-path examples/tickets/Cargo.toml --all-targets --all-features -- -D warnings
 cargo run --locked --manifest-path examples/tickets/Cargo.toml
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --example rule_change --features rule-change
