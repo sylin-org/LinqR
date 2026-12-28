@@ -360,7 +360,7 @@ pub(super) fn create_table_on_conn<T: Queryable>(
             };
             let fid = FieldId(i as u16);
             let constraint = if schema.key == [fid] {
-                "PRIMARY KEY"
+                "PRIMARY KEY NOT NULL"
             } else if c.nullable {
                 "NULL"
             } else {

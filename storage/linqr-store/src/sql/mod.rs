@@ -42,6 +42,18 @@ pub fn column_name(column: &ColumnDef) -> String {
     }
 }
 
+/// Read names, types, effective non-null guarantees and primary key positions.
+/// SQLite reports implicit NOT NULL on STRICT and WITHOUT ROWID keys. A rowid
+/// alias is the exception. Unlike INTEGER PRIMARY KEY DESC or a composite key,
+/// it has no backing primary-key index.
+pub const SQLITE_COLUMNS: &str = r#"
+    SELECT name, type,
+           "notnull" OR (pk = 1 AND type = 'INTEGER' COLLATE NOCASE
+               AND NOT EXISTS (SELECT 1 FROM pragma_index_list(?1) WHERE origin = 'pk')),
+           pk
+    FROM pragma_table_xinfo(?1)
+"#;
+
 /// Live SQLite column metadata obtained from `PRAGMA table_xinfo`.
 #[derive(Clone, Debug)]
 pub struct SqliteColumnInfo {
@@ -49,7 +61,7 @@ pub struct SqliteColumnInfo {
     pub name: String,
     /// Declared SQLite column type string.
     pub decl_type: String,
-    /// Whether the column has a `NOT NULL` constraint.
+    /// Whether SQLite enforces a non-null value, including a proven rowid alias.
     pub notnull: bool,
     /// One-based position in the primary key, or `0` if not part of the primary key.
     pub pk: i64,
@@ -187,7 +199,7 @@ pub fn verify_sqlite_catalog(
         }));
     }
     let collations = create_sql.map(sqlite_collations).unwrap_or_default();
-    for col in &schema.columns {
+    for (index, col) in schema.columns.iter().enumerate() {
         let expected_name = column_name(col);
         let Some(actual) = columns
             .iter()
@@ -206,8 +218,8 @@ pub fn verify_sqlite_catalog(
                 actual: actual.decl_type.clone(),
             }));
         }
-        let actual_nullable = !actual.notnull && actual.pk == 0;
-        if !col.nullable && actual_nullable {
+        let key = schema.key.iter().any(|id| usize::from(id.0) == index);
+        if !actual.notnull && (!col.nullable || key) {
             return Err(StorageError::engine(SchemaDrift::NullabilityMismatch {
                 table: table.to_owned(),
                 column: expected_name,

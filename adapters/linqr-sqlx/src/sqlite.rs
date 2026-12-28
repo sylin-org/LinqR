@@ -495,7 +495,7 @@ impl<'a> linqr_store::VerifySchema for SqlxSqliteDriver<'a> {
     fn verify_schema(self, schema: &'static Schema, relation: String) -> Self::Verification {
         Box::pin(async move {
             use linqr_store::sql::{SqliteColumnInfo, verify_sqlite_catalog};
-            let info_sql = "SELECT name, type, \"notnull\", pk FROM pragma_table_xinfo(?1)";
+            let info_sql = linqr_store::sql::SQLITE_COLUMNS;
             let info_rows = on_target!(self.target, |executor| {
                 sqlx::query(info_sql)
                     .bind(&relation)
@@ -553,7 +553,7 @@ impl<'a> linqr_store::VerifySchema for SqlxSqliteDriver<'a> {
                     .fetch_optional(executor)
                     .await
             })
-            .ok()
+            .map_err(map_sqlx_error)?
             .flatten();
 
             verify_sqlite_catalog(

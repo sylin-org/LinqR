@@ -142,3 +142,79 @@ async fn sqlite_verifiers_require_complete_unique_indexes() -> anyhow::Result<()
     file.close()?;
     Ok(())
 }
+
+#[tokio::test]
+async fn sqlite_verifiers_require_non_null_key_evidence() -> anyhow::Result<()> {
+    use linqr::prelude::*;
+    use linqr_store::SchemaDrift;
+
+    #[derive(Queryable)]
+    struct Label {
+        #[linqr(key)]
+        id: String,
+    }
+    #[derive(Queryable)]
+    struct Number {
+        #[linqr(key)]
+        id: i64,
+    }
+    #[derive(Queryable)]
+    struct Pair {
+        #[linqr(key)]
+        id: i64,
+        #[linqr(key)]
+        part: i64,
+    }
+
+    let file = tempfile::NamedTempFile::new()?;
+    let db = Sqlite::open(file.path())?.blocking();
+    db.execute_batch(
+        "CREATE TABLE nullable(id TEXT PRIMARY KEY);
+         INSERT INTO nullable VALUES (NULL), (NULL);
+         CREATE TABLE descending(id INTEGER PRIMARY KEY DESC);
+         CREATE TABLE ordinary(id INT PRIMARY KEY);
+         CREATE TABLE composite(id INTEGER, part INTEGER NOT NULL, PRIMARY KEY(id,part));
+         CREATE TABLE alias(id INTEGER PRIMARY KEY);
+         CREATE TABLE strict_key(id TEXT PRIMARY KEY) STRICT;
+         CREATE TABLE without_rowid(id TEXT PRIMARY KEY) WITHOUT ROWID;
+         CREATE TABLE complete(id INTEGER NOT NULL, part INTEGER NOT NULL, UNIQUE(part,id));",
+    )?;
+    db.create_table_named::<Label>("managed")?;
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(file.path())
+                .read_only(true),
+        )
+        .await?;
+    let reader = SqlxSqlite::pool(&pool);
+    macro_rules! verify {
+        ($ty:ty, $name:expr, $nullable:expr) => {
+            for result in [
+                db.table_named::<$ty>($name).verify(),
+                reader.table_named::<$ty>($name).verify().await,
+            ] {
+                if $nullable {
+                    assert!(matches!(result.unwrap_err().reason::<SchemaDrift>(),
+                        Some(SchemaDrift::NullabilityMismatch { column, .. }) if column == "id"), "{}", $name);
+                } else {
+                    result?;
+                }
+            }
+        };
+    }
+    verify!(Label, "nullable", true);
+    verify!(Number, "descending", true);
+    verify!(Number, "ordinary", true);
+    verify!(Pair, "composite", true);
+    verify!(Number, "alias", false);
+    verify!(Pair, "complete", false);
+    for name in ["strict_key", "without_rowid", "managed"] {
+        verify!(Label, name, false);
+    }
+    pool.close().await;
+    drop(db);
+    file.close()?;
+    Ok(())
+}

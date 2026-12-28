@@ -707,17 +707,17 @@ fn verify_sqlite_on_conn(
     ) {
         return crate::history::verify_existing(conn, table, schema);
     }
-    let quoted = quote_ident(table);
+    use rusqlite::OptionalExtension;
     let mut stmt = conn
-        .prepare(&format!("PRAGMA table_xinfo({quoted})"))
+        .prepare(linqr_store::sql::SQLITE_COLUMNS)
         .map_err(engine)?;
     let columns: Vec<SqliteColumnInfo> = stmt
-        .query_map([], |row| {
+        .query_map([table], |row| {
             Ok(SqliteColumnInfo {
-                name: row.get::<_, String>(1)?,
-                decl_type: row.get::<_, String>(2)?,
-                notnull: row.get::<_, i64>(3)? != 0,
-                pk: row.get::<_, i64>(5)?,
+                name: row.get(0)?,
+                decl_type: row.get(1)?,
+                notnull: row.get(2)?,
+                pk: row.get(3)?,
             })
         })
         .map_err(engine)?
@@ -753,9 +753,11 @@ fn verify_sqlite_on_conn(
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type IN ('table', 'view') AND lower(name) = lower(?1)",
             [table],
-            |row| row.get(0),
+            |row| row.get::<_, Option<String>>(0),
         )
-        .ok();
+        .optional()
+        .map_err(engine)?
+        .flatten();
 
     verify_sqlite_catalog(
         table,
