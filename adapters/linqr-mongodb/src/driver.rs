@@ -23,6 +23,11 @@ use mongodb::bson::{Bson, Document, doc};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+// Both drivers must finish local conversion before issuing any writes.
+fn encode_batch<T: Queryable>(rows: &[T]) -> Result<Vec<Document>, StorageError> {
+    rows.iter().map(to_document).collect()
+}
+
 // ============================================================================
 // Entrypoints: `Mongo` (async) and `MongoSync` (sync)
 // ============================================================================
@@ -203,10 +208,7 @@ impl<'a> MongoDriver<'a> {
         if rows.is_empty() {
             return Ok(());
         }
-        let docs = rows
-            .iter()
-            .map(to_document)
-            .collect::<Result<Vec<_>, _>>()?;
+        let docs = encode_batch(rows)?;
         let coll = self.db.collection::<Document>(name);
         coll.insert_many(docs).await.map(|_| ()).map_err(engine)
     }
@@ -227,10 +229,7 @@ impl<'a> MongoDriver<'a> {
         name: &str,
         rows: &[T],
     ) -> Result<(), StorageError> {
-        let docs = rows
-            .iter()
-            .map(to_document)
-            .collect::<Result<Vec<_>, _>>()?;
+        let docs = encode_batch(rows)?;
         let coll = self.db.collection::<Document>(name);
         coll.delete_many(doc! {}).await.map_err(engine)?;
         if !docs.is_empty() {
@@ -504,10 +503,7 @@ impl<'a> MongoSyncDriver<'a> {
         if rows.is_empty() {
             return Ok(());
         }
-        let docs = rows
-            .iter()
-            .map(to_document)
-            .collect::<Result<Vec<_>, _>>()?;
+        let docs = encode_batch(rows)?;
         let coll = self.db.collection::<Document>(name);
         off_runtime_static(move || coll.insert_many(docs).run().map(|_| ()).map_err(engine))
     }
@@ -526,10 +522,7 @@ impl<'a> MongoSyncDriver<'a> {
         name: &str,
         rows: &[T],
     ) -> Result<(), StorageError> {
-        let docs = rows
-            .iter()
-            .map(to_document)
-            .collect::<Result<Vec<_>, _>>()?;
+        let docs = encode_batch(rows)?;
         let coll = self.db.collection::<Document>(name);
         off_runtime_static(move || {
             coll.delete_many(doc! {}).run().map_err(engine)?;

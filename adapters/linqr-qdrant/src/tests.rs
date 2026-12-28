@@ -270,3 +270,22 @@ fn replacement_retries_only_the_initial_read() {
         assert!(paths[4].starts_with("GET /readyz "));
     }
 }
+
+#[test]
+fn failed_second_upsert_leaves_the_first_chunk_visible() {
+    let mut visible = 7;
+    let (uri, server) = stub::serve_with(&[200, 200, 200, 400, 200], move |path, status, body| {
+        if path.starts_with("POST /collections/x/points/delete?") {
+            visible = 0;
+        } else if path.starts_with("PUT /collections/x/points?") && status == 200 {
+            let batch: Value = serde_json::from_slice(body).unwrap();
+            visible += batch["points"].as_array().unwrap().len();
+        }
+        json!({"result":{"count":visible}}).to_string()
+    });
+    let db = Qdrant::connect(uri);
+    let rows: Vec<_> = (0..257).map(|id| Entry { id }).collect();
+    assert!(db.replace_named("x", &rows).is_err());
+    assert_eq!(db.count_matching("x", None).unwrap(), 256);
+    assert_eq!(server.join().unwrap().len(), 5);
+}

@@ -148,6 +148,25 @@ PostgreSQL reports evaluation errors such as overflow or division by zero as sta
 
 For caller-owned connections, `linqr_store::sql` compiles plans into dialect-aware SQL chunks and suggests covering indexes with `IndexDialect::Postgres.advise_indexes([&reviews])`, `linqr-sqlx` binds chunks into `sqlx::QueryBuilder<Sqlite>` or `sqlx::QueryBuilder<Postgres>` without `rusqlite`, and `MongoArtifact` binds a BSON pipeline or emits a filter-only collection validator. The Garde bridge maps `Policy<T>` clause columns onto `garde::Report` field paths. The Cedar bridge emits `when` clauses and lifts partial authorization responses for unknown resources into typed `Rule<T>` values; for nested optional fields, test presence from the resource (`resource has address.city`) rather than evaluating a potentially absent parent attribute first, which LinqR declines to lift. See [SQLx transactions](SCENARIOS.md#14-add-a-rule-audit-to-a-caller-owned-sqlx-transaction) and [Cedar policies](SCENARIOS.md#15-reuse-a-rule-at-a-policy-boundary).
 
+## Replacing a dataset
+
+Replacement helpers validate local values across the batch before discarding
+the previous rows. A value error in the last row leaves the old data intact.
+Publication and recovery depend on the adapter.
+
+| Adapter | When readers can see the replacement |
+| --- | --- |
+| SQLite | A savepoint covers deletion and insertion. A failed insert rolls both back. History appends also roll back if retention trimming fails. |
+| redb | The write transaction publishes at commit. |
+| JsonDoc | The encoded collection replaces the old one under the lock. |
+| Parquet | The adapter swaps in-memory parts or persists a prepared temporary file over the managed path. Readers with an open file can finish on the old version. |
+| MongoDB (sync and async) | Deletion precedes ordered insertion. A server validator can leave an empty collection or an inserted prefix. |
+| Qdrant | Clearing precedes upserts in chunks of 256. A failed chunk can leave earlier chunks visible. |
+
+For both remote seeding helpers, inspect the target after an ambiguous failure
+before deciding whether to retry. For atomic cutover, stage and validate a
+separate collection and switch the binding, or use a suitable database transaction.
+
 ## Cursor lifetime
 
 Dropping a [pending read](QUERY.md#reading-rows-and-pages) lets the caller

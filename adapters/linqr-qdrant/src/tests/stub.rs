@@ -10,6 +10,13 @@ pub fn serve_body(
     statuses: &[u16],
     body: &'static str,
 ) -> (String, thread::JoinHandle<Vec<String>>) {
+    serve_with(statuses, move |_, _, _| body.to_owned())
+}
+
+pub fn serve_with(
+    statuses: &[u16],
+    mut reply: impl FnMut(&str, u16, &[u8]) -> String + Send + 'static,
+) -> (String, thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let uri = format!("http://{}", listener.local_addr().unwrap());
     let statuses = statuses.to_vec();
@@ -26,7 +33,9 @@ pub fn serve_body(
                     len = size.trim().parse().unwrap();
                 }
             }
-            reader.read_exact(&mut vec![0; len]).unwrap();
+            let mut request = vec![0; len];
+            reader.read_exact(&mut request).unwrap();
+            let body = reply(paths.last().unwrap(), status, &request);
             if status == 0 {
                 continue;
             }

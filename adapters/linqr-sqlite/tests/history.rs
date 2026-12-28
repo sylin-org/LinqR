@@ -51,6 +51,10 @@ fn retention_on_batches_reopen_and_rollback() -> anyhow::Result<()> {
     assert!(h.append(&[sample(11), sample(12)]).is_err());
     assert_eq!(h.latest_sequence()?, Some(10));
     assert_eq!(h.count()?, 3);
+    assert_eq!(
+        h.table().order_by(|s| s.value).all()?,
+        [sample(8), sample(9), sample(10)]
+    );
     db.execute_batch("DROP TRIGGER fail_trim")?;
     let reopened = db.open_history::<Metric>("samples", MaxRows(1))?;
     assert_eq!(reopened.table().all()?, [sample(10)]);
@@ -802,5 +806,24 @@ async fn warm_reads_recheck_the_stored_descriptor_and_binding_kind() -> anyhow::
     assert_eq!(live.ask(&count).await?, 1);
     db.execute_batch("UPDATE _linqr_schemas SET history=1 WHERE dataset='current'")?;
     assert_history_refusal(live.ask(&count).await);
+    Ok(())
+}
+
+#[test]
+fn replacement_rolls_back_delete_and_partial_insert_before_publication() -> anyhow::Result<()> {
+    let db = Sqlite::in_memory()?.blocking();
+    db.create_table_named::<Metric>("samples")?;
+    db.replace_rows_named("samples", &[sample(7)])?;
+    db.execute_batch(
+        "CREATE TRIGGER reject_last BEFORE INSERT ON samples WHEN NEW.value = 2
+        BEGIN SELECT RAISE(ABORT,'stop'); END;",
+    )?;
+    let mut last = sample(2);
+    last.id = 2;
+    assert!(matches!(
+        db.replace_rows_named("samples", &[sample(1), last]),
+        Err(StorageError::Engine(_))
+    ));
+    assert_eq!(db.dataset_named::<Metric>("samples").all()?, [sample(7)]);
     Ok(())
 }

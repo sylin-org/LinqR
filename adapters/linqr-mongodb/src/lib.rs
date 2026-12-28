@@ -583,7 +583,8 @@ pub fn to_document<T: Queryable>(row: &T) -> Result<Document, StorageError> {
         }
     }
     let mut doc = Document::new();
-    for (col, value) in T::schema().columns.iter().zip(row.leaf_scalars()) {
+    let values = row.try_leaf_scalars().map_err(StorageError::value)?;
+    for (col, value) in T::schema().columns.iter().zip(values) {
         put(&mut doc, &col.path, bind_scalar(&value)?);
     }
     Ok(doc)
