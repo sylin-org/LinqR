@@ -14,6 +14,7 @@ struct Headless<'a> {
     writer: Db<'static, SqliteDriver>,
     reader: Db<'static, SqlxSqliteDriver<'static>>,
     tables: RefCell<HashSet<String>>,
+    fail: bool,
 }
 
 impl AsyncStoreFixture for Headless<'_> {
@@ -30,6 +31,9 @@ impl AsyncStoreFixture for Headless<'_> {
         slot: usize,
         seed: &[T],
     ) -> Result<linqr_store::Dataset<'static, Self::Driver, T>, StorageError> {
+        if self.fail && !self.tables.borrow().is_empty() {
+            return Err(StorageError::engine("injected seed failure"));
+        }
         let name = format!("{}_{}", T::schema().entity, slot);
         if self.tables.borrow_mut().insert(name.clone()) {
             self.writer.create_table_named::<T>(&name)?;
@@ -41,6 +45,41 @@ impl AsyncStoreFixture for Headless<'_> {
 
 #[test]
 fn sqlx_sqlite_certifies_the_headless_subset() -> anyhow::Result<()> {
+    const CHILD: &str = "LINQR_HEADLESS_CHILD";
+    if let Ok(mode) = std::env::var(CHILD) {
+        certify(mode == "failure")?;
+        println!("completed certification case {mode}");
+        return Ok(());
+    }
+    for mode in ["success", "failure"] {
+        let scratch = tempfile::tempdir()?;
+        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        cmd.args([
+            "--exact",
+            "sqlx_sqlite_certifies_the_headless_subset",
+            "--nocapture",
+        ])
+        .env(CHILD, mode);
+        for var in ["TEMP", "TMP", "TMPDIR"] {
+            cmd.env(var, scratch.path());
+        }
+        let output = cmd.output()?;
+        let leftovers = std::fs::read_dir(scratch.path())?.collect::<Result<Vec<_>, _>>()?;
+        assert!(
+            leftovers.is_empty(),
+            "{mode}: leaked {leftovers:?}, {output:?}"
+        );
+        assert!(output.status.success(), "{mode}: {output:?}");
+        assert!(
+            String::from_utf8(output.stdout)?
+                .contains(&format!("completed certification case {mode}"))
+        );
+        scratch.close()?;
+    }
+    Ok(())
+}
+
+fn certify(fail: bool) -> anyhow::Result<()> {
     let file = tempfile::NamedTempFile::new()?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -61,6 +100,7 @@ fn sqlx_sqlite_certifies_the_headless_subset() -> anyhow::Result<()> {
         writer,
         reader: SqlxSqlite::from_pool(pool),
         tables: RefCell::default(),
+        fail,
     };
     let report = certify_async(&fixture);
     // Dropping the pool can leave its SQLite worker holding the file on
@@ -73,9 +113,15 @@ fn sqlx_sqlite_certifies_the_headless_subset() -> anyhow::Result<()> {
         .await
     })?;
     let path = file.path().to_owned();
-    drop(fixture);
+    drop(fixture.reader);
+    drop(fixture.writer);
+    drop(rt);
     file.close()?;
     assert!(!path.try_exists()?);
+    if fail {
+        assert!(report.is_err_and(|why| why.contains("injected seed failure")));
+        return Ok(());
+    }
     let report = report.unwrap_or_else(|e| panic!("{e}"));
     matrix::check(&report);
     assert!(report.is_compliant(), "{:?}", report.outcomes);
