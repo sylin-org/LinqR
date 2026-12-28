@@ -378,6 +378,7 @@ pub(super) fn create_table_on_conn<T: Queryable>(
         cols.push(format!("PRIMARY KEY ({})", pk_cols.join(", ")));
     }
 
+    cols.push("CONSTRAINT _linqr_managed_v1 CHECK(1)".to_owned());
     let quoted = quote_ident(table);
     conn.execute_batch(&format!("CREATE TABLE {quoted} ({});", cols.join(", ")))
         .map_err(engine)
@@ -390,6 +391,7 @@ pub(super) fn replace_encoded_on_conn<T: Queryable>(
 ) -> Result<(), StorageError> {
     let quoted = quote_ident(table);
     with_savepoint(conn, "_linqr_replace", |conn| {
+        crate::catalog::check(conn, table, T::schema(), false)?;
         conn.execute(&format!("DELETE FROM {quoted}"), [])
             .map_err(engine)?;
         if !rows.is_empty() {
@@ -694,7 +696,7 @@ impl Drop for SavepointGuard<'_> {
 pub(super) fn with_savepoint<R>(
     session: &mut Session,
     name: &str,
-    f: impl FnOnce(&Connection) -> Result<R, StorageError>,
+    f: impl FnOnce(&mut Session) -> Result<R, StorageError>,
 ) -> Result<R, StorageError> {
     session
         .execute_batch(&format!("SAVEPOINT {name};"))

@@ -198,42 +198,55 @@ where
         }
         let cols = columns::<T>()?;
         let table = quote_ident(&name);
-        self.with_connection(|conn| {
-            let Some(policy) = writable else {
-                verify(conn, &table, &cols, HistorySchemaPolicy::Strict)?;
-                return Ok(());
-            };
-            if conn.is_readonly(rusqlite::MAIN_DB).map_err(engine)? {
+        self.history_transaction(|conn| {
+            if writable.is_some() && conn.is_readonly(rusqlite::MAIN_DB).map_err(engine)? {
                 return Err(refusal(
                     "cannot open writable history on a read-only database",
                 ));
             }
-            let tx = conn.savepoint().map_err(engine)?;
-            let mut defs = vec![format!("{SEQ} INTEGER PRIMARY KEY AUTOINCREMENT")];
-            defs.extend(cols.iter().map(|c| {
-                format!(
-                    "{} {} {}",
-                    quote_ident(&c.name),
-                    c.ty,
-                    if c.required { "NOT NULL" } else { "NULL" }
-                )
-            }));
-            tx.execute_batch(&format!(
-                "CREATE TABLE IF NOT EXISTS {table} ({})",
-                defs.join(", ")
-            ))
-            .map_err(engine)?;
-            for col in verify(&tx, &table, &cols, policy)? {
-                let column = quote_ident(&col.name);
-                tx.execute(
-                    &format!("ALTER TABLE {table} ADD COLUMN {column} {}", col.ty),
-                    [],
-                )
-                .map_err(engine)?;
+            if !crate::catalog::exists(conn, &name)? {
+                if writable.is_none() {
+                    return Err(refusal("history table is missing"));
+                }
+                let mut defs = vec![format!("{SEQ} INTEGER PRIMARY KEY AUTOINCREMENT")];
+                defs.extend(cols.iter().map(|c| {
+                    format!(
+                        "{} {} {}",
+                        quote_ident(&c.name),
+                        c.ty,
+                        if c.required { "NOT NULL" } else { "NULL" }
+                    )
+                }));
+                defs.push("CONSTRAINT _linqr_managed_v1 CHECK(1)".to_owned());
+                conn.execute_batch(&format!("CREATE TABLE {table} ({})", defs.join(", ")))
+                    .map_err(engine)?;
+                crate::catalog::record(conn, &name, T::schema(), true)?;
             }
-            trim(&tx, &name, cap)?;
-            tx.commit().map_err(engine)
-        })??;
+            let missing = verify(conn, &table, &cols, writable.unwrap_or_default())?;
+            if missing.is_empty() {
+                crate::catalog::check(conn, &name, T::schema(), true)?;
+            } else {
+                // Compare the persisted prefix including the entire key before any DDL.
+                let schema = T::schema();
+                let prefix = linqr_store::Schema {
+                    columns: schema.columns[..cols.len() - missing.len()].to_vec(),
+                    entity: schema.entity,
+                    key: schema.key,
+                    notes: schema.notes,
+                };
+                crate::catalog::check(conn, &name, &prefix, true)?;
+                for col in missing {
+                    let column = quote_ident(&col.name);
+                    conn.execute(
+                        &format!("ALTER TABLE {table} ADD COLUMN {column} {}", col.ty),
+                        [],
+                    )
+                    .map_err(engine)?;
+                }
+                crate::catalog::record(conn, &name, schema, true)?;
+            }
+            trim(conn, &name, cap)
+        })?;
         Ok(HistoryTable {
             driver: self.clone(),
             name,
@@ -266,15 +279,18 @@ where
     /// Number of retained observations.
     pub fn count(&self) -> Result<u64, StorageError> {
         let sql = format!("SELECT COUNT(*) FROM {}", quote_ident(&self.name));
-        self.driver.with_connection(|conn| {
+        self.driver.history_transaction(|conn| {
+            crate::catalog::check(conn, &self.name, T::schema(), true)?;
             conn.query_row(&sql, [], |r| Ok(r.get::<_, i64>(0)? as u64))
                 .map_err(engine)
-        })?
+        })
     }
     /// Largest retained insertion sequence, or `None` for an empty table.
     pub fn latest_sequence(&self) -> Result<Option<i64>, StorageError> {
         let sql = format!("SELECT MAX({SEQ}) FROM {}", quote_ident(&self.name));
-        self.driver
-            .with_connection(|conn| conn.query_row(&sql, [], |r| r.get(0)).map_err(engine))?
+        self.driver.history_transaction(|conn| {
+            crate::catalog::check(conn, &self.name, T::schema(), true)?;
+            conn.query_row(&sql, [], |r| r.get(0)).map_err(engine)
+        })
     }
 }

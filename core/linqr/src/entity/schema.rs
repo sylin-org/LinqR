@@ -228,6 +228,7 @@ pub struct ColumnDef {
     pub ty: ColType,
     /// Exact non-null value domain for the leaf's Rust type.
     pub domain: ScalarDomain,
+    pub(crate) element_domain: Option<ScalarDomain>,
     /// Whether this column may hold null values.
     pub nullable: bool,
     /// Path depth of the nearest optional object in which this leaf is required.
@@ -242,6 +243,11 @@ pub struct ColumnDef {
 }
 
 impl ColumnDef {
+    /// Depth of the nearest optional parent whose presence requires this field.
+    pub fn required_in(&self) -> Option<usize> {
+        self.required_in
+    }
+
     /// Flatten an optional object without discarding which of its children
     /// must exist together. Inner optional objects keep their own boundary.
     #[doc(hidden)]
@@ -299,7 +305,8 @@ impl ColumnDef {
         Some(Self {
             path: self.path.clone(),
             ty: elem_ty.col_type(),
-            domain,
+            domain: self.element_domain.unwrap_or(domain),
+            element_domain: None,
             nullable: false,
             required_in: None,
             validates: self.validates,

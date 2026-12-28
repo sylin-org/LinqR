@@ -47,6 +47,7 @@
 #[doc = include_str!("../README.md")]
 struct Readme;
 
+mod catalog;
 mod driver;
 mod emission;
 mod history;

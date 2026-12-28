@@ -20,6 +20,8 @@
 
 pub mod cache;
 pub mod driver;
+mod fingerprint;
+pub use fingerprint::schema_fingerprint;
 pub mod inspect;
 pub mod plan;
 

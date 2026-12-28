@@ -10,6 +10,8 @@ adoption. Earlier milestones include migration examples and superseded syntax.
 
 ## Invariant hardening
 
+- Managed SQLite, Parquet and Redb datasets now retain versioned logical schemas. Shared physical types alone no longer establish compatibility. Export legacy SQLite histories with their original mapping before rebuilding. Register untagged Parquet inputs with an explicit entity type and use `assert_schema::<T>` for independently verified legacy Redb buckets.
+
 - A keyed wire read returns `KeyedAnswer`. Replace `CompleteSnapshot::with_revision(rows, rev)` with `answer.snapshot(source, epoch, Some(rev))`. Pass `&selection.identity(source, epoch)` before the revision to `advance` and `unchanged`. Manual reads use a retained `SnapshotIdentity` and `identity.assert_complete(rows, revision)`. A new source, selection or policy epoch requires a new baseline in a new view.
 
 - `Date::start()` now returns `Option<Timestamp>`. Handle `None` for midnight outside the microsecond range. Wire timestamps apply the offset before checking this range.

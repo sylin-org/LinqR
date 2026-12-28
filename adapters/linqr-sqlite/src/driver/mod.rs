@@ -142,10 +142,10 @@ impl<F: 'static> SqliteDriver<F> {
 
     fn dispatch_async<R: Send + 'static>(
         &self,
-        job: impl FnOnce(&Connection) -> Result<R, StorageError> + Send + 'static,
+        job: impl FnOnce(&mut Session) -> Result<R, StorageError> + Send + 'static,
     ) -> BoxFuture<'static, Result<R, StorageError>> {
         let driver = self.clone();
-        Box::pin(async move { driver.submit(move |conn| job(conn))?.await })
+        Box::pin(async move { driver.submit(job)?.await })
     }
 }
 
@@ -157,6 +157,14 @@ where
     // DDL, seeding, fixture reuse, and raw connection access
     // ------------------------------------------------------------------------
 
+    pub(crate) fn history_transaction<R>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        let mut session = self.lock_conn()?;
+        with_savepoint(&mut session, "_linqr_history", |conn| f(conn))
+    }
+
     pub(crate) fn append_history<T: Queryable>(
         &self,
         name: &str,
@@ -164,8 +172,8 @@ where
         cap: Option<i64>,
     ) -> Result<(), StorageError> {
         let encoded = encode_rows(rows)?;
-        let mut session = self.lock_conn()?;
-        with_savepoint(&mut session, "_linqr_history", |conn| {
+        self.history_transaction(|conn| {
+            crate::catalog::check(conn, name, T::schema(), true)?;
             if !encoded.is_empty() {
                 write_encoded_rows::<T>(conn, name, encoded)?;
             }
@@ -187,8 +195,11 @@ where
     ) -> Result<Table<'static, Self, T>, StorageError> {
         let name = name.into();
         {
-            let conn = self.lock_conn()?;
-            create_table_on_conn::<T>(&conn, &name)?;
+            let mut session = self.lock_conn()?;
+            with_savepoint(&mut session, "_linqr_create", |conn| {
+                create_table_on_conn::<T>(conn, &name)?;
+                crate::catalog::record(conn, &name, T::schema(), false)
+            })?;
         }
         Ok(Table::named(self.clone(), name))
     }
@@ -207,6 +218,7 @@ where
         let encoded = encode_rows(rows)?;
         let mut session = self.lock_conn()?;
         with_savepoint(&mut session, "_linqr_insert", |conn| {
+            crate::catalog::check(conn, name, T::schema(), false)?;
             write_encoded_rows::<T>(conn, name, encoded)
         })
     }
@@ -240,12 +252,16 @@ where
 
     /// Deletes all rows from the default table for `T` without dropping the table.
     pub fn clear_table<T: Queryable>(&self) -> Result<(), StorageError> {
-        let name = table_name(T::schema());
-        self.clear_table_named(&name)
+        self.replace_rows::<T>(&[])
     }
 
     /// Deletes all rows from table `name` without dropping the table.
     pub fn clear_table_named(&self, name: &str) -> Result<(), StorageError> {
+        if name.eq_ignore_ascii_case(crate::catalog::CATALOG) {
+            return Err(StorageError::unsupported(SqliteRefusal::History(
+                "reserved SQLite schema catalog",
+            )));
+        }
         let conn = self.lock_conn()?;
         let quoted = quote_ident(name);
         conn.execute_batch(&format!("DELETE FROM {quoted};"))
@@ -482,14 +498,30 @@ impl DriverBase for SqliteDriver {
     }
 }
 
+// Keep descriptor validation and the first statement step in the same
+// SQLite snapshot. An open cursor then holds its own read snapshot.
+fn checked_read<R>(
+    session: &mut Session,
+    template: &PhysicalTemplate,
+    relations: &[String],
+    read: impl FnOnce(&mut Session) -> Result<R, StorageError>,
+) -> Result<R, StorageError> {
+    with_savepoint(session, "_linqr_read", |session| {
+        crate::catalog::check_inputs(session, template, relations)?;
+        read(session)
+    })
+}
+
 impl SyncDriver for SqliteDriver<linqr::SyncAdapter> {
     type Cursor<'a> = SqliteCursor;
 
     fn query_rows_sync(&self, req: PhysicalRequest<'_>) -> Result<Vec<Vec<Scalar>>, StorageError> {
         let (artifact, _) =
             compile_cached_sqlite(&req.template).map_err(StorageError::unsupported)?;
-        let conn = self.lock_conn()?;
-        exec_scalar_rows_on_conn(&conn, &artifact, req.relations, &req.params)
+        let mut conn = self.lock_conn()?;
+        checked_read(&mut conn, &req.template, req.relations, |conn| {
+            exec_scalar_rows_on_conn(conn, &artifact, req.relations, &req.params)
+        })
     }
 
     fn query_decoded_sync<Out: linqr_store::FromRow>(
@@ -498,24 +530,30 @@ impl SyncDriver for SqliteDriver<linqr::SyncAdapter> {
     ) -> Result<Vec<Out>, StorageError> {
         let (artifact, _) =
             compile_cached_sqlite(&req.template).map_err(StorageError::unsupported)?;
-        let conn = self.lock_conn()?;
-        exec_decoded_rows_on_conn(&conn, &artifact, req.relations, &req.params)
+        let mut conn = self.lock_conn()?;
+        checked_read(&mut conn, &req.template, req.relations, |conn| {
+            exec_decoded_rows_on_conn(conn, &artifact, req.relations, &req.params)
+        })
     }
 
     fn query_count_sync(&self, req: PhysicalRequest<'_>) -> Result<usize, StorageError> {
         let (artifact, _) =
             compile_cached_sqlite(&req.template).map_err(StorageError::unsupported)?;
-        let conn = self.lock_conn()?;
-        let count = exec_scalar_u64_on_conn(&conn, &artifact, req.relations, &req.params)?;
-        usize::try_from(count).map_err(|_| StorageError::engine("row count exceeds usize::MAX"))
+        let mut conn = self.lock_conn()?;
+        checked_read(&mut conn, &req.template, req.relations, |conn| {
+            let count = exec_scalar_u64_on_conn(conn, &artifact, req.relations, &req.params)?;
+            usize::try_from(count).map_err(|_| StorageError::engine("row count exceeds usize::MAX"))
+        })
     }
 
     fn query_exists_sync(&self, req: PhysicalRequest<'_>) -> Result<bool, StorageError> {
         let (artifact, _) =
             compile_cached_sqlite(&req.template).map_err(StorageError::unsupported)?;
-        let conn = self.lock_conn()?;
-        let exists = exec_scalar_u64_on_conn(&conn, &artifact, req.relations, &req.params)?;
-        Ok(exists != 0)
+        let mut conn = self.lock_conn()?;
+        checked_read(&mut conn, &req.template, req.relations, |conn| {
+            let exists = exec_scalar_u64_on_conn(conn, &artifact, req.relations, &req.params)?;
+            Ok(exists != 0)
+        })
     }
 
     fn open_cursor_sync<'a>(
@@ -532,7 +570,12 @@ impl SyncDriver for SqliteDriver<linqr::SyncAdapter> {
             req.exact_output_total,
         )?;
         let cursor = SqliteCursor::new(self);
-        let first = cursor.driver.lock_conn()?.open(cursor.key(), reader)?;
+        let first = {
+            let mut conn = cursor.driver.lock_conn()?;
+            checked_read(&mut conn, &req.template, req.relations, |session| {
+                session.open(cursor.key(), reader)
+            })?
+        };
         Ok(cursor.started(first))
     }
 }
@@ -548,9 +591,11 @@ impl AsyncDriver<'static> for SqliteDriver {
         _exact_output_total: bool,
     ) -> BoxFuture<'static, Result<Vec<Vec<Scalar>>, StorageError>> {
         self.dispatch_async(move |conn| {
-            let (artifact, _) =
-                compile_cached_sqlite(&template).map_err(StorageError::unsupported)?;
-            exec_scalar_rows_on_conn(conn, &artifact, &relations, &params)
+            checked_read(conn, &template, &relations, |conn| {
+                let (artifact, _) =
+                    compile_cached_sqlite(&template).map_err(StorageError::unsupported)?;
+                exec_scalar_rows_on_conn(conn, &artifact, &relations, &params)
+            })
         })
     }
 
@@ -562,9 +607,11 @@ impl AsyncDriver<'static> for SqliteDriver {
         _exact_output_total: bool,
     ) -> BoxFuture<'static, Result<Vec<Out>, StorageError>> {
         self.dispatch_async(move |conn| {
-            let (artifact, _) =
-                compile_cached_sqlite(&template).map_err(StorageError::unsupported)?;
-            exec_decoded_rows_on_conn(conn, &artifact, &relations, &params)
+            checked_read(conn, &template, &relations, |conn| {
+                let (artifact, _) =
+                    compile_cached_sqlite(&template).map_err(StorageError::unsupported)?;
+                exec_decoded_rows_on_conn(conn, &artifact, &relations, &params)
+            })
         })
     }
 
@@ -575,10 +622,13 @@ impl AsyncDriver<'static> for SqliteDriver {
         relations: Vec<String>,
     ) -> BoxFuture<'static, Result<usize, StorageError>> {
         self.dispatch_async(move |conn| {
-            let (artifact, _) =
-                compile_cached_sqlite(&template).map_err(StorageError::unsupported)?;
-            let count = exec_scalar_u64_on_conn(conn, &artifact, &relations, &params)?;
-            usize::try_from(count).map_err(|_| StorageError::engine("row count exceeds usize::MAX"))
+            checked_read(conn, &template, &relations, |conn| {
+                let (artifact, _) =
+                    compile_cached_sqlite(&template).map_err(StorageError::unsupported)?;
+                let count = exec_scalar_u64_on_conn(conn, &artifact, &relations, &params)?;
+                usize::try_from(count)
+                    .map_err(|_| StorageError::engine("row count exceeds usize::MAX"))
+            })
         })
     }
 
@@ -589,10 +639,12 @@ impl AsyncDriver<'static> for SqliteDriver {
         relations: Vec<String>,
     ) -> BoxFuture<'static, Result<bool, StorageError>> {
         self.dispatch_async(move |conn| {
-            let (artifact, _) =
-                compile_cached_sqlite(&template).map_err(StorageError::unsupported)?;
-            let exists = exec_scalar_u64_on_conn(conn, &artifact, &relations, &params)?;
-            Ok(exists != 0)
+            checked_read(conn, &template, &relations, |conn| {
+                let (artifact, _) =
+                    compile_cached_sqlite(&template).map_err(StorageError::unsupported)?;
+                let exists = exec_scalar_u64_on_conn(conn, &artifact, &relations, &params)?;
+                Ok(exists != 0)
+            })
         })
     }
 
@@ -612,7 +664,11 @@ impl AsyncDriver<'static> for SqliteDriver {
             let key = cursor.key();
             let first = cursor
                 .driver
-                .submit(move |session| session.open(key, reader))?
+                .submit(move |session| {
+                    checked_read(session, &template, &relations, |session| {
+                        session.open(key, reader)
+                    })
+                })?
                 .await?;
             Ok(cursor.started(first))
         })
@@ -642,6 +698,7 @@ fn verify_sqlite_on_conn(
     table: &str,
 ) -> Result<(), StorageError> {
     use linqr_store::sql::{SqliteColumnInfo, verify_sqlite_catalog};
+    crate::catalog::check(conn, table, schema, false)?;
     let quoted = quote_ident(table);
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_xinfo({quoted})"))

@@ -43,6 +43,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Logical schema checks
+
+Managed files store a versioned logical descriptor in Arrow schema metadata.
+The driver checks it before pruning, footer counts, append and replacement.
+For an untagged file or batch, explicitly declare the verified mapping with
+`register_parquet_file::<T>`, `register_parquet_bytes::<T>` or
+`register_record_batches::<T>`. That mapping cannot override an embedded
+descriptor. A legacy file can be registered under a separate name and copied
+to a fresh managed dataset after validation.
+
 ## Documentation
 
 [API docs](https://docs.rs/linqr-parquet) · [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) · [Conformance matrix](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md#conformance-matrix)

@@ -74,6 +74,11 @@ pub fn arrow_type_for(ty: ColType) -> Result<DataType, StorageError> {
     })
 }
 
+pub(crate) const FINGERPRINT: &str = "linqr.schema";
+pub(crate) fn descriptor(schema: &Schema) -> Result<String, StorageError> {
+    linqr_store::schema_fingerprint(schema, "parquet/arrow/1", parquet_column_name)
+}
+
 /// Builds the canonical [`ArrowSchema`] for a LinqR [`Schema`].
 pub fn arrow_schema_for(schema: &'static Schema) -> Result<Arc<ArrowSchema>, StorageError> {
     let fields: Vec<ArrowField> = schema
@@ -87,7 +92,10 @@ pub fn arrow_schema_for(schema: &'static Schema) -> Result<Arc<ArrowSchema>, Sto
             ))
         })
         .collect::<Result<_, StorageError>>()?;
-    Ok(Arc::new(ArrowSchema::new(fields)))
+    Ok(Arc::new(ArrowSchema::new_with_metadata(
+        fields,
+        [(FINGERPRINT.to_owned(), descriptor(schema)?)],
+    )))
 }
 
 /// Converts typed entities `rows` into an Arrow [`RecordBatch`], validating every cell.

@@ -91,11 +91,38 @@ pub struct ParquetScanStats {
 #[derive(Clone)]
 enum DatasetSource {
     /// One or more Snappy-compressed Parquet payloads held in memory.
-    MemoryParquet(Vec<Bytes>),
+    MemoryParquet(Vec<Bytes>, &'static Schema),
+    ExternalBytes(Bytes, &'static Schema),
     /// External or directory-backed `.parquet` file path on disk.
-    File(PathBuf),
+    File(PathBuf, Option<&'static Schema>),
     /// In-memory Arrow `RecordBatch`es registered directly without Parquet serialization.
-    RecordBatches(Vec<RecordBatch>),
+    RecordBatches(Vec<RecordBatch>, &'static Schema),
+}
+
+fn mismatch() -> StorageError {
+    StorageError::unsupported(ParquetRefusal::UnsupportedType(
+        "missing or incompatible logical Parquet schema".into(),
+    ))
+}
+
+fn check_mapping(actual: &Schema, expected: &Schema) -> Result<(), StorageError> {
+    if !std::ptr::eq(actual, expected) && codec::descriptor(actual)? != codec::descriptor(expected)?
+    {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+fn check_metadata(
+    arrow: &arrow_schema::Schema,
+    expected: &Schema,
+    external: bool,
+) -> Result<(), StorageError> {
+    match arrow.metadata().get(codec::FINGERPRINT) {
+        None if external => Ok(()),
+        Some(actual) if *actual == codec::descriptor(expected)? => Ok(()),
+        _ => Err(mismatch()),
+    }
 }
 
 struct StoreState {
@@ -200,13 +227,37 @@ impl ParquetDriver {
 
     /// Clears all rows from `T`'s default dataset.
     pub fn clear<T: Queryable>(&self) -> Result<(), StorageError> {
-        self.clear_named(&dataset_name(T::schema()))
+        self.remove_dataset(&dataset_name(T::schema()), Some(T::schema()))
     }
 
     /// Remove the managed file and forget the binding only after successful deletion.
     pub fn clear_named(&self, name: &str) -> Result<(), StorageError> {
+        self.remove_dataset(name, None)
+    }
+
+    fn remove_dataset(&self, name: &str, expected: Option<&Schema>) -> Result<(), StorageError> {
         let _write = self.lock_writes();
         let dir = self.lock().dir.clone();
+        if let Some(schema) = expected {
+            if let Some(result) = self.resolve_source(name, |source| match source {
+                DatasetSource::MemoryParquet(_, mapped)
+                | DatasetSource::ExternalBytes(_, mapped)
+                | DatasetSource::RecordBatches(_, mapped)
+                | DatasetSource::File(_, Some(mapped)) => check_mapping(mapped, schema),
+                DatasetSource::File(_, None) => Ok(()),
+            }) {
+                result?;
+            }
+            if let Some(dir) = &dir {
+                let path = dir.join(format!("{name}.parquet"));
+                if path.try_exists().map_err(io_error)? {
+                    let file = File::open(path).map_err(io_error)?;
+                    let footer =
+                        ArrowReaderMetadata::load(&file, Default::default()).map_err(invalid)?;
+                    check_metadata(footer.schema(), schema, false)?;
+                }
+            }
+        }
         if let Some(dir) = dir {
             match std::fs::remove_file(dir.join(format!("{name}.parquet"))) {
                 Ok(()) => (),
@@ -219,30 +270,41 @@ impl ParquetDriver {
     }
 
     /// Registers an existing `.parquet` file on disk under `name` without copying it.
-    pub fn register_parquet_file(&self, name: impl Into<String>, path: impl Into<PathBuf>) {
+    pub fn register_parquet_file<T: Queryable>(
+        &self,
+        name: impl Into<String>,
+        path: impl Into<PathBuf>,
+    ) {
         let _write = self.lock_writes();
         let mut guard = self.lock();
-        guard
-            .datasets
-            .insert(name.into(), DatasetSource::File(path.into()));
+        guard.datasets.insert(
+            name.into(),
+            DatasetSource::File(path.into(), Some(T::schema())),
+        );
     }
 
     /// Registers raw Parquet file bytes in memory under `name`.
-    pub fn register_parquet_bytes(&self, name: impl Into<String>, bytes: Bytes) {
+    pub fn register_parquet_bytes<T: Queryable>(&self, name: impl Into<String>, bytes: Bytes) {
         let _write = self.lock_writes();
         let mut guard = self.lock();
-        guard
-            .datasets
-            .insert(name.into(), DatasetSource::MemoryParquet(vec![bytes]));
+        guard.datasets.insert(
+            name.into(),
+            DatasetSource::ExternalBytes(bytes, T::schema()),
+        );
     }
 
     /// Registers Arrow `RecordBatch`es directly under `name`.
-    pub fn register_record_batches(&self, name: impl Into<String>, batches: Vec<RecordBatch>) {
+    pub fn register_record_batches<T: Queryable>(
+        &self,
+        name: impl Into<String>,
+        batches: Vec<RecordBatch>,
+    ) {
         let _write = self.lock_writes();
         let mut guard = self.lock();
-        guard
-            .datasets
-            .insert(name.into(), DatasetSource::RecordBatches(batches));
+        guard.datasets.insert(
+            name.into(),
+            DatasetSource::RecordBatches(batches, T::schema()),
+        );
     }
 
     /// Returns cumulative row-group and column pruning counters recorded by this store.
@@ -278,10 +340,11 @@ impl ParquetDriver {
         let _write = self.lock_writes();
         let (dir, row_group_size) = {
             let guard = self.lock();
-            let managed = match (&guard.dir, guard.datasets.get(name)) {
-                (_, None) | (None, Some(DatasetSource::MemoryParquet(_))) => true,
-                (Some(dir), Some(DatasetSource::File(path))) => {
-                    *path == dir.join(format!("{name}.parquet"))
+            let managed = match guard.datasets.get(name) {
+                None | Some(DatasetSource::File(_, None)) => true,
+                Some(DatasetSource::MemoryParquet(_, schema)) => {
+                    check_mapping(schema, T::schema())?;
+                    true
                 }
                 _ => false,
             };
@@ -296,19 +359,22 @@ impl ParquetDriver {
         if let Some(dir) = dir {
             let path = dir.join(format!("{name}.parquet"));
             let mut batches = Vec::new();
-            if !replace && path.try_exists().map_err(io_error)? {
+            if path.try_exists().map_err(io_error)? {
                 let file = File::open(&path)
                     .map_err(|e| StorageError::engine(ParquetRefusal::Io(e.to_string())))?;
                 let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| {
                     StorageError::engine(ParquetRefusal::InvalidParquet(e.to_string()))
                 })?;
-                let reader = builder.build().map_err(|e| {
-                    StorageError::engine(ParquetRefusal::InvalidParquet(e.to_string()))
-                })?;
-                for existing in reader {
-                    batches.push(existing.map_err(|e| {
+                check_metadata(builder.schema(), T::schema(), false)?;
+                if !replace {
+                    let reader = builder.build().map_err(|e| {
                         StorageError::engine(ParquetRefusal::InvalidParquet(e.to_string()))
-                    })?);
+                    })?;
+                    for existing in reader {
+                        batches.push(existing.map_err(|e| {
+                            StorageError::engine(ParquetRefusal::InvalidParquet(e.to_string()))
+                        })?);
+                    }
                 }
             }
             batches.push(batch);
@@ -321,21 +387,23 @@ impl ParquetDriver {
             let mut guard = self.lock();
             guard
                 .datasets
-                .insert(name.to_owned(), DatasetSource::File(path));
+                .insert(name.to_owned(), DatasetSource::File(path, None));
         } else {
             let bytes = batches_to_parquet_bytes(arrow_schema, &[batch], row_group_size)?;
             let mut guard = self.lock();
             if replace {
-                guard
-                    .datasets
-                    .insert(name.to_owned(), DatasetSource::MemoryParquet(vec![bytes]));
+                guard.datasets.insert(
+                    name.to_owned(),
+                    DatasetSource::MemoryParquet(vec![bytes], T::schema()),
+                );
             } else {
                 match guard.datasets.get_mut(name) {
-                    Some(DatasetSource::MemoryParquet(parts)) => parts.push(bytes),
+                    Some(DatasetSource::MemoryParquet(parts, _)) => parts.push(bytes),
                     _ => {
-                        guard
-                            .datasets
-                            .insert(name.to_owned(), DatasetSource::MemoryParquet(vec![bytes]));
+                        guard.datasets.insert(
+                            name.to_owned(),
+                            DatasetSource::MemoryParquet(vec![bytes], T::schema()),
+                        );
                     }
                 }
             }
@@ -351,7 +419,7 @@ impl ParquetDriver {
         if let Some(dir) = &guard.dir {
             let path = dir.join(format!("{name}.parquet"));
             if path.exists() {
-                return Some(visit(&DatasetSource::File(path)));
+                return Some(visit(&DatasetSource::File(path, None)));
             }
         }
         None
@@ -368,9 +436,11 @@ impl ParquetDriver {
         &self,
         source: impl Fn() -> Result<R, StorageError> + Send + 'static,
         rel_plan: Arc<RelationColumnPlan>,
+        external: bool,
         params: &[Scalar],
     ) -> Result<Rows, StorageError> {
         let footer = ArrowReaderMetadata::load(&source()?, Default::default()).map_err(invalid)?;
+        check_metadata(footer.schema(), rel_plan.schema, external)?;
         let metadata = footer.metadata();
         let schema = rel_plan.schema;
         let parquet_schema = metadata.file_metadata().schema_descr();
@@ -764,7 +834,7 @@ impl DriverBase for ParquetDriver {
         let mut steps = Vec::new();
         for (rel, name) in plan.relations.iter().zip(req.relations) {
             let Some(arrow) = self.resolve_source(name, |source| {
-                matches!(source, DatasetSource::RecordBatches(_))
+                matches!(source, DatasetSource::RecordBatches(..))
             }) else {
                 steps.push(PlanStep::new("EMPTY", StepKind::Other));
                 continue;
@@ -810,28 +880,42 @@ impl InputDriver for ParquetDriver {
                 let rel = Arc::new(rel.clone());
                 Ok(match self.resolve_source(name, Clone::clone) {
                     None => Box::new(std::iter::empty()) as Rows,
-                    Some(DatasetSource::RecordBatches(batches)) => {
+                    Some(DatasetSource::RecordBatches(batches, mapped)) => {
+                        check_mapping(mapped, rel.schema)?;
+                        for batch in &batches {
+                            check_metadata(batch.schema().as_ref(), rel.schema, true)?;
+                        }
                         self.lock().stats.row_groups_total += batches.len() as u64;
                         Box::new(batches.into_iter().flat_map(move |batch| {
                             driver.visit(&rel);
                             rows_or_error(batch_rows(batch, rel.clone()))
                         }))
                     }
-                    Some(DatasetSource::MemoryParquet(parts)) => {
+                    Some(DatasetSource::ExternalBytes(bytes, mapped)) => {
+                        check_mapping(mapped, rel.schema)?;
+                        driver.parquet_rows(move || Ok(bytes.clone()), rel, true, &req.params)?
+                    }
+                    Some(DatasetSource::MemoryParquet(parts, mapped)) => {
+                        check_mapping(mapped, rel.schema)?;
                         let params = req.params.to_vec();
                         Box::new(parts.into_iter().flat_map(move |bytes| {
                             rows_or_error(driver.parquet_rows(
                                 move || Ok(bytes.clone()),
                                 rel.clone(),
+                                false,
                                 &params,
                             ))
                         }))
                     }
-                    Some(DatasetSource::File(path)) => {
+                    Some(DatasetSource::File(path, mapped)) => {
+                        if let Some(schema) = mapped {
+                            check_mapping(schema, rel.schema)?;
+                        }
                         let file = File::open(path).map_err(io_error)?;
                         driver.parquet_rows(
                             move || file.try_clone().map_err(io_error),
                             rel,
+                            mapped.is_some(),
                             &req.params,
                         )?
                     }

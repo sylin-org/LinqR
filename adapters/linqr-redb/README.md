@@ -46,6 +46,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Logical schema checks
+
+The reserved `_linqr_schemas` table stores the versioned row layout, value
+domains and key order in the same transaction as the bucket. A mismatched or
+missing binding fails before a key lookup, count, append or replacement.
+For an untagged native or legacy bucket, independently verify its contents
+and key encoding before calling `db.assert_schema::<T>(name)?` once.
+An existing descriptor cannot be overwritten by this assertion.
+`clear_named` removes the bucket and its binding together.
+
 ## Documentation
 
 [API docs](https://docs.rs/linqr-redb) · [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) · [Conformance matrix](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md#conformance-matrix)

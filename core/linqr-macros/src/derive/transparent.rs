@@ -252,6 +252,7 @@ pub(super) fn transparent_struct(input: &DeriveInput) -> Result<Ts> {
             const VALIDATES: bool = <#inner as #root::entity::ColumnType>::VALIDATES;
             const COL: #root::entity::ColType = <#inner as #root::entity::ColumnType>::COL;
             const DOMAIN: #root::entity::ScalarDomain = <#inner as #root::entity::ColumnType>::DOMAIN;
+            const ELEMENT_DOMAIN: ::core::option::Option<#root::entity::ScalarDomain> = <#inner as #root::entity::ColumnType>::ELEMENT_DOMAIN;
             const NULLABLE: bool = <#inner as #root::entity::ColumnType>::NULLABLE;
             const VARIANTS: ::core::option::Option<&'static [&'static str]> =
                 <#inner as #root::entity::ColumnType>::VARIANTS;

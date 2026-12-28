@@ -255,7 +255,7 @@ fn directory_persistence_external_parquet_files_and_record_batches_work() {
 
     // 2. Registering an external .parquet file directly on an in-memory store.
     let mem = Parquet::in_memory();
-    mem.register_parquet_file("ext_items", tmp.path().join("items.parquet"));
+    mem.register_parquet_file::<Item>("ext_items", tmp.path().join("items.parquet"));
     let count = mem
         .dataset_named::<Item>("ext_items")
         .query(|i| i.label.starts_with("a"))
@@ -276,7 +276,7 @@ fn directory_persistence_external_parquet_files_and_record_batches_work() {
         ],
     )
     .unwrap();
-    mem.register_record_batches("live_batch", vec![batch]);
+    mem.register_record_batches::<Item>("live_batch", vec![batch]);
     let explanation = mem
         .dataset_named::<Item>("live_batch")
         .query(|i| i.id >= 20)
@@ -305,7 +305,7 @@ fn pruning_and_limits_stop_before_unreached_decode_errors() {
     // A missing output column only matters if a row group survives pruning.
     let bytes =
         codec::batches_to_parquet_bytes(batch.schema(), std::slice::from_ref(&batch), 2).unwrap();
-    mem.register_parquet_bytes("ids_only", bytes);
+    mem.register_parquet_bytes::<Item>("ids_only", bytes);
     let partial = mem.dataset_named::<Item>("ids_only");
     mem.reset_scan_stats();
     assert!(
@@ -327,7 +327,7 @@ fn pruning_and_limits_stop_before_unreached_decode_errors() {
     );
 
     // One Arrow batch, with an invalid value after the requested prefix.
-    mem.register_record_batches("nullable_ids", vec![batch]);
+    mem.register_record_batches::<Item>("nullable_ids", vec![batch]);
     let items = mem.dataset_named::<Item>("nullable_ids");
     assert_eq!(items.take(1).select(|i| i.id).all().unwrap(), vec![7]);
     assert!(items.select(|i| i.id).all().is_err());
@@ -347,7 +347,7 @@ fn rejected_skipped_and_unselected_cells_in_one_batch_are_not_converted() {
         ),
     ])
     .unwrap();
-    db.register_record_batches("items", vec![batch]);
+    db.register_record_batches::<Item>("items", vec![batch]);
     let items = db.dataset_named::<Item>("items");
     assert_eq!(
         items
@@ -564,7 +564,7 @@ fn external_append_and_failed_clear_preserve_the_binding() {
     disk.insert_named("source", &[item(1)]).unwrap();
     let memory = Parquet::in_memory();
     for db in [&memory, &disk] {
-        db.register_parquet_file("ext", tmp.path().join("source.parquet"));
+        db.register_parquet_file::<Item>("ext", tmp.path().join("source.parquet"));
         assert!(db.insert_named("ext", &[item(2)]).unwrap_err().is_refusal());
         assert_eq!(db.dataset_named::<Item>("ext").all().unwrap(), [item(1)]);
     }
@@ -604,4 +604,67 @@ fn concurrent_directory_appends_keep_every_row() {
         db.dataset::<Item>().order_by(|r| r.id).all().unwrap(),
         (0..8).map(item).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn logical_binding_precedes_pruning_and_footer_counts() {
+    #[derive(Queryable)]
+    struct Narrow {
+        id: i32,
+        label: String,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    Parquet::open_dir(dir.path())
+        .unwrap()
+        .insert_named("data", &[item(1)])
+        .unwrap();
+    let disk = Parquet::open_dir(dir.path()).unwrap();
+    let mem = Parquet::in_memory();
+    mem.insert_named("data", &[item(1)]).unwrap();
+    for db in [&mem, &disk] {
+        assert!(
+            db.dataset_named::<Narrow>("data")
+                .count()
+                .unwrap_err()
+                .is_refusal()
+        );
+        assert!(
+            db.insert_named(
+                "data",
+                &[Narrow {
+                    id: 2,
+                    label: String::new()
+                }]
+            )
+            .unwrap_err()
+            .is_refusal()
+        );
+        assert!(
+            db.replace_named::<Narrow>("data", &[])
+                .unwrap_err()
+                .is_refusal()
+        );
+        assert_eq!(db.dataset_named::<Item>("data").all().unwrap(), [item(1)]);
+    }
+    mem.register_parquet_file::<Narrow>("wrong", dir.path().join("data.parquet"));
+    assert!(
+        mem.dataset_named::<Narrow>("wrong")
+            .query(|r| r.id > 100)
+            .count()
+            .unwrap_err()
+            .is_refusal()
+    );
+    let raw = RecordBatch::try_from_iter([(
+        "id",
+        Arc::new(Int32Array::from(vec![1])) as arrow_array::ArrayRef,
+    )])
+    .unwrap();
+    mem.register_record_batches::<Item>("raw", vec![raw]);
+    assert!(
+        mem.dataset_named::<Narrow>("raw")
+            .count()
+            .unwrap_err()
+            .is_refusal()
+    );
+    assert_eq!(mem.dataset_named::<Item>("raw").count().unwrap(), 1);
 }

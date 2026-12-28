@@ -339,3 +339,131 @@ async fn repeated_history_keys_keep_secondary_order_and_refuse_seek() -> anyhow:
     );
     Ok(())
 }
+
+#[test]
+fn matching_sqlite_affinity_does_not_prove_compatibility() -> anyhow::Result<()> {
+    #[derive(Queryable)]
+    struct Flag {
+        id: i64,
+        value: bool,
+    }
+    #[derive(Queryable)]
+    struct Narrow {
+        id: i64,
+        value: i32,
+    }
+    #[derive(Queryable)]
+    struct ChangedKey {
+        id: i64,
+        #[linqr(key)]
+        value: i64,
+    }
+    #[derive(Queryable)]
+    struct WrongUpgrade {
+        id: i64,
+        value: bool,
+        extra: Option<String>,
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("readings.sqlite");
+    {
+        let db = Sqlite::open(&path)?.blocking();
+        db.open_history::<Reading>("readings", Unbounded)?
+            .append(&[Reading { id: 1, value: 1 }, Reading { id: 2, value: 0 }])?;
+        db.create_table_named::<Reading>("live")?;
+        db.insert_named("live", &[Reading { id: 1, value: 1 }])?;
+    }
+    let db = Sqlite::open(&path)?.blocking();
+    assert_history_refusal(db.open_history_readonly::<Flag>("READINGS"));
+    assert_history_refusal(db.open_history::<Narrow>("readings", MaxRows(1)));
+    assert_history_refusal(db.open_history::<ChangedKey>("readings", Unbounded));
+    assert_history_refusal(db.open_history_with_policy::<WrongUpgrade>(
+        "readings",
+        MaxRows(1),
+        AdditiveNullable,
+    ));
+    assert_history_refusal(db.table_named::<Flag>("readings").count());
+    let wrong = db.table_named::<Flag>("live");
+    assert_history_refusal(wrong.all());
+    assert_history_refusal(wrong.verify());
+    assert_history_refusal(db.insert_named("live", &[Flag { id: 2, value: true }]));
+    assert_history_refusal(db.replace_rows_named::<Flag>("live", &[]));
+    assert_eq!(db.table_named::<Reading>("live").count()?, 1);
+    let history = db.open_history_readonly::<Reading>("readings")?;
+    assert_eq!(history.count()?, 2);
+    assert_eq!(history.latest_sequence()?, Some(2));
+    Ok(())
+}
+
+#[test]
+fn enum_order_array_domains_and_renamed_paths_survive_reopen() -> anyhow::Result<()> {
+    #[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq)]
+    enum Original {
+        Pending,
+        Done,
+    }
+    #[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq)]
+    enum Reversed {
+        Done,
+        Pending,
+    }
+    #[derive(Queryable)]
+    struct Event {
+        id: i64,
+        state: Original,
+        nums: Vec<i32>,
+    }
+    #[derive(Queryable)]
+    struct Reordered {
+        id: i64,
+        state: Reversed,
+        nums: Vec<i32>,
+    }
+    #[derive(Queryable)]
+    struct Wider {
+        id: i64,
+        state: Original,
+        nums: Vec<i64>,
+    }
+    #[relational(table = "events")]
+    #[derive(Queryable)]
+    struct Renamed {
+        id: i64,
+        #[relational(column = "state")]
+        stage: Original,
+        nums: Vec<i32>,
+    }
+    let db = Sqlite::in_memory()?.blocking();
+    let h = db.open_history::<Event>("events", Unbounded)?;
+    h.append(&[Event {
+        id: 1,
+        state: Original::Done,
+        nums: vec![1],
+    }])?;
+    assert_history_refusal(db.open_history_readonly::<Reordered>("events"));
+    assert_history_refusal(db.open_history_readonly::<Wider>("events"));
+    assert_history_refusal(db.open_history_readonly::<Renamed>("events"));
+    assert_eq!(h.count()?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_handles_and_missing_descriptors_fail_closed() -> anyhow::Result<()> {
+    let db = Sqlite::in_memory()?;
+    let old = db.open_history::<Reading>("log", Unbounded)?;
+    old.append(&[Reading { id: 1, value: 1 }])?;
+    let old_table = old.table();
+    let new = db.open_history_with_policy::<Extended>("log", Unbounded, AdditiveNullable)?;
+    assert_history_refusal(old.append(&[Reading { id: 2, value: 2 }]));
+    assert_history_refusal(old.count());
+    assert_history_refusal(old_table.count().await);
+    assert_history_refusal(old_table.all().await);
+    assert_eq!(new.count()?, 1);
+    db.execute_batch("DELETE FROM _linqr_schemas WHERE dataset='log'")?;
+    assert_history_refusal(new.table().all().await);
+    assert_history_refusal(db.open_history::<Extended>("log", Unbounded));
+    db.execute_batch("CREATE TABLE legacy (_linqr_seq INTEGER PRIMARY KEY AUTOINCREMENT, id INTEGER NOT NULL,value INTEGER NOT NULL)")?;
+    assert_history_refusal(db.open_history::<Reading>("legacy", Unbounded));
+    assert_history_refusal(db.open_history_readonly::<Reading>("legacy"));
+    Ok(())
+}

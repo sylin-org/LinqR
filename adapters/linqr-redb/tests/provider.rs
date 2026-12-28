@@ -87,7 +87,15 @@ fn a_count_never_opens_a_value_and_only_reached_cells_are_decoded() {
             .insert(&[1u8][..], value)
             .unwrap();
         txn.commit().unwrap();
-        Redb::from_database(db)
+        let db = Redb::from_database(db);
+        assert!(
+            db.table_named::<Event>("events")
+                .count()
+                .unwrap_err()
+                .is_refusal()
+        );
+        db.assert_schema::<Event>("events").unwrap();
+        db
     };
     assert_eq!(
         fixture(&[]).table_named::<Event>("events").count().unwrap(),
@@ -513,4 +521,48 @@ fn reopening_a_keyless_bucket_appends_to_existing_rows() {
     let db = Redb::open(&path).unwrap();
     db.insert(&rows[3..]).unwrap();
     assert_eq!(db.table::<Visit>().all().unwrap(), rows);
+}
+
+#[test]
+fn logical_schema_is_checked_before_key_lookup_or_replacement() {
+    #[derive(Queryable)]
+    struct Original {
+        id: i64,
+        value: i64,
+    }
+    #[derive(Queryable)]
+    struct Narrow {
+        id: i64,
+        value: i32,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("logical.redb");
+    Redb::open(&path)
+        .unwrap()
+        .insert_named("data", &[Original { id: 1, value: 1 }])
+        .unwrap();
+    let db = Redb::open(&path).unwrap();
+    assert!(
+        db.table_named::<Narrow>("data")
+            .query(|r| r.id == 2)
+            .count()
+            .unwrap_err()
+            .is_refusal()
+    );
+    assert!(db.assert_schema::<Narrow>("data").unwrap_err().is_refusal());
+    assert!(
+        db.replace_named::<Narrow>("data", &[])
+            .unwrap_err()
+            .is_refusal()
+    );
+    assert!(
+        db.insert_named("data", &[Narrow { id: 2, value: 2 }])
+            .unwrap_err()
+            .is_refusal()
+    );
+    assert_eq!(db.table_named::<Original>("data").count().unwrap(), 1);
+    db.clear_named("data").unwrap();
+    db.insert_named("data", &[Narrow { id: 1, value: 1 }])
+        .unwrap();
+    assert!(db.table_named::<Original>("data").count().is_err());
 }

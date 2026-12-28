@@ -16,6 +16,8 @@ pub trait ColumnType: Sized + 'static {
     const COL: ColType;
     /// Exact non-null value domain for this Rust type.
     const DOMAIN: ScalarDomain = ScalarDomain::Custom;
+    /// Exact element domain when the column is a homogeneous array.
+    const ELEMENT_DOMAIN: Option<ScalarDomain> = None;
     /// Whether this column permits `None` / null values.
     const NULLABLE: bool = false;
     /// Variant names in declaration order for unit-enum columns, or `None` otherwise.
@@ -426,6 +428,7 @@ impl<T: ColumnType> ColumnType for Option<T> {
     const VALIDATES: bool = T::VALIDATES;
     const COL: ColType = T::COL;
     const DOMAIN: ScalarDomain = T::DOMAIN;
+    const ELEMENT_DOMAIN: Option<ScalarDomain> = T::ELEMENT_DOMAIN;
     const NULLABLE: bool = true;
     const VARIANTS: Option<&'static [&'static str]> = T::VARIANTS;
     #[inline]
@@ -483,6 +486,7 @@ impl<T: ArrayElem> ColumnType for Vec<T> {
     const VALIDATES: bool = T::VALIDATES;
     const COL: ColType = ColType::Array(T::ELEM_COL);
     const DOMAIN: ScalarDomain = ScalarDomain::Array(T::ELEM_COL);
+    const ELEMENT_DOMAIN: Option<ScalarDomain> = Some(T::DOMAIN);
     const VARIANTS: Option<&'static [&'static str]> = T::VARIANTS;
 
     #[inline]

@@ -258,6 +258,7 @@ pub fn leaf_column<C: ColumnType>(prefix: &[&'static str], name: &'static str) -
         path,
         ty: C::COL,
         domain: C::DOMAIN,
+        element_domain: C::ELEMENT_DOMAIN,
         nullable: C::NULLABLE,
         required_in: None,
         validates: C::VALIDATES,

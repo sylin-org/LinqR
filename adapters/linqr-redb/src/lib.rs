@@ -23,7 +23,7 @@ use codec::{Entry, encode_entity};
 use linqr::Queryable;
 use linqr_store::{EvalError, InputDriver, InputRow, InputRows, Scalar, Schema};
 
-use redb::{Database, ReadableTable, TableDefinition};
+use redb::{Database, ReadableTable, TableDefinition, TableHandle};
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
@@ -135,7 +135,55 @@ impl Redb {
     }
 }
 
+const SCHEMAS: TableDefinition<'static, &str, &str> = TableDefinition::new("_linqr_schemas");
+
+fn descriptor(schema: &Schema) -> Result<String, StorageError> {
+    linqr_store::schema_fingerprint(schema, "redb/frames-key-order/1", |col| col.path.join("."))
+}
+fn mismatch() -> StorageError {
+    StorageError::unsupported(RedbRefusal::UnsupportedType(
+        "missing or incompatible logical Redb schema".into(),
+    ))
+}
+
+fn bind(
+    txn: &redb::WriteTransaction,
+    name: &str,
+    schema: &Schema,
+    adopt: bool,
+) -> Result<(), StorageError> {
+    if name == SCHEMAS.name() {
+        return Err(mismatch());
+    }
+    let expected = descriptor(schema)?;
+    let mut catalog = txn.open_table(SCHEMAS).map_err(redb_err)?;
+    if let Some(actual) = catalog.get(name).map_err(redb_err)? {
+        return if actual.value() == expected {
+            Ok(())
+        } else {
+            Err(mismatch())
+        };
+    }
+    let exists = txn
+        .list_tables()
+        .map_err(redb_err)?
+        .any(|t| t.name() == name);
+    if exists != adopt {
+        return Err(mismatch());
+    }
+    catalog.insert(name, expected.as_str()).map_err(redb_err)?;
+    Ok(())
+}
+
 impl RedbDriver {
+    /// Assert the encoding of an existing native or legacy bucket after independently
+    /// checking its contents and key order. Cannot overwrite a recorded binding.
+    pub fn assert_schema<T: Queryable>(&self, name: &str) -> Result<(), StorageError> {
+        let txn = self.inner.db.begin_write().map_err(redb_err)?;
+        bind(&txn, name, T::schema(), true)?;
+        txn.commit().map_err(redb_err)
+    }
+
     /// Appends or upserts `rows` into `T`'s default bucket ([`bucket_name`]).
     pub fn insert<T: Queryable>(&self, rows: &[T]) -> Result<(), StorageError> {
         self.insert_named(&bucket_name(T::schema()), rows)
@@ -158,15 +206,30 @@ impl RedbDriver {
 
     /// Removes all rows from `T`'s default bucket.
     pub fn clear<T: Queryable>(&self) -> Result<(), StorageError> {
-        self.clear_named(&bucket_name(T::schema()))
+        self.remove_bucket(&bucket_name(T::schema()), Some(T::schema()))
     }
 
     /// Removes all rows from the named bucket.
     pub fn clear_named(&self, name: &str) -> Result<(), StorageError> {
+        self.remove_bucket(name, None)
+    }
+
+    fn remove_bucket(&self, name: &str, schema: Option<&Schema>) -> Result<(), StorageError> {
         let write_txn = self.inner.db.begin_write().map_err(redb_err)?;
         {
             let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(name);
+            if name == SCHEMAS.name() {
+                return Err(mismatch());
+            }
+            if let Some(expected) = schema {
+                bind(&write_txn, name, expected, false)?;
+            }
             write_txn.delete_table(def).map_err(redb_err)?;
+            write_txn
+                .open_table(SCHEMAS)
+                .map_err(redb_err)?
+                .remove(name)
+                .map_err(redb_err)?;
         }
         write_txn.commit().map_err(redb_err)?;
         Ok(())
@@ -221,6 +284,7 @@ impl RedbDriver {
         let write_txn = self.inner.db.begin_write().map_err(redb_err)?;
         {
             let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(name);
+            bind(&write_txn, name, schema, false)?;
             if replace {
                 write_txn.delete_table(def).map_err(redb_err)?;
             }
@@ -339,6 +403,17 @@ impl InputDriver for RedbDriver {
                     }
                     Err(e) => return Err(redb_err(e)),
                 };
+                let catalog = txn.open_table(SCHEMAS).map_err(|e| match e {
+                    redb::TableError::TableDoesNotExist(_) => mismatch(),
+                    other => redb_err(other),
+                })?;
+                let actual = catalog
+                    .get(name.as_str())
+                    .map_err(redb_err)?
+                    .ok_or_else(mismatch)?;
+                if actual.value() != descriptor(rel.schema)? {
+                    return Err(mismatch());
+                }
                 let plan = plan.clone();
                 let slot = usize::from(rel.slot.0);
                 let access = rel.resolve(&req.params);

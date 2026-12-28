@@ -108,6 +108,23 @@ field gets one `ALTER TABLE … ADD COLUMN`. Those statements and the retention
 trim share a savepoint, so a failed trim also rolls back the schema change.
 After an upgrade, an older type will fail the schema check on reopen.
 
+## Logical schema checks
+
+The managed driver records a versioned logical descriptor in `_linqr_schemas`
+when it creates a table or history log. Keep this catalog with the database.
+Every typed read and write checks the binding. The descriptor includes the
+ordered paths and mapped names, exact scalar and array domains, enum order,
+units, optional parent boundaries, keys and codec version. Two columns that
+both use `INTEGER` can have incompatible logical types.
+
+History opens require this metadata. For a legacy log, use the verified old
+mapping to export rows in sequence order and append them to a new managed log.
+The new log assigns new sequence numbers. `AdditiveNullable` checks the entire
+stored prefix before adding fields and commits the descriptor, columns and
+retention together. Reopen handles after evolution. For caller-owned tables,
+`table_named::<T>` declares the mapping and `verify()` checks the physical catalog.
+Native SQL remains under the caller's control.
+
 ## Documentation
 
 [API docs](https://docs.rs/linqr-sqlite) · [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) ·
