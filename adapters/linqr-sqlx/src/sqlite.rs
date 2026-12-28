@@ -516,8 +516,7 @@ impl<'a> linqr_store::VerifySchema for SqlxSqliteDriver<'a> {
 
             let mut unique_indexes = Vec::new();
             if !columns.is_empty() && !schema.key.is_empty() {
-                let idx_sql =
-                    "SELECT name FROM pragma_index_list(?1) WHERE \"unique\" != 0 AND partial = 0";
+                let idx_sql = linqr_store::sql::SQLITE_UNIQUE_INDEXES;
                 let idx_rows = on_target!(self.target, |executor| {
                     sqlx::query(idx_sql)
                         .bind(&relation)
@@ -536,14 +535,11 @@ impl<'a> linqr_store::VerifySchema for SqlxSqliteDriver<'a> {
                             .await
                     })
                     .map_err(map_sqlx_error)?;
-                    let mut cols = Vec::new();
-                    for r in &ii_rows {
-                        if let Some(c) =
-                            r.try_get::<Option<String>, _>(0).map_err(map_sqlx_error)?
-                        {
-                            cols.push(c);
-                        }
-                    }
+                    let cols = ii_rows
+                        .iter()
+                        .map(|row| row.try_get::<String, _>(0))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(map_sqlx_error)?;
                     if !cols.is_empty() {
                         unique_indexes.push(cols);
                     }

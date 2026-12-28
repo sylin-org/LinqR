@@ -163,6 +163,15 @@ fn sqlite_collations(ddl: &str) -> std::collections::BTreeMap<String, String> {
     result
 }
 
+/// Return the names of unconditional unique indexes whose entire key is
+/// made of columns. An expression has no column name in index_info. Dropping
+/// just that term would incorrectly prove uniqueness of the remaining prefix.
+pub const SQLITE_UNIQUE_INDEXES: &str = r#"
+    SELECT i.name FROM pragma_index_list(?1) AS i
+    WHERE i."unique" != 0 AND i.partial = 0
+      AND NOT EXISTS (SELECT 1 FROM pragma_index_info(i.name) WHERE name IS NULL)
+"#;
+
 /// Validates live SQLite catalog metadata against `schema`, returning [`crate::SchemaDrift`] on mismatch.
 pub fn verify_sqlite_catalog(
     table: &str,

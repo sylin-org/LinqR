@@ -92,3 +92,53 @@ fn sqlx_sqlite_certifies_the_headless_subset() -> anyhow::Result<()> {
     assert_eq!(report.verified_capabilities, expected);
     Ok(())
 }
+
+#[tokio::test]
+async fn sqlite_verifiers_require_complete_unique_indexes() -> anyhow::Result<()> {
+    use linqr::prelude::*;
+    use linqr_store::SchemaDrift;
+
+    #[derive(Queryable)]
+    struct Item {
+        #[linqr(key)]
+        id: i64,
+        value: i64,
+    }
+    let file = tempfile::NamedTempFile::new()?;
+    let db = Sqlite::open(file.path())?.blocking();
+    db.execute_batch(
+        "CREATE TABLE mixed(id INTEGER NOT NULL, value INTEGER NOT NULL);
+         CREATE UNIQUE INDEX expr ON mixed(id, abs(value));
+         CREATE UNIQUE INDEX subset ON mixed(id) WHERE value > 0;
+         INSERT INTO mixed VALUES (1, 1), (1, -2);
+         CREATE TABLE plain(id INTEGER NOT NULL UNIQUE, value INTEGER NOT NULL);
+         CREATE UNIQUE INDEX other ON plain(abs(value), id);
+         CREATE TABLE pair(id INTEGER NOT NULL, value INTEGER NOT NULL, UNIQUE(value,id));",
+    )?;
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(file.path())
+                .read_only(true),
+        )
+        .await?;
+    let reader = SqlxSqlite::pool(&pool);
+    for name in ["plain", "pair", "mixed"] {
+        for result in [
+            db.table_named::<Item>(name).verify(),
+            reader.table_named::<Item>(name).verify().await,
+        ] {
+            if name == "plain" {
+                result?;
+            } else {
+                assert!(matches!(result.unwrap_err().reason::<SchemaDrift>(),
+                    Some(SchemaDrift::MissingUniqueKey { columns, .. }) if columns == &["id"]));
+            }
+        }
+    }
+    pool.close().await;
+    drop(db);
+    file.close()?;
+    Ok(())
+}

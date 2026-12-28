@@ -727,35 +727,22 @@ fn verify_sqlite_on_conn(
     let mut unique_indexes = Vec::new();
     if !columns.is_empty() && !schema.key.is_empty() {
         let mut idx_stmt = conn
-            .prepare(&format!("PRAGMA index_list({quoted})"))
+            .prepare(linqr_store::sql::SQLITE_UNIQUE_INDEXES)
             .map_err(engine)?;
-        let idx_names: Vec<String> = idx_stmt
-            .query_map([], |row| {
-                let name: String = row.get(1)?;
-                let unique: i64 = row.get(2)?;
-                let partial: i64 = row.get(4)?;
-                Ok((name, unique != 0 && partial == 0))
-            })
-            .map_err(engine)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(engine)?
-            .into_iter()
-            .filter_map(|(name, ok)| ok.then_some(name))
-            .collect();
+        let idx_names = idx_stmt
+            .query_map([table], |row| row.get::<_, String>(0))
+            .map_err(engine)?;
 
         for idx_name in idx_names {
-            let iq = quote_ident(&idx_name);
+            let iq = quote_ident(&idx_name.map_err(engine)?);
             let mut info_stmt = conn
                 .prepare(&format!("PRAGMA index_info({iq})"))
                 .map_err(engine)?;
             let cols: Vec<String> = info_stmt
-                .query_map([], |row| row.get::<_, Option<String>>(2))
+                .query_map([], |row| row.get(2))
                 .map_err(engine)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(engine)?
-                .into_iter()
-                .flatten()
-                .collect();
+                .collect::<Result<_, _>>()
+                .map_err(engine)?;
             if !cols.is_empty() {
                 unique_indexes.push(cols);
             }
