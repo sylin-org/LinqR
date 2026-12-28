@@ -76,9 +76,21 @@ mod arbitrary;
 #[cfg(feature = "proptest")]
 pub use arbitrary::{GeneratedRow, arbitrary_row};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[non_exhaustive]
-pub enum CapabilityTag {
+macro_rules! capabilities {
+    ($( $(#[$doc:meta])* $tag:ident, )+) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[non_exhaustive]
+        pub enum CapabilityTag {
+            $( $(#[$doc])* $tag, )+
+        }
+
+        impl CapabilityTag {
+            pub const ALL: &'static [Self] = &[$(Self::$tag),+];
+        }
+    };
+}
+
+capabilities! {
     BasicFilter,
     /// Membership consumes one bound list, including empty lists and nullable values.
     InSet,
@@ -168,59 +180,6 @@ pub enum CapabilityTag {
     AnalyticWindow,
 }
 
-impl CapabilityTag {
-    pub const ALL: &'static [CapabilityTag] = &[
-        CapabilityTag::BasicFilter,
-        CapabilityTag::InSet,
-        CapabilityTag::NullableTwoValuedEq,
-        CapabilityTag::TotalOrderSort,
-        CapabilityTag::WindowTakeOffset,
-        CapabilityTag::CheckedProjection,
-        CapabilityTag::MultiBlockStageBarrier,
-        CapabilityTag::WindowedCount,
-        CapabilityTag::WindowedExists,
-        CapabilityTag::BoundedCount,
-        CapabilityTag::Utf8ByteLen,
-        CapabilityTag::UnicodeCharCount,
-        CapabilityTag::NulInText,
-        CapabilityTag::EnumDeclarationOrderSort,
-        CapabilityTag::EnumOrderedComparison,
-        CapabilityTag::NestedValuePath,
-        CapabilityTag::IntegerWidths,
-        CapabilityTag::CharColumn,
-        CapabilityTag::BytesEquality,
-        CapabilityTag::BytesOrder,
-        CapabilityTag::FloatOrder,
-        CapabilityTag::NonFiniteFloatGuard,
-        CapabilityTag::TimestampOrder,
-        CapabilityTag::SubMillisecondTimestamps,
-        CapabilityTag::DateOrder,
-        CapabilityTag::UuidColumn,
-        CapabilityTag::CheckedSum,
-        CapabilityTag::CountAndCheckedSum,
-        CapabilityTag::WholeQueryExtremesAndAvg,
-        CapabilityTag::GroupByAggregate,
-        CapabilityTag::StringContains,
-        CapabilityTag::TextPattern,
-        CapabilityTag::DistinctStage,
-        CapabilityTag::DecimalColumnAndArith,
-        CapabilityTag::ExactDecimalDivision,
-        CapabilityTag::SemiJoinWithWithout,
-        CapabilityTag::InnerJoinProjectAndGroup,
-        CapabilityTag::StringEndsWith,
-        CapabilityTag::CaseFold,
-        CapabilityTag::UnsignedAndFloatArith,
-        CapabilityTag::OptionOrder,
-        CapabilityTag::CompositeAndLeftJoin,
-        CapabilityTag::VectorDistance,
-        CapabilityTag::GroupWindow,
-        CapabilityTag::ArrayColumn,
-        CapabilityTag::NonEquiOuterJoin,
-        CapabilityTag::DurationColumn,
-        CapabilityTag::AnalyticWindow,
-    ];
-}
-
 pub const MANDATORY_BASELINE_CAPABILITIES: &[CapabilityTag] = &[
     CapabilityTag::BasicFilter,
     CapabilityTag::NullableTwoValuedEq,
@@ -249,13 +208,39 @@ pub struct TckReport {
     pub missing_mandatory: Vec<CapabilityTag>,
 }
 
+// A refusal in any case defeats verification, regardless of case order.
+// An absent tag has no evidence and must never count as a refusal.
+fn capability_states(outcomes: &[TckOutcome]) -> BTreeMap<CapabilityTag, bool> {
+    let mut cap_states: BTreeMap<CapabilityTag, bool> = BTreeMap::new();
+    for o in outcomes {
+        match o {
+            TckOutcome::Verified(c) => {
+                cap_states.entry(*c).or_insert(true);
+            }
+            TckOutcome::Unsupported(c) | TckOutcome::Failed { capability: c, .. } => {
+                cap_states.insert(*c, false);
+            }
+        }
+    }
+
+    cap_states
+}
+
 impl TckReport {
     pub fn is_compliant(&self) -> bool {
         let has_failures = self
             .outcomes
             .iter()
             .any(|o| matches!(o, TckOutcome::Failed { .. }));
-        !has_failures && self.missing_mandatory.is_empty()
+        let states = capability_states(&self.outcomes);
+        !has_failures
+            && self.missing_mandatory.is_empty()
+            && MANDATORY_BASELINE_CAPABILITIES
+                .iter()
+                .all(|tag| self.verified_capabilities.contains(tag))
+            && CapabilityTag::ALL
+                .iter()
+                .all(|tag| states.get(tag) == Some(&self.verified_capabilities.contains(tag)))
     }
     pub fn failed(&self, cap: CapabilityTag) -> bool {
         self.outcomes
@@ -463,22 +448,9 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     suites::duration(driver, &mut outcomes);
     suites::analytic(driver, &mut outcomes, &seed);
 
-    // Compute the verified capability matrix and check the mandatory baseline.
-    let mut cap_states: BTreeMap<CapabilityTag, bool> = BTreeMap::new();
-    for o in outcomes.iter() {
-        match o {
-            TckOutcome::Verified(c) => {
-                cap_states.entry(*c).or_insert(true);
-            }
-            TckOutcome::Unsupported(c) | TckOutcome::Failed { capability: c, .. } => {
-                cap_states.insert(*c, false);
-            }
-        }
-    }
-
-    let verified_capabilities: BTreeSet<CapabilityTag> = cap_states
+    let verified_capabilities: BTreeSet<_> = capability_states(&outcomes)
         .into_iter()
-        .filter_map(|(k, ok)| if ok { Some(k) } else { None })
+        .filter_map(|(tag, ok)| ok.then_some(tag))
         .collect();
 
     let missing_mandatory: Vec<CapabilityTag> = MANDATORY_BASELINE_CAPABILITIES

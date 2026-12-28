@@ -129,7 +129,7 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | `core/linqr-fixture` | core | sample entities for workspace tests |
 | `storage/linqr-store` | storage | value-free `PhysicalTemplate`, `lower_to_physical`, `lower_join_to_physical`, `ArtifactCache`, `StorageError`, universal `Db<'a, D>` / `Dataset<'a, D, T>`, `sql` compiler (`pgvector` + `IndexDialect::advise_indexes`), `doc` pipeline compiler, `columnar` projection/row-group pruning compiler, `kv` order-preserving key-access compiler, `vector` pre-filter/Top-K search compiler, fused reference evaluators |
 | `storage/linqr-store-macros` | storage | `#[relational(..)]` table and column naming attribute |
-| `storage/linqr-conformance` | storage | 43 capabilities, order-state comparison, mutation checks, `certify` and `certify_async`, schema-driven row generation |
+| `storage/linqr-conformance` | storage | Capability cases, order-state comparison, mutation checks, `certify` and `certify_async`, schema-driven row generation |
 | `adapters/linqr-sqlite` | adapter | zero-Tokio, zero-`serde_json` `Sqlite` (`in_memory`, `open`), `SyncDriver` and `AsyncDriver` (one cursor for both), checked integer/float/decimal/vector UDFs, Unicode case folding, headless `compile_sqlite` |
 | `adapters/linqr-sqlx` | adapter & bridge | `Postgres` (`pool`, `tx`, `connect`, `.with_pgvector()`) and `SqlxSqlite` (`pool`, `tx`) over `sqlx`, plus `sqlx::QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` chunk binders |
 | `adapters/linqr-jsondoc` | adapter | `serde_json`-backed in-process document store (`JsonDoc::new()`) interpreting `linqr_store::doc::DocPipeline` |
@@ -483,6 +483,6 @@ Integer `.sum()` accumulates associatively in `i128` / `u128` and checks the tar
 
 ## 4. Conformance and multi-oracle verification
 
-`linqr-conformance` tests each [execution mode](PROVIDERS.md#conformance-matrix) across 43 capabilities. Store fixtures exercise typed row decoding, cursor cancellation, counted windows and scoped explanations. Mutation checks inject incorrect answers and leaked scope details. The kit certifies synchronous and asynchronous MongoDB separately, as well as managed SQLite and SQLx SQLite.
+`linqr-conformance` tests each [execution mode](PROVIDERS.md#conformance-matrix) against the same capability inventory. Store fixtures exercise typed row decoding, cursor cancellation, counted windows and scoped explanations. Mutation checks inject incorrect answers and leaked scope details. The kit certifies synchronous and asynchronous MongoDB separately, as well as managed SQLite and SQLx SQLite.
 
 `integration/tests/algebra.rs` compares randomized pipelines, observable error ordering, grouped rollups, joins, and vector distances across collections, managed SQLite, JsonDoc, Parquet, redb, PostgreSQL and MongoDB. Live Qdrant participates in the vector comparisons. See [Verification and performance](VERIFICATION.md) for the live-database commands.

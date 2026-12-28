@@ -2,6 +2,9 @@
 //! and exercises `JsonDoc::new()`, `Db` / `Collection`, `Rows`, `Monitor`,
 //! `Permit`, `join` / `left_join` / semi-joins, `seek_after`, and the expression operators.
 
+#[path = "../../../storage/linqr-conformance/tests/support/matrix.rs"]
+mod matrix;
+
 use linqr::Decimal;
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError};
 use linqr::ir::{ColumnDef, EvalError};
@@ -39,6 +42,7 @@ impl StoreFixture for JsonDocTarget {
 #[test]
 fn jsondoc_is_certified_and_every_mutant_wrapped_around_it_is_caught() {
     let report = certify(&JsonDocTarget(JsonDoc::new())).unwrap_or_else(|why| panic!("{why}"));
+    matrix::check(&report);
     let expected: Vec<_> = CapabilityTag::ALL
         .iter()
         .copied()

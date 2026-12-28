@@ -300,3 +300,43 @@ fn partial_order_allows_only_permutations_within_ties() {
         key
     ));
 }
+
+#[test]
+fn an_unrun_optional_capability_is_not_a_refusal() {
+    let mut report = run_conformance_suite(&ReferenceDriver);
+    let tag = CapabilityTag::TextPattern;
+    report
+        .outcomes
+        .retain(|o| !matches!(o, TckOutcome::Verified(c) if *c == tag));
+    report.verified_capabilities.remove(&tag);
+    assert!(!report.is_compliant());
+    report.outcomes.push(TckOutcome::Unsupported(tag));
+    assert!(report.is_compliant());
+    report.verified_capabilities.insert(tag);
+    assert!(!report.is_compliant());
+}
+
+#[path = "support/matrix.rs"]
+mod matrix;
+
+#[test]
+fn published_profiles_reject_changed_results_and_stripped_conditions() {
+    let mut report = run_conformance_suite(&ReferenceDriver);
+    report.driver_name = "linqr-parquet";
+    matrix::check(&report);
+    let stripped = matrix::MATRIX.replace("verified by rejecting the value", "verified");
+    assert!(
+        matrix::compare(&report, &stripped)
+            .unwrap_err()
+            .contains("NonFiniteFloatGuard")
+    );
+    let tag = CapabilityTag::TextPattern;
+    report.outcomes.push(TckOutcome::Unsupported(tag));
+    report.verified_capabilities.remove(&tag);
+    assert!(report.is_compliant());
+    assert!(
+        matrix::compare(&report, matrix::MATRIX)
+            .unwrap_err()
+            .contains("TextPattern")
+    );
+}

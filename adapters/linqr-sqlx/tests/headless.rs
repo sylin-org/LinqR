@@ -1,5 +1,8 @@
 //! SQLite through SQLx on a separate, unmodified reader connection.
 
+#[path = "../../../storage/linqr-conformance/tests/support/matrix.rs"]
+mod matrix;
+
 use linqr_conformance::{AsyncStoreFixture, CapabilityTag, TckEntity, certify_async};
 use linqr_sqlite::{Sqlite, SqliteDriver};
 use linqr_sqlx::{Db, SqlxSqlite, SqlxSqliteDriver, StorageError};
@@ -60,6 +63,7 @@ fn sqlx_sqlite_certifies_the_headless_subset() -> anyhow::Result<()> {
         tables: RefCell::default(),
     };
     let report = certify_async(&fixture).unwrap_or_else(|e| panic!("{e}"));
+    matrix::check(&report);
     assert!(report.is_compliant(), "{:?}", report.outcomes);
     use CapabilityTag::*;
     let expected = CapabilityTag::ALL

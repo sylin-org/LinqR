@@ -1,5 +1,8 @@
 //! Apache Parquet & Arrow `RecordBatch` provider certification and pruning tests.
 
+#[path = "../../../storage/linqr-conformance/tests/support/matrix.rs"]
+mod matrix;
+
 use arrow_array::{Int32Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use linqr::prelude::*;
@@ -52,6 +55,7 @@ fn parquet_certifies_all_conformance_capabilities_and_catches_every_mutant() {
     // Use row_group_size = 2 so every conformance case exercises multi-row-group pruning.
     let target = ParquetTarget::new(2);
     let report = certify(&target).expect("linqr-parquet certification must pass");
+    matrix::check(&report);
     let unsupported: Vec<_> = report
         .outcomes
         .iter()

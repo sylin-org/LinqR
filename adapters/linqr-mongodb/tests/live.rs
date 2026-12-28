@@ -4,6 +4,9 @@
 //! `cargo test` prints `SKIPPED` and passes; `cargo test -p linqr-mongodb --test live -- --include-ignored`
 //! enforces that a live MongoDB server is reachable.
 
+#[path = "../../../storage/linqr-conformance/tests/support/matrix.rs"]
+mod matrix;
+
 use linqr::Decimal;
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError, Permit};
 use linqr::ir::ColumnDef;
@@ -92,7 +95,14 @@ async fn direct_cursor_stops_after_a_malformed_document() -> anyhow::Result<()> 
 
 #[test]
 fn mongodb_is_certified_across_its_supported_capabilities_and_every_mutant_is_caught() {
-    let Some(raw_db) = database() else { return };
+    let Some(raw_db) = database() else {
+        assert!(
+            std::env::var("LINQR_REQUIRE_LIVE_DATABASES").as_deref() != Ok("1"),
+            "required certification service unavailable"
+        );
+        eprintln!("service unavailable, certification not run");
+        return;
+    };
     let db = MongoSync::from_db(raw_db.clone());
     let target = MongoTarget {
         left: Fixture::new(&db),
@@ -144,6 +154,7 @@ impl AsyncStoreFixture for AsyncMongo<'_> {
 }
 
 fn assert_capabilities(report: TckReport) {
+    matrix::check(&report);
     // MongoDB intentionally refuses:
     // - TextPattern (wildcard predicate)
     // - BytesOrder (BSON binary orders by length before byte content)

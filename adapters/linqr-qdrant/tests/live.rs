@@ -5,6 +5,9 @@
 //! Without a server, normal `cargo test` skips cleanly; run with `--include-ignored` to enforce
 //! that a live Qdrant server is reachable.
 
+#[path = "../../../storage/linqr-conformance/tests/support/matrix.rs"]
+mod matrix;
+
 use linqr::Vector;
 use linqr::prelude::*;
 use linqr_conformance::fixture::EmbeddingDoc;
@@ -115,10 +118,17 @@ fn a_qdrant_server_is_reachable() {
 #[test]
 fn qdrant_is_certified_across_all_capabilities_and_every_mutant_is_caught() {
     let Some(uri) = discover_qdrant_uri() else {
+        assert!(
+            std::env::var("LINQR_REQUIRE_QDRANT").as_deref() != Ok("1"),
+            "required certification service unavailable"
+        );
+        eprintln!("service unavailable, certification not run");
+
         return;
     };
     let fixture = QdrantFixture::new(&uri);
     let report = certify(&fixture).unwrap_or_else(|why| panic!("{why}"));
+    matrix::check(&report);
     assert!(report.is_compliant(), "{:#?}", report.outcomes);
     assert_eq!(
         report

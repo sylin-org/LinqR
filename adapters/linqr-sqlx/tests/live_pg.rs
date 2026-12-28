@@ -5,6 +5,9 @@
 //! server, normal `cargo test` prints `SKIPPED` and passes; `cargo test -p linqr-sqlx --test live_pg -- --include-ignored`
 //! enforces that a live server is reachable and certifies the supported capabilities.
 
+#[path = "../../../storage/linqr-conformance/tests/support/matrix.rs"]
+mod matrix;
+
 use linqr::Decimal;
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError, Permit};
 use linqr::ir::ColumnDef;
@@ -64,6 +67,12 @@ impl AsyncStoreFixture for Target<'_> {
 #[test]
 fn postgres_is_certified_across_its_supported_capabilities_and_every_mutant_is_caught() {
     let Some(uri) = discover_uri() else {
+        assert!(
+            std::env::var("LINQR_REQUIRE_LIVE_DATABASES").as_deref() != Ok("1"),
+            "required certification service unavailable"
+        );
+        eprintln!("service unavailable, certification not run");
+
         return;
     };
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -75,6 +84,7 @@ fn postgres_is_certified_across_its_supported_capabilities_and_every_mutant_is_c
         fixture: Fixture::connect(&rt, &uri).unwrap(),
     };
     let report = certify_async(&target).unwrap_or_else(|why| panic!("{why}"));
+    matrix::check(&report);
     let expected: Vec<CapabilityTag> = CapabilityTag::ALL
         .iter()
         .copied()

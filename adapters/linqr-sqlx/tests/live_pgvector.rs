@@ -4,6 +4,9 @@
 //! Without a reachable server, normal `cargo test` skips cleanly; run with
 //! `--include-ignored` to enforce live certification.
 
+#[path = "../../../storage/linqr-conformance/tests/support/matrix.rs"]
+mod matrix;
+
 use linqr::Vector;
 use linqr::prelude::*;
 use linqr_conformance::fixture::EmbeddingDoc;
@@ -151,6 +154,12 @@ fn a_pgvector_server_is_reachable() {
 #[test]
 fn pgvector_is_certified_across_vector_distance_and_every_mutant_is_caught() {
     let Some(uri) = discover_pgvector_uri() else {
+        assert!(
+            std::env::var("LINQR_REQUIRE_PGVECTOR").as_deref() != Ok("1"),
+            "required certification service unavailable"
+        );
+        eprintln!("service unavailable, certification not run");
+
         return;
     };
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -159,6 +168,7 @@ fn pgvector_is_certified_across_vector_distance_and_every_mutant_is_caught() {
         .unwrap();
     let fixture = PgVectorFixture::connect(&rt, &uri).unwrap();
     let report = certify_async(&fixture).unwrap_or_else(|why| panic!("{why}"));
+    matrix::check(&report);
     let expected: Vec<CapabilityTag> = CapabilityTag::ALL
         .iter()
         .copied()

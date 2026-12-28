@@ -2,6 +2,9 @@
 //! value-free cached artifacts, literal prefix/suffix matching, NUL guards, composite & left joins,
 //! `seek_after`, and capability certification with table fixture reuse.
 
+#[path = "../../../storage/linqr-conformance/tests/support/matrix.rs"]
+mod matrix;
+
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError, Permit};
 use linqr::ir::{CaptureError, ColumnDef, EvalError};
 use linqr::prelude::*;
@@ -274,6 +277,7 @@ impl StoreFixture for SqliteTarget {
 fn sqlite_is_certified_and_every_mutant_wrapped_around_it_is_caught() {
     let target = SqliteTarget::new();
     let report = certify(&target).unwrap_or_else(|why| panic!("{why}"));
+    matrix::check(&report);
     let expected: Vec<_> = CapabilityTag::ALL
         .iter()
         .copied()

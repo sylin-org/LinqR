@@ -1,5 +1,8 @@
 //! Embedded `redb` key-value provider certification, key-pushdown, persistence, and `locally` tests.
 
+#[path = "../../../storage/linqr-conformance/tests/support/matrix.rs"]
+mod matrix;
+
 use linqr::prelude::*;
 use linqr_conformance::*;
 use linqr_parquet::Parquet;
@@ -49,6 +52,7 @@ impl StoreFixture for RedbTarget {
 fn redb_certifies_all_conformance_capabilities_and_catches_every_mutant() {
     let target = RedbTarget::new();
     let report = certify(&target).expect("linqr-redb certification must pass");
+    matrix::check(&report);
     let unsupported: Vec<_> = report
         .outcomes
         .iter()

@@ -397,6 +397,12 @@ the entire capability. Individual queries in that category may still work.
 For instance, a simple distinct projection can work on SQLx SQLite even though
 the full distinct suite includes checked expressions.
 
+Each adapter certification test compares the observed capabilities with its
+reviewed expectations and this table. The check includes the mandatory flags
+and qualifications such as value rejection and single-key ranking. A missing
+case group makes a report incomplete. An unavailable live service supplies
+no report and fails the required live job.
+
 The [verification guide](VERIFICATION.md) lists the server versions and commands.
 JsonDoc, Parquet and Redb run in process. PostgreSQL, PostgreSQL + `pgvector`,
 MongoDB (sync and async) and Qdrant measure execution against live servers. (`TextPattern` covers glob pattern matching such as `f.path.matches("**/*.rs")`, which SQL and document adapters refuse while `linqr-fs`, `linqr-parquet`, `linqr-redb`, and `linqr-qdrant` evaluate directly.)
