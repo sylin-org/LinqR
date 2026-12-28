@@ -27,6 +27,10 @@ pub trait DriverBase: Clone {
     /// Default table/collection name for `schema` when not overridden via `.named(..)`.
     fn default_relation_name(&self, schema: &'static Schema) -> String;
 
+    /// May lowering discard tie breakers after the declared entity key?
+    /// Disable this if a name can bind to a source with repeated observations.
+    const ASSUME_UNIQUE_KEYS: bool = true;
+
     /// True when `self` and `other` target the same underlying database instance
     /// (so multi-relation joins between their datasets are valid).
     fn same_database(&self, other: &Self) -> bool;

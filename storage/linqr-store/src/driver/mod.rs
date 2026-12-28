@@ -8,7 +8,7 @@
 
 use crate::plan::{
     PhysicalTemplate, StorageError, StorageRelation, TerminalDemand, decode_row, decode_rows,
-    lower_bound_join, lower_relation_to_physical,
+    lower_dataset, lower_join,
 };
 use linqr::inspect::ExplainSource;
 use linqr::ir::{EvalError, LogicalPlan, Plan, Rule, Scalar, Schema};

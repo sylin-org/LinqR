@@ -449,6 +449,9 @@ fn explain_on_conn(
 
 macro_rules! sqlite_identity {
     () => {
+        // Only the read snapshot can distinguish live tables from history.
+        const ASSUME_UNIQUE_KEYS: bool = false;
+
         fn default_relation_name(&self, schema: &'static Schema) -> String {
             table_name(schema)
         }

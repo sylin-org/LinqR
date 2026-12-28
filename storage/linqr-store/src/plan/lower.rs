@@ -467,6 +467,7 @@ struct RelationStages {
 // operations. The caller chooses the arena and the terminal order demand.
 fn lower_stages<Meta: Clone>(
     rel: &StorageRelation<Meta>,
+    assume_unique: bool,
     arena: &mut PlanArena,
     shared_params: &mut Vec<Scalar>,
     relations: &mut Vec<Meta>,
@@ -496,7 +497,7 @@ fn lower_stages<Meta: Clone>(
                 let (key_pairs, residual) = on.split_semi_join_predicate(left_width)?;
                 let residual = lower_residual(residual, left_width, shared_params)?;
                 let (relation_slot, right) =
-                    lower_subquery_relation(right, shared_params, relations, false)?;
+                    lower_subquery_relation(right, assume_unique, shared_params, relations, false)?;
                 stages.push(LoweredStage::SemiJoin(PhysicalSemiJoin {
                     relation_slot,
                     presence: *presence,
@@ -510,7 +511,7 @@ fn lower_stages<Meta: Clone>(
     Ok(RelationStages {
         stages,
         mandatory_scope,
-        unique_key: if rel.has_unique_keys() {
+        unique_key: if assume_unique && rel.has_unique_keys() {
             rel.schema.key
         } else {
             &[]
@@ -520,6 +521,7 @@ fn lower_stages<Meta: Clone>(
 
 fn lower_subquery_relation<Meta: Clone>(
     rel: &StorageRelation<Meta>,
+    assume_unique: bool,
     shared_params: &mut Vec<Scalar>,
     relations: &mut Vec<Meta>,
     order_sensitive: bool,
@@ -533,7 +535,7 @@ fn lower_subquery_relation<Meta: Clone>(
     );
     relations.push(rel.meta.clone());
     let mut arena = PlanArena::for_execution(rel.schema);
-    let input = lower_stages(rel, &mut arena, shared_params, relations)?;
+    let input = lower_stages(rel, assume_unique, &mut arena, shared_params, relations)?;
     let (mut groups, mut blocks) =
         partition_and_fuse_stages(&mut arena, input.stages, input.unique_key, order_sensitive)?;
     let (mut nodes, params) = arena.into_parts();
@@ -561,6 +563,15 @@ pub fn lower_relation_to_physical<T: Queryable, Meta: Clone>(
     trailing_plan: &LogicalPlan<T>,
     fetch: Fetch,
 ) -> Result<(PhysicalTemplate, Vec<Scalar>, Vec<Meta>), EvalError> {
+    lower_dataset(relation, trailing_plan, fetch, true)
+}
+
+pub(crate) fn lower_dataset<T: Queryable, Meta: Clone>(
+    relation: &StorageRelation<Meta>,
+    trailing_plan: &LogicalPlan<T>,
+    fetch: Fetch,
+    assume_unique: bool,
+) -> Result<(PhysicalTemplate, Vec<Scalar>, Vec<Meta>), EvalError> {
     debug_assert_eq!(relation.schema, T::schema());
     if let Some(error) = relation.capture_error {
         return Err(EvalError::Capture(error));
@@ -570,7 +581,13 @@ pub fn lower_relation_to_physical<T: Queryable, Meta: Clone>(
     let mut relations: Vec<Meta> = vec![relation.meta.clone()];
 
     let mut arena = prepared.execution_arena();
-    let stages = lower_stages(relation, &mut arena, &mut shared_params, &mut relations)?;
+    let stages = lower_stages(
+        relation,
+        assume_unique,
+        &mut arena,
+        &mut shared_params,
+        &mut relations,
+    )?;
     let (template, params) = finish_relation(
         prepared,
         fetch,
@@ -647,6 +664,7 @@ fn finish_relation<T: Queryable, Meta>(
 
 fn lower_join_tree<'a, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
     tree: &'a JoinTree<Leaf>,
+    assume_unique: bool,
     relation: &impl Fn(&'a Leaf) -> &'a StorageRelation<Meta>,
     check: &impl Fn(&'a Leaf, &'a Leaf) -> Result<(), E>,
     root_arena: &mut PlanArena,
@@ -656,8 +674,13 @@ fn lower_join_tree<'a, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
     match tree {
         JoinTree::Invalid(err) => Err(err.clone().into()),
         JoinTree::Source(first) => {
-            let (_, base) =
-                lower_subquery_relation(relation(first), shared_params, relations, true)?;
+            let (_, base) = lower_subquery_relation(
+                relation(first),
+                assume_unique,
+                shared_params,
+                relations,
+                true,
+            )?;
             Ok((first, base, Vec::new()))
         }
         JoinTree::Inner {
@@ -673,13 +696,25 @@ fn lower_join_tree<'a, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
             left_width,
             ..
         } => {
-            let (first, base, mut steps) =
-                lower_join_tree(left, relation, check, root_arena, shared_params, relations)?;
+            let (first, base, mut steps) = lower_join_tree(
+                left,
+                assume_unique,
+                relation,
+                check,
+                root_arena,
+                shared_params,
+                relations,
+            )?;
             check(first, right)?;
             let (key_pairs, residual) = on.split_semi_join_predicate(*left_width)?;
             let residual = lower_residual(residual, *left_width, shared_params)?;
-            let (relation_slot, right) =
-                lower_subquery_relation(relation(right), shared_params, relations, true)?;
+            let (relation_slot, right) = lower_subquery_relation(
+                relation(right),
+                assume_unique,
+                shared_params,
+                relations,
+                true,
+            )?;
             steps.push(PhysicalJoinStep {
                 kind: if matches!(tree, JoinTree::Left { .. }) {
                     PhysicalJoinKind::Left
@@ -699,8 +734,15 @@ fn lower_join_tree<'a, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
             if let Some(error) = expr.arena.capture_error() {
                 return Err(EvalError::Capture(error).into());
             }
-            let (first, base, mut steps) =
-                lower_join_tree(inner, relation, check, root_arena, shared_params, relations)?;
+            let (first, base, mut steps) = lower_join_tree(
+                inner,
+                assume_unique,
+                relation,
+                check,
+                root_arena,
+                shared_params,
+                relations,
+            )?;
             let fid = root_arena.import_expr(&expr.arena, expr.root);
             let step = steps
                 .last_mut()
@@ -723,6 +765,7 @@ pub fn lower_join_to_physical<Shape: Queryable, Meta: Clone>(
         tree,
         post_plan,
         fetch,
+        true,
         std::borrow::Borrow::borrow,
         |_, _| Ok::<_, EvalError>(()),
     )?;
@@ -743,15 +786,16 @@ pub fn lower_bound_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a>(
     compatible: impl Fn(&'a Leaf, &'a Leaf) -> bool,
     refusal: impl Fn() -> StorageError,
 ) -> Result<LoweredBoundJoin<'a, Leaf, Meta>, StorageError> {
-    lower_join(tree, post_plan, fetch, relation, |first, next| {
+    lower_join(tree, post_plan, fetch, true, relation, |first, next| {
         compatible(first, next).then_some(()).ok_or_else(&refusal)
     })
 }
 
-fn lower_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
+pub(crate) fn lower_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
     tree: &'a JoinTree<Leaf>,
     post_plan: &LogicalPlan<Shape>,
     fetch: Fetch,
+    assume_unique: bool,
     relation: impl Fn(&'a Leaf) -> &'a StorageRelation<Meta>,
     check: impl Fn(&'a Leaf, &'a Leaf) -> Result<(), E>,
 ) -> Result<LoweredBoundJoin<'a, Leaf, Meta>, E> {
@@ -762,6 +806,7 @@ fn lower_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
 
     let (first, base, mut steps) = lower_join_tree(
         tree,
+        assume_unique,
         &relation,
         &check,
         &mut root_arena,
@@ -789,7 +834,7 @@ fn lower_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
         RelationStages {
             stages: ordered_stages,
             mandatory_scope: Vec::new(),
-            unique_key: Shape::KEY,
+            unique_key: if assume_unique { Shape::KEY } else { &[] },
         },
         shared_params,
         &mut relations,

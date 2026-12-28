@@ -594,6 +594,7 @@ use lower::subquery_can_error;
 pub use lower::{
     lower_bound_join, lower_join_to_physical, lower_relation_to_physical, lower_to_physical,
 };
+pub(crate) use lower::{lower_dataset, lower_join};
 
 // ============================================================================
 // Multi-relation lowering (`StorageRelation`, `.with`/`.without`, `.join`)

@@ -179,7 +179,8 @@ impl<D: DriverBase, T: Queryable> Input<D, T> for StoreJoin<'_, D> {
                 "seek_after requires a source with unique entity keys; append-only history tables repeat entity keys",
             ));
         }
-        let (template, params, names) = lower_relation_to_physical(&self.relation, plan, fetch)?;
+        let (template, params, names) =
+            lower_dataset(&self.relation, plan, fetch, D::ASSUME_UNIQUE_KEYS)?;
         Ok((self.driver.clone(), template, params, names))
     }
 }
@@ -190,13 +191,17 @@ impl<D: DriverBase, T: Queryable> Input<D, T> for JoinTree<StoreJoin<'_, D>> {
         plan: &LogicalPlan<T>,
         fetch: Fetch,
     ) -> Result<(D, PhysicalTemplate, Vec<Scalar>, Vec<String>), StorageError> {
-        let (first, template, params, names) = lower_bound_join(
+        let (first, template, params, names) = lower_join(
             self,
             plan,
             fetch,
+            D::ASSUME_UNIQUE_KEYS,
             |leaf| &leaf.relation,
-            |a, b| !a.cross_database && !b.cross_database && a.driver.same_database(&b.driver),
-            D::cross_database_error,
+            |a, b| {
+                (!a.cross_database && !b.cross_database && a.driver.same_database(&b.driver))
+                    .then_some(())
+                    .ok_or_else(D::cross_database_error)
+            },
         )?;
         if first.cross_database {
             return Err(D::cross_database_error());

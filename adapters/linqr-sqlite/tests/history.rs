@@ -674,3 +674,47 @@ fn only_table_ddl_can_mark_a_caller_owned_table_as_managed() -> anyhow::Result<(
     assert_eq!(table.count()?, 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn history_bindings_preserve_order_across_names_and_cached_plans() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("history.db");
+    let db = Sqlite::open(&path)?;
+    let live = db.create_table_named::<Metric>("current")?;
+    db.insert_named("current", &[sample(2), Metric { id: 2, ..sample(1) }])?;
+    let log = db.open_history::<Metric>("metrics", Unbounded)?;
+    log.append(&[sample(2), sample(1)])?;
+    let first = Metric::plan()
+        .order_by(|r| (r.id, r.value))
+        .take(1)
+        .select(|r| r.value)
+        .all();
+    assert_eq!(live.ask(&first).await?, [2]);
+    for table in [
+        log.table(),
+        db.table::<Metric>(),
+        db.table_named::<Metric>("METRICS"),
+        db.table_named::<Metric>("current").with_name("metrics"),
+    ] {
+        table.verify().await?;
+        assert_eq!(table.ask(&first).await?, [1]);
+        assert_eq!(
+            table.order_by(|r| r.value).order_by(|r| r.id).all().await?,
+            [sample(1), sample(2)]
+        );
+    }
+    let reopened = Sqlite::open(&path)?.blocking();
+    let named = reopened.table_named::<Metric>("metrics");
+    assert_eq!(named.ask(&first)?, [1]);
+    let current = reopened.table_named::<Metric>("current");
+    assert_eq!(
+        named
+            .order_by(|r| (r.id, r.value))
+            .take(1)
+            .join(current.on(|a, b| a.id == b.id))
+            .select(|a, _| a.value)
+            .all()?,
+        [1]
+    );
+    Ok(())
+}

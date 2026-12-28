@@ -336,6 +336,7 @@ impl SqlxSqliteDriver<'_> {
 impl<'a> DriverBase for SqlxSqliteDriver<'a> {
     type Family = linqr::AsyncAdapter;
     type Explanation = ExplainFuture<'a>;
+    const ASSUME_UNIQUE_KEYS: bool = false;
 
     fn default_relation_name(&self, schema: &'static Schema) -> String {
         table_name(schema)
