@@ -58,6 +58,7 @@ cargo clippy --locked --manifest-path examples/tickets/Cargo.toml --all-targets 
 cargo run --locked --manifest-path examples/tickets/Cargo.toml
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --example rule_change --features rule-change
+cargo test --locked --manifest-path examples/review_queue/Cargo.toml
 cargo run --locked --manifest-path examples/review_queue/Cargo.toml
 cargo run --locked --manifest-path examples/review_queue/Cargo.toml --example follow
 cargo test --locked --manifest-path examples/artifact_watch/Cargo.toml

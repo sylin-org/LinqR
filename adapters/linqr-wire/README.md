@@ -241,6 +241,11 @@ still compare individual keys and presented values.
 
 ## Combining partial answers
 
+The host must check its expected shard list against authenticated replies,
+reject duplicates and missing shards, and verify the current grant and
+selection before extracting rows. See the [review queue host](../../examples/review_queue/src/federation.rs)
+for a complete typed example.
+
 Use `answers.compile(&query)?.merge(parts)?` after each source has applied
 its own mandatory scope, permits and filter. The prepared answer uses the
 global default and maximum take, the declared enum order, numeric decimal

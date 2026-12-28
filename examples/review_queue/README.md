@@ -4,6 +4,7 @@ Run from the repository root with a local Rust toolchain. Both examples use in-m
 
 ```sh
 cargo run --locked --manifest-path examples/review_queue/Cargo.toml --example follow
+cargo test --locked --manifest-path examples/review_queue/Cargo.toml
 cargo run --locked --manifest-path examples/review_queue/Cargo.toml
 ```
 
@@ -16,3 +17,9 @@ complete answer before incremental delivery can resume.
 
 The [full walkthrough](src/main.rs) compares closures, macros, text and JSON,
 then exercises running totals, snapshot reconciliation and policy failures.
+
+The [federated report](src/federation.rs) binds a console to the current
+permit. It requires a complete answer from each trusted in-process shard,
+checks the selection, policy epoch and visible numeric sort key, then takes
+the top two globally. A network host must authenticate each source and
+associate replies with the request before using this pattern.

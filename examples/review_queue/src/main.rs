@@ -8,6 +8,8 @@
 //! - Rule comparison (`except` + `verify`), keeping `Unknown` distinct from proofs and audit errors distinct
 //!   from empty violation lists.
 
+mod federation;
+
 use futures_util::{FutureExt, StreamExt, stream};
 use linqr::entity::ColumnDef;
 use linqr::exec::{AsyncAdapter, SyncAdapter};
@@ -387,6 +389,33 @@ fn ticket(
     }
 }
 
+fn require_watch(clauses: &linqr_codec::ClauseBag) -> Result<(), String> {
+    clauses.reject_unhandled(&["watch"])?;
+    if !clauses.has_flag("watch") {
+        return Err("watch is required for this handler".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn watch_handler_refuses_unhandled_clauses_before_dispatch() {
+    let permit = Permit::new(
+        Ticket::rule(|t| t.tenant_id == 1),
+        Guard::allow_unclassified().with(SupportGuard),
+        (),
+    );
+    let answers = permit.answers(AllOrError { max_rows: 16 });
+    let codec = Codec::builder()
+        .questions("tickets", &[], &answers)
+        .clause(Clause::flag("watch"))
+        .clause(Clause::flag("export"))
+        .build()
+        .unwrap();
+    for text in ["tickets select id watch export", "tickets select id"] {
+        assert!(require_watch(&codec.decode(text).unwrap().clauses).is_err());
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // -------------------------------------------------------------------------
@@ -455,14 +484,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ticket(99, 2, true, 34, 9, "Other tenant incident", "ken"),
     ];
 
+    let queue = federation::Queue::bind(tenant1_permit.clone(), 1)?;
+    let left = queue.read(1, 1, &snap0[..2])?;
+    let right = queue.read(1, 2, &snap0[2..])?;
+    assert_eq!(
+        queue.merge(vec![right, left])?,
+        WireResponse::Rows(vec![
+            json!({"id": 43, "points": 13}),
+            json!({"id": 42, "points": 8})
+        ])
+    );
+
     let review = Ticket::rule(|t| t.open && t.points >= 8);
     let review_q = Ticket::rule(q!(|t| t.open && t.points >= 8));
 
     let decoded =
         codec.decode("tickets where open = true and points >= 8 select id, points watch")?;
     assert_eq!(decoded.entity, "tickets");
-    assert!(decoded.clauses.has_flag("watch"));
-    decoded.clauses.reject_unhandled(&["watch"])?;
+    require_watch(&decoded.clauses)?;
 
     // Unhandled host clauses are never silently ignored.
     assert!(decoded.clauses.reject_unhandled(&[]).is_err());
