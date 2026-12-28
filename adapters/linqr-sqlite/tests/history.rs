@@ -455,6 +455,7 @@ async fn stale_handles_and_missing_descriptors_fail_closed() -> anyhow::Result<(
     let old_table = old.table();
     let new = db.open_history_with_policy::<Extended>("log", Unbounded, AdditiveNullable)?;
     assert_history_refusal(old.append(&[Reading { id: 2, value: 2 }]));
+    assert_history_refusal(old.append(&[]));
     assert_history_refusal(old.count());
     assert_history_refusal(old_table.count().await);
     assert_history_refusal(old_table.all().await);
@@ -465,5 +466,211 @@ async fn stale_handles_and_missing_descriptors_fail_closed() -> anyhow::Result<(
     db.execute_batch("CREATE TABLE legacy (_linqr_seq INTEGER PRIMARY KEY AUTOINCREMENT, id INTEGER NOT NULL,value INTEGER NOT NULL)")?;
     assert_history_refusal(db.open_history::<Reading>("legacy", Unbounded));
     assert_history_refusal(db.open_history_readonly::<Reading>("legacy"));
+    Ok(())
+}
+
+#[test]
+fn history_evolution_respects_optional_parent_boundaries() -> anyhow::Result<()> {
+    #[derive(Queryable, Debug, PartialEq)]
+    struct Child {
+        a: i64,
+    }
+    #[derive(Queryable, Debug, PartialEq)]
+    struct Parent {
+        id: i64,
+        child: Option<Child>,
+    }
+    #[derive(Queryable)]
+    struct RequiredChild {
+        a: i64,
+        b: i64,
+    }
+    #[derive(Queryable)]
+    struct RequiredParent {
+        id: i64,
+        child: Option<RequiredChild>,
+    }
+    #[derive(Queryable, Debug, PartialEq)]
+    struct ExtendedChild {
+        a: i64,
+        b: Option<i64>,
+    }
+    #[derive(Queryable, Debug, PartialEq)]
+    struct ExtendedParent {
+        id: i64,
+        child: Option<ExtendedChild>,
+    }
+
+    let db = Sqlite::in_memory()?.blocking();
+    let original = [
+        Parent {
+            id: 1,
+            child: Some(Child { a: 7 }),
+        },
+        Parent { id: 2, child: None },
+    ];
+    db.open_history::<Parent>("parents", Unbounded)?
+        .append(&original)?;
+    assert_history_refusal(db.open_history_with_policy::<RequiredParent>(
+        "parents",
+        MaxRows(1),
+        AdditiveNullable,
+    ));
+    // A strict reopen checks both the physical columns and the original descriptor.
+    let old = db.open_history_readonly::<Parent>("parents")?;
+    assert_eq!(old.table().order_by(|r| r.id).all()?, original);
+    assert_eq!(old.latest_sequence()?, Some(2));
+
+    let log =
+        db.open_history_with_policy::<ExtendedParent>("parents", Unbounded, AdditiveNullable)?;
+    let new = ExtendedParent {
+        id: 3,
+        child: Some(ExtendedChild { a: 8, b: Some(9) }),
+    };
+    log.append(std::slice::from_ref(&new))?;
+    assert_eq!(
+        log.table().order_by(|r| r.id).all()?,
+        [
+            ExtendedParent {
+                id: 1,
+                child: Some(ExtendedChild { a: 7, b: None })
+            },
+            ExtendedParent { id: 2, child: None },
+            new,
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn history_can_add_a_whole_optional_object() -> anyhow::Result<()> {
+    #[derive(Queryable, Debug, PartialEq)]
+    struct WithChild {
+        id: i64,
+        value: i64,
+        child: Option<Reading>,
+    }
+
+    let db = Sqlite::in_memory()?.blocking();
+    db.open_history::<Reading>("log", Unbounded)?
+        .append(&[Reading { id: 1, value: 5 }])?;
+    let log = db.open_history_with_policy::<WithChild>("log", Unbounded, AdditiveNullable)?;
+    let new = WithChild {
+        id: 2,
+        value: 6,
+        child: Some(Reading { id: 3, value: 7 }),
+    };
+    log.append(std::slice::from_ref(&new))?;
+    assert_eq!(
+        log.table().order_by(|r| r.id).all()?,
+        [
+            WithChild {
+                id: 1,
+                value: 5,
+                child: None
+            },
+            new,
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn live_mutators_cannot_bypass_history_retention() -> anyhow::Result<()> {
+    let db = Sqlite::in_memory()?.blocking();
+    let name = linqr_store::sql::table_name(Metric::schema());
+    let log = db.open_history::<Metric>(&name, MaxRows(2))?;
+    log.append(&[sample(1), sample(2)])?;
+    assert_history_refusal(db.insert(&[sample(3)]));
+    assert_history_refusal(db.insert_named(&name, &[sample(3)]));
+    assert_history_refusal(db.replace_rows(&[sample(3)]));
+    assert_history_refusal(db.replace_rows_named(&name, &[sample(3)]));
+    assert_history_refusal(db.clear_table::<Metric>());
+    assert_history_refusal(db.clear_table_named(&name.to_ascii_uppercase()));
+    let table = log.table();
+    table.verify()?;
+    assert_eq!(table.order_by(|r| r.value).all()?, [sample(1), sample(2)]);
+    log.append(&[sample(3)])?;
+    assert_eq!(log.latest_sequence()?, Some(3));
+    assert_eq!(table.order_by(|r| r.value).all()?, [sample(2), sample(3)]);
+    Ok(())
+}
+
+#[test]
+fn empty_writes_validate_bindings_without_trimming() -> anyhow::Result<()> {
+    let db = Sqlite::in_memory()?.blocking();
+    let live = db.create_table_named::<Reading>("live")?;
+    db.insert_named::<Reading>("live", &[])?;
+    assert_history_refusal(db.insert_named::<Extended>("live", &[]));
+    assert_eq!(live.count()?, 0);
+    let capped = db.open_history::<Reading>("log", MaxRows(1))?;
+    db.open_history::<Reading>("log", Unbounded)?
+        .append(&[1, 2].map(|value| Reading { id: 1, value }))?;
+    assert_history_refusal(db.insert_named::<Reading>("log", &[]));
+    assert_eq!(capped.append(&[])?, 0);
+    assert_eq!(capped.count()?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn explain_checks_live_and_history_bindings() -> anyhow::Result<()> {
+    #[derive(Queryable)]
+    struct Narrow {
+        id: i64,
+        value: i32,
+    }
+    let db = Sqlite::in_memory()?;
+    let sync = db.blocking();
+    db.create_table_named::<Reading>("live")?;
+    let history = db.open_history::<Reading>("log", Unbounded)?;
+    history.table().query(|r| r.id == 1).explain().await?;
+    for name in ["live", "log"] {
+        sync.table_named::<Reading>(name)
+            .query(|r| r.id == 1)
+            .explain()?;
+        assert_history_refusal(
+            sync.table_named::<Narrow>(name)
+                .query(|r| r.id == 1)
+                .explain(),
+        );
+        assert_history_refusal(
+            db.table_named::<Narrow>(name)
+                .query(|r| r.id == 1)
+                .explain()
+                .await,
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn catalog_name_is_reserved_before_and_after_creation() -> anyhow::Result<()> {
+    let db = Sqlite::in_memory()?.blocking();
+    for name in ["_linqr_schemas", "_LinqR_Schemas"] {
+        assert_history_refusal(db.create_table_named::<Reading>(name));
+    }
+    db.create_table_named::<Reading>("live")?;
+    for name in ["_linqr_schemas", "_LinqR_Schemas"] {
+        assert_history_refusal(db.create_table_named::<Reading>(name));
+    }
+    Ok(())
+}
+
+#[test]
+fn only_table_ddl_can_mark_a_caller_owned_table_as_managed() -> anyhow::Result<()> {
+    let db = Sqlite::in_memory()?.blocking();
+    db.execute_batch(
+        "CREATE TABLE legacy (id INTEGER, value INTEGER);
+         CREATE TRIGGER legacy AFTER INSERT ON legacy BEGIN
+             SELECT 'CONSTRAINT _linqr_managed_v1 CHECK(1)';
+         END;",
+    )?;
+    let table = db.table_named::<Reading>("legacy");
+    db.insert_named("legacy", &[Reading { id: 1, value: 2 }])?;
+    assert_eq!(table.count()?, 1);
+    db.replace_rows_named("legacy", &[Reading { id: 2, value: 3 }])?;
+    assert_eq!(table.all()?, [Reading { id: 2, value: 3 }]);
+    db.clear_table_named("legacy")?;
+    assert_eq!(table.count()?, 0);
     Ok(())
 }

@@ -668,3 +668,68 @@ fn logical_binding_precedes_pruning_and_footer_counts() {
     );
     assert_eq!(mem.dataset_named::<Item>("raw").count().unwrap(), 1);
 }
+
+#[test]
+fn explain_checks_mappings_and_embedded_descriptors_without_scanning() {
+    #[derive(Queryable)]
+    struct Narrow {
+        id: i32,
+        label: String,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    Parquet::open_dir(dir.path())
+        .unwrap()
+        .insert_named("data", &[item(1)])
+        .unwrap();
+    let disk = Parquet::open_dir(dir.path()).unwrap();
+    let mem = Parquet::in_memory();
+    mem.insert_named("data", &[item(1)]).unwrap();
+    for db in [&mem, &disk] {
+        assert!(
+            db.dataset_named::<Narrow>("data")
+                .query(|r| r.id > 100)
+                .explain()
+                .unwrap_err()
+                .is_refusal()
+        );
+        let stats = db.scan_stats();
+        let plan = db
+            .dataset_named::<Item>("data")
+            .query(|r| r.id > 100)
+            .explain()
+            .unwrap();
+        assert_eq!(plan.steps[0].operation, "ROW_GROUP_PRUNE");
+        assert_eq!(db.scan_stats(), stats);
+    }
+
+    let batch = codec::entities_to_record_batch(&[item(1)]).unwrap();
+    let bytes =
+        codec::batches_to_parquet_bytes(batch.schema(), std::slice::from_ref(&batch), 1).unwrap();
+    mem.register_parquet_file::<Narrow>("file", dir.path().join("data.parquet"));
+    mem.register_parquet_bytes::<Narrow>("bytes", bytes);
+    mem.register_record_batches::<Narrow>("batches", vec![batch]);
+    for name in ["file", "bytes", "batches"] {
+        // Narrow matches only the registration. Item matches only the embedded descriptor.
+        assert!(
+            mem.dataset_named::<Narrow>(name)
+                .query(|r| r.id == 1)
+                .explain()
+                .unwrap_err()
+                .is_refusal()
+        );
+        assert!(
+            mem.dataset_named::<Item>(name)
+                .query(|r| r.id == 1)
+                .explain()
+                .unwrap_err()
+                .is_refusal()
+        );
+    }
+    let missing = mem
+        .dataset_named::<Item>("missing")
+        .query(|r| r.id == 1)
+        .explain()
+        .unwrap();
+    assert_eq!(missing.steps[0].operation, "EMPTY");
+}

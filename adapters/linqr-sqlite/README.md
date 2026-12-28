@@ -53,8 +53,9 @@ Open a database with `Sqlite::in_memory`, `Sqlite::open`, or `Sqlite::from_conne
 ## Retain repeated observations
 
 An independent `_linqr_seq` orders appends even when entity keys repeat.
-A writable open verifies the schema and applies retention. Each append
-inserts and trims in a single savepoint. Choose `HistoryRetention::Unbounded`
+A writable open verifies the schema and applies retention. Each nonempty
+append inserts and trims in a single savepoint. Live-table insert, replace
+and clear operations refuse managed history tables. Choose `HistoryRetention::Unbounded`
 to keep every observation. Avoid using a repeating key as a unique cursor.
 
 ```rust
@@ -112,16 +113,20 @@ After an upgrade, an older type will fail the schema check on reopen.
 
 The managed driver records a versioned logical descriptor in `_linqr_schemas`
 when it creates a table or history log. Keep this catalog with the database.
-Every typed read and write checks the binding. The descriptor includes the
-ordered paths and mapped names, exact scalar and array domains, enum order,
-units, optional parent boundaries, keys and codec version. Two columns that
-both use `INTEGER` can have incompatible logical types.
+Typed reads and writes check the binding, including `explain()` and empty
+batches. The descriptor includes ordered paths and mapped names, exact scalar
+and array domains, enum order, units, optional parent boundaries, keys and
+codec version. Two columns that both use `INTEGER` can have incompatible
+logical types.
 
 History opens require this metadata. For a legacy log, use the verified old
 mapping to export rows in sequence order and append them to a new managed log.
 The new log assigns new sequence numbers. `AdditiveNullable` checks the entire
 stored prefix before adding fields and commits the descriptor, columns and
-retention together. Reopen handles after evolution. For caller-owned tables,
+retention together. You can append an optional object or an optional field
+inside an existing optional object. Adding a required field inside an existing
+optional object fails because older rows may already contain that object.
+Reopen handles after evolution. For caller-owned tables,
 `table_named::<T>` declares the mapping and `verify()` checks the physical catalog.
 Native SQL remains under the caller's control.
 

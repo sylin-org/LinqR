@@ -3,7 +3,7 @@ use crate::{SqliteRefusal, column_name, udf::engine};
 use linqr_store::{PhysicalTemplate, Schema, StorageError, schema_fingerprint};
 use rusqlite::{Connection, OptionalExtension};
 
-pub(crate) const CATALOG: &str = "_linqr_schemas";
+const CATALOG: &str = "_linqr_schemas";
 const TABLE: &str = "sqlite/table/1";
 const HISTORY: &str = "sqlite/history/seq/1";
 
@@ -13,10 +13,28 @@ fn refusal() -> StorageError {
     ))
 }
 
-pub(crate) fn exists(conn: &Connection, name: &str) -> Result<bool, StorageError> {
+pub(crate) fn check_name(name: &str) -> Result<(), StorageError> {
     if name.eq_ignore_ascii_case(CATALOG) {
         return Err(refusal());
     }
+    Ok(())
+}
+
+pub(crate) enum Access<'a> {
+    Read(&'a Schema),
+    LiveWrite(&'a Schema),
+    ClearLive,
+    History(&'a Schema),
+}
+
+pub(crate) enum Binding {
+    External,
+    Live,
+    History,
+}
+
+pub(crate) fn exists(conn: &Connection, name: &str) -> Result<bool, StorageError> {
+    check_name(name)?;
     conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name=?1 COLLATE NOCASE AND type='table')")
         .and_then(|mut stmt| stmt.query_row([name], |row| row.get(0))).map_err(engine)
 }
@@ -27,9 +45,7 @@ pub(crate) fn record(
     schema: &Schema,
     history: bool,
 ) -> Result<(), StorageError> {
-    if name.eq_ignore_ascii_case(CATALOG) {
-        return Err(refusal());
-    }
+    check_name(name)?;
     let descriptor =
         schema_fingerprint(schema, if history { HISTORY } else { TABLE }, column_name)?;
     conn.execute_batch(
@@ -49,15 +65,12 @@ pub(crate) fn record(
 pub(crate) fn check(
     conn: &Connection,
     name: &str,
-    schema: &Schema,
-    require_history: bool,
-) -> Result<(), StorageError> {
-    if name.eq_ignore_ascii_case(CATALOG) {
-        return Err(refusal());
-    }
+    access: Access<'_>,
+) -> Result<Binding, StorageError> {
+    check_name(name)?;
     let mut lookup = conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='_linqr_schemas' COLLATE NOCASE),
-         EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name=?1 COLLATE NOCASE AND instr(sql,'CONSTRAINT _linqr_managed_v1 CHECK(1)')>0),
+         EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name=?1 COLLATE NOCASE AND type='table' AND instr(sql,'CONSTRAINT _linqr_managed_v1 CHECK(1)')>0),
          EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name=?1 COLLATE NOCASE AND type IN ('table','view'))")
         .map_err(engine)?;
     let (catalog, managed, shadowed): (bool, bool, bool) = lookup
@@ -74,21 +87,31 @@ pub(crate) fn check(
         None
     };
     let Some((history, descriptor)) = stored else {
-        return if require_history || managed {
+        return if matches!(access, Access::History(_)) || managed {
             Err(refusal())
         } else {
-            Ok(())
+            Ok(Binding::External)
         };
     };
-    if !managed
-        || shadowed
-        || (require_history && !history)
-        || descriptor
-            != schema_fingerprint(schema, if history { HISTORY } else { TABLE }, column_name)?
+    if !managed || shadowed {
+        return Err(refusal());
+    }
+    let schema = match access {
+        Access::Read(schema) => schema,
+        Access::LiveWrite(schema) if !history => schema,
+        Access::ClearLive if !history => return Ok(Binding::Live),
+        Access::History(schema) if history => schema,
+        _ => return Err(refusal()),
+    };
+    if descriptor != schema_fingerprint(schema, if history { HISTORY } else { TABLE }, column_name)?
     {
         return Err(refusal());
     }
-    Ok(())
+    Ok(if history {
+        Binding::History
+    } else {
+        Binding::Live
+    })
 }
 
 pub(crate) fn check_inputs(
@@ -98,7 +121,7 @@ pub(crate) fn check_inputs(
 ) -> Result<(), StorageError> {
     let verify = |index, schema| {
         let name: &String = relations.get(index).ok_or_else(refusal)?;
-        check(conn, name, schema, false)
+        check(conn, name, Access::Read(schema)).map(|_| ())
     };
     if !template.is_multi_relation() {
         return verify(0, template.schema);

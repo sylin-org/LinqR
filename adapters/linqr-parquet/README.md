@@ -47,6 +47,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Managed files store a versioned logical descriptor in Arrow schema metadata.
 The driver checks it before pruning, footer counts, append and replacement.
+`explain()` checks mappings and embedded descriptors without scanning rows.
 For an untagged file or batch, explicitly declare the verified mapping with
 `register_parquet_file::<T>`, `register_parquet_bytes::<T>` or
 `register_record_batches::<T>`. That mapping cannot override an embedded

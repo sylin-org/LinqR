@@ -549,6 +549,21 @@ fn logical_schema_is_checked_before_key_lookup_or_replacement() {
             .unwrap_err()
             .is_refusal()
     );
+    for name in ["data", "_linqr_schemas"] {
+        let bucket = db.table_named::<Narrow>(name);
+        assert!(
+            bucket
+                .query(|r| r.id == 2)
+                .explain()
+                .unwrap_err()
+                .is_refusal()
+        );
+        assert!(bucket.count().unwrap_err().is_refusal());
+    }
+    db.table_named::<Narrow>("missing")
+        .query(|r| r.id == 2)
+        .explain()
+        .unwrap();
     assert!(db.assert_schema::<Narrow>("data").unwrap_err().is_refusal());
     assert!(
         db.replace_named::<Narrow>("data", &[])

@@ -391,7 +391,7 @@ pub(super) fn replace_encoded_on_conn<T: Queryable>(
 ) -> Result<(), StorageError> {
     let quoted = quote_ident(table);
     with_savepoint(conn, "_linqr_replace", |conn| {
-        crate::catalog::check(conn, table, T::schema(), false)?;
+        crate::catalog::check(conn, table, Access::LiveWrite(T::schema()))?;
         conn.execute(&format!("DELETE FROM {quoted}"), [])
             .map_err(engine)?;
         if !rows.is_empty() {

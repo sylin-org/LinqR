@@ -99,6 +99,18 @@ enum DatasetSource {
     RecordBatches(Vec<RecordBatch>, &'static Schema),
 }
 
+impl DatasetSource {
+    fn check_mapping(&self, schema: &Schema) -> Result<(), StorageError> {
+        match self {
+            Self::MemoryParquet(_, mapped)
+            | Self::ExternalBytes(_, mapped)
+            | Self::RecordBatches(_, mapped)
+            | Self::File(_, Some(mapped)) => check_mapping(mapped, schema),
+            Self::File(_, None) => Ok(()),
+        }
+    }
+}
+
 fn mismatch() -> StorageError {
     StorageError::unsupported(ParquetRefusal::UnsupportedType(
         "missing or incompatible logical Parquet schema".into(),
@@ -123,6 +135,16 @@ fn check_metadata(
         Some(actual) if *actual == codec::descriptor(expected)? => Ok(()),
         _ => Err(mismatch()),
     }
+}
+
+fn checked_footer<R: parquet::file::reader::ChunkReader + 'static>(
+    source: &R,
+    schema: &Schema,
+    external: bool,
+) -> Result<ArrowReaderMetadata, StorageError> {
+    let footer = ArrowReaderMetadata::load(source, Default::default()).map_err(invalid)?;
+    check_metadata(footer.schema(), schema, external)?;
+    Ok(footer)
 }
 
 struct StoreState {
@@ -239,22 +261,14 @@ impl ParquetDriver {
         let _write = self.lock_writes();
         let dir = self.lock().dir.clone();
         if let Some(schema) = expected {
-            if let Some(result) = self.resolve_source(name, |source| match source {
-                DatasetSource::MemoryParquet(_, mapped)
-                | DatasetSource::ExternalBytes(_, mapped)
-                | DatasetSource::RecordBatches(_, mapped)
-                | DatasetSource::File(_, Some(mapped)) => check_mapping(mapped, schema),
-                DatasetSource::File(_, None) => Ok(()),
-            }) {
+            if let Some(result) = self.resolve_source(name, |source| source.check_mapping(schema)) {
                 result?;
             }
             if let Some(dir) = &dir {
                 let path = dir.join(format!("{name}.parquet"));
                 if path.try_exists().map_err(io_error)? {
                     let file = File::open(path).map_err(io_error)?;
-                    let footer =
-                        ArrowReaderMetadata::load(&file, Default::default()).map_err(invalid)?;
-                    check_metadata(footer.schema(), schema, false)?;
+                    checked_footer(&file, schema, false)?;
                 }
             }
         }
@@ -425,6 +439,23 @@ impl ParquetDriver {
         None
     }
 
+    fn checked_source(
+        &self,
+        name: &str,
+        schema: &Schema,
+    ) -> Result<Option<DatasetSource>, StorageError> {
+        let Some(source) = self.resolve_source(name, Clone::clone) else {
+            return Ok(None);
+        };
+        source.check_mapping(schema)?;
+        if let DatasetSource::RecordBatches(batches, _) = &source {
+            for batch in batches {
+                check_metadata(batch.schema().as_ref(), schema, true)?;
+            }
+        }
+        Ok(Some(source))
+    }
+
     fn visit(&self, rel: &RelationColumnPlan) {
         let stats = &mut self.lock().stats;
         stats.row_groups_read += 1;
@@ -439,8 +470,7 @@ impl ParquetDriver {
         external: bool,
         params: &[Scalar],
     ) -> Result<Rows, StorageError> {
-        let footer = ArrowReaderMetadata::load(&source()?, Default::default()).map_err(invalid)?;
-        check_metadata(footer.schema(), rel_plan.schema, external)?;
+        let footer = checked_footer(&source()?, rel_plan.schema, external)?;
         let metadata = footer.metadata();
         let schema = rel_plan.schema;
         let parquet_schema = metadata.file_metadata().schema_descr();
@@ -833,11 +863,31 @@ impl DriverBase for ParquetDriver {
         // mandatory scope privacy).
         let mut steps = Vec::new();
         for (rel, name) in plan.relations.iter().zip(req.relations) {
-            let Some(arrow) = self.resolve_source(name, |source| {
-                matches!(source, DatasetSource::RecordBatches(..))
-            }) else {
+            let Some(source) = self.checked_source(name, rel.schema)? else {
                 steps.push(PlanStep::new("EMPTY", StepKind::Other));
                 continue;
+            };
+            // Validate all footers without reading data pages or recording a scan.
+            let arrow = match source {
+                DatasetSource::RecordBatches(..) => true,
+                DatasetSource::File(path, mapped) => {
+                    checked_footer(
+                        &File::open(path).map_err(io_error)?,
+                        rel.schema,
+                        mapped.is_some(),
+                    )?;
+                    false
+                }
+                DatasetSource::ExternalBytes(bytes, _) => {
+                    checked_footer(&bytes, rel.schema, true)?;
+                    false
+                }
+                DatasetSource::MemoryParquet(parts, _) => {
+                    for part in parts {
+                        checked_footer(&part, rel.schema, false)?;
+                    }
+                    false
+                }
             };
             if !arrow && rel.access.is_some() {
                 steps.push(PlanStep::new("ROW_GROUP_PRUNE", StepKind::Index));
@@ -878,25 +928,19 @@ impl InputDriver for ParquetDriver {
             .map(|(rel, name)| -> Result<Rows, StorageError> {
                 let driver = self.clone();
                 let rel = Arc::new(rel.clone());
-                Ok(match self.resolve_source(name, Clone::clone) {
+                Ok(match self.checked_source(name, rel.schema)? {
                     None => Box::new(std::iter::empty()) as Rows,
-                    Some(DatasetSource::RecordBatches(batches, mapped)) => {
-                        check_mapping(mapped, rel.schema)?;
-                        for batch in &batches {
-                            check_metadata(batch.schema().as_ref(), rel.schema, true)?;
-                        }
+                    Some(DatasetSource::RecordBatches(batches, _)) => {
                         self.lock().stats.row_groups_total += batches.len() as u64;
                         Box::new(batches.into_iter().flat_map(move |batch| {
                             driver.visit(&rel);
                             rows_or_error(batch_rows(batch, rel.clone()))
                         }))
                     }
-                    Some(DatasetSource::ExternalBytes(bytes, mapped)) => {
-                        check_mapping(mapped, rel.schema)?;
+                    Some(DatasetSource::ExternalBytes(bytes, _)) => {
                         driver.parquet_rows(move || Ok(bytes.clone()), rel, true, &req.params)?
                     }
-                    Some(DatasetSource::MemoryParquet(parts, mapped)) => {
-                        check_mapping(mapped, rel.schema)?;
+                    Some(DatasetSource::MemoryParquet(parts, _)) => {
                         let params = req.params.to_vec();
                         Box::new(parts.into_iter().flat_map(move |bytes| {
                             rows_or_error(driver.parquet_rows(
@@ -908,9 +952,6 @@ impl InputDriver for ParquetDriver {
                         }))
                     }
                     Some(DatasetSource::File(path, mapped)) => {
-                        if let Some(schema) = mapped {
-                            check_mapping(schema, rel.schema)?;
-                        }
                         let file = File::open(path).map_err(io_error)?;
                         driver.parquet_rows(
                             move || file.try_clone().map_err(io_error),

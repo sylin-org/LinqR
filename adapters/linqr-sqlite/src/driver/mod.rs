@@ -1,3 +1,4 @@
+use crate::catalog::{Access, Binding};
 use crate::udf::{engine, register_checked_functions};
 use crate::{
     PlaceholderStyle, SqliteArtifact, SqliteRefusal, column_name, compile_cached_counted_sqlite,
@@ -173,11 +174,12 @@ where
     ) -> Result<(), StorageError> {
         let encoded = encode_rows(rows)?;
         self.history_transaction(|conn| {
-            crate::catalog::check(conn, name, T::schema(), true)?;
+            crate::catalog::check(conn, name, Access::History(T::schema()))?;
             if !encoded.is_empty() {
                 write_encoded_rows::<T>(conn, name, encoded)?;
+                crate::history::trim(conn, name, cap)?;
             }
-            crate::history::trim(conn, name, cap)
+            Ok(())
         })
     }
 
@@ -194,6 +196,7 @@ where
         name: impl Into<String>,
     ) -> Result<Table<'static, Self, T>, StorageError> {
         let name = name.into();
+        crate::catalog::check_name(&name)?;
         {
             let mut session = self.lock_conn()?;
             with_savepoint(&mut session, "_linqr_create", |conn| {
@@ -212,14 +215,14 @@ where
 
     /// Inserts `rows` into table `name` for entity `T`.
     pub fn insert_named<T: Queryable>(&self, name: &str, rows: &[T]) -> Result<(), StorageError> {
-        if rows.is_empty() {
-            return Ok(());
-        }
         let encoded = encode_rows(rows)?;
         let mut session = self.lock_conn()?;
         with_savepoint(&mut session, "_linqr_insert", |conn| {
-            crate::catalog::check(conn, name, T::schema(), false)?;
-            write_encoded_rows::<T>(conn, name, encoded)
+            crate::catalog::check(conn, name, Access::LiveWrite(T::schema()))?;
+            if !encoded.is_empty() {
+                write_encoded_rows::<T>(conn, name, encoded)?;
+            }
+            Ok(())
         })
     }
 
@@ -257,15 +260,13 @@ where
 
     /// Deletes all rows from table `name` without dropping the table.
     pub fn clear_table_named(&self, name: &str) -> Result<(), StorageError> {
-        if name.eq_ignore_ascii_case(crate::catalog::CATALOG) {
-            return Err(StorageError::unsupported(SqliteRefusal::History(
-                "reserved SQLite schema catalog",
-            )));
-        }
-        let conn = self.lock_conn()?;
-        let quoted = quote_ident(name);
-        conn.execute_batch(&format!("DELETE FROM {quoted};"))
-            .map_err(engine)
+        let mut session = self.lock_conn()?;
+        with_savepoint(&mut session, "_linqr_clear", |conn| {
+            crate::catalog::check(conn, name, Access::ClearLive)?;
+            conn.execute(&format!("DELETE FROM {}", quote_ident(name)), [])
+                .map_err(engine)?;
+            Ok(())
+        })
     }
 
     /// Executes a SQL batch directly on the underlying SQLite connection.
@@ -411,36 +412,38 @@ fn prepare_reader(
 }
 
 fn explain_on_conn(
-    conn: &Connection,
+    session: &mut Session,
     template: &PhysicalTemplate,
     params: &[Scalar],
     relations: &[String],
     description: String,
 ) -> Result<ExecutionPlan, StorageError> {
-    let (artifact, cache_hit) =
-        compile_cached_sqlite(template).map_err(StorageError::unsupported)?;
-    let sql = artifact
-        .chunks
-        .render_with_tables(PlaceholderStyle::QuestionNumbered, relations)?;
-    let values = validate_and_bind_params(&artifact.binds, params)?;
-    let mut query = conn
-        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-        .map_err(engine)?;
-    let rows = query
-        .query_map(rusqlite::params_from_iter(&values), |row| {
-            row.get::<_, String>(3)
+    checked_read(session, template, relations, |conn| {
+        let (artifact, cache_hit) =
+            compile_cached_sqlite(template).map_err(StorageError::unsupported)?;
+        let sql = artifact
+            .chunks
+            .render_with_tables(PlaceholderStyle::QuestionNumbered, relations)?;
+        let values = validate_and_bind_params(&artifact.binds, params)?;
+        let mut query = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .map_err(engine)?;
+        let rows = query
+            .query_map(rusqlite::params_from_iter(&values), |row| {
+                row.get::<_, String>(3)
+            })
+            .map_err(engine)?;
+        let mut steps = Vec::new();
+        for row in rows {
+            let detail = row.map_err(engine)?;
+            steps.push(linqr_store::sql::sqlite_plan_step(&detail));
+        }
+        Ok(ExecutionPlan {
+            engine: "SQLite",
+            logical: description,
+            cache_hit,
+            steps,
         })
-        .map_err(engine)?;
-    let mut steps = Vec::new();
-    for row in rows {
-        let detail = row.map_err(engine)?;
-        steps.push(linqr_store::sql::sqlite_plan_step(&detail));
-    }
-    Ok(ExecutionPlan {
-        engine: "SQLite",
-        logical: description,
-        cache_hit,
-        steps,
     })
 }
 
@@ -466,9 +469,9 @@ impl DriverBase for SqliteDriver<linqr::SyncAdapter> {
     sqlite_identity!();
 
     fn explain_request(&self, req: PhysicalRequest<'_>, description: String) -> Self::Explanation {
-        let conn = self.lock_conn()?;
+        let mut conn = self.lock_conn()?;
         explain_on_conn(
-            &conn,
+            &mut conn,
             &req.template,
             &req.params,
             req.relations,
@@ -698,7 +701,12 @@ fn verify_sqlite_on_conn(
     table: &str,
 ) -> Result<(), StorageError> {
     use linqr_store::sql::{SqliteColumnInfo, verify_sqlite_catalog};
-    crate::catalog::check(conn, table, schema, false)?;
+    if matches!(
+        crate::catalog::check(conn, table, Access::Read(schema))?,
+        Binding::History
+    ) {
+        return crate::history::verify_existing(conn, table, schema);
+    }
     let quoted = quote_ident(table);
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_xinfo({quoted})"))

@@ -332,6 +332,35 @@ fn redb_err(err: impl std::fmt::Display) -> StorageError {
     StorageError::engine(RedbRefusal::Storage(err.to_string()))
 }
 
+type Bucket = redb::ReadOnlyTable<&'static [u8], &'static [u8]>;
+
+fn checked_bucket(
+    txn: &redb::ReadTransaction,
+    name: &str,
+    schema: &Schema,
+) -> Result<Option<Bucket>, StorageError> {
+    if name == SCHEMAS.name() {
+        return Err(mismatch());
+    }
+    let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(name);
+    let table = match txn.open_table(def) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => {
+            return Ok(None);
+        }
+        Err(e) => return Err(redb_err(e)),
+    };
+    let catalog = txn.open_table(SCHEMAS).map_err(|e| match e {
+        redb::TableError::TableDoesNotExist(_) => mismatch(),
+        other => redb_err(other),
+    })?;
+    let actual = catalog.get(name).map_err(redb_err)?.ok_or_else(mismatch)?;
+    if actual.value() != descriptor(schema)? {
+        return Err(mismatch());
+    }
+    Ok(Some(table))
+}
+
 impl DriverBase for RedbDriver {
     type Family = linqr::SyncAdapter;
     type Explanation = Result<ExecutionPlan, StorageError>;
@@ -355,7 +384,9 @@ impl DriverBase for RedbDriver {
     ) -> Self::Explanation {
         let (plan, cache_hit) = compile_cached_kv(req.prepare_inputs::<Self>()?);
         let mut steps = Vec::new();
-        for rel in &plan.relations {
+        let txn = self.inner.db.begin_read().map_err(redb_err)?;
+        for (rel, name) in plan.relations.iter().zip(req.relations) {
+            checked_bucket(&txn, name, rel.schema)?;
             let (label, kind) = match rel.resolve(&req.params) {
                 ResolvedKvAccess::Empty => ("KV_EMPTY", StepKind::Index),
                 ResolvedKvAccess::Points(keys) if keys.len() == 1 => {
@@ -395,25 +426,9 @@ impl InputDriver for RedbDriver {
             .iter()
             .zip(req.relations)
             .map(|(rel, name)| -> Result<Rows, StorageError> {
-                let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(name);
-                let table = match txn.open_table(def) {
-                    Ok(t) => t,
-                    Err(redb::TableError::TableDoesNotExist(_)) => {
-                        return Ok(Box::new(std::iter::empty()));
-                    }
-                    Err(e) => return Err(redb_err(e)),
+                let Some(table) = checked_bucket(&txn, name, rel.schema)? else {
+                    return Ok(Box::new(std::iter::empty()));
                 };
-                let catalog = txn.open_table(SCHEMAS).map_err(|e| match e {
-                    redb::TableError::TableDoesNotExist(_) => mismatch(),
-                    other => redb_err(other),
-                })?;
-                let actual = catalog
-                    .get(name.as_str())
-                    .map_err(redb_err)?
-                    .ok_or_else(mismatch)?;
-                if actual.value() != descriptor(rel.schema)? {
-                    return Err(mismatch());
-                }
                 let plan = plan.clone();
                 let slot = usize::from(rel.slot.0);
                 let access = rel.resolve(&req.params);

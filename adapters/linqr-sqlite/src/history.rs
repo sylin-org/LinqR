@@ -1,11 +1,12 @@
 //! Repeated observations with an independent insertion sequence.
+use crate::catalog::Access;
 use crate::{SqliteDriver, SqliteRefusal, Table, column_name, quote_ident, udf::engine};
 use linqr::Queryable;
-use linqr_store::{ColType, DriverBase, StorageError};
+use linqr_store::{ColType, DriverBase, Schema, StorageError};
 use rusqlite::Connection;
 use std::marker::PhantomData;
 
-/// Retention applies on writable open and on every append through this handle.
+/// Retention applies on writable open and on every nonempty append through this handle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryRetention {
     /// Keep the most recent positive number of observations.
@@ -44,8 +45,8 @@ struct Column {
     ty: &'static str,
     required: bool,
 }
-fn columns<T: Queryable>() -> Result<Vec<Column>, StorageError> {
-    T::schema()
+fn columns(schema: &Schema) -> Result<Vec<Column>, StorageError> {
+    schema
         .columns
         .iter()
         .map(|c| {
@@ -137,6 +138,20 @@ fn verify<'a>(
     Ok(missing)
 }
 
+pub(crate) fn verify_existing(
+    conn: &Connection,
+    name: &str,
+    schema: &Schema,
+) -> Result<(), StorageError> {
+    verify(
+        conn,
+        &quote_ident(name),
+        &columns(schema)?,
+        HistorySchemaPolicy::Strict,
+    )?;
+    Ok(())
+}
+
 pub(crate) fn trim(conn: &Connection, name: &str, cap: Option<i64>) -> Result<(), StorageError> {
     if let Some(cap) = cap {
         let table = quote_ident(name);
@@ -196,7 +211,7 @@ where
         if name.is_empty() || name.contains('\0') {
             return Err(refusal("invalid history table name"));
         }
-        let cols = columns::<T>()?;
+        let cols = columns(T::schema())?;
         let table = quote_ident(&name);
         self.history_transaction(|conn| {
             if writable.is_some() && conn.is_readonly(rusqlite::MAIN_DB).map_err(engine)? {
@@ -224,17 +239,31 @@ where
             }
             let missing = verify(conn, &table, &cols, writable.unwrap_or_default())?;
             if missing.is_empty() {
-                crate::catalog::check(conn, &name, T::schema(), true)?;
+                crate::catalog::check(conn, &name, Access::History(T::schema()))?;
             } else {
                 // Compare the persisted prefix including the entire key before any DDL.
                 let schema = T::schema();
-                let prefix = linqr_store::Schema {
-                    columns: schema.columns[..cols.len() - missing.len()].to_vec(),
+                let (existing, added) = schema.columns.split_at(cols.len() - missing.len());
+                // A NULL backfill is invalid for a required leaf if its optional
+                // parent can already be present in a stored observation.
+                for col in added {
+                    if let Some(depth) = col.required_in()
+                        && existing
+                            .iter()
+                            .any(|old| old.path.starts_with(&col.path[..depth]))
+                    {
+                        return Err(refusal(
+                            "new history column required in an existing optional group",
+                        ));
+                    }
+                }
+                let prefix = Schema {
+                    columns: existing.to_vec(),
                     entity: schema.entity,
                     key: schema.key,
                     notes: schema.notes,
                 };
-                crate::catalog::check(conn, &name, &prefix, true)?;
+                crate::catalog::check(conn, &name, Access::History(&prefix))?;
                 for col in missing {
                     let column = quote_ident(&col.name);
                     conn.execute(
@@ -271,16 +300,14 @@ where
         if self.readonly {
             return Err(refusal("cannot append through a read-only history handle"));
         }
-        if !rows.is_empty() {
-            self.driver.append_history(&self.name, rows, self.cap)?;
-        }
+        self.driver.append_history(&self.name, rows, self.cap)?;
         Ok(rows.len())
     }
     /// Number of retained observations.
     pub fn count(&self) -> Result<u64, StorageError> {
         let sql = format!("SELECT COUNT(*) FROM {}", quote_ident(&self.name));
         self.driver.history_transaction(|conn| {
-            crate::catalog::check(conn, &self.name, T::schema(), true)?;
+            crate::catalog::check(conn, &self.name, Access::History(T::schema()))?;
             conn.query_row(&sql, [], |r| Ok(r.get::<_, i64>(0)? as u64))
                 .map_err(engine)
         })
@@ -289,7 +316,7 @@ where
     pub fn latest_sequence(&self) -> Result<Option<i64>, StorageError> {
         let sql = format!("SELECT MAX({SEQ}) FROM {}", quote_ident(&self.name));
         self.driver.history_transaction(|conn| {
-            crate::catalog::check(conn, &self.name, T::schema(), true)?;
+            crate::catalog::check(conn, &self.name, Access::History(T::schema()))?;
             conn.query_row(&sql, [], |r| r.get(0)).map_err(engine)
         })
     }
