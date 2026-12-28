@@ -1174,11 +1174,14 @@ impl<'a> linqr_store::VerifySchema for PostgresDriver<'a> {
             }
 
             if !schema.key.is_empty() {
+                // indkey is zero-based. INCLUDE columns follow the key, and
+                // expression slots (attnum zero) would vanish in the join.
                 let idx_sql = "SELECT array_agg(a.attname::text ORDER BY a.attname::text) \
                                FROM pg_catalog.pg_index i \
                                JOIN pg_catalog.pg_attribute a \
-                                 ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) \
-                               WHERE i.indrelid = $1 AND i.indisunique AND i.indisvalid AND i.indpred IS NULL \
+                                 ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey[0:i.indnkeyatts-1]) \
+                               WHERE i.indrelid = $1 AND i.indisunique AND i.indisvalid \
+                                 AND i.indpred IS NULL AND i.indexprs IS NULL \
                                GROUP BY i.indexrelid";
                 let unique_sets: Vec<(Vec<String>,)> = on_target!(self.target, |executor| {
                     sqlx::query_as(idx_sql)

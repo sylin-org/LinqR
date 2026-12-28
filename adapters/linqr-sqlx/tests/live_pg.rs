@@ -1070,3 +1070,45 @@ async fn pooled_seed_rolls_back_ddl_and_earlier_batches() -> anyhow::Result<()> 
     db.drop_table(&name).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_verifies_only_complete_unique_key_terms() -> anyhow::Result<()> {
+    use linqr_store::SchemaDrift;
+    #[derive(Queryable)]
+    struct Item {
+        #[linqr(key)]
+        id: i64,
+        value: i64,
+    }
+    let Some(uri) = discover_uri() else {
+        return Ok(());
+    };
+    let pool = sqlx::PgPool::connect(&uri).await?;
+    let mut tx = pool.begin().await?;
+    let name = "key_terms";
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE key_terms(id bigint NOT NULL, value bigint NOT NULL);
+         CREATE UNIQUE INDEX mixed ON key_terms(id, abs(value));
+         CREATE UNIQUE INDEX subset ON key_terms(id) WHERE value > 0;",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let err = Postgres::tx(&mut tx)
+        .table_named::<Item>(name)
+        .verify()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.reason::<SchemaDrift>(),
+        Some(SchemaDrift::MissingUniqueKey { .. })
+    ));
+    sqlx::raw_sql("CREATE UNIQUE INDEX covering ON key_terms(id) INCLUDE(value)")
+        .execute(&mut *tx)
+        .await?;
+    Postgres::tx(&mut tx)
+        .table_named::<Item>(name)
+        .verify()
+        .await?;
+    tx.rollback().await?;
+    Ok(())
+}
