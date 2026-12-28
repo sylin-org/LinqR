@@ -217,6 +217,10 @@ Parquet (`linqr-parquet`) maps columns to native Arrow/Parquet types: `Boolean`,
 columns via Parquet `ProjectionMask` and prunes row groups using infallible stage-0 and
 mandatory-scope min/max/null statistics.
 
+Parquet registrations can shadow managed files. To change a shadowed file,
+[detach its registration](../adapters/linqr-parquet/README.md#registrations-and-writes)
+first. Use one writer per directory or coordinate independent writers externally.
+
 Redb (`linqr-redb`) stores rows in a compact binary format keyed by order-preserving byte encodings
 (`linqr_store::kv`) of the entity's `#[linqr(key)]` (or `id`) columns, pushing leading infallible
 key predicates directly into B-tree `PointGet`, `MultiPointGet`, and `KeyRange` scans.

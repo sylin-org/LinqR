@@ -558,6 +558,85 @@ fn item(id: i64) -> Item {
 }
 
 #[test]
+fn registration_cannot_authorize_deletion_or_replacement() -> Result<(), StorageError> {
+    let tmp = tempfile::tempdir().unwrap();
+    let owner = Parquet::open_dir(tmp.path())?;
+    owner.insert_named("moved", &[item(1)])?;
+    let path = tmp.path().join("moved.parquet");
+    let original = std::fs::read(&path).unwrap();
+    let reader = Parquet::open_dir(tmp.path())?;
+    reader.register_parquet_file::<Item>("moved", &path);
+    assert!(
+        reader
+            .clone()
+            .clear_named("moved")
+            .unwrap_err()
+            .is_refusal()
+    );
+    assert!(
+        reader
+            .replace_named("moved", &[item(2)])
+            .unwrap_err()
+            .is_refusal()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(reader.dataset_named::<Item>("moved").all()?, [item(1)]);
+    Ok(())
+}
+
+#[test]
+fn registered_inputs_shadow_independent_writes_without_owning_them() -> Result<(), StorageError> {
+    let tmp = tempfile::tempdir().unwrap();
+    let owner = Parquet::open_dir(tmp.path())?;
+    let reader = Parquet::open_dir(tmp.path())?;
+    let name = dataset_name(Item::schema());
+    owner.insert_named("source", &[item(1)])?;
+    let path = tmp.path().join("source.parquet");
+    let bytes = std::fs::read(&path).unwrap();
+    reader.register_parquet_file::<Item>(&name, &path);
+    owner.insert(&[item(2)])?;
+    let check = || -> Result<(), StorageError> {
+        assert!(reader.clear::<Item>().unwrap_err().is_refusal());
+        assert!(reader.clone().replace(&[item(3)]).unwrap_err().is_refusal());
+        assert_eq!(reader.dataset::<Item>().all()?, [item(1)]);
+        assert_eq!(owner.dataset::<Item>().all()?, [item(2)]);
+        Ok(())
+    };
+    check()?;
+    reader.register_parquet_bytes::<Item>(&name, bytes.clone().into());
+    check()?;
+    reader
+        .register_record_batches::<Item>(&name, vec![codec::entities_to_record_batch(&[item(1)])?]);
+    check()?;
+    assert!(reader.clone().unregister_named(&name));
+    assert!(!reader.unregister_named(&name));
+    assert_eq!(reader.dataset::<Item>().all()?, [item(2)]);
+    reader.clear::<Item>()?;
+    assert!(owner.dataset::<Item>().all()?.is_empty());
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    Ok(())
+}
+
+#[test]
+fn unshadowed_aliases_can_be_cleared_or_copied_to_managed_storage() -> Result<(), StorageError> {
+    let tmp = tempfile::tempdir().unwrap();
+    let disk = Parquet::open_dir(tmp.path())?;
+    disk.insert_named("source", &[item(1)])?;
+    let path = tmp.path().join("source.parquet");
+    for db in [Parquet::in_memory(), disk.clone()] {
+        db.register_parquet_file::<Item>("copy", &path);
+        db.clear_named("copy")?;
+        assert!(db.dataset_named::<Item>("copy").all()?.is_empty());
+        db.register_parquet_file::<Item>("copy", &path);
+        db.replace_named("copy", &[item(2)])?;
+        assert!(!db.unregister_named("copy"));
+        assert_eq!(db.dataset_named::<Item>("copy").all()?, [item(2)]);
+        assert_eq!(disk.dataset_named::<Item>("source").all()?, [item(1)]);
+    }
+    Ok(())
+}
+
+#[test]
 fn external_append_and_failed_clear_preserve_the_binding() {
     let tmp = tempfile::tempdir().unwrap();
     let disk = Parquet::open_dir(tmp.path()).unwrap();
@@ -568,9 +647,10 @@ fn external_append_and_failed_clear_preserve_the_binding() {
         assert!(db.insert_named("ext", &[item(2)]).unwrap_err().is_refusal());
         assert_eq!(db.dataset_named::<Item>("ext").all().unwrap(), [item(1)]);
     }
-    // remove_file must fail on a directory on every platform.
+    // Even a directory entry that cannot be opened as a file blocks mutation.
     std::fs::create_dir(tmp.path().join("ext.parquet")).unwrap();
     assert!(disk.clear_named("ext").is_err());
+    assert!(disk.replace_named("ext", &[item(2)]).is_err());
     assert_eq!(disk.dataset_named::<Item>("ext").all().unwrap(), [item(1)]);
     disk.clear_named("source").unwrap();
     disk.clear_named("source").unwrap();

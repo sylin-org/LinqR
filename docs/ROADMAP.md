@@ -19,6 +19,7 @@ adoption. Earlier milestones include migration examples and superseded syntax.
 
 - History inputs now preserve secondary ordering and refuse seeks on repeated keys. Mark other such datasets with `without_unique_keys()`.
 - Parquet `clear` and `clear_named` now return `Result`. Propagate deletion failures with `?`.
+- Parquet clear and replacement could delete or overwrite a file behind a registration. They now refuse on a collision. Call `unregister_named(name)` to expose the managed dataset before deliberately changing it.
 - Qdrant refuses mandatory filters it cannot send exactly. Only trusted hosts may opt into the prior fallback with `allow_host_scope_filtering()`.
 - Cached compilers now require `'static` identity so two compilers with the same output type cannot share an entry.
 

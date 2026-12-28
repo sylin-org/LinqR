@@ -100,6 +100,13 @@ enum DatasetSource<F = PathBuf> {
 }
 
 impl DatasetSource {
+    fn is_registration(&self) -> bool {
+        matches!(
+            self,
+            Self::File(_, Some(_)) | Self::ExternalBytes(..) | Self::RecordBatches(..)
+        )
+    }
+
     fn check_mapping(&self, schema: &Schema) -> Result<(), StorageError> {
         match self {
             Self::MemoryParquet(_, mapped)
@@ -199,6 +206,8 @@ impl Parquet {
 
     /// Opens a directory-backed Parquet store. Each dataset is stored as `<name>.parquet` inside
     /// `dir` (creating `dir` if it does not yet exist).
+    /// Use one writer per directory. Clones share a write lock and registrations.
+    /// Independent opens and processes require external coordination.
     pub fn open_dir(dir: impl AsRef<Path>) -> Result<ParquetDb, StorageError> {
         Self::open_dir_with_row_group_size(dir, DEFAULT_ROW_GROUP_SIZE)
     }
@@ -243,6 +252,7 @@ impl ParquetDriver {
     }
 
     /// Replaces all rows in the named dataset (creating it if absent).
+    /// If a registration shadows a directory entry, detach it with [`Self::unregister_named`] first.
     pub fn replace_named<T: Queryable>(&self, name: &str, rows: &[T]) -> Result<(), StorageError> {
         self.write_rows(name, rows, true)
     }
@@ -252,27 +262,54 @@ impl ParquetDriver {
         self.remove_dataset(&dataset_name(T::schema()), Some(T::schema()))
     }
 
-    /// Remove the managed file and forget the binding only after successful deletion.
+    /// Detach an external registration across all clones, returning whether it existed.
+    /// Leaves managed data intact. A shadowed directory file becomes visible again.
+    pub fn unregister_named(&self, name: &str) -> bool {
+        let _write = self.lock_writes();
+        let mut guard = self.lock();
+        if guard
+            .datasets
+            .get(name)
+            .is_some_and(DatasetSource::is_registration)
+        {
+            guard.datasets.remove(name);
+            return true;
+        }
+        false
+    }
+
+    /// Clear a managed dataset or detach a registration. If both exist, refuse
+    /// until the caller explicitly detaches the registration with [`Self::unregister_named`].
     pub fn clear_named(&self, name: &str) -> Result<(), StorageError> {
         self.remove_dataset(name, None)
     }
 
     fn remove_dataset(&self, name: &str, expected: Option<&Schema>) -> Result<(), StorageError> {
         let _write = self.lock_writes();
-        let dir = self.lock().dir.clone();
-        if let Some(schema) = expected {
-            if let Some(result) = self.resolve_source(name, |source| source.check_mapping(schema)) {
-                result?;
+        let (dir, registered) = {
+            let guard = self.lock();
+            let source = guard.datasets.get(name);
+            if let (Some(schema), Some(source)) = (expected, source) {
+                source.check_mapping(schema)?;
             }
-            if let Some(dir) = &dir {
-                let path = dir.join(format!("{name}.parquet"));
-                if let Some(file) = open_managed(&path)? {
-                    checked_footer(&file, schema, false)?;
-                }
-            }
-        }
+            (
+                guard.dir.clone(),
+                source.is_some_and(DatasetSource::is_registration),
+            )
+        };
         if let Some(dir) = dir {
-            match std::fs::remove_file(dir.join(format!("{name}.parquet"))) {
+            let path = dir.join(format!("{name}.parquet"));
+            if registered {
+                require_vacant(&path)?;
+                self.lock().datasets.remove(name);
+                return Ok(());
+            }
+            if let Some(schema) = expected
+                && let Some(file) = open_managed(&path)?
+            {
+                checked_footer(&file, schema, false)?;
+            }
+            match std::fs::remove_file(path) {
                 Ok(()) => (),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
                 Err(e) => return Err(io_error(e)),
@@ -351,28 +388,29 @@ impl ParquetDriver {
         let batch = entities_to_record_batch(rows)?;
         let arrow_schema = batch.schema();
         let _write = self.lock_writes();
-        let (dir, row_group_size) = {
+        let (dir, row_group_size, registered) = {
             let guard = self.lock();
-            let managed = match guard.datasets.get(name) {
-                None => true,
-                Some(DatasetSource::MemoryParquet(_, schema)) => {
-                    check_mapping(schema, T::schema())?;
-                    true
-                }
-                _ => false,
-            };
-            if !replace && !managed {
+            let source = guard.datasets.get(name);
+            let registered = source.is_some_and(DatasetSource::is_registration);
+            if registered && !replace {
                 return Err(StorageError::unsupported(
-                    "cannot append into an externally registered Parquet file or RecordBatch; use replace_named or copy into a managed dataset",
+                    "cannot append into an external registration, copy into a managed dataset",
                 ));
             }
-            (guard.dir.clone(), guard.row_group_size)
+            if let Some(source) = source
+                && !registered
+            {
+                source.check_mapping(T::schema())?;
+            }
+            (guard.dir.clone(), guard.row_group_size, registered)
         };
 
         if let Some(dir) = dir {
             let path = dir.join(format!("{name}.parquet"));
             let mut batches = Vec::new();
-            if let Some(file) = open_managed(&path)? {
+            if registered {
+                require_vacant(&path)?;
+            } else if let Some(file) = open_managed(&path)? {
                 let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| {
                     StorageError::engine(ParquetRefusal::InvalidParquet(e.to_string()))
                 })?;
@@ -394,7 +432,12 @@ impl ParquetDriver {
             let mut tmp =
                 tempfile::NamedTempFile::new_in(path.parent().unwrap_or(&dir)).map_err(io)?;
             std::io::Write::write_all(&mut tmp, &bytes).map_err(io)?;
-            tmp.persist(&path).map_err(|e| io(e.error))?;
+            if registered {
+                tmp.persist_noclobber(&path)
+            } else {
+                tmp.persist(&path)
+            }
+            .map_err(|e| io(e.error))?;
             // Managed files are always resolved from the directory. A successful
             // replacement supersedes any explicit registration under this name.
             self.lock().datasets.remove(name);
@@ -561,6 +604,18 @@ impl ParquetDriver {
             };
             rows_or_error(read())
         })))
+    }
+}
+
+// Check the directory entry itself, including dangling links. A registration
+// gives no authority to remove or overwrite anything at this path.
+fn require_vacant(path: &Path) -> Result<(), StorageError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Err(StorageError::unsupported(
+            "external registration shadows a Parquet path, call unregister_named first",
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_error(e)),
     }
 }
 

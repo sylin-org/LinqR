@@ -43,6 +43,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Registrations and writes
+
+File, byte and batch registrations take precedence on reads. If a registration
+shadows an existing `<name>.parquet` entry, clear and replacement refuse and
+preserve both sources. This includes registering that very file. Call
+`db.unregister_named(name)` to detach only the registration. It returns
+`true` if detached. Check the newly visible managed dataset before changing it.
+
+With no conflicting entry, clear detaches the registration and replacement
+creates managed data. Neither operation writes to the external source.
+Append requires managed data or an unused name.
+
+Use one writer per directory. Clones share registrations and serialize writes.
+Independent opens see the directory with their own registrations and locks.
+Coordinate independent writers across the whole operation, including append.
+An open reader can finish on the previous file during atomic replacement.
+
 ## Logical schema checks
 
 An absent managed file reads as an empty dataset, including after a clear
