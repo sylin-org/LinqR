@@ -63,6 +63,34 @@ fn a_mongodb_server_is_reachable() {
 }
 
 #[tokio::test]
+async fn dropped_mongo_pages_allow_a_fresh_read_on_one_connection() -> anyhow::Result<()> {
+    use tokio::time::{Duration, timeout};
+
+    #[derive(Queryable)]
+    struct Job {
+        id: i64,
+    }
+    let Some(raw) = database() else { return Ok(()) };
+    let fixture = Fixture::new(&MongoSync::from_db(raw.clone()));
+    let mut options = mongodb::options::ClientOptions::parse(discover_uri().unwrap()).await?;
+    options.max_pool_size = Some(1);
+    let client = mongodb::Client::with_options(options)?;
+    let db = Mongo::from_db(client.database(raw.name()));
+    let rows: Vec<_> = (1..=256).map(|id| Job { id }).collect();
+    db.replace_ordered_named(fixture.name(), &rows).await?;
+    let jobs = db.collection_named::<Job>(fixture.name());
+    let mut pages = jobs.order_by(|r| r.id).select(|r| r.id).pages(2)?;
+    let deadline = Duration::from_secs(5);
+    assert_eq!(timeout(deadline, pages.next()).await??, Some(vec![1, 2]));
+    drop(pages);
+    assert_eq!(timeout(deadline, jobs.count()).await??, 256);
+    drop(jobs);
+    drop(db);
+    client.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn direct_cursor_stops_after_a_malformed_document() -> anyhow::Result<()> {
     use linqr_store::{AsyncCursor, AsyncDriver, Fetch, lower_to_physical};
     use mongodb::bson::doc;

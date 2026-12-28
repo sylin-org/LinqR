@@ -291,3 +291,42 @@ async fn sqlite_seeks_check_the_current_binding_on_pools_and_transactions() -> a
     file.close()?;
     Ok(())
 }
+
+#[tokio::test]
+async fn dropping_a_prefetched_cursor_returns_the_only_connection() -> anyhow::Result<()> {
+    use linqr::prelude::*;
+    use tokio::time::{Duration, timeout};
+
+    #[derive(Queryable)]
+    struct Job {
+        id: i64,
+    }
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await?;
+    // More rows than the sink can prefetch. Losing the connection also
+    // loses this private database, so a successful recount proves reuse.
+    sqlx::query(
+        "CREATE TABLE jobs AS WITH RECURSIVE seq(id) AS (
+        SELECT 1 UNION ALL SELECT id + 1 FROM seq WHERE id < 256
+    ) SELECT id FROM seq",
+    )
+    .execute(&pool)
+    .await?;
+    let db = SqlxSqlite::pool(&pool);
+    let jobs = db.table_named::<Job>("jobs");
+    let deadline = Duration::from_secs(5);
+    let mut pages = jobs
+        .order_by(|r| r.id)
+        .select(|r| r.id)
+        .with_total()
+        .pages(2)?;
+    assert_eq!(timeout(deadline, pages.next()).await??, Some(vec![1, 2]));
+    assert_eq!(pages.total(), Some(256));
+    assert!(pool.try_acquire().is_none());
+    drop(pages);
+    assert_eq!(timeout(deadline, jobs.count()).await??, 256);
+    timeout(deadline, pool.close()).await?;
+    Ok(())
+}

@@ -111,8 +111,9 @@ impl RowSink {
 /// Asynchronous row cursor shared by [`PostgresDriver`](crate::PostgresDriver) and
 /// [`SqlxSqliteDriver`](crate::SqlxSqliteDriver).
 ///
-/// Pool queries stream rows lazily over a bounded channel from a spawned worker task (aborting
-/// the worker immediately on drop so pool waiters are released). Transaction queries buffer rows
+/// Streaming pool queries use a bounded channel. Drop closes the receiver and requests
+/// worker cancellation. The runtime drives cleanup, and the server may still be executing
+/// the statement. Transaction queries buffer rows
 /// under the transaction mutex and release the lock before returning the cursor so subsequent
 /// queries on the same transaction cannot deadlock.
 pub struct SqlxCursor {

@@ -34,24 +34,45 @@ macro_rules! store_contract {
         if expected.len() != 3 {
             return Err(StorageError::engine("cursor fixture returned the wrong window"));
         }
+        let events = Mutex::new(Vec::new());
+        let observe = || linqr::Monitor::new()
+            .on_start(|_| events.lock().unwrap().push(("start", 0)))
+            .on_cancel(|p| events.lock().unwrap().push(("cancel", p.yielded)))
+            .on_error(|_, p| events.lock().unwrap().push(("fail", p.yielded)))
+            .on_finish(|r| events.lock().unwrap().push(("finish", r.progress.yielded)));
+        drop(plan.on(&source).observe(observe()).rows());
+        if !events.lock().unwrap().is_empty() {
+            return Err(StorageError::engine("unopened traversal reported progress"));
+        }
         {
-            let mut abandoned = plan.on(&source).rows();
+            let mut abandoned = plan.on(&source).observe(observe()).rows();
             if abandoned.next()$(.$wait)?.map_err(StorageError::engine)?.as_ref() != expected.first() {
                 return Err(StorageError::engine("cursor first item disagrees with all()"));
             }
         }
+        if *events.lock().unwrap() != [("start", 0), ("cancel", 1)] {
+            return Err(StorageError::engine("dropped cursor reported incorrect delivery"));
+        }
         for exact in [false, true] {
-            let query = plan.on(&source);
+            events.lock().unwrap().clear();
+            let query = plan.on(&source).observe(observe());
             let mut rows = if exact { query.with_total().rows() } else { query.rows() };
-            let mut actual = Vec::new();
+            let mut actual = rows.pull(2)$(.$wait)?.map_err(StorageError::engine)?.unwrap_or_default();
+            if actual.len() != 2 || rows.position() != 2 {
+                return Err(StorageError::engine("partial traversal reported incorrect delivery"));
+            }
             while let Some(row) = rows.next()$(.$wait)?.map_err(StorageError::engine)? {
                 actual.push(row);
             }
-            if actual != expected {
+            if actual != expected || rows.next()$(.$wait)?.map_err(StorageError::engine)?.is_some() {
                 return Err(StorageError::engine("cursor items or order disagree with all() after drop"));
             }
             if (exact || rows.total().is_some()) && rows.total() != Some(expected.len() as u64) {
                 return Err(StorageError::engine("cursor total disagrees with the output window"));
+            }
+            drop(rows);
+            if *events.lock().unwrap() != [("start", 0), ("finish", 3)] {
+                return Err(StorageError::engine("exhausted cursor reported incorrect delivery"));
             }
         }
         let private = Product::rule(|p| p.tenant_id == PRIVATE_TENANT);

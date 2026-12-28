@@ -239,6 +239,13 @@ the open operation, cursor and partial batch. A subsequent read can use another
 size. A monitor observes each delivered item once. Dropping an unopened traversal
 emits no events. Dropping one during startup reports the initial facts and cancellation.
 
+Once started, a traversal reports one terminal event. Dropping it before
+completion calls `on_cancel` with the number of delivered rows. A partially
+filled page contributes nothing until delivery. After finish or failure,
+dropping the traversal emits no further event. Cancellation ends local
+delivery. [Resource release](PROVIDERS.md#cursor-lifetime) depends on the
+source and a remote statement may continue running.
+
 Only normal exhaustion returns `Ok(None)`. After a source failure, the first
 read reports `PageError::Source` and later reads report `PageError::Closed`.
 A zero-sized pull returns `PageError::ZeroSize` without advancing.

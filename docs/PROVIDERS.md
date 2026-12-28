@@ -138,7 +138,7 @@ Managed SQLite tables and histories, Redb buckets and Parquet datasets compare a
 
 For external databases the application declares the entity mapping and owns schema changes, transactions and writes. Wrap a PostgreSQL pool with `Postgres::pool(pool)` or an active transaction with `Postgres::tx(&mut tx)`, calling `table::<Ticket>()` for the mapped name or `table_named::<Ticket>("backlog")` for an existing table. Use `Sqlite::open(path)` for file-backed managed SQLite, `SqlxSqlite` for a caller-owned SQLx SQLite pool or transaction, and `Mongo::db` or `MongoSync::db` for an existing [MongoDB handle](#mongodb-execution).
 
-Managed SQLite cursors keep one statement per reader, delivering one row at startup and up to 32 rows per refill; a paused reader frees the connection for other queries. A reader from `db.blocking()` runs on the calling thread. A reader from `db` uses the shared worker and awaits each pull. Dropping a reader cancels pending work and releases its statement. `with_connection` needs exclusive mutable access, so close suspended statements first or it returns an error.
+Managed SQLite cursors keep one statement per reader, delivering one row at startup and up to 32 rows per refill; a paused reader frees the connection for other queries. A reader from `db.blocking()` runs on the calling thread. A reader from `db` uses the shared worker and awaits each pull. `with_connection` needs exclusive mutable access, so close suspended statements first or it returns an error.
 
 `.with_total()` can require materializing the selected rows before the first delivery. The default skips that count. Neither mode guarantees snapshot isolation from writes on the same connection ([SQLite leaves visibility of concurrent same-connection writes undefined](https://www.sqlite.org/isolation.html)), so finish a traversal before mutating its table on that handle or use separate connections.
 
@@ -147,6 +147,21 @@ PostgreSQL `create_table` and `create_table_named` create regular logged tables 
 PostgreSQL reports evaluation errors such as overflow or division by zero as statement failures. Inside `Postgres::tx(&mut tx)`, a failed statement aborts the transaction until you roll back, and LinqR does not create savepoints automatically; wrap fallible queries in `tx.begin()` if you want to roll back only the savepoint.
 
 For caller-owned connections, `linqr_store::sql` compiles plans into dialect-aware SQL chunks and suggests covering indexes with `IndexDialect::Postgres.advise_indexes([&reviews])`, `linqr-sqlx` binds chunks into `sqlx::QueryBuilder<Sqlite>` or `sqlx::QueryBuilder<Postgres>` without `rusqlite`, and `MongoArtifact` binds a BSON pipeline or emits a filter-only collection validator. The Garde bridge maps `Policy<T>` clause columns onto `garde::Report` field paths. The Cedar bridge emits `when` clauses and lifts partial authorization responses for unknown resources into typed `Rule<T>` values; for nested optional fields, test presence from the resource (`resource has address.city`) rather than evaluating a potentially absent parent attribute first, which LinqR declines to lift. See [SQLx transactions](SCENARIOS.md#14-add-a-rule-audit-to-a-caller-owned-sqlx-transaction) and [Cedar policies](SCENARIOS.md#15-reuse-a-rule-at-a-policy-boundary).
+
+## Cursor lifetime
+
+Dropping a [pending read](QUERY.md#reading-rows-and-pages) lets the caller
+resume the same traversal. Drop the traversal itself to stop delivery and
+release its cursor. The monitor reports local delivery. It cannot confirm
+that a server interrupted a statement or rolled back a transaction.
+
+| Source | What happens when the traversal drops |
+| --- | --- |
+| Managed SQLite | Queued work can be skipped before admission. An admitted operation can finish. The session reaps the statement immediately if available or on its next handoff. Failed savepoint cleanup prevents reuse. |
+| SQLx pool | A streaming cursor closes its receiver and requests worker cancellation. The runtime must drive cleanup before the connection can return. Await pool closure before removing a SQLite file. |
+| SQLx transaction | Rows are buffered under the transaction lock, which is released before cursor delivery. The caller owns transaction cleanup. |
+| MongoDB | Async readers drop the driver cursor. Sync readers already hold a buffered answer. |
+| Filesystem feed | Closing the receiver releases a blocked send and a wake signal releases an idle subscription. The producer can finish its current filesystem call. |
 
 ## Map existing data
 

@@ -968,6 +968,50 @@ mod tests {
                 .on_cancel(move |p| log.lock().unwrap().push(format!("cancel:{}", p.yielded)))
         };
 
+        // Interrupt the same partial page, then resume to either terminal.
+        // The buffered item counts only on delivery. Failure discards the page.
+        for fail in [false, true] {
+            let mut steps = vec![
+                Step::Item(ItemRow { id: 1 }),
+                Step::Item(ItemRow { id: 2 }),
+                Step::PendingThenItem(ItemRow { id: 3 }),
+            ];
+            if fail {
+                steps.push(Step::Err(MockError("read")));
+            }
+            let mut rows = MockSource::new(RunFacts::unknown(), RunFacts::unknown(), steps)
+                .observe(make_monitor(events.clone()))
+                .rows();
+            assert_eq!(block_on_ready(rows.next()), Ok(Some(ItemRow { id: 1 })));
+            assert!(poll_once(Box::pin(rows.pull(4)).as_mut()).is_pending());
+            assert_eq!(rows.position(), 1);
+            assert_eq!(*events.lock().unwrap(), ["start:None", "item:1:1"]);
+            if fail {
+                assert_eq!(
+                    block_on_ready(rows.pull(3)),
+                    Err(PageError::Source(MockError("read")))
+                );
+                assert_eq!(block_on_ready(rows.next()), Err(PageError::Closed));
+                drop(rows);
+                assert_eq!(
+                    *events.lock().unwrap(),
+                    ["start:None", "item:1:1", "error:read:1"]
+                );
+            } else {
+                assert_eq!(
+                    block_on_ready(rows.pull(3)),
+                    Ok(Some(vec![ItemRow { id: 2 }, ItemRow { id: 3 }]))
+                );
+                assert_eq!(block_on_ready(rows.next()), Ok(None));
+                drop(rows);
+                assert_eq!(
+                    *events.lock().unwrap(),
+                    ["start:None", "item:1:1", "item:2:2", "item:3:3", "finish:3"]
+                );
+            }
+            events.lock().unwrap().clear();
+        }
+
         // 1. Clean completion via Pages.
         let ok_source = MockSource::new(
             RunFacts::output(2),

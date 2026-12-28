@@ -878,6 +878,29 @@ mod tests {
     use std::time::Instant;
 
     #[tokio::test]
+    async fn dropping_a_full_input_releases_the_blocked_producer() {
+        let (full, filled) = sync_channel(1);
+        let (done, stopped) = sync_channel(1);
+        let mut input = Box::pin(Input::new(Box::new(move |rows, _wake, _signals| {
+            rows.blocking_send(Message::Ready).unwrap();
+            // After the consumer receives Ready, exactly one buffer of rows fits.
+            for _ in 0..rows.max_capacity() {
+                rows.blocking_send(Message::Row(1)).unwrap();
+            }
+            full.send(()).unwrap();
+            done.send(rows.blocking_send(Message::Row(2)).is_err())
+                .unwrap();
+            Ok(())
+        })));
+        std::future::poll_fn(|cx| input.as_mut().poll_open(cx))
+            .await
+            .unwrap();
+        filled.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(input);
+        assert!(stopped.recv_timeout(Duration::from_secs(2)).unwrap());
+    }
+
+    #[tokio::test]
     async fn delivering_the_last_delta_releases_the_idle_producer() {
         use futures_util::StreamExt;
         let (done, stopped) = sync_channel(1);
