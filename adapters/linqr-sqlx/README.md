@@ -48,6 +48,11 @@ async fn waiting(pool: &PgPool) -> Result<(usize, Vec<i64>), Box<dyn std::error:
 
 Use `Postgres::pool`, `Postgres::connect`, or `Postgres::tx` for PostgreSQL, and `SqlxSqlite::pool`, `SqlxSqlite::connect`, or `SqlxSqlite::tx` for SQLite. To embed a LinqR predicate in a handwritten statement, import `PushFilter` and call `query.push_filter(&rule)?` on the SQLx builder. The builder supplies the dialect.
 
+SQLite keyset reads check the mapped schema and unique key on the same transaction
+as the page. Repeated observations in a history table can be ordered and limited,
+but cannot use `seek_after`. A saved seek window used as a cursor buffers its result
+to keep validation and execution together.
+
 SQLx SQLite connections do not have the custom functions that `linqr-sqlite` registers, so `SqlxSqlite` refuses expressions that require them. On PostgreSQL, an evaluation error fails the SQL statement and aborts an enclosing transaction unless wrapped in a savepoint.
 
 ## Documentation

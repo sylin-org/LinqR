@@ -718,3 +718,62 @@ async fn history_bindings_preserve_order_across_names_and_cached_plans() -> anyh
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn history_bindings_refuse_first_and_continuation_pages() -> anyhow::Result<()> {
+    let db = Sqlite::in_memory()?;
+    let live = db.create_table_named::<Metric>("current")?;
+    db.insert_named("current", &[sample(2), Metric { id: 2, ..sample(1) }])?;
+    let log = db.open_history::<Metric>("metrics", Unbounded)?;
+    log.append(&[sample(2), sample(1)])?;
+    let page = live.order_by(|r| r.id).seek_after(None, 1).await?;
+    let cursor = page.next_cursor.as_ref().unwrap();
+    let window = Metric::plan()
+        .order_by(|r| r.id)
+        .prepare_seek(None, 1)?
+        .into_windowed_plan();
+    let named = db.table::<Metric>();
+    assert!(named.ask(&window.count()).await.unwrap_err().is_refusal());
+    assert!(
+        named
+            .explain(&window.count())
+            .await
+            .unwrap_err()
+            .is_refusal()
+    );
+    assert_eq!(live.ask(&window.count()).await?, 1);
+    let joined = window
+        .on(&named)
+        .join(live.on(|a, b| a.id == b.id))
+        .select(|a, _| a.value);
+    assert!(joined.all().await.unwrap_err().is_refusal());
+    let allowed = window
+        .on(&live)
+        .join(named.on(|a, b| a.id == b.id))
+        .select(|_, b| b.value);
+    assert_eq!(allowed.all().await?.len(), 2);
+    for after in [None, Some(cursor)] {
+        for table in [
+            log.table(),
+            db.table::<Metric>(),
+            db.table_named::<Metric>("current").with_name("METRICS"),
+        ] {
+            assert!(
+                matches!(table.order_by(|r| r.id).seek_after(after, 1).await,
+                Err(SeekError::Source(e)) if e.is_refusal())
+            );
+        }
+        let blocking = db.blocking();
+        let named = blocking.table_named::<Metric>("metrics");
+        assert!(matches!(named.order_by(|r| r.id).seek_after(after, 1),
+            Err(SeekError::Source(e)) if e.is_refusal()));
+    }
+    assert!(
+        live.order_by(|r| r.id)
+            .seek_after(Some(cursor), 1)
+            .await?
+            .next_cursor
+            .is_none()
+    );
+    Ok(())
+}

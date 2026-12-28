@@ -31,6 +31,22 @@ pub trait DriverBase: Clone {
     /// Disable this if a name can bind to a source with repeated observations.
     const ASSUME_UNIQUE_KEYS: bool = true;
 
+    /// Record a keyset requirement on the execution handle for this request.
+    /// Drivers that defer key evidence must check it in the read snapshot.
+    fn require_unique_key(
+        &mut self,
+        _slot: usize,
+        _schema: &'static Schema,
+    ) -> Result<(), StorageError> {
+        if Self::ASSUME_UNIQUE_KEYS {
+            Ok(())
+        } else {
+            Err(StorageError::unsupported(
+                "seek_after requires a verified unique key",
+            ))
+        }
+    }
+
     /// True when `self` and `other` target the same underlying database instance
     /// (so multi-relation joins between their datasets are valid).
     fn same_database(&self, other: &Self) -> bool;

@@ -218,3 +218,58 @@ async fn sqlite_verifiers_require_non_null_key_evidence() -> anyhow::Result<()> 
     file.close()?;
     Ok(())
 }
+
+#[tokio::test]
+async fn sqlite_seeks_check_the_current_binding_on_pools_and_transactions() -> anyhow::Result<()> {
+    use linqr::prelude::*;
+    use linqr_sqlite::HistoryRetention::Unbounded;
+    #[derive(Queryable, Debug)]
+    struct Sample {
+        #[linqr(key)]
+        id: i64,
+        value: i64,
+    }
+    let file = tempfile::NamedTempFile::new()?;
+    let db = Sqlite::open(file.path())?.blocking();
+    let rows = [Sample { id: 1, value: 2 }, Sample { id: 1, value: 1 }];
+    db.open_history::<Sample>("history", Unbounded)?
+        .append(&rows)?;
+    db.create_table_named::<Sample>("live")?;
+    db.insert_named(
+        "live",
+        &[Sample { id: 1, value: 1 }, Sample { id: 2, value: 2 }],
+    )?;
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(file.path()))
+        .await?;
+    let reader = SqlxSqlite::pool(&pool);
+    let live = reader.table_named::<Sample>("live");
+    let page = live.order_by(|r| r.id).seek_after(None, 1).await?;
+    let history = reader.table_named::<Sample>("history");
+    assert_eq!(
+        history
+            .order_by(|r| (r.id, r.value))
+            .take(1)
+            .select(|r| r.value)
+            .all()
+            .await?,
+        [1]
+    );
+    for after in [None, page.next_cursor.as_ref()] {
+        assert!(
+            matches!(history.order_by(|r| r.id).seek_after(after, 1).await,
+            Err(SeekError::Source(e)) if e.is_refusal())
+        );
+    }
+    let mut tx = pool.begin().await?;
+    let tx_db = SqlxSqlite::tx(&mut tx);
+    let named = tx_db.table_named::<Sample>("history");
+    assert!(matches!(named.order_by(|r| r.id).seek_after(None, 1).await,
+        Err(SeekError::Source(e)) if e.is_refusal()));
+    tx.rollback().await?;
+    pool.close().await;
+    drop(db);
+    file.close()?;
+    Ok(())
+}

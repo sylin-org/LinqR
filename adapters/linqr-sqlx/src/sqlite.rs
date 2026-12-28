@@ -232,6 +232,7 @@ impl SqlxSqlite {
     /// Wraps a borrowed [`sqlx::SqlitePool`] in a LinqR [`Db`].
     pub fn pool<'a>(pool: &'a SqlitePool) -> Db<'a, SqlxSqliteDriver<'a>> {
         Db::new(SqlxSqliteDriver {
+            seek_keys: Vec::new(),
             target: Target::PoolRef(pool),
         })
     }
@@ -239,6 +240,7 @@ impl SqlxSqlite {
     /// Wraps an owned [`sqlx::SqlitePool`] in a `'static` LinqR [`Db`].
     pub fn from_pool(pool: SqlitePool) -> Db<'static, SqlxSqliteDriver<'static>> {
         Db::new(SqlxSqliteDriver {
+            seek_keys: Vec::new(),
             target: Target::PoolOwned(Arc::new(pool)),
         })
     }
@@ -264,6 +266,7 @@ impl SqlxSqlite {
     {
         let conn: &'a mut SqliteConnection = tx;
         Db::new(SqlxSqliteDriver {
+            seek_keys: Vec::new(),
             target: Target::Tx(Arc::new(Mutex::new(conn))),
         })
     }
@@ -274,6 +277,7 @@ impl SqlxSqlite {
 #[derive(Clone)]
 pub struct SqlxSqliteDriver<'a> {
     target: Target<'a, sqlx::Sqlite>,
+    seek_keys: Vec<(usize, &'static Schema)>,
 }
 
 impl fmt::Debug for SqlxSqliteDriver<'_> {
@@ -292,6 +296,33 @@ impl SqlxSqliteDriver<'_> {
         self.target.pool()
     }
 
+    async fn fetch_checked(
+        &self,
+        conn: &mut SqliteConnection,
+        mut builder: QueryBuilder<sqlx::Sqlite>,
+        tables: &[String],
+    ) -> Result<Vec<SqliteRow>, StorageError> {
+        for &(slot, schema) in &self.seek_keys {
+            verify_on(conn, schema, &tables[slot])
+                .await
+                .map_err(|error| {
+                    if matches!(
+                        error.reason::<linqr_store::SchemaDrift>(),
+                        Some(linqr_store::SchemaDrift::MissingUniqueKey { .. })
+                    ) {
+                        StorageError::unsupported("seek_after requires a unique SQLite key")
+                    } else {
+                        error
+                    }
+                })?;
+        }
+        builder
+            .build()
+            .fetch_all(conn)
+            .await
+            .map_err(map_sqlx_error)
+    }
+
     async fn fetch_all_bound(
         &self,
         prefix: &'static str,
@@ -299,8 +330,22 @@ impl SqlxSqliteDriver<'_> {
         art: &CompiledRelational,
         tables: &[String],
     ) -> Result<Vec<SqliteRow>, StorageError> {
+        let mut builder = bound.query(prefix, art, tables)?;
+        if !self.seek_keys.is_empty() {
+            // Keep catalog reads and the page on one connection and snapshot.
+            if let Some(pool) = self.pool() {
+                let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+                let rows = self.fetch_checked(&mut tx, builder, tables).await?;
+                tx.commit().await.map_err(map_sqlx_error)?;
+                return Ok(rows);
+            }
+            if let Target::Tx(tx) = &self.target {
+                return self
+                    .fetch_checked(&mut *tx.lock().await, builder, tables)
+                    .await;
+            }
+        }
         on_target!(self.target, |executor| {
-            let mut builder = bound.query(prefix, art, tables)?;
             builder.build().fetch_all(executor).await
         })
         .map_err(map_sqlx_error)
@@ -313,6 +358,13 @@ impl SqlxSqliteDriver<'_> {
         art: &CompiledRelational,
         tables: &[String],
     ) -> Result<SqliteRow, StorageError> {
+        if !self.seek_keys.is_empty() {
+            return self
+                .fetch_all_bound(prefix, bound, art, tables)
+                .await?
+                .pop()
+                .ok_or_else(|| map_sqlx_error(sqlx::Error::RowNotFound));
+        }
         on_target!(self.target, |executor| {
             let mut builder = bound.query(prefix, art, tables)?;
             builder.build().fetch_one(executor).await
@@ -337,6 +389,15 @@ impl<'a> DriverBase for SqlxSqliteDriver<'a> {
     type Family = linqr::AsyncAdapter;
     type Explanation = ExplainFuture<'a>;
     const ASSUME_UNIQUE_KEYS: bool = false;
+
+    fn require_unique_key(
+        &mut self,
+        slot: usize,
+        schema: &'static Schema,
+    ) -> Result<(), StorageError> {
+        self.seek_keys.push((slot, schema));
+        Ok(())
+    }
 
     fn default_relation_name(&self, schema: &'static Schema) -> String {
         table_name(schema)
@@ -461,7 +522,7 @@ impl<'a> AsyncDriver<'a> for SqlxSqliteDriver<'a> {
         Self: 'c,
     {
         Box::pin(async move {
-            if let Some(pool) = self.pool().cloned() {
+            if let Some(pool) = self.pool().cloned().filter(|_| self.seek_keys.is_empty()) {
                 let (art, _) = if exact_output_total {
                     compile_cached_counted_sqlite(&template)
                 } else {
@@ -495,75 +556,83 @@ impl<'a> linqr_store::VerifySchema for SqlxSqliteDriver<'a> {
 
     fn verify_schema(self, schema: &'static Schema, relation: String) -> Self::Verification {
         Box::pin(async move {
-            use linqr_store::sql::{SqliteColumnInfo, verify_sqlite_catalog};
-            let info_sql = linqr_store::sql::SQLITE_COLUMNS;
-            let info_rows = on_target!(self.target, |executor| {
-                sqlx::query(info_sql)
-                    .bind(&relation)
-                    .fetch_all(executor)
-                    .await
-            })
-            .map_err(map_sqlx_error)?;
-
-            let mut columns = Vec::with_capacity(info_rows.len());
-            for row in &info_rows {
-                columns.push(SqliteColumnInfo {
-                    name: row.try_get::<String, _>(0).map_err(map_sqlx_error)?,
-                    decl_type: row.try_get::<String, _>(1).map_err(map_sqlx_error)?,
-                    notnull: row.try_get::<i64, _>(2).map_err(map_sqlx_error)? != 0,
-                    pk: row.try_get::<i64, _>(3).map_err(map_sqlx_error)?,
-                });
-            }
-
-            let mut unique_indexes = Vec::new();
-            if !columns.is_empty() && !schema.key.is_empty() {
-                let idx_sql = linqr_store::sql::SQLITE_UNIQUE_INDEXES;
-                let idx_rows = on_target!(self.target, |executor| {
-                    sqlx::query(idx_sql)
-                        .bind(&relation)
-                        .fetch_all(executor)
-                        .await
-                })
-                .map_err(map_sqlx_error)?;
-
-                let ii_sql = "SELECT name FROM pragma_index_info(?1)";
-                for row in &idx_rows {
-                    let idx_name: String = row.try_get(0).map_err(map_sqlx_error)?;
-                    let ii_rows = on_target!(self.target, |executor| {
-                        sqlx::query(ii_sql)
-                            .bind(&idx_name)
-                            .fetch_all(executor)
-                            .await
-                    })
-                    .map_err(map_sqlx_error)?;
-                    let cols = ii_rows
-                        .iter()
-                        .map(|row| row.try_get::<String, _>(0))
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(map_sqlx_error)?;
-                    if !cols.is_empty() {
-                        unique_indexes.push(cols);
-                    }
+            match &self.target {
+                Target::Tx(tx) => verify_on(&mut *tx.lock().await, schema, &relation).await,
+                _ => {
+                    let mut tx = self.pool().unwrap().begin().await.map_err(map_sqlx_error)?;
+                    verify_on(&mut tx, schema, &relation).await?;
+                    tx.commit().await.map_err(map_sqlx_error)
                 }
             }
-
-            let ddl_sql = "SELECT sql FROM sqlite_master WHERE type IN ('table', 'view') AND lower(name) = lower(?1)";
-            let create_sql: Option<String> = on_target!(self.target, |executor| {
-                sqlx::query_scalar(ddl_sql)
-                    .bind(&relation)
-                    .fetch_optional(executor)
-                    .await
-            })
-            .map_err(map_sqlx_error)?
-            .flatten();
-
-            verify_sqlite_catalog(
-                &relation,
-                schema,
-                &columns,
-                &unique_indexes,
-                create_sql.as_deref(),
-            )
         })
     }
+}
+
+async fn verify_on(
+    conn: &mut SqliteConnection,
+    schema: &'static Schema,
+    relation: &str,
+) -> Result<(), StorageError> {
+    use linqr_store::sql::{SqliteColumnInfo, verify_sqlite_catalog};
+    let info_sql = linqr_store::sql::SQLITE_COLUMNS;
+    let info_rows = sqlx::query(info_sql)
+        .bind(relation)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(map_sqlx_error)?;
+
+    let mut columns = Vec::with_capacity(info_rows.len());
+    for row in &info_rows {
+        columns.push(SqliteColumnInfo {
+            name: row.try_get::<String, _>(0).map_err(map_sqlx_error)?,
+            decl_type: row.try_get::<String, _>(1).map_err(map_sqlx_error)?,
+            notnull: row.try_get::<i64, _>(2).map_err(map_sqlx_error)? != 0,
+            pk: row.try_get::<i64, _>(3).map_err(map_sqlx_error)?,
+        });
+    }
+
+    let mut unique_indexes = Vec::new();
+    if !columns.is_empty() && !schema.key.is_empty() {
+        let idx_sql = linqr_store::sql::SQLITE_UNIQUE_INDEXES;
+        let idx_rows = sqlx::query(idx_sql)
+            .bind(relation)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(map_sqlx_error)?;
+
+        let ii_sql = "SELECT name FROM pragma_index_info(?1)";
+        for row in &idx_rows {
+            let idx_name: String = row.try_get(0).map_err(map_sqlx_error)?;
+            let ii_rows = sqlx::query(ii_sql)
+                .bind(&idx_name)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_sqlx_error)?;
+            let cols = ii_rows
+                .iter()
+                .map(|row| row.try_get::<String, _>(0))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sqlx_error)?;
+            if !cols.is_empty() {
+                unique_indexes.push(cols);
+            }
+        }
+    }
+
+    let ddl_sql =
+        "SELECT sql FROM sqlite_master WHERE type IN ('table', 'view') AND lower(name) = lower(?1)";
+    let create_sql: Option<String> = sqlx::query_scalar(ddl_sql)
+        .bind(relation)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_sqlx_error)?
+        .flatten();
+
+    verify_sqlite_catalog(
+        relation,
+        schema,
+        &columns,
+        &unique_indexes,
+        create_sql.as_deref(),
+    )
 }

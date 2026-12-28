@@ -161,7 +161,7 @@ impl<D: fmt::Debug, T: Queryable, Access> fmt::Debug for Dataset<'_, D, T, Acces
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Dataset")
             .field("driver", &self.input.driver)
-            .field("name", self.input.relation.meta())
+            .field("name", &self.input.relation.meta().name)
             .field("scoped", &self.input.relation.has_scope())
             .finish()
     }
@@ -182,7 +182,10 @@ impl<D, T: Queryable> Dataset<'_, D, T, Open> {
     pub fn named(driver: D, name: impl Into<String>) -> Self {
         Self::bind(StoreJoin {
             driver,
-            relation: Arc::new(StorageRelation::from_table::<T>(name.into(), None)),
+            relation: Arc::new(StorageRelation::from_table::<T>(
+                Binding::new(name.into()),
+                None,
+            )),
             cross_database: false,
             _lt: PhantomData,
         })
@@ -197,7 +200,7 @@ impl<D, T: Queryable> Dataset<'_, D, T, Open> {
 
     /// Returns a handle targeting the given relation name.
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
-        let relation = StorageRelation::from_table::<T>(name.into(), None);
+        let relation = StorageRelation::from_table::<T>(Binding::new(name.into()), None);
         self.input.relation = Arc::new(if self.input.relation.has_unique_keys() {
             relation
         } else {
@@ -214,7 +217,7 @@ impl<D, T: Queryable> Dataset<'_, D, T, Open> {
         self.input
             .driver
             .clone()
-            .verify_schema(T::schema(), self.input.relation.meta().clone())
+            .verify_schema(T::schema(), self.input.relation.meta().name.clone())
     }
 
     /// Returns a shared reference to the underlying storage driver.
@@ -226,7 +229,7 @@ impl<D, T: Queryable> Dataset<'_, D, T, Open> {
 impl<'a, D, T: Queryable, Access> Dataset<'a, D, T, Access> {
     /// Returns the mapped table or collection name for this dataset.
     pub fn name(&self) -> &str {
-        self.input.relation.meta()
+        &self.input.relation.meta().name
     }
 }
 
@@ -268,10 +271,23 @@ impl<'a, D: DriverBase, T: Queryable> ReusableScope for ScopedDataset<'a, D, T> 
 // Multi-relation joins (`StoreJoin`, `RelatedDataset`, `JoinedSource`)
 // ============================================================================
 
+// Travels with the name, so pruning a semi-join also discards its requirements.
+#[derive(Clone)]
+pub(super) struct Binding {
+    pub name: String,
+    pub seek: Option<Result<&'static Schema, &'static str>>,
+}
+
+impl Binding {
+    fn new(name: String) -> Self {
+        Self { name, seek: None }
+    }
+}
+
 /// Join and semi-join leaf carrying the driver handle and lowered [`StorageRelation`].
 pub struct StoreJoin<'a, D> {
     pub(super) driver: D,
-    pub(super) relation: Arc<StorageRelation<String>>,
+    pub(super) relation: Arc<StorageRelation<Binding>>,
     pub(super) cross_database: bool,
     _lt: PhantomData<&'a ()>,
 }

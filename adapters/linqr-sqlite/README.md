@@ -56,7 +56,10 @@ An independent `_linqr_seq` orders appends even when entity keys repeat.
 A writable open verifies the schema and applies retention. Each nonempty
 append inserts and trims in a single savepoint. Live-table insert, replace
 and clear operations refuse managed history tables. Choose `HistoryRetention::Unbounded`
-to keep every observation. Avoid using a repeating key as a unique cursor.
+to keep every observation. Every handle to the log retains secondary sort keys
+and refuses `seek_after`, including the first page. Order by the fields that
+distinguish observations before applying a limit. Keyset reads on ordinary
+tables check the mapped key in the same read snapshot as the query.
 
 ```rust
 use linqr::prelude::*;

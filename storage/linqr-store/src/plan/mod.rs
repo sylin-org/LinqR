@@ -663,6 +663,10 @@ impl<Meta> StorageRelation<Meta> {
         &self.meta
     }
 
+    pub(crate) fn meta_mut(&mut self) -> &mut Meta {
+        &mut self.meta
+    }
+
     /// Returns the entity schema of this relation.
     pub fn schema(&self) -> &'static Schema {
         self.schema

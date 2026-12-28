@@ -165,6 +165,36 @@ pub(super) trait Input<D: DriverBase, T: Queryable>: Clone {
     }
 }
 
+impl<D: DriverBase> StoreJoin<'_, D> {
+    fn with_plan<T: Queryable>(mut self, plan: &LogicalPlan<T>) -> Self {
+        let relation = Arc::make_mut(&mut self.relation);
+        if !plan.cursor_keys().is_empty() {
+            relation.meta_mut().seek = Some(seek_key(relation));
+        }
+        relation.push_plan(plan);
+        self
+    }
+
+    fn bind_inputs(&self, bindings: Vec<Binding>) -> Result<(D, Vec<String>), StorageError> {
+        let mut driver = self.driver.clone();
+        let mut names = Vec::with_capacity(bindings.len());
+        for (slot, binding) in bindings.into_iter().enumerate() {
+            if let Some(key) = binding.seek {
+                driver.require_unique_key(slot, key.map_err(StorageError::unsupported)?)?;
+            }
+            names.push(binding.name);
+        }
+        Ok((driver, names))
+    }
+}
+
+fn seek_key(relation: &StorageRelation<Binding>) -> Result<&'static Schema, &'static str> {
+    relation
+        .has_unique_keys()
+        .then_some(relation.schema())
+        .ok_or("seek_after requires a source with unique entity keys")
+}
+
 impl<D: DriverBase, T: Queryable> Input<D, T> for StoreJoin<'_, D> {
     fn lower(
         &self,
@@ -174,14 +204,13 @@ impl<D: DriverBase, T: Queryable> Input<D, T> for StoreJoin<'_, D> {
         if self.cross_database {
             return Err(D::cross_database_error());
         }
-        if !self.relation.has_unique_keys() && !plan.cursor_keys().is_empty() {
-            return Err(StorageError::unsupported(
-                "seek_after requires a source with unique entity keys; append-only history tables repeat entity keys",
-            ));
-        }
-        let (template, params, names) =
+        let (template, params, mut bindings) =
             lower_dataset(&self.relation, plan, fetch, D::ASSUME_UNIQUE_KEYS)?;
-        Ok((self.driver.clone(), template, params, names))
+        if !plan.cursor_keys().is_empty() {
+            bindings[0].seek = Some(seek_key(&self.relation));
+        }
+        let (driver, names) = self.bind_inputs(bindings)?;
+        Ok((driver, template, params, names))
     }
 }
 
@@ -191,7 +220,7 @@ impl<D: DriverBase, T: Queryable> Input<D, T> for JoinTree<StoreJoin<'_, D>> {
         plan: &LogicalPlan<T>,
         fetch: Fetch,
     ) -> Result<(D, PhysicalTemplate, Vec<Scalar>, Vec<String>), StorageError> {
-        let (first, template, params, names) = lower_join(
+        let (first, template, params, bindings) = lower_join(
             self,
             plan,
             fetch,
@@ -206,7 +235,8 @@ impl<D: DriverBase, T: Queryable> Input<D, T> for JoinTree<StoreJoin<'_, D>> {
         if first.cross_database {
             return Err(D::cross_database_error());
         }
-        Ok((first.driver.clone(), template, params, names))
+        let (driver, names) = first.bind_inputs(bindings)?;
+        Ok((driver, template, params, names))
     }
 }
 
@@ -230,9 +260,7 @@ impl<'a, D: DriverBase, T: Queryable, A: DerivedAccess> JoinSource for Dataset<'
     type Backend = StoreJoin<'a, D>;
 
     fn join_leaf(self, plan: LogicalPlan<T>) -> Self::Backend {
-        let mut leaf = self.input;
-        leaf.relation = Arc::new(Arc::unwrap_or_clone(leaf.relation).with_plan(&plan));
-        leaf
+        self.input.with_plan(&plan)
     }
 }
 
@@ -240,9 +268,7 @@ impl<'a, D: DriverBase, T: Queryable, A> JoinSource for &Dataset<'a, D, T, A> {
     type Backend = StoreJoin<'a, D>;
 
     fn join_leaf(self, plan: LogicalPlan<T>) -> Self::Backend {
-        let mut leaf = self.input.clone();
-        leaf.relation = Arc::new(Arc::unwrap_or_clone(leaf.relation).with_plan(&plan));
-        leaf
+        self.input.clone().with_plan(&plan)
     }
 }
 

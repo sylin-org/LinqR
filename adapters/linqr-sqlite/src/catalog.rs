@@ -118,10 +118,20 @@ pub(crate) fn check_inputs(
     conn: &Connection,
     template: &PhysicalTemplate,
     relations: &[String],
+    seek_slots: &[usize],
 ) -> Result<(), StorageError> {
-    let verify = |index, schema| {
+    let verify = |index, schema: &'static Schema| {
         let name: &String = relations.get(index).ok_or_else(refusal)?;
-        check(conn, name, Access::Read(schema)).map(|_| ())
+        let binding = check(conn, name, Access::Read(schema))?;
+        if seek_slots.contains(&index) {
+            if matches!(binding, Binding::History) {
+                return Err(StorageError::unsupported(SqliteRefusal::History(
+                    "seek_after requires unique keys and history can repeat them",
+                )));
+            }
+            crate::driver::verify_physical(conn, schema, name)?;
+        }
+        Ok(())
     };
     if !template.is_multi_relation() {
         return verify(0, template.schema);
