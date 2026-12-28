@@ -14,20 +14,25 @@ pub(crate) const SQLITE_OVERFLOW_MARKER: &str = "linqr.eval.overflow";
 pub(crate) const SQLITE_NON_FINITE_MARKER: &str = "linqr.eval.non_finite";
 
 pub(crate) fn engine(e: rusqlite::Error) -> StorageError {
-    let msg = e.to_string();
-    if msg.contains(SQLITE_DIV_ZERO_MARKER) {
-        return EvalError::DivisionByZero.into();
+    // SQLite returns function errors through the statement diagnostic. Match
+    // the entire payload. Names and SQL text in unrelated errors are opaque.
+    if let rusqlite::Error::SqliteFailure(code, Some(message)) = &e
+        && matches!(
+            code.extended_code,
+            rusqlite::ffi::SQLITE_ERROR | rusqlite::ffi::SQLITE_CONSTRAINT_FUNCTION
+        )
+    {
+        match message.as_str() {
+            SQLITE_DIV_ZERO_MARKER => return EvalError::DivisionByZero.into(),
+            SQLITE_INEXACT_DIV_MARKER => return EvalError::InexactDivision.into(),
+            SQLITE_OVERFLOW_MARKER | "integer overflow" => {
+                return EvalError::ArithmeticOverflow.into();
+            }
+            SQLITE_NON_FINITE_MARKER => return EvalError::NonFiniteFloat.into(),
+            _ => {}
+        }
     }
-    if msg.contains(SQLITE_INEXACT_DIV_MARKER) {
-        return EvalError::InexactDivision.into();
-    }
-    if msg.contains(SQLITE_OVERFLOW_MARKER) || msg.contains("integer overflow") {
-        return EvalError::ArithmeticOverflow.into();
-    }
-    if msg.contains(SQLITE_NON_FINITE_MARKER) {
-        return EvalError::NonFiniteFloat.into();
-    }
-    StorageError::engine(msg)
+    StorageError::engine(e)
 }
 
 fn eval_err_to_sqlite(err: EvalError) -> rusqlite::Error {

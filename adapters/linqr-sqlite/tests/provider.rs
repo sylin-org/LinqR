@@ -617,3 +617,44 @@ fn collation_belongs_to_one_exact_identifier() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn sqlite_diagnostics_do_not_turn_names_into_evaluation_errors() -> anyhow::Result<()> {
+    #[derive(Queryable)]
+    struct Reading {
+        id: i64,
+    }
+    let db = Sqlite::in_memory()?.blocking();
+    for name in [
+        "integer overflow",
+        "linqr.eval.overflow",
+        "linqr.eval.div_zero",
+        "linqr.eval.inexact_div",
+        "linqr.eval.non_finite",
+    ] {
+        let error = db.table_named::<Reading>(name).count().unwrap_err();
+        assert!(
+            matches!(error, StorageError::Engine(_)),
+            "{name}: {error:?}"
+        );
+    }
+    let table = db.create_table::<Reading>()?;
+    db.execute_batch(
+        "CREATE TRIGGER reject_zero BEFORE INSERT ON readings
+        WHEN NEW.id = 0 BEGIN SELECT RAISE(ABORT, 'linqr.eval.overflow'); END;",
+    )?;
+    assert!(matches!(
+        db.insert(&[Reading { id: 0 }]),
+        Err(StorageError::Engine(_))
+    ));
+    db.insert(&[Reading { id: i64::MAX }])?;
+    assert!(matches!(
+        table.select(|r| r.id + 1).all(),
+        Err(StorageError::Eval(EvalError::ArithmeticOverflow))
+    ));
+    assert!(matches!(
+        table.select(|r| r.id / (r.id - r.id)).all(),
+        Err(StorageError::Eval(EvalError::DivisionByZero))
+    ));
+    Ok(())
+}
