@@ -1,7 +1,7 @@
 //! Persistent logical bindings for the managed SQLite driver.
 use crate::{SqliteRefusal, column_name, udf::engine};
 use linqr_store::{PhysicalTemplate, Schema, StorageError, schema_fingerprint};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 
 const CATALOG: &str = "_linqr_schemas";
 const TABLE: &str = "sqlite/table/1";
@@ -20,8 +20,28 @@ pub(crate) fn check_name(name: &str) -> Result<(), StorageError> {
     Ok(())
 }
 
+// Only the expected descriptor is immutable. Never cache the table name,
+// the actual descriptor or the outcome of a check.
+#[derive(Default)]
+pub(crate) struct Expected(Option<(&'static Schema, bool, String)>);
+
+impl Expected {
+    fn descriptor(&mut self, schema: &'static Schema, history: bool) -> Result<&str, StorageError> {
+        let current = self
+            .0
+            .as_ref()
+            .is_some_and(|(cached, kind, _)| std::ptr::eq(*cached, schema) && *kind == history);
+        if !current {
+            let value =
+                schema_fingerprint(schema, if history { HISTORY } else { TABLE }, column_name)?;
+            self.0 = Some((schema, history, value));
+        }
+        Ok(&self.0.as_ref().unwrap().2)
+    }
+}
+
 pub(crate) enum Access<'a> {
-    Read(&'a Schema),
+    Read(&'static Schema, &'a mut Expected),
     LiveWrite(&'a Schema),
     ClearLive,
     History(&'a Schema),
@@ -76,35 +96,44 @@ pub(crate) fn check(
     let (catalog, managed, shadowed): (bool, bool, bool) = lookup
         .query_row([name], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .map_err(engine)?;
-    let stored: Option<(bool, String)> = if catalog {
-        conn.prepare_cached("SELECT history,descriptor FROM main._linqr_schemas WHERE dataset=?1")
-            .and_then(|mut stmt| {
-                stmt.query_row([name], |row| Ok((row.get(0)?, row.get(1)?)))
-                    .optional()
-            })
-            .map_err(engine)?
-    } else {
-        None
-    };
-    let Some((history, descriptor)) = stored else {
-        return if matches!(access, Access::History(_)) || managed {
+    let absent = || {
+        if matches!(access, Access::History(_)) || managed {
             Err(refusal())
         } else {
             Ok(Binding::External)
-        };
+        }
+    };
+    if !catalog {
+        return absent();
+    }
+    let mut stmt = conn
+        .prepare_cached("SELECT history,descriptor FROM main._linqr_schemas WHERE dataset=?1")
+        .map_err(engine)?;
+    let mut rows = stmt.query([name]).map_err(engine)?;
+    let Some(row) = rows.next().map_err(engine)? else {
+        return absent();
     };
     if !managed || shadowed {
         return Err(refusal());
     }
-    let schema = match access {
-        Access::Read(schema) => schema,
-        Access::LiveWrite(schema) if !history => schema,
-        Access::ClearLive if !history => return Ok(Binding::Live),
-        Access::History(schema) if history => schema,
-        _ => return Err(refusal()),
+    let history: bool = row.get(0).map_err(engine)?;
+    let descriptor = row
+        .get_ref(1)
+        .map_err(engine)?
+        .as_str()
+        .map_err(StorageError::engine)?;
+    let matches = match access {
+        Access::Read(schema, expected) => descriptor == expected.descriptor(schema, history)?,
+        Access::LiveWrite(schema) if !history => {
+            descriptor == schema_fingerprint(schema, TABLE, column_name)?
+        }
+        Access::ClearLive if !history => true,
+        Access::History(schema) if history => {
+            descriptor == schema_fingerprint(schema, HISTORY, column_name)?
+        }
+        _ => false,
     };
-    if descriptor != schema_fingerprint(schema, if history { HISTORY } else { TABLE }, column_name)?
-    {
+    if !matches {
         return Err(refusal());
     }
     Ok(if history {
@@ -116,13 +145,14 @@ pub(crate) fn check(
 
 pub(crate) fn check_inputs(
     conn: &Connection,
+    expected: &mut Expected,
     template: &PhysicalTemplate,
     relations: &[String],
     seek_slots: &[usize],
 ) -> Result<(), StorageError> {
-    let verify = |index, schema: &'static Schema| {
+    let mut verify = |index, schema: &'static Schema| {
         let name: &String = relations.get(index).ok_or_else(refusal)?;
-        let binding = check(conn, name, Access::Read(schema))?;
+        let binding = check(conn, name, Access::Read(schema, expected))?;
         if seek_slots.contains(&index) {
             if matches!(binding, Binding::History) {
                 return Err(StorageError::unsupported(SqliteRefusal::History(

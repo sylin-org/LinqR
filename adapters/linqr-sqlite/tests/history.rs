@@ -777,3 +777,30 @@ async fn history_bindings_refuse_first_and_continuation_pages() -> anyhow::Resul
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn warm_reads_recheck_the_stored_descriptor_and_binding_kind() -> anyhow::Result<()> {
+    let db = Sqlite::in_memory()?;
+    let live = db.create_table_named::<Metric>("current")?;
+    let log = db.open_history::<Metric>("samples", Unbounded)?;
+    let history = db.table_named::<Metric>("samples");
+    db.insert_named("current", &[sample(1)])?;
+    log.append(&[sample(2), sample(1)])?;
+    let count = Metric::plan().count();
+    for _ in 0..2 {
+        assert_eq!(live.ask(&count).await?, 1);
+        assert_eq!(history.ask(&count).await?, 2);
+    }
+    // The same entity has a different descriptor in a live table.
+    db.execute_batch(
+        "UPDATE _linqr_schemas SET descriptor =
+        (SELECT descriptor FROM _linqr_schemas WHERE dataset='current')
+        WHERE dataset='samples'",
+    )?;
+    assert_history_refusal(history.ask(&count).await);
+    assert_history_refusal(history.verify().await);
+    assert_eq!(live.ask(&count).await?, 1);
+    db.execute_batch("UPDATE _linqr_schemas SET history=1 WHERE dataset='current'")?;
+    assert_history_refusal(live.ask(&count).await);
+    Ok(())
+}

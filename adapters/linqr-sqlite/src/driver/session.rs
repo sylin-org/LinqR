@@ -44,6 +44,7 @@ struct Active {
 
 pub(super) struct Session {
     tainted: bool,
+    expected: crate::catalog::Expected,
     connection: Rc<Connection>,
     readers: HashMap<usize, Active>,
 }
@@ -74,9 +75,14 @@ impl Session {
     pub fn new(conn: Connection) -> Self {
         Self {
             tainted: false,
+            expected: Default::default(),
             connection: Rc::new(conn),
             readers: HashMap::new(),
         }
+    }
+
+    pub fn catalog(&mut self) -> (&Connection, &mut crate::catalog::Expected) {
+        (&self.connection, &mut self.expected)
     }
 
     pub fn check_healthy(&self) -> Result<(), StorageError> {

@@ -177,13 +177,16 @@ impl<D: DriverBase> StoreJoin<'_, D> {
 
     fn bind_inputs(&self, bindings: Vec<Binding>) -> Result<(D, Vec<String>), StorageError> {
         let mut driver = self.driver.clone();
-        let mut names = Vec::with_capacity(bindings.len());
-        for (slot, binding) in bindings.into_iter().enumerate() {
-            if let Some(key) = binding.seek {
-                driver.require_unique_key(slot, key.map_err(StorageError::unsupported)?)?;
-            }
-            names.push(binding.name);
-        }
+        let names = bindings
+            .into_iter()
+            .enumerate()
+            .map(|(slot, binding)| {
+                if let Some(key) = binding.seek {
+                    driver.require_unique_key(slot, key.map_err(StorageError::unsupported)?)?;
+                }
+                Ok(binding.name)
+            })
+            .collect::<Result<_, StorageError>>()?;
         Ok((driver, names))
     }
 }

@@ -538,7 +538,8 @@ fn checked_read<R>(
     read: impl FnOnce(&mut Session) -> Result<R, StorageError>,
 ) -> Result<R, StorageError> {
     with_savepoint(session, "_linqr_read", |session| {
-        crate::catalog::check_inputs(session, template, relations, seek_slots)?;
+        let (conn, expected) = session.catalog();
+        crate::catalog::check_inputs(conn, expected, template, relations, seek_slots)?;
         read(session)
     })
 }
@@ -758,9 +759,10 @@ fn verify_sqlite_on_conn(
     schema: &'static Schema,
     table: &str,
 ) -> Result<(), StorageError> {
-    with_savepoint(conn, "_linqr_verify", |conn| {
+    with_savepoint(conn, "_linqr_verify", |session| {
+        let (conn, expected) = session.catalog();
         if matches!(
-            crate::catalog::check(conn, table, Access::Read(schema))?,
+            crate::catalog::check(conn, table, Access::Read(schema, expected))?,
             Binding::History
         ) {
             return crate::history::verify_existing(conn, table, schema);
