@@ -6,8 +6,8 @@
 //!
 //! - Each capability yields `Verified`, `Unsupported` or `Failed`. The mandatory
 //!   baseline rules out a driver that refuses every query.
-//! - `TotalOrder` requires an exact sequence. `UnorderedBag` and `PartialOrder`
-//!   use multiset equality, including duplicate counts.
+//! - `TotalOrder` requires an exact sequence. When partial sort keys are available,
+//!   [`rows_match_partial_order`] allows permutations only inside a tie.
 //! - Mutant drivers refuse all requests or change a specific behavior of the
 //!   driver under test. A passing suite must detect the corresponding fault.
 
@@ -381,6 +381,48 @@ use source::*;
 // Bag vs. sequence comparison and the suite runner
 // ============================================================================
 
+/// Check the same non-decreasing key sequence and the multiset of rows within each tie.
+/// Use [`std::cmp::Reverse`] for descending keys.
+pub fn rows_match_partial_order<T: Ord, K: Ord>(
+    expected: &[T],
+    actual: &[T],
+    mut key: impl FnMut(&T) -> K,
+) -> bool {
+    if expected.len() != actual.len() {
+        return false;
+    }
+    let mut start = 0;
+    let mut previous = None;
+    for (i, (want, got)) in expected.iter().zip(actual).enumerate() {
+        let current = key(want);
+        if current != key(got) {
+            return false;
+        }
+        if let Some(prev) = &previous {
+            if prev > &current {
+                return false;
+            }
+            if prev != &current {
+                if !rows_match_by_order_state(
+                    &expected[start..i],
+                    &actual[start..i],
+                    OrderState::UnorderedBag,
+                ) {
+                    return false;
+                }
+                start = i;
+            }
+        }
+        previous = Some(current);
+    }
+    rows_match_by_order_state(
+        &expected[start..],
+        &actual[start..],
+        OrderState::UnorderedBag,
+    )
+}
+
+/// Compare sequences or bags. Without a key, partial orders can only be checked as bags.
 pub fn rows_match_by_order_state<T: Ord>(expected: &[T], actual: &[T], state: OrderState) -> bool {
     match state {
         OrderState::TotalOrder => expected == actual,

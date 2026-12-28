@@ -281,3 +281,22 @@ fn a_total_order_is_compared_as_a_sequence_and_anything_else_as_a_bag() {
         UnorderedBag
     ));
 }
+
+#[test]
+fn partial_order_allows_only_permutations_within_ties() {
+    let expected = [(1, "a"), (1, "b"), (2, "c")];
+    let key = |r: &(i32, &str)| r.0;
+    assert!(rows_match_partial_order(
+        &expected,
+        &[(1, "b"), (1, "a"), (2, "c")],
+        key
+    ));
+    let wrong = [(2, "c"), (1, "a"), (1, "b")];
+    assert!(!rows_match_partial_order(&expected, &wrong, key));
+    assert!(!rows_match_partial_order(&wrong, &wrong, key));
+    assert!(!rows_match_partial_order(
+        &expected,
+        &[(1, "a"), (1, "a"), (2, "c")],
+        key
+    ));
+}

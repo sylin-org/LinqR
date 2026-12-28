@@ -2,6 +2,7 @@ use super::*;
 
 /// Silently ignores every filter, both before and after grouping.
 pub(super) fn drop_filters(t: &mut PhysicalTemplate) {
+    t.mandatory_scope.clear();
     for seg in &mut t.groups {
         for b in &mut seg.blocks {
             b.filter = None;
@@ -186,6 +187,7 @@ pub(super) fn drop_join_filters(t: &mut PhysicalTemplate) {
     if let Some(join) = &mut t.join {
         for step in &mut join.steps {
             step.filters.clear();
+            step.right.mandatory_scope.clear();
             for seg in &mut step.right.groups {
                 for b in &mut seg.blocks {
                     b.filter = None;
@@ -201,6 +203,9 @@ pub(super) fn drop_join_filters(t: &mut PhysicalTemplate) {
 /// Silently drops the filters of a join's left input and of every semi-join's right input.
 pub(super) fn drop_input_filters(t: &mut PhysicalTemplate) {
     fn clear(input: &mut PhysicalSubquery) {
+        // Simulate losing the predicate completely. Leaving a sealed root
+        // would instead exercise the adapter's refusal of incomplete pushdown.
+        input.mandatory_scope.clear();
         let grouped = input.groups.iter_mut().flat_map(|seg| &mut seg.blocks);
         for block in grouped.chain(&mut input.blocks) {
             block.filter = None;
@@ -357,6 +362,7 @@ pub(super) fn defer_join_input_filters(t: &mut PhysicalTemplate) {
         };
         if let Some(moved) = graft(nodes, filter, root, &shifted) {
             block.filter = None;
+            input.mandatory_scope.clear();
             deferred.push(moved);
         }
     }

@@ -139,6 +139,14 @@ Jo takes ticket 41. The count falls from two to one. If Jo switches to 43, the c
 | Which log files changed? | Filter `fs.files(root)` and call `.changes()` with [`linqr-fs`](adapters/linqr-fs/README.md) |
 | Can two teams watch the same release feed? | [Route file events to both teams](examples/artifact_watch/README.md) |
 
+In `artifact_watch`, one HTTP stream feeds both handlers. When a large unsigned file arrives, both teams see it.
+
+```text
+Received desktop.zip
+Storage: desktop.zip is 180 MB
+Signing: desktop.zip is unsigned
+```
+
 ### Keep the last 100 observations
 
 Append a fresh snapshot whenever the application samples the queue. A ticket can appear more than once. The log keeps the last 100 **rows** in insertion order, even across batches.
@@ -165,7 +173,7 @@ When someone else writes the query, decide which rows they may read with a `Perm
 | Accept JSON requests or describe an MCP tool | [`linqr-wire`](adapters/linqr-wire/README.md) derives JSON schemas from the caller’s allowed operations. |
 | Accept shell commands | [`linqr-codec`](adapters/linqr-codec/README.md) parses a shell grammar under the same limits. |
 | Check whether a rule change could drop a ticket | Enable [`verify`](docs/wiki/Test-a-rule.md) for implication proofs and counterexamples. |
-| Combine results from multiple sources | Each source applies its own restrictions. Pass complete results to [`federated::merge_responses`](adapters/linqr-wire/README.md#combining-partial-answers) before applying global pagination. |
+| Combine results from multiple sources | Each source applies its own restrictions. Pass complete results to [`PreparedAnswer::merge`](adapters/linqr-wire/README.md#combining-partial-answers) before applying global pagination. |
 | Track execution time and row counts | Attach [`linqr-tracing`](adapters/linqr-tracing/README.md) through `.observe(monitor)`. |
 
 [How S² queries live systems](docs/wiki/Case-study-S2.md) shows what subscribers see when only a hidden field changes.

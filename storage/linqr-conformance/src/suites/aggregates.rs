@@ -267,7 +267,7 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
                 expected,
             );
             outcomes.push(match driver.execute_projected(data, &tpl, &params) {
-                Ok(actual) if rows_match_by_order_state(&expected, &actual, order_state) => {
+                Ok(actual) if matches_plan(plan, &expected, &actual, order_state) => {
                     TckOutcome::Verified(CapabilityTag::GroupByAggregate)
                 }
                 Err(e) if e.is_refusal() => {

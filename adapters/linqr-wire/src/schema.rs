@@ -405,6 +405,7 @@ pub(crate) fn describe_answers(
     let mut group_fields = Vec::new();
     let mut per_group_key_fields = Vec::new();
     let mut numeric_agg_fields = Vec::new();
+    let mut duration_fields = Vec::new();
     let mut order_agg_fields = Vec::new();
     let mut row = Map::new();
 
@@ -458,6 +459,8 @@ pub(crate) fn describe_answers(
                     ColType::I64 | ColType::U64 | ColType::F64 | ColType::Decimal
                 ) {
                     numeric_agg_fields.push(Value::String(name));
+                } else if col.ty == ColType::Duration {
+                    duration_fields.push(Value::String(name));
                 }
             }
         }
@@ -542,6 +545,12 @@ pub(crate) fn describe_answers(
                 "op": { "type": "string", "enum": ["sum", "avg"] },
                 "field": { "type": "string", "enum": numeric_agg_fields }
             }
+        }));
+    }
+    if !duration_fields.is_empty() {
+        agg_branches.push(json!({
+            "type": "object", "additionalProperties": false, "required": ["op", "field"],
+            "properties": {"op": {"const":"sum"}, "field":{"type":"string","enum":duration_fields}}
         }));
     }
     if !order_agg_fields.is_empty() {

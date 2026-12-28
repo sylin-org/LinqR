@@ -791,6 +791,7 @@ pub(crate) fn resolve_wire_aggs(
                     });
                 }
                 if matches!(spec.op, WireAggOp::Sum | WireAggOp::Avg)
+                    && !(spec.op == WireAggOp::Sum && col.ty == ColType::Duration)
                     && !matches!(
                         col.ty,
                         ColType::I64 | ColType::U64 | ColType::F64 | ColType::Decimal

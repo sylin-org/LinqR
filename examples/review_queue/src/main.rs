@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Queryable, Clone, Debug, PartialEq)]
@@ -210,35 +210,57 @@ impl Executor for ScopedLiveProvider {
     }
 }
 
-/// Host-owned generation tracker unconditionally enforcing delivery-boundary revocation checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeliveryState {
+    AwaitingBaseline(u64),
+    Live(u64),
+    Revoked,
+}
+
+/// The host checks authorization again at delivery, even for in-flight changes.
 struct DeliveryHost {
-    active_generation: Arc<AtomicU64>,
+    state: DeliveryState,
+    max_generation: u64,
     outbound: VecDeque<(u64, KeyedChange<Vec<Scalar>, Value>)>,
     consumer_view: BTreeMap<Vec<Scalar>, Value>,
 }
 
 impl DeliveryHost {
     fn new(generation: u64) -> Self {
+        assert!(generation > 0);
         Self {
-            active_generation: Arc::new(AtomicU64::new(generation)),
+            state: DeliveryState::AwaitingBaseline(generation),
+            max_generation: generation,
             outbound: VecDeque::new(),
             consumer_view: BTreeMap::new(),
         }
     }
 
     fn revoke(&mut self) {
-        self.active_generation.store(0, Ordering::SeqCst);
+        self.state = DeliveryState::Revoked;
         self.outbound.clear();
         self.consumer_view.clear();
     }
 
-    fn reauthorize(&mut self, generation: u64) {
-        self.active_generation.store(generation, Ordering::SeqCst);
+    fn reauthorize(&mut self, generation: u64) -> bool {
+        if generation <= self.max_generation {
+            return false;
+        }
+        self.revoke();
+        self.max_generation = generation;
+        self.state = DeliveryState::AwaitingBaseline(generation);
+        true
     }
 
     fn deliver(&mut self, item_generation: u64, change: KeyedChange<Vec<Scalar>, Value>) -> bool {
-        if item_generation != self.active_generation.load(Ordering::SeqCst) {
-            return false;
+        match self.state {
+            DeliveryState::AwaitingBaseline(current)
+                if item_generation == current && change.is_baseline() =>
+            {
+                self.state = DeliveryState::Live(current);
+            }
+            DeliveryState::Live(current) if item_generation == current => {}
+            _ => return false,
         }
         change.apply(&mut self.consumer_view);
         true
@@ -850,11 +872,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     host.outbound.push_back((1, stale_batch));
     let (in_hand_gen, in_hand_item) = host.outbound.pop_front().unwrap();
     host.revoke();
-    assert!(!host.deliver(in_hand_gen, in_hand_item));
+    assert!(!host.deliver(0, KeyedChange::Baseline(vec![])));
+    assert!(!host.deliver(in_hand_gen, in_hand_item.clone()));
     assert!(host.consumer_view.is_empty());
 
     // Reauthorize as generation 2 on the UNCHANGED baseline snapshot -> fresh Baseline delivered!
-    host.reauthorize(2);
+    assert!(!host.reauthorize(1));
+    assert!(host.reauthorize(2));
+    assert!(!host.deliver(2, in_hand_item));
+    assert!(host.consumer_view.is_empty());
     let prov_gen2 = AsyncTicketProvider {
         rows: snap0.clone(),
         scope: linqr::Rule::empty(),

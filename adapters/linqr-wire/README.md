@@ -234,8 +234,11 @@ still compare individual keys and presented values.
 
 ## Combining partial answers
 
-Use `linqr_wire::federated::merge_responses(&query, parts)` after each source has applied
-its own mandatory scope, permits and filter. Request complete partial answers without
+Use `answers.compile(&query)?.merge(parts)?` after each source has applied
+its own mandatory scope, permits and filter. The prepared answer uses the
+global default and maximum take, the declared enum order, numeric decimal
+comparisons and typed sum identities and bounds. Merged duration sums are
+signed microseconds. Each shard must contribute exactly once. Request complete partial answers without
 a local skip or truncation. Apply the original global query only at the merge. A
 truncated answer cannot tell the merger which rows or groups were lost.
 
@@ -251,6 +254,9 @@ let parts = vec![
 assert_eq!(merge_responses(&query, parts)?, WireResponse::Rows(vec![json!({"score":5})]));
 # Ok::<(), linqr_wire::WireError>(())
 ```
+
+The standalone `merge_responses` example above uses only JSON and the explicit
+window. It has no schema or default limit. An empty sum returns null there.
 
 Supply each authorized sort key in every row. Use `federated::strip_fields`
 after merging to remove keys added for sorting. Ties keep source order and

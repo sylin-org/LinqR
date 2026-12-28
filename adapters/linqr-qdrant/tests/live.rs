@@ -151,6 +151,24 @@ fn default_scroll_resumes_at_the_page_boundary_without_prefetching() {
     let docs = fixture.db.collection_named::<EmbeddingDoc>(&name);
     fixture.db.reset_scan_stats();
 
+    // Unsigned IDs have a string sidecar for exact equality. A range on
+    // this representation requires a trusted host.
+    let refusal = docs.scoped(|d| d.id >= 2 && d.id <= 3).count().unwrap_err();
+    assert!(refusal.is_refusal());
+    assert_eq!(fixture.db.scan_stats().scrolls, 0);
+    let trusted = fixture
+        .db
+        .allow_host_scope_filtering()
+        .collection_named::<EmbeddingDoc>(&name);
+    assert_eq!(
+        trusted.scoped(|d| d.id >= 2 && d.id <= 3).count().unwrap(),
+        2
+    );
+    fixture.db.reset_scan_stats();
+    assert_eq!(docs.scoped(|d| d.id == 2 || d.id == 3).count().unwrap(), 2);
+    assert_eq!(fixture.db.scan_stats().points_fetched, 2);
+    fixture.db.reset_scan_stats();
+
     // Scrolls without payload still carry cardinality across pages.
     assert_eq!(docs.count().unwrap(), seed.len());
     assert_eq!(fixture.db.scan_stats().scrolls, 3);

@@ -354,6 +354,7 @@ fn encode<T: Queryable>(
 
 /// One question with a runtime answer shape.
 pub struct PreparedAnswer<T: Queryable> {
+    merge_query: WireQuery,
     permit: Permit<'static, T>,
     demands: Vec<WireColumnDemand>,
     intent: Intent<T>,
@@ -537,7 +538,21 @@ impl<T: Queryable> Questions for Requests<T, WireLimits> {
                 Intent::Rows(question, fields, base)
             }
         };
+        // Retain only the shape needed for federation, never a second copy of the filter.
+        let merge_query = WireQuery {
+            order_by: request.order_by.clone(),
+            group_by: request.group_by.clone(),
+            aggregate: request.aggregate.clone(),
+            terminal: request.terminal,
+            skip: request.skip,
+            take: Some(resolve_take(request.take, self.limit)?),
+            page: request.page || request.cursor.is_some(),
+            distinct: request.distinct,
+            per_group: request.per_group.clone(),
+            ..Default::default()
+        };
         Ok(PreparedAnswer {
+            merge_query,
             permit: self.permit.clone(),
             demands: rec.finish(),
             intent,
@@ -546,6 +561,13 @@ impl<T: Queryable> Questions for Requests<T, WireLimits> {
 }
 
 impl<T: Queryable> PreparedAnswer<T> {
+    /// Merge complete, already authorized shard responses with the compiled global
+    /// window and entity types. Supply all sort keys and each shard exactly once.
+    /// This does not execute filters, apply veils or authenticate the inputs.
+    pub fn merge(&self, responses: Vec<WireResponse>) -> Result<WireResponse, WireError> {
+        crate::federated::merge_typed(&self.merge_query, T::schema(), responses)
+    }
+
     pub fn nested(mut self) -> Self {
         if let Intent::Rows(_, fields, _) | Intent::Page(_, fields, ..) = &mut self.intent {
             fields.nested = true;

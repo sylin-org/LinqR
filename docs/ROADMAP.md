@@ -18,6 +18,9 @@ adoption. Earlier milestones include migration examples and superseded syntax.
 - Qdrant refuses mandatory filters it cannot send exactly. Only trusted hosts may opt into the prior fallback with `allow_host_scope_filtering()`.
 - Cached compilers now require `'static` identity so two compilers with the same output type cannot share an entry.
 
+- Use `PreparedAnswer::merge` for typed federation with the compiled take limit. The schema-free merger now preserves first encounter order for group ties. Wire sums accept durations.
+- Conformance checks with known partial sort keys now use `rows_match_partial_order` to distinguish equal-key permutations from reversed key order.
+
 ## Shipped milestones
 
 The records below link each milestone to its implementation or measurements.

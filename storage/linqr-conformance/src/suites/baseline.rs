@@ -84,6 +84,15 @@ pub(crate) fn baseline<D: ConformanceTarget>(
             .order_by(|p| ((p.price, SortDir::Desc), p.id)),
     );
 
+    check_rows(
+        driver,
+        outcomes,
+        seed,
+        "partial_order_price_ties",
+        CapabilityTag::TotalOrderSort,
+        Product::plan().order_by(|p| p.price),
+    );
+
     // 4. WindowTakeOffset (`order_by(id).skip(1).take(2)`)
     check_rows(
         driver,
@@ -168,7 +177,9 @@ pub(crate) fn baseline<D: ConformanceTarget>(
         }
     }
 
-    let scope = Product::plan().query(|p| p.id >= 2u64 && p.id <= 3u64);
+    // Exercise the bounded count with an exact two-ID scope, including on
+    // providers that support unsigned equality but cannot push unsigned ranges.
+    let scope = Product::plan().query(|p| p.id == 2u64 || p.id == 3u64);
     let plan = Product::plan()
         .order_by(|p| p.id)
         .take(1)

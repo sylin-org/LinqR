@@ -29,6 +29,56 @@ pub(super) use duration::duration;
 mod analytic;
 pub(super) use analytic::analytic;
 
+fn matches_plan<T: Queryable>(
+    plan: &LogicalPlan<T>,
+    expected: &[Vec<Scalar>],
+    actual: &[Vec<Scalar>],
+    state: OrderState,
+) -> bool {
+    if state != OrderState::PartialOrder {
+        return rows_match_by_order_state(expected, actual, state);
+    }
+    let order = plan.effective_order(OrderState::UnorderedBag);
+    let projected = plan.projections();
+    let positions: Option<Vec<_>> = order
+        .keys
+        .iter()
+        .map(|sort| projected.iter().position(|&expr| expr == sort.expr))
+        .collect();
+    if !projected.is_empty() && positions.is_none() {
+        // The output omits a key, so its tie boundaries cannot be recovered.
+        return rows_match_by_order_state(expected, actual, state);
+    }
+    let arena = plan.arena();
+    if projected.is_empty() && actual.iter().any(|row| row.len() != T::LEAVES) {
+        return false;
+    }
+    let mut valid = true;
+    let matches = rows_match_partial_order(expected, actual, |row| {
+        order
+            .keys
+            .iter()
+            .enumerate()
+            .map(|(i, sort)| {
+                let value = if let Some(indices) = &positions {
+                    row.get(indices[i]).cloned()
+                } else {
+                    linqr::ir::eval_fields(arena.nodes(), arena.params(), sort.expr, &|field| {
+                        FieldValue::borrowed(&row[usize::from(field.0)])
+                    })
+                    .ok()
+                };
+                valid &= value.is_some();
+                match sort.dir {
+                    SortDir::Asc => (value, None),
+                    SortDir::Desc => (None, value.map(std::cmp::Reverse)),
+                }
+            })
+            .collect::<Vec<_>>()
+    });
+    matches && valid
+}
+
 fn check_projected<D: ConformanceTarget, T: TckEntity>(
     driver: &D,
     outcomes: &mut Vec<TckOutcome>,
@@ -46,7 +96,7 @@ fn check_projected<D: ConformanceTarget, T: TckEntity>(
         expected,
     );
     outcomes.push(match driver.execute_projected(seed, &tpl, &params) {
-        Ok(actual) if rows_match_by_order_state(&expected, &actual, order_state) => {
+        Ok(actual) if matches_plan(plan, &expected, &actual, order_state) => {
             TckOutcome::Verified(cap)
         }
         Err(e) if e.is_refusal() => TckOutcome::Unsupported(cap),
@@ -152,7 +202,8 @@ fn check_rows<D: ConformanceTarget, T: TckEntity>(
     let order_state = plan.order_state(OrderState::UnorderedBag);
     outcomes.push(match driver.execute_rows(seed, &plan) {
         Ok(actual)
-            if rows_match_by_order_state(
+            if matches_plan(
+                &plan,
                 &relation_rows(&expected),
                 &relation_rows(&actual),
                 order_state,
