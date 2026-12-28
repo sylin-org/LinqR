@@ -361,6 +361,22 @@ fn checked_bucket(
     Ok(Some(table))
 }
 
+impl RedbDriver {
+    // Admission and iteration use table guards from a single snapshot.
+    fn checked_buckets(
+        &self,
+        plan: &KvPlan,
+        names: &[String],
+    ) -> Result<Vec<Option<Bucket>>, StorageError> {
+        let txn = self.inner.db.begin_read().map_err(redb_err)?;
+        plan.relations
+            .iter()
+            .zip(names)
+            .map(|(rel, name)| checked_bucket(&txn, name, rel.schema))
+            .collect()
+    }
+}
+
 impl DriverBase for RedbDriver {
     type Family = linqr::SyncAdapter;
     type Explanation = Result<ExecutionPlan, StorageError>;
@@ -384,9 +400,8 @@ impl DriverBase for RedbDriver {
     ) -> Self::Explanation {
         let (plan, cache_hit) = compile_cached_kv(req.prepare_inputs::<Self>()?);
         let mut steps = Vec::new();
-        let txn = self.inner.db.begin_read().map_err(redb_err)?;
-        for (rel, name) in plan.relations.iter().zip(req.relations) {
-            checked_bucket(&txn, name, rel.schema)?;
+        self.checked_buckets(&plan, req.relations)?;
+        for rel in &plan.relations {
             let (label, kind) = match rel.resolve(&req.params) {
                 ResolvedKvAccess::Empty => ("KV_EMPTY", StepKind::Index),
                 ResolvedKvAccess::Points(keys) if keys.len() == 1 => {
@@ -420,13 +435,12 @@ impl InputDriver for RedbDriver {
         req: &mut PhysicalRequest<'_>,
     ) -> Result<Vec<InputRows<impl InputRow + 'static>>, StorageError> {
         let (plan, _) = compile_cached_kv(&req.template);
-        // Every table and range owns a guard on the same read snapshot.
-        let txn = self.inner.db.begin_read().map_err(redb_err)?;
+        let buckets = self.checked_buckets(&plan, req.relations)?;
         plan.relations
             .iter()
-            .zip(req.relations)
-            .map(|(rel, name)| -> Result<Rows, StorageError> {
-                let Some(table) = checked_bucket(&txn, name, rel.schema)? else {
+            .zip(buckets)
+            .map(|(rel, table)| -> Result<Rows, StorageError> {
+                let Some(table) = table else {
                     return Ok(Box::new(std::iter::empty()));
                 };
                 let plan = plan.clone();

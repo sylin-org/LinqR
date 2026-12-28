@@ -89,14 +89,23 @@ pub struct ParquetScanStats {
 }
 
 #[derive(Clone)]
-enum DatasetSource<F = PathBuf> {
+enum DatasetSource {
     /// One or more Snappy-compressed Parquet payloads held in memory.
     MemoryParquet(Vec<Bytes>, &'static Schema),
     ExternalBytes(Bytes, &'static Schema),
     /// External or directory-backed `.parquet` file path on disk.
-    File(F, Option<&'static Schema>),
+    File(PathBuf, Option<&'static Schema>),
     /// In-memory Arrow `RecordBatch`es registered directly without Parquet serialization.
     RecordBatches(Vec<RecordBatch>, &'static Schema),
+}
+
+// Files stay open from descriptor validation through the last pull. Hold
+// their checked metadata so execution cannot reopen a different generation.
+enum CheckedSource {
+    File(File, ArrowReaderMetadata),
+    Bytes(Bytes, ArrowReaderMetadata),
+    Memory(Vec<Bytes>),
+    Batches(Vec<RecordBatch>),
 }
 
 impl DatasetSource {
@@ -476,11 +485,23 @@ impl ParquetDriver {
         None
     }
 
+    fn checked_sources(
+        &self,
+        plan: &ColumnarPlan,
+        names: &[String],
+    ) -> Result<Vec<Option<CheckedSource>>, StorageError> {
+        plan.relations
+            .iter()
+            .zip(names)
+            .map(|(rel, name)| self.checked_source(name, rel.schema))
+            .collect()
+    }
+
     fn checked_source(
         &self,
         name: &str,
         schema: &Schema,
-    ) -> Result<Option<DatasetSource<File>>, StorageError> {
+    ) -> Result<Option<CheckedSource>, StorageError> {
         let Some(source) = self.resolve_source(name, Clone::clone) else {
             return Ok(None);
         };
@@ -494,20 +515,22 @@ impl ParquetDriver {
                 } else {
                     return Ok(None);
                 };
-                DatasetSource::File(file, mapped)
+                let footer = checked_footer(&file, schema, mapped.is_some())?;
+                CheckedSource::File(file, footer)
             }
-            DatasetSource::RecordBatches(batches, mapped) => {
+            DatasetSource::RecordBatches(batches, _) => {
                 for batch in &batches {
                     check_metadata(batch.schema().as_ref(), schema, true)?;
                 }
-                DatasetSource::RecordBatches(batches, mapped)
+                CheckedSource::Batches(batches)
             }
-            DatasetSource::ExternalBytes(bytes, mapped) => {
-                DatasetSource::ExternalBytes(bytes, mapped)
+            DatasetSource::ExternalBytes(bytes, _) => {
+                let footer = checked_footer(&bytes, schema, true)?;
+                CheckedSource::Bytes(bytes, footer)
             }
-            DatasetSource::MemoryParquet(parts, mapped) => {
-                DatasetSource::MemoryParquet(parts, mapped)
-            }
+            // Only this driver can produce these parts. The mapping above
+            // covers all of them. Load individual footers as the scan advances.
+            DatasetSource::MemoryParquet(parts, _) => CheckedSource::Memory(parts),
         }))
     }
 
@@ -522,10 +545,9 @@ impl ParquetDriver {
         &self,
         source: impl Fn() -> Result<R, StorageError> + Send + 'static,
         rel_plan: Arc<RelationColumnPlan>,
-        external: bool,
+        footer: ArrowReaderMetadata,
         params: &[Scalar],
     ) -> Result<Rows, StorageError> {
-        let footer = checked_footer(&source()?, rel_plan.schema, external)?;
         let metadata = footer.metadata();
         let schema = rel_plan.schema;
         let parquet_schema = metadata.file_metadata().schema_descr();
@@ -938,29 +960,13 @@ impl DriverBase for ParquetDriver {
         // Keep step names structural (no column names or predicate operands, preserving sealed
         // mandatory scope privacy).
         let mut steps = Vec::new();
-        for (rel, name) in plan.relations.iter().zip(req.relations) {
-            let Some(source) = self.checked_source(name, rel.schema)? else {
+        let sources = self.checked_sources(&plan, req.relations)?;
+        for (rel, source) in plan.relations.iter().zip(sources) {
+            let Some(source) = source else {
                 steps.push(PlanStep::new("EMPTY", StepKind::Other));
                 continue;
             };
-            // Validate all footers without reading data pages or recording a scan.
-            let arrow = match source {
-                DatasetSource::RecordBatches(..) => true,
-                DatasetSource::File(file, mapped) => {
-                    checked_footer(&file, rel.schema, mapped.is_some())?;
-                    false
-                }
-                DatasetSource::ExternalBytes(bytes, _) => {
-                    checked_footer(&bytes, rel.schema, true)?;
-                    false
-                }
-                DatasetSource::MemoryParquet(parts, _) => {
-                    for part in parts {
-                        checked_footer(&part, rel.schema, false)?;
-                    }
-                    false
-                }
-            };
+            let arrow = matches!(source, CheckedSource::Batches(_));
             if !arrow && rel.access.is_some() {
                 steps.push(PlanStep::new("ROW_GROUP_PRUNE", StepKind::Index));
             }
@@ -994,39 +1000,44 @@ impl InputDriver for ParquetDriver {
         req: &mut PhysicalRequest<'_>,
     ) -> Result<Vec<InputRows<impl InputRow + 'static>>, StorageError> {
         let (plan, _) = compile_cached_columnar(&req.template);
+        let sources = self.checked_sources(&plan, req.relations)?;
         plan.relations
             .iter()
-            .zip(req.relations)
-            .map(|(rel, name)| -> Result<Rows, StorageError> {
+            .zip(sources)
+            .map(|(rel, source)| -> Result<Rows, StorageError> {
                 let driver = self.clone();
                 let rel = Arc::new(rel.clone());
-                Ok(match self.checked_source(name, rel.schema)? {
+                Ok(match source {
                     None => Box::new(std::iter::empty()) as Rows,
-                    Some(DatasetSource::RecordBatches(batches, _)) => {
+                    Some(CheckedSource::Batches(batches)) => {
                         self.lock().stats.row_groups_total += batches.len() as u64;
                         Box::new(batches.into_iter().flat_map(move |batch| {
                             driver.visit(&rel);
                             rows_or_error(batch_rows(batch, rel.clone()))
                         }))
                     }
-                    Some(DatasetSource::ExternalBytes(bytes, _)) => {
-                        driver.parquet_rows(move || Ok(bytes.clone()), rel, true, &req.params)?
+                    Some(CheckedSource::Bytes(bytes, footer)) => {
+                        driver.parquet_rows(move || Ok(bytes.clone()), rel, footer, &req.params)?
                     }
-                    Some(DatasetSource::MemoryParquet(parts, _)) => {
+                    Some(CheckedSource::Memory(parts)) => {
                         let params = req.params.to_vec();
                         Box::new(parts.into_iter().flat_map(move |bytes| {
-                            rows_or_error(driver.parquet_rows(
-                                move || Ok(bytes.clone()),
-                                rel.clone(),
-                                false,
-                                &params,
+                            rows_or_error(checked_footer(&bytes, rel.schema, false).and_then(
+                                |footer| {
+                                    driver.parquet_rows(
+                                        move || Ok(bytes.clone()),
+                                        rel.clone(),
+                                        footer,
+                                        &params,
+                                    )
+                                },
                             ))
                         }))
                     }
-                    Some(DatasetSource::File(file, mapped)) => driver.parquet_rows(
+                    Some(CheckedSource::File(file, footer)) => driver.parquet_rows(
                         move || file.try_clone().map_err(io_error),
                         rel,
-                        mapped.is_some(),
+                        footer,
                         &req.params,
                     )?,
                 })
