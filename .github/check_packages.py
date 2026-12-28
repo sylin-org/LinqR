@@ -6,7 +6,10 @@ import os
 from pathlib import Path
 import subprocess
 import tarfile
+import tomllib
 from tempfile import TemporaryDirectory
+
+from publish import release_order
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -46,19 +49,33 @@ def verify_skill(archive, stem):
             raise SystemExit(f"Wrong {name} in {stem}")
 
 
+def verify_order(manifest, workspace, ready):
+    # The normalized manifests are the registry consumer's view of the graph.
+    for section in (manifest, *manifest.get("target", {}).values()):
+        for kind in ("dependencies", "build-dependencies", "dev-dependencies"):
+            for alias, spec in section.get(kind, {}).items():
+                name = spec.get("package", alias)
+                if name in workspace and name not in ready:
+                    crate = manifest["package"]["name"]
+                    raise SystemExit(f"Cannot publish {crate} before {name}")
+
+
 def verify_archives(target):
     meta = json.loads(cargo("metadata", "--locked", "--no-deps", "--format-version", "1"))
     packages = target / "package" / "tmp-crate"
-    for crate in meta["packages"]:
-        if crate["publish"] != ["crates-io"]:
-            continue
-        stem = f"{crate['name']}-{crate['version']}"
+    workspace = {p["name"] for p in meta["packages"]}
+    ready = set()
+    for crate, version in release_order(meta["packages"]).items():
+        stem = f"{crate}-{version}"
         with tarfile.open(packages / f"{stem}.crate") as archive:
+            manifest = tomllib.load(archive.extractfile(f"{stem}/Cargo.toml"))
+            verify_order(manifest, workspace, ready)
+            ready.add(crate)
             for name in ("LICENSE-MIT", "LICENSE-APACHE"):
                 content = archive.extractfile(f"{stem}/{name}").read()
                 if content != (ROOT / name).read_bytes():
                     raise SystemExit(f"Wrong {name} in {stem}")
-            if crate["name"] == "linqr":
+            if crate == "linqr":
                 verify_skill(archive, stem)
             print(f"Verified {stem}")
 

@@ -13,17 +13,26 @@ from urllib.request import Request, urlopen
 def release_order(packages):
     public = {p["name"]: p for p in packages if p["publish"] == ["crates-io"]}
     ordered = {}
+    visiting = set()
 
     def visit(name):
         if name in ordered:
             return
+        if name in visiting:
+            raise SystemExit(f"Published dependencies form a cycle through {name}")
+        visiting.add(name)
         package = public[name]
         for dep in package["dependencies"]:
             if dep.get("path"):
+                # Cargo omits unversioned path dev-dependencies from archives.
+                # In particular, linqr tests use linqr-fixture, which needs linqr.
+                if dep["kind"] == "dev" and dep["req"] == "*":
+                    continue
                 if dep["name"] in public:
                     visit(dep["name"])
-                elif dep["kind"] != "dev" or dep["req"] != "*":
+                else:
                     raise SystemExit(f"{name} depends on private crate {dep['name']}")
+        visiting.remove(name)
         ordered[name] = package["version"]
 
     # Make the standalone ticket example usable as early as possible.
