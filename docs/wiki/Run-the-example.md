@@ -1,9 +1,9 @@
 # Run your first query
 
-[The LinqR tour](Home.md) · 1 of 6
+[The LinqR tour](Home.md)
 
-Two open tickets need owners. Put their count on a dashboard and their
-IDs in a queue. Start a project on stable Rust.
+The dashboard needs a count of open tickets without owners. The team needs
+their IDs. You can use the same rule for both. Start a project on stable Rust.
 
 ```sh
 cargo new ticket-review
@@ -114,4 +114,4 @@ three open tickets immediately. To reuse a rule, start with
 Keep query closures pure. LinqR can replay them while recording branches.
 Log results in the code that reads them.
 
-[Next lesson: Build a queue](Build-a-queue.md)
+Continue to [Build a queue](Build-a-queue.md).

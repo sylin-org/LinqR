@@ -2,7 +2,7 @@
 
 A database adapter connects LinqR's logical query plans to a storage engine. For a call like `table.query(|t| t.open).count().await?`, `linqr` captures the filter and count from the `Queryable` entity, `linqr-store` lowers the plan into a value-free template, and the adapter sends a native request and decodes the database's response.
 
-`linqr` defines the semantics of every operator, and `linqr-store` provides lowering plus the shared `Db<'a, D>` and `Dataset<'a, D, T>` (`Table` / `Collection`) handles. Each adapter owns its connection, storage names, value conversions, native commands, and driver errors. If an engine cannot preserve an operation's semantics, return a [typed refusal](#choose-the-error-at-the-boundary). Start with the [six baseline capabilities and store checks](#mandatory-certification-baseline).
+`linqr` defines the semantics of every operator, and `linqr-store` provides lowering plus the shared `Db<'a, D>` and `Dataset<'a, D, T>` (`Table` / `Collection`) handles. Each adapter owns its connection, storage names, value conversions, native commands, and driver errors. If an engine cannot preserve an operation's semantics, return a [typed refusal](#choose-the-error-at-the-boundary). Start with the [baseline capabilities and store checks](#mandatory-certification-baseline).
 
 ## Choose the owner before writing code
 
@@ -41,13 +41,11 @@ Report unsupported shapes before execution when the limitation is known during c
 
 | Piece | First implementation | Reference |
 | --- | --- | --- |
-| Adapter crate | Depend on `linqr` (`default-features = false`) and `linqr-store` (`default-features = false, features = ["sql" | "doc" | "columnar" | "kv" | "vector"]`), plus your engine driver. Add `linqr-conformance` under `[dev-dependencies]` (see out-of-tree note below). | [SQLite](../adapters/linqr-sqlite/Cargo.toml) · [MongoDB](../adapters/linqr-mongodb/Cargo.toml) · [Parquet](../adapters/linqr-parquet/Cargo.toml) · [Redb](../adapters/linqr-redb/Cargo.toml) · [Qdrant](../adapters/linqr-qdrant/Cargo.toml) |
+| Adapter crate | Depend on your engine driver, `linqr` and `linqr-store`. Disable default features on both LinqR crates and enable the [compiler family](../storage/linqr-store/README.md#features) you need. Add `linqr-conformance` for [certification](#out-of-tree-adapter-certification). | [SQLite](../adapters/linqr-sqlite/Cargo.toml) · [MongoDB](../adapters/linqr-mongodb/Cargo.toml) · [Parquet](../adapters/linqr-parquet/Cargo.toml) · [Redb](../adapters/linqr-redb/Cargo.toml) · [Qdrant](../adapters/linqr-qdrant/Cargo.toml) |
 | Driver implementation | Implement `DriverBase` (`default_relation_name`, `same_database`, `explain_request`, `explain_error`) plus [`InputDriver`](#supplying-native-rows) for shared execution, or `SyncDriver` (`query_rows_sync`, `query_count_sync`, `query_exists_sync`, `open_cursor_sync`) or `AsyncDriver`, then wrap it in `linqr_store::Db::new(driver)`. A borrowed `Dataset<D, T>` automatically implements `LinqSource`, `Executor` / `AsyncExecutor`, `JoinSource`, `RowSource`, and `ExplainSource`. | [Store driver shell](../storage/linqr-store/src/driver/mod.rs) |
 | Compiler | Implement `PlanCompiler::compile(&PhysicalTemplate) -> Result<Self::Artifact, Self::Refusal>`. | [Store contract](../storage/linqr-store/src/lib.rs) |
 | Database boundary | Bind this invocation's values and relation names, execute the native command, and decode its result into canonical `Scalar`s. | [SQLite driver](../adapters/linqr-sqlite/src/lib.rs) · [MongoDB driver](../adapters/linqr-mongodb/src/driver.rs) |
 | Tests | Use `StoreFixture` with `certify(&fixture)` or `AsyncStoreFixture` with `certify_async(&fixture)`. Reuse one real relation per schema and input slot. The async fixture supplies `block_on`, so call the suite outside its runtime. | [SQLite target](../adapters/linqr-sqlite/tests/provider.rs) · [PostgreSQL live target](../adapters/linqr-sqlx/tests/live_pg.rs) · [MongoDB live target](../adapters/linqr-mongodb/tests/live.rs) |
-
-Out-of-tree adapters: `linqr-conformance` is not published to crates.io (`publish = false`). For an external adapter crate, either pin `linqr`, `linqr-store`, and `linqr-conformance` together from the same Git tag/revision of `sylin-org/LinqR` (so Cargo resolves a single `linqr` crate), or keep a small workspace test harness targeting the matching checkout.
 
 Use `SyncAdapter` when the terminal returns its answer directly and
 `AsyncAdapter` when the terminal returns a future. A driver can expose
@@ -341,42 +339,22 @@ Attach the adapter's concrete error as the reason; callers recover it with `erro
 
 ## Out-of-tree adapter certification
 
-`linqr-conformance` and `linqr-fixture` are published crates so third-party
-adapters outside this repository can certify against every semantic capability
-and all 30+ deliberate mutant drivers without copying test harnesses.
+Use the same release of [`linqr-conformance`](https://crates.io/crates/linqr-conformance)
+as `linqr` and `linqr-store`. For a new adapter using the latest crates, run
 
-Add both as `[dev-dependencies]`:
-
-```toml
-[dev-dependencies]
-linqr-conformance = "0.4"
-linqr-fixture = "0.4"
+```sh
+cargo add --dev linqr-conformance
 ```
 
-Implement `StoreFixture` (sync) or `AsyncStoreFixture` (async) on a disposable
-test handle and invoke `certify` / `certify_async`:
+The kit re-exports its test data as `linqr_conformance::fixture`. If you
+use Git or local paths, take all LinqR crates from the same revision and
+source so Cargo resolves one copy of each type.
 
-```text
-use linqr_conformance::{StoreFixture, certify};
-use linqr_store::{Dataset, Queryable, StorageError};
-
-struct MyFixture { /* reusable engine handle */ }
-
-impl StoreFixture for MyFixture {
-    type Driver = MyDriver;
-
-    fn load<T: Queryable>(&mut self, slot: usize, rows: &[T]) -> Result<Dataset<'_, Self::Driver, T>, StorageError> {
-        // Create or clear the slot's table/collection and insert `rows`.
-        todo!()
-    }
-}
-
-#[test]
-fn certifies_my_adapter() {
-    let report = certify(|| MyFixture::new());
-    assert!(report.all_passed(), "{report}");
-}
-```
+Start with the [JSON document fixture](../adapters/linqr-jsondoc/tests/conformance.rs)
+for a synchronous adapter. Implement `StoreFixture::seed` and pass the fixture
+to `certify(&fixture)`. For an async adapter, follow the [PostgreSQL test](../adapters/linqr-sqlx/tests/live_pg.rs)
+and call `certify_async(&fixture)` outside the runtime. Check the returned
+report’s `verified_capabilities` against the operations your adapter promises.
 
 ## Verify before claiming support
 

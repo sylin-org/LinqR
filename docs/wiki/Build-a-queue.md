@@ -1,6 +1,6 @@
 # Build a queue
 
-[The LinqR tour](Home.md) · 2 of 6
+[The LinqR tour](Home.md) · Back to [Run your first query](Run-the-example.md)
 
 Which unassigned ticket has the highest estimate? Start with the original four tickets in [the first program](Run-the-example.md). Add this block before `Ok(())`.
 
@@ -59,4 +59,4 @@ println!("{jobs} tickets, {points} points");
 
 `aggregate` computes both the count and the 21-point sum in one pass. For larger queues, you can [pull pages on demand](../SCENARIOS.md#8-pull-the-next-page-when-the-caller-asks) or [group tickets by owner](../SCENARIOS.md#5-how-is-open-work-split-between-owners).
 
-[Next lesson: Follow the count](Follow-a-count.md)
+Continue to [Follow the count](Follow-a-count.md).

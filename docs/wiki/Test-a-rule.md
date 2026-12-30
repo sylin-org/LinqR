@@ -1,6 +1,6 @@
 # Test a new rule
 
-[The LinqR tour](Home.md) · 5 of 6
+[The LinqR tour](Home.md) · Back to [Watch the queue](Watch-a-queue.md)
 
 The team wants to review every open ticket worth at least eight points, whoever owns it. Would anyone gain or lose a place in the queue?
 
@@ -45,7 +45,7 @@ println!("Entering {added:?}, leaving {removed:?}");
 
 Ticket 42 enters the queue, ticket 41 leaves, and ticket 43 stays. Ticket 44 is closed, so its 21 points do not bring it in.
 
-If you change `>= 8` to `> 8`, ticket 42 drops out because it sits right on the boundary: nobody enters, while ticket 41 still leaves. Restore `>= 8` before continuing.
+Change `>= 8` to `> 8` and ticket 42 drops out. Nobody enters, and ticket 41 still leaves. Restore `>= 8` before continuing.
 
 ## Generating a witness without data
 

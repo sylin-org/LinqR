@@ -17,6 +17,22 @@ SQLite computes the count. Even if the plan shows a table scan, Rust receives on
 
 Access paths vary with table size and indexes. For actual row counts and timings, [attach a monitor](../PROVIDERS.md#inspect-a-run).
 
+## When SQLite can't run a filter
+
+Suppose you want open tickets whose assignee matches `J?`. SQLite can check
+`open`, but the adapter can't translate that pattern. By default the query
+fails before reading rows.
+
+With [`table.locally(3)`](../PROVIDERS.md#bounded-local-completion), SQLite
+sends the three open tickets to Rust. Only Jo matches, so you get ticket 42.
+If a fourth candidate arrives, LinqR returns an error even if the first
+three gave you just one match. A streaming caller may already have seen it.
+
+Look for `STORE_PREFIX` and `LOCAL_RESIDUAL` in the explanation to see
+where the work runs. The store must apply the row restrictions on a
+`Scoped` or `Restricted` handle. If it can't, the query fails before
+any rows leave the store.
+
 ## Handling evaluation errors
 
 Back in [the first program](Run-the-example.md), suppose ticket 45 arrives with `points: 0` and a projection divides a fixed budget by `t.points`.
@@ -38,6 +54,6 @@ let estimated = queue.query(|t| t.points > 0).select(|t| 120 / t.points).count()
 assert_eq!(estimated, 4);
 ```
 
-Providers must return an error if they can't preserve an operation's semantics. See the [four kinds of storage error](../PROVIDERS.md#errors) and the [provider matrix](../PROVIDERS.md#conformance-matrix).
+See [storage errors](../PROVIDERS.md#errors) for how to handle a failed query and the [provider matrix](../PROVIDERS.md#conformance-matrix) for what each provider supports by default.
 
 [Back to the tour](Home.md) · [Diagnostics](../DIAGNOSTICS.md) · [Recipes](../SCENARIOS.md)

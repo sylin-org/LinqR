@@ -67,14 +67,17 @@ LinqR may replay them to trace branches. For branch-heavy expressions,
 
 Your application manages writes, pools, transactions and migrations.
 [Check provider support](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md)
-before moving a query. A provider returns an error if it can't run the
-requested operations. A [console or JSON tool](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Build-a-query-language.md)
+before moving a query. By default a `Dataset` refuses a query the provider
+can't run. On supported stores you can [limit how many candidates Rust may process](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md#bounded-local-completion)
+with `.locally(max_candidates)`. Mandatory row restrictions stay in the store.
+
+A [console or JSON tool](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Build-a-query-language.md)
 can offer questions under the same permit.
 
 ## Features
 
-The core requires Rust 1.89+. With default features its only dependency
-is the `linqr-macros` proc macro.
+With default features the only dependency is the `linqr-macros` proc macro.
+See [compiler and runtime requirements](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md#choose-an-adapter) for the core and adapters.
 
 | Feature | Default | Adds |
 | --- | --- | --- |
@@ -82,7 +85,7 @@ is the `linqr-macros` proc macro.
 | `guard` | yes | `Guard`, `Permit`, column checks and sealed row scopes |
 | `verify` | no | Static comparison of rules and generated witness rows |
 | `router` | no | `Router<T>` for standing queries over events and row changes |
-| `uuid`, `chrono`, `time`, `rust_decimal` | no | Column types from those crates |
+| `uuid`, `chrono`, `time`, `jiff`, `rust_decimal` | no | Column types from those crates |
 
 `full` enables `policy`, `guard`, `verify`, and `router`.
 

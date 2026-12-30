@@ -4,7 +4,16 @@ Shared compilation and driver layer for [`linqr`](https://crates.io/crates/linqr
 
 `linqr-store` lowers logical plans and multi-relation join DAGs into value-free `PhysicalTemplate`s, caches compiled artifacts by template, and provides `Db` and `Dataset` handles that wire a driver into LinqR's joins, mandatory row scopes, keyset pages, `Rows` cursors, and `Monitor` hooks. Refusals and driver errors surface through `StorageError` with the adapter's own error as its source.
 
-All five compiler modules are enabled by default; database adapters should depend on `linqr-store` with `default-features = false` and enable only the compiler family they use. Minimum supported Rust version: `1.89` (no async runtime required).
+A `Dataset` refuses unsupported queries by default. With
+[`.locally(max_candidates)`](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md#bounded-local-completion),
+a supported driver can run the first part of a query and let Rust finish
+it. The store enforces mandatory row restrictions before returning candidates.
+Exceeding the limit returns `StorageError::Unsupported`.
+
+The default features enable every compiler family. Adapters can set
+`default-features = false` and enable just the family they use.
+The store requires no async runtime. See the [workspace manifest](https://github.com/sylin-org/LinqR/blob/main/Cargo.toml)
+for the minimum Rust version.
 
 ## Features
 

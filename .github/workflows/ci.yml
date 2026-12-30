@@ -157,6 +157,46 @@ jobs:
         env:
           PROPTEST_CASES: "20000"
 
+  wiki:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'sylin-org/LinqR'
+    needs: [minimum-rust, workspace, databases, distribution, advisories]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency: linqr-wiki
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Publish the verified tour and compare it with the public wiki
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          main=$(git ls-remote --exit-code origin refs/heads/main)
+          if [[ "${main%%[[:space:]]*}" != "$GITHUB_SHA" ]]; then
+            echo "A newer commit is on main. Skipping this revision."
+            exit 0
+          fi
+
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.wiki.git"
+          wiki="$RUNNER_TEMP/wiki"
+          git clone --depth 1 "$url" "$wiki"
+          # docs/wiki owns the top-level Markdown files, including the sidebar.
+          git -C "$wiki" rm -q --ignore-unmatch -- ':(glob)*.md'
+          python3 -B .github/render_wiki.py "$wiki"
+          git -C "$wiki" add -- ':(glob)*.md'
+          if ! git -C "$wiki" diff --cached --quiet; then
+            git -C "$wiki" -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "Sync the LinqR tour from $GITHUB_SHA"
+            git -C "$wiki" -c 'credential.helper=!gh auth git-credential' push origin HEAD
+            git clone --depth 1 "$url" "$RUNNER_TEMP/published"
+            wiki="$RUNNER_TEMP/published"
+          fi
+          python3 -B .github/render_wiki.py --check "$wiki"
+
   crates:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'sylin-org/LinqR'
     needs: [minimum-rust, workspace, databases, distribution, advisories]

@@ -2,7 +2,7 @@
 
 Start with the `linqr` crate to run queries, domain policies, and guards on Rust collections. The [standalone ticket example](../examples/tickets/Cargo.toml) depends only on `linqr` by default; its `sqlite` feature adds the SQLite adapter and an async runtime.
 
-The core, storage tier, and most adapters require Rust 1.89 or later. Adapters built on external drivers inherit those drivers' minimums: `linqr-fs` requires 1.91 (`notify`), `linqr-sqlx` requires 1.94 (`sqlx`), and `linqr-mongodb` requires 1.94.1 (`mongodb`). CI checks the declared minimum for each workspace crate and standalone example. The crates use Rust 2024, and downstream crates on either the 2021 or 2024 edition are tested against the macros.
+Check the [provider table](PROVIDERS.md#choose-an-adapter) for the minimum Rust version and runtime your adapter needs. CI builds each workspace crate and standalone example with the `rust-version` in its manifest. LinqR uses Rust 2024 and tests its macros in projects on both the 2021 and 2024 editions.
 
 LinqR is dual-licensed under [MIT](../LICENSE-MIT) or [Apache-2.0](../LICENSE-APACHE). Each adapter pins the matching core release so Cargo keeps engine and adapters aligned; commit your application's `Cargo.lock`.
 
@@ -19,7 +19,7 @@ cargo run --locked --manifest-path examples/tickets/Cargo.toml
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
 ```
 
-[From five numbers to a live monitor](wiki/From-five-numbers-to-a-live-monitor.md) uses `linqr-fs` to watch a temporary log file. The full tour needs Rust 1.91 or later.
+[From five numbers to a live monitor](wiki/From-five-numbers-to-a-live-monitor.md) uses `linqr-fs` to watch a temporary log file. See the [example manifest](../examples/disk_monitor/Cargo.toml) for its Rust requirement.
 
 ```sh
 cargo run --locked --manifest-path examples/disk_monitor/Cargo.toml
@@ -45,16 +45,27 @@ linqr-sqlite = { path = "../LinqR/adapters/linqr-sqlite" }
 
 Start with `linqr` from crates.io (see [Run your first query](wiki/Run-the-example.md)). If you build from a local checkout or Git, pull every LinqR crate from the same source.
 
-- For collections, policies (`policy`, default), guards (`guard`, default), static filter proofs (`verify`), and standing-query routing (`router`), `linqr` depends only on the `linqr-macros` proc-macro crate at build time. Optional external type bridges (`uuid`, `chrono`, `time`, `rust_decimal`) pull in their own crates.
+- For collections, policies (`policy`, default), guards (`guard`, default), static filter proofs (`verify`), and standing-query routing (`router`), `linqr` depends only on the `linqr-macros` proc-macro crate at build time. The [optional type bridges](../core/linqr/README.md#features) each pull in their own crate.
 - Add the [adapter for your data source](PROVIDERS.md) only in the crate that uses it. Managed SQLite runs on a worker by default. Use `db.blocking()` for synchronous queries. Neither mode requires Tokio. Streaming examples use `linqr-stream`, plus `futures-util` for `TryStreamExt` on open-ended feeds.
 - For text consoles or JSON endpoints, [`linqr-codec`](../adapters/linqr-codec/README.md) parses text into wire requests plus custom flags, and [`linqr-wire`](../adapters/linqr-wire/README.md) binds JSON requests to typed operations under explicit grants.
-- To write a [new database adapter](ADAPTERS.md), depend on `linqr-store` (`features = ["sql"]`, `["doc"]`, `["columnar"]`, `["kv"]`, or `["vector"]`) and add `linqr-conformance` under `[dev-dependencies]`. Because `linqr-conformance` is not published to crates.io, pull it from the same checkout or Git revision as `linqr` and `linqr-store` so Cargo does not link two separate copies of `linqr`.
+- To write a [new database adapter](ADAPTERS.md), enable the compiler features you need in `linqr-store`. Add [`linqr-conformance` as a dev dependency](ADAPTERS.md#out-of-tree-adapter-certification) from the same release or checkout.
 
 ## What to pin
 
-- Rust: use stable Rust. The [workspace CI job](../.github/workflows/ci.yml) pins 1.100.1 for stable compiler diagnostic snapshots on Windows and Linux, while the live database job tracks stable and the MSRV job checks each package's declared `rust-version`. Different dependency resolutions or extra features may require a newer compiler.
-- Databases: live CI tests target PostgreSQL 17 with `pgvector`, standalone MongoDB 9.0 and Qdrant, and `linqr-sqlite` uses bundled SQLite. Generated SQL and aggregation pipelines avoid engine-preview-only syntax, but always run your application's query suite against your deployed engine version, indexes, collation, and data distribution; see the [adapter matrix](PROVIDERS.md#conformance-matrix) for tested capabilities and known limits.
-- Application boundaries: stick to the public query surface in the [operator cheat sheet](QUICKSHEET.md). Keep expression nodes, physical templates, parameter slots, and compiled artifacts within a single process and build; use `linqr-wire` when external clients or agents submit JSON queries against a guarded schema.
+Use stable Rust. If a compiler diagnostic differs from a snapshot, check
+the toolchain in the [workspace job](../.github/workflows/ci.yml). Extra
+features and a different lockfile can raise the minimum compiler version.
+
+The [database job](../.github/workflows/ci.yml) specifies the server images
+for PostgreSQL with `pgvector`, MongoDB and Qdrant. Managed SQLite bundles
+its own engine. Run your queries against the versions, indexes, collation
+and data distribution you deploy. Check the [provider matrix](PROVIDERS.md#conformance-matrix)
+for tested capabilities and known limits.
+
+Use the [public query API](QUICKSHEET.md) in your application. Keep expression
+nodes, physical templates, parameter slots and compiled artifacts inside one
+process and build. For JSON requests from external clients, use `linqr-wire`
+with a guarded schema.
 
 ## Upgrading
 

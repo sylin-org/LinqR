@@ -5,11 +5,9 @@
   </picture>
 </h1>
 
-<p align="center">Write a typed query in Rust. Run it on a vector or a database, then follow the answer as it changes.</p>
+<p align="center">Use the same Rust query on a vector and a database. Follow the result as the data changes.</p>
 
-## 80% · Typed Rust queries
-
-How many open tickets still need an owner?
+## How many open tickets still need an owner?
 
 <!-- example: readme_now -->
 ```rust
@@ -17,11 +15,13 @@ let now = tickets.query(|t| t.open && t.assignee.is_none()).count()?;
 // result: 2
 ```
 
+Tickets 41 and 43 are open and unassigned. To try the query, add LinqR to your project.
+
 ```sh
 cargo add linqr
 ```
 
-Derive `Queryable` on your row type. The examples use a `Vec<Ticket>` with four rows.
+The examples use a `Vec<Ticket>`. Derive `Queryable` to make the fields available in queries.
 
 <!-- example: ticket -->
 ```rust
@@ -38,7 +38,7 @@ struct Ticket { id: i64, open: bool, assignee: Option<String>, points: i64 }
 | 43 | Yes | None | 13 |
 | 44 | No | None | 21 |
 
-[Run the ticket example](docs/wiki/Run-the-example.md) · [Use local paths](docs/COMPATIBILITY.md#using-this-checkout) · [Coming from .NET?](docs/LINQ-COMPARISON.md)
+[Run the complete example](docs/wiki/Run-the-example.md) · [Use local paths](docs/COMPATIBILITY.md#using-this-checkout) · [Coming from .NET?](docs/LINQ-COMPARISON.md)
 
 ### Which tickets should we pick up first?
 
@@ -51,7 +51,7 @@ let queue = waiting.on(&tickets).order_by(|t| (t.points, t.id)).select(|t| t.id)
 // result: [41, 43]
 ```
 
-Use `waiting.matches(&ticket)?` to check a single ticket. For the dashboard, save the count and sum together with `aggregate`. Each call to `ask` reads the current rows.
+Use `waiting.matches(&ticket)?` to check a single ticket. The dashboard needs both the ticket count and the total estimate. Save them as one question with `aggregate`. Each call to `ask` reads the current rows.
 
 <!-- example: readme_totals -->
 ```rust
@@ -61,7 +61,7 @@ let large = Ticket::rule(|t| t.points >= 8);
 let visible = tickets.under(&large).ask(&workload)?;
 ```
 
-The queue has two tickets worth 16 points in total. Only ticket 43 meets the eight-point minimum, so `visible` is `(1, 13)`.
+The two waiting tickets add up to 16 points. With an eight-point minimum, only 43 qualifies, so `visible` is `(1, 13)`.
 
 ### How is the open work split?
 
@@ -73,7 +73,9 @@ let by_owner = tickets.query(|t| t.open)
     .all()?;
 ```
 
-Jo has 8 points. The other 16 have no owner. Ticket 44 is closed, so its 21 points never enter either group.
+Jo has 8 points. The remaining 16 have no owner. The filter excludes ticket 44 because it’s closed.
+
+If you need named fields in the result, [derive `Projection` on a struct](docs/QUERY.md#project-and-reuse-rows). You can also ask a saved plan which fields it copied and which it calculated.
 
 ### Run the same query on SQLite
 
@@ -93,7 +95,13 @@ assert_eq!(stored, now);
 assert_eq!(table.ask(&workload).await?, overall);
 ```
 
-For synchronous calls, use `db.blocking()` before creating the table and drop the two `.await`s. The core targets Rust 1.89+ with no runtime dependencies by default. [Adapter requirements vary](docs/COMPATIBILITY.md#choose-dependencies).
+For synchronous calls, use `db.blocking()` before creating the table and drop the two `.await`s. The core has no runtime dependencies by default. [Check the Rust and runtime requirements for your adapter](docs/PROVIDERS.md#choose-an-adapter).
+
+### What if the database can’t run part of the query?
+
+By default, a `Dataset` returns an error if the provider can’t run the query. To let Rust finish part of it, [set a candidate limit](docs/PROVIDERS.md#bounded-local-completion) with `table.locally(3)`.
+
+For example, SQLite can select the three open tickets and let Rust match the assignee against `J?`. Only Jo matches, so the result is `[42]`. A fourth candidate would cause an error even if it didn’t match. The store must always enforce mandatory row restrictions before sending any rows.
 
 ### What if we changed the rule?
 
@@ -113,13 +121,11 @@ let leaves = tickets.query(waiting.except(&proposed).test()).select(|t| t.id).al
 
 Both counts are two. Ticket 42 replaces 41, and 43 stays on the list.
 
-Keep closures pure because capture can replay them. LinqR binds captured values as parameters. Use [`q!`](docs/QUERY.md#capture-a-predicate) for branch-heavy expressions. Providers refuse unsupported operations.
+Keep closures pure because capture can replay them. LinqR binds captured values as parameters. Use [`q!`](docs/QUERY.md#capture-a-predicate) for branch-heavy expressions.
 
 [Find a recipe](docs/SCENARIOS.md) · [Choose a provider](docs/PROVIDERS.md) · [Inspect a query](docs/wiki/Inspect-a-query.md) · [Supply native rows](docs/ADAPTERS.md#supplying-native-rows)
 
-## 15% · Live streams, files and bounded history
-
-### Follow the queue
+## Follow the queue as it changes
 
 Give [`linqr-stream`](adapters/linqr-stream/README.md) a stream of signals from your application. The first poll reads the count. Each signal refreshes it.
 
@@ -160,13 +166,13 @@ history.append(&tickets)?;
 let waiting_samples = history.table().ask(&count).await?;
 ```
 
-This first sample has two waiting tickets. If a later release adds a trailing `Option<String>`, older rows read it as `None`. [SQLite history](adapters/linqr-sqlite/README.md#add-optional-fields-to-an-existing-log) adds nullable fields and trims old rows atomically. Both `open_history` and `open_history_readonly` require an exact match on reopen.
+This first sample has two waiting tickets. If you add a trailing `Option<String>` to `Ticket`, older rows read it as `None`. [SQLite history](adapters/linqr-sqlite/README.md#add-optional-fields-to-an-existing-log) adds nullable fields and trims old rows atomically. Both `open_history` and `open_history_readonly` require an exact match on reopen.
 
 [From five numbers to a live monitor](docs/wiki/From-five-numbers-to-a-live-monitor.md) walks through arrivals, file changes and a live SQLite count.
 
-## 5% · When you need it — untrusted callers, proofs and federation
+## Let other people query the queue
 
-When someone else writes the query, decide which rows they may read with a `Permit`. A `Guard` controls how they can use each column. A `Veil` masks values when you present the answer.
+Suppose a reviewer can see open tickets but only needs their IDs and estimates. Use a `Permit` to limit the rows, a `Guard` to control how the reviewer can use each column, and a `Veil` to mask sensitive values in the answer.
 
 | Task | Start here |
 | --- | --- |
@@ -236,6 +242,6 @@ Use `answers.json(input)?` for JSON text or a decoded value. For a [complete sub
 
 ---
 
-[Ticket tour](docs/wiki/Home.md) · [Quicksheet](docs/QUICKSHEET.md) · [Query semantics](docs/QUERY.md) · [API](https://docs.rs/linqr) · [Verification and benchmarks](docs/VERIFICATION.md)
+[Ticket tour](https://github.com/sylin-org/LinqR/wiki) · [Quicksheet](docs/QUICKSHEET.md) · [Query semantics](docs/QUERY.md) · [API](https://docs.rs/linqr) · [Verification and benchmarks](docs/VERIFICATION.md)
 
 [Agent playbooks](docs/AGENT-SKILL.md) · [Architecture](docs/ARCHITECTURE.md) · [Roadmap](docs/ROADMAP.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [AI disclosure](AI-DECLARATION.md) · [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)

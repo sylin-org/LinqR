@@ -1,6 +1,6 @@
 # Build a query language
 
-[The LinqR tour](Home.md) · 6 of 6
+[The LinqR tour](Home.md) · Back to [Test a new rule](Test-a-rule.md)
 
 Give an operator a console and an agent a JSON tool. Both can count the tickets they're allowed to see. The operator types this command.
 
@@ -72,8 +72,8 @@ The tool lists `points` as an integer with its allowed operations.
 `answers.json` accepts either `&str` or `serde_json::Value`. For CLI help
 use `console.describe()`. Pass shell arguments to `console.parse_tokens(&args)?`.
 
-A [wire filter](../../adapters/linqr-wire/README.md) may nest up to 64 levels
-and contain up to 1,024 values across all `in` lists.
+Check the [request limits](../PROVIDERS.md#json-request-limits) before
+building nested filters. All `in` lists in a request share one allowance.
 
 ## Adding a custom verb
 

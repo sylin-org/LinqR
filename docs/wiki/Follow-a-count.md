@@ -1,6 +1,6 @@
 # Follow the count
 
-[The LinqR tour](Home.md) · 3 of 6
+[The LinqR tour](Home.md) · Back to [Build a queue](Build-a-queue.md)
 
 The vector and SQLite each return `2`. A feed reports `1` as ticket 41 arrives and `2` when ticket 43 arrives. All three use the same question.
 
@@ -199,4 +199,4 @@ A [console](Build-a-query-language.md) can request the same five rows.
 tickets where open = true and assignee is null and points >= 8 select id, points take 5
 ```
 
-[Next lesson: Watch the queue](Watch-a-queue.md)
+Continue to [Watch the queue](Watch-a-queue.md).

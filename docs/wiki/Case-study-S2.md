@@ -1,8 +1,8 @@
 # How S² queries live systems with LinqR
 
 S² reads processes, services and other system records on Windows, Linux and
-FreeBSD. The platform adapter supplies typed rows. LinqR v0.2.0 handles the
-query over those rows. Follow one question from a shell to a remote monitor.
+FreeBSD. In this example, the platform adapter supplies typed rows and
+LinqR runs the query over them.
 
 ## Which processes are running?
 
@@ -43,9 +43,9 @@ s2 fleet/all global processes groupby name aggregate count orderby count desc ta
 ```
 
 Each peer returns counts by name. `federated::merge_responses` combines
-matching groups before sorting and taking ten. A peer reaching the 5,000-group
-limit might have more groups, so S² refuses that merge. It also refuses a
-global `avg` because peer averages alone omit the weights.
+matching groups before sorting and taking ten. If a peer reaches its group limit,
+S² refuses the merge because the peer may have more groups to report.
+It also refuses a global `avg` because peer averages alone omit the weights.
 
 ## What persists?
 

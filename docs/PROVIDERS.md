@@ -154,6 +154,7 @@ Use `plan.on(source)` to bind a [saved plan](QUERY.md#rules-plans-and-questions)
 | JSON queries & MCP | `linqr-wire` | `1.89` / none | [Check fields, permits, veiling, and limits](../adapters/linqr-wire/README.md) and emit JSON Schema / MCP tool descriptors. |
 | Text console & codecs | `linqr-codec` | `1.89` / none | [Parse console commands](../adapters/linqr-codec/README.md) into `WireQuery` and write presented answers to JSON, NDJSON, CBOR or SSE. Protobuf rows require a schema. |
 | Cedar / Garde bridges | `linqr-cedar`, `linqr-garde` | `1.89` / none | Emit Cedar `when` clauses / lift partial auth into `Rule<T>`, or run `Policy<T>` inside Garde validation. |
+| Execution tracing | `linqr-tracing` | `1.89` / none | [Record timing and row counts](../adapters/linqr-tracing/README.md) with a monitor. |
 
 ### JSON request limits
 
@@ -461,10 +462,15 @@ Use `reason::<T>()` to inspect a nested cause such as `SqliteRefusal`, `SqlxRefu
 
 ## Conformance matrix
 
-Each column below represents an execution mode. `certify` checks its results and
-runs 34 deliberately altered implementations to test the suite itself. Each mode
-must pass all six mandatory capabilities. A refusal means the mode cannot cover
-the entire capability. Individual queries in that category may still work.
+Each column shows what a provider can do by default. [Bounded local completion](#bounded-local-completion)
+requires an explicit candidate limit. For example, `TextPattern` covers glob
+patterns like `J?`. Managed SQLite refuses that operation by default. Its
+[certification test](../adapters/linqr-sqlite/tests/provider.rs) also checks
+that the same operation works with a candidate limit.
+
+Each mode must pass the [mandatory cases](ADAPTERS.md#mandatory-certification-baseline).
+The kit also runs deliberately faulty drivers to check that it catches wrong answers.
+A refusal means the provider cannot cover the whole capability.
 For instance, a simple distinct projection can work on SQLx SQLite even though
 the full distinct suite includes checked expressions.
 
@@ -476,7 +482,7 @@ no report and fails the required live job.
 
 The [verification guide](VERIFICATION.md) lists the server versions and commands.
 JsonDoc, Parquet and Redb run in process. PostgreSQL, PostgreSQL + `pgvector`,
-MongoDB (sync and async) and Qdrant measure execution against live servers. (`TextPattern` covers glob pattern matching such as `f.path.matches("**/*.rs")`, which SQL and document adapters refuse while `linqr-fs`, `linqr-parquet`, `linqr-redb`, and `linqr-qdrant` evaluate directly.)
+MongoDB (sync and async) and Qdrant run against live servers.
 
 | Capability | Mandatory | Managed SQLite | SQLx SQLite | PostgreSQL | PostgreSQL + `pgvector` | `linqr-jsondoc` | `linqr-mongodb` (live) | `linqr-parquet` | `linqr-redb` | `linqr-qdrant` (live) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

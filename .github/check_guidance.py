@@ -30,13 +30,13 @@ class ContributorGuidance(unittest.TestCase):
             cwd=ROOT,
         )
         cls.packages = json.loads(metadata)["packages"]
-
-    def test_adapters(self):
-        adapters = sorted(
-            p["name"] for p in self.packages
+        cls.adapters = sorted(
+            p["name"] for p in cls.packages
             if Path(p["manifest_path"]).is_relative_to(ROOT / "adapters")
         )
-        self.assertEqual(inventory("boundary bridge (", ")."), adapters)
+
+    def test_adapters(self):
+        self.assertEqual(inventory("boundary bridge (", ")."), self.adapters)
 
     def test_optional_bridges(self):
         core = next(p for p in self.packages if p["name"] == "linqr")
@@ -45,6 +45,20 @@ class ContributorGuidance(unittest.TestCase):
         bridges = sorted(name for name, features in core["features"].items()
                          if any(f"dep:{dep}" in features for dep in optional))
         self.assertEqual(inventory("optional external type bridges ", " are enabled"), bridges)
+
+    def test_provider_rust_versions(self):
+        versions = {p["name"]: p["rust_version"] for p in self.packages}
+        table = read("docs/PROVIDERS.md").split("## Choose an adapter\n", 1)[1].split("### JSON request limits", 1)[0]
+        documented = set()
+        for line in table.splitlines():
+            if not line.startswith("|"):
+                continue
+            _, _, dependencies, requirements, *_ = line.split("|")
+            for name in re.findall(r"`(linqr[\w-]*)`", dependencies):
+                with self.subTest(crate=name):
+                    self.assertEqual(requirements.split("/")[0].strip(), f"`{versions[name]}`")
+                documented.add(name)
+        self.assertEqual(documented, {"linqr", *self.adapters})
 
     def test_clippy_matches_ci(self):
         commands = clippy(read(".github/workflows/ci.yml"))

@@ -25,6 +25,9 @@ if not args.out and not args.check:
     parser.error("give an output directory, --check or both")
 
 pages = {path.name: path.read_text(encoding="utf-8").replace("\r\n", "\n") for path in sorted(SOURCE.glob("*.md"))}
+for required in ("Home.md", "_Sidebar.md"):
+    if not pages.get(required, "").strip():
+        sys.exit(f"Missing or empty wiki source: {required}")
 warnings = []
 
 

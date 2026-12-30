@@ -83,7 +83,27 @@ See [Verification and performance](docs/VERIFICATION.md) for what each test suit
 - Guide examples: `cargo test --locked -p linqr-doc-tests` runs every `<!-- example: name -->` Rust block in `README.md`, `docs/*.md`, and `docs/wiki/*.md` via `docs/tests/cases.rs`, checks printed figures and tables, and verifies quoted diagnostics in [Read a compiler error](docs/DIAGNOSTICS.md).
 - For a tour drawn from one runnable program, add `<!-- source: relative/path/to/main.rs -->` once, relative to the page. The guide tests check every Rust block against the program, ignoring indentation. CI runs the [disk monitor](examples/disk_monitor/README.md) on Windows and Linux.
 - Agent skill playbooks: edit playbooks in [`skills/linqr/`](skills/linqr/SKILL.md) and copy `SKILL.md` and `references/` verbatim into `core/linqr/` so the packaged crate stays identical. Register new playbooks in [`docs/tests/src/lib.rs`](docs/tests/src/lib.rs) and run `cargo test --locked -p linqr-doc-tests --doc`.
-- GitHub wiki: edit tour pages in `docs/wiki/` and run `cargo test --locked -p linqr-doc-tests --test guides wiki::`. Render wiki pages with `python -B .github/render_wiki.py target/wiki` (or `--check <wiki checkout>` to diff against a wiki clone), then copy the rendered pages and `_Sidebar.md` into the wiki checkout.
+
+### Publishing the tour
+
+Edit the pages and sidebar in [`docs/wiki/`](docs/wiki/Home.md).
+Run `cargo test --locked -p linqr-doc-tests --test guides wiki::` to check
+the examples and `python -B .github/render_wiki.py target/wiki` to preview
+the links as readers will see them.
+
+After the checks pass on `main`, the [wiki job](.github/workflows/ci.yml)
+mirrors the top-level Markdown files to the [public wiki](https://github.com/sylin-org/LinqR/wiki).
+Rename or remove pages in the repository. Direct edits to those pages on
+GitHub will be overwritten. The job skips superseded revisions, commits
+only changed pages and checks the published copy against the source.
+To compare a local wiki clone, run
+`python -B .github/render_wiki.py --check <wiki-checkout>`.
+
+### Provider requirements
+
+The [provider table](docs/PROVIDERS.md#choose-an-adapter) lists each adapter's
+minimum Rust version. Run `python -B .github/check_guidance.py` to compare
+the table with Cargo metadata.
 
 ## Release verification
 

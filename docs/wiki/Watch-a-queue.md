@@ -1,6 +1,6 @@
 # Watch the queue
 
-[The LinqR tour](Home.md) · 4 of 6
+[The LinqR tour](Home.md) · Back to [Follow the count](Follow-a-count.md)
 
 Jo takes ticket 41. The queue shrinks to one, but the arrival count
 stays at two. What does your source tell you about the edit?
@@ -123,4 +123,4 @@ another between reads, the count stays quiet. To see the swap,
 [track changes by key](../../adapters/linqr-stream/README.md#tracking-mutable-state)
 or run the [review queue](../../examples/review_queue/src/main.rs).
 
-[Next lesson: Test a new rule](Test-a-rule.md)
+Continue to [Test a new rule](Test-a-rule.md).

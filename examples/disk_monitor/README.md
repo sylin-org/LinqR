@@ -2,7 +2,7 @@
 
 [From five numbers to a live monitor](../../docs/wiki/From-five-numbers-to-a-live-monitor.md) follows one question through a vector, SQLite and a stream of reports. Which writable volumes have less than 1 GiB free?
 
-Run the [program](src/main.rs) from the repository root with Rust 1.91 or later.
+Run the [program](src/main.rs) from the repository root. Check `rust-version` in [Cargo.toml](Cargo.toml) for the minimum Rust version.
 
 ```sh
 cargo run --locked --manifest-path examples/disk_monitor/Cargo.toml

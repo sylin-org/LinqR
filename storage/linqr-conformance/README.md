@@ -1,25 +1,20 @@
 # linqr-conformance
 
-Adapter certification suite (TCK) for [LinqR](https://github.com/sylin-org/LinqR)
-database drivers.
-
-`linqr-conformance` runs every semantic capability case (two-valued null logic,
-stable multi-key ordering, checked arithmetic, decimals, dates/timestamps/UUIDs,
-inner/left joins, correlated semi-joins, grouping, per-group windows, keyset
-pagination, sealed scopes, and cursors) against your driver and verifies that
-deliberately sabotaged mutant drivers are detected.
+Check a [LinqR](https://github.com/sylin-org/LinqR) database adapter against
+the same [capabilities](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md#conformance-matrix)
+as the built-in adapters. The suite checks answers, cursor behavior and
+mandatory row restrictions. It also introduces deliberate faults to make
+sure the tests catch them.
 
 ## Certifying an out-of-tree adapter
 
-Implement `StoreFixture` (sync) or `AsyncStoreFixture` (async) and call
-`linqr_conformance::certify` / `certify_async` inside an integration test:
+Add `linqr-conformance` as a dev dependency from the same release or
+checkout as your adapter's `linqr` and `linqr-store`.
 
-```rust,ignore
-use linqr_conformance::{StoreFixture, certify};
+For a synchronous driver, implement `StoreFixture` and call `certify(&fixture)`.
+The [JSON document test](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-jsondoc/tests/conformance.rs)
+shows how to seed the store and check the report's `verified_capabilities`.
 
-#[test]
-fn certifies_my_adapter() {
-    let report = certify::<MyFixture>();
-    assert!(report.all_passed(), "{report}");
-}
-```
+For an async driver, implement `AsyncStoreFixture` and call
+`certify_async(&fixture)` outside the runtime, as in the
+[PostgreSQL test](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-sqlx/tests/live_pg.rs).

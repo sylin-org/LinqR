@@ -10,7 +10,7 @@ let readings = vec![900_i64, 1400, 100, 300, 300];
 
 Two disks have exactly 300 MiB left. For now, that's all we know about them.
 
-The numbers beside each heading match the output of [one Rust program](../../examples/disk_monitor/src/main.rs). To follow along, run it from the repository root with Rust 1.91 or later.
+The headings match the numbered steps in [the Rust program](../../examples/disk_monitor/src/main.rs). Run it from the repository root. The [example manifest](../../examples/disk_monitor/Cargo.toml) lists the minimum Rust version.
 
 ```sh
 cargo run --locked --manifest-path examples/disk_monitor/Cargo.toml
@@ -464,7 +464,7 @@ state
 
 Only volume 2 remains. Volume 5 recovered while we were away.
 
-One last thing. Remember the 100 MiB we lost at revision 12? Let's go back to that very same pair of readings and add `free_mib` to the list.
+What if west also needs to see the 100 MiB drop at revision 12? Compare the same two readings with `free_mib` in the projection.
 
 ```rust
 let details =
