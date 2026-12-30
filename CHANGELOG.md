@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.1
+
+- Use `plan.projection_origins()` to find the source schema and field of a forwarded column, including optional nested fields and joined inputs. For computed columns, `visit_projection_sources()` visits the input leaves. Array elements retain their column notes.
+- On SQLite, PostgreSQL, MongoDB and JSON document sources, `dataset.locally(max_candidates)` lets a single-relation query finish unsupported operations locally. Queries without a budget keep strict pushdown. Mandatory scopes must run in the store.
+- Mark transformed columns with `opaque()` and restore their values with `decode_with()` before local evaluation. `explain()` shows the store prefix and local residual. Run reports distinguish candidates examined from results delivered.
+
+### Upgrading from 0.4.0
+
+Update LinqR crates together. Existing queries need no changes. When you opt into local completion, the budget counts candidates before local filtering. Reading one beyond the cap stops the cursor with `StorageError::Unsupported`. Inspect `error.reason::<linqr_store::CandidateLimit>()` to identify this case. See [bounded local completion](https://github.com/sylin-org/LinqR/blob/v0.4.1/docs/PROVIDERS.md#bounded-local-completion) for a worked example.
+
 ## 0.4.0
 
 - SQLite and SQLx reject incomplete unique indexes as evidence for a key. SQLite also checks that keys cannot be null. SQLite history preserves secondary ordering and refuses seeks on repeated keys.
