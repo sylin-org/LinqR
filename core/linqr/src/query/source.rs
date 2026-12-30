@@ -104,6 +104,10 @@ pub trait LinqSource: Sized {
     #[doc(hidden)]
     type Family;
 
+    /// Whether monitored materializations can report input progress.
+    #[doc(hidden)]
+    const COUNTS_INPUT: bool = false;
+
     /// Ask a saved question without taking ownership of it.
     fn ask<'q, Q>(self, question: &'q Q) -> AnswerOf<Self, &'q Q>
     where
@@ -561,6 +565,32 @@ pub trait Executor: LinqSource {
         &self,
         question: &Question<Self::Entity, Measures<Out>>,
     ) -> Result<Out, Self::Error>;
+
+    #[doc(hidden)]
+    fn fetch_reporting<Out: FromRow>(
+        &self,
+        plan: &LogicalPlan<Self::Entity>,
+        fetch: Fetch,
+        _: crate::monitor::InputCounter,
+    ) -> Result<Vec<Out>, Self::Error> {
+        self.exec_fetch(plan, fetch)
+    }
+    #[doc(hidden)]
+    fn count_reporting(
+        &self,
+        plan: &LogicalPlan<Self::Entity>,
+        _: crate::monitor::InputCounter,
+    ) -> Result<usize, Self::Error> {
+        self.exec_count(plan)
+    }
+    #[doc(hidden)]
+    fn aggregate_reporting<Out: FromRow>(
+        &self,
+        question: &Question<Self::Entity, Measures<Out>>,
+        _: crate::monitor::InputCounter,
+    ) -> Result<Out, Self::Error> {
+        self.exec_aggregate(question)
+    }
 }
 
 /// Asynchronous execution contract for sources that resolve plans without blocking the caller's executor.
@@ -596,6 +626,32 @@ pub trait AsyncExecutor: LinqSource {
         self,
         question: Question<Self::Entity, Measures<Out>>,
     ) -> Self::AggregateFuture<Out>;
+
+    #[doc(hidden)]
+    fn fetch_reporting_async<Out: FromRow + Send>(
+        self,
+        plan: LogicalPlan<Self::Entity>,
+        fetch: Fetch,
+        _: crate::monitor::InputCounter,
+    ) -> Self::FetchFuture<Out> {
+        self.fetch_async(plan, fetch)
+    }
+    #[doc(hidden)]
+    fn count_reporting_async(
+        self,
+        plan: LogicalPlan<Self::Entity>,
+        _: crate::monitor::InputCounter,
+    ) -> Self::CountFuture {
+        self.count_async(plan)
+    }
+    #[doc(hidden)]
+    fn aggregate_reporting_async<Out: FromRow + Send>(
+        self,
+        question: Question<Self::Entity, Measures<Out>>,
+        _: crate::monitor::InputCounter,
+    ) -> Self::AggregateFuture<Out> {
+        self.aggregate_async(question)
+    }
 }
 
 /// A container that rows can be collected into via `.collect::<Dest>()`.

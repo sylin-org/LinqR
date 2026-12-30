@@ -1,4 +1,5 @@
 use super::*;
+use linqr::monitor::InputCounter;
 
 // ============================================================================
 // Shared lowering & execution kernel
@@ -248,6 +249,7 @@ impl<D: DriverBase, T: Queryable, A: DerivedAccess, I: Input<D, T>> LinqSource
 {
     type Entity = T;
     type Family = D::Family;
+    const COUNTS_INPUT: bool = D::COUNTS_INPUT;
 }
 
 impl<D, T, A, I> linqr::FirstRow for Dataset<'_, D, T, A, I> where Self: LinqSource {}
@@ -255,6 +257,7 @@ impl<D, T, A, I> linqr::FirstRow for Dataset<'_, D, T, A, I> where Self: LinqSou
 impl<D: DriverBase, T: Queryable, A, I: Input<D, T>> LinqSource for &Dataset<'_, D, T, A, I> {
     type Entity = T;
     type Family = D::Family;
+    const COUNTS_INPUT: bool = D::COUNTS_INPUT;
 }
 
 impl<D, T, A, I> linqr::FirstRow for &Dataset<'_, D, T, A, I> where Self: LinqSource {}
@@ -278,117 +281,67 @@ impl<'a, D: DriverBase, T: Queryable, A> JoinSource for &Dataset<'a, D, T, A> {
 impl<'a, D: DriverBase, T: Queryable, A: DerivedAccess> JoinStart for Dataset<'a, D, T, A> {}
 impl<'a, D: DriverBase, T: Queryable, A> JoinStart for &Dataset<'a, D, T, A> {}
 
-impl<D: SyncDriver, T: Queryable, A, I: Input<D, T>> Executor for &Dataset<'_, D, T, A, I> {
-    type Error = StorageError;
-
-    fn exec_fetch<Out: FromRow>(
-        &self,
-        plan: &LogicalPlan<Self::Entity>,
-        fetch: Fetch,
-    ) -> Result<Vec<Out>, Self::Error> {
-        self.input.prepare_request(plan, fetch, false)?.fetch_sync()
-    }
-
-    fn exec_count(&self, plan: &LogicalPlan<Self::Entity>) -> Result<usize, Self::Error> {
-        self.input
-            .prepare_request(plan, Fetch::All, false)?
-            .count_sync()
-    }
-
-    fn exec_aggregate<Out: FromRow>(
-        &self,
-        question: &Question<Self::Entity, Measures<Out>>,
-    ) -> Result<Out, Self::Error> {
-        self.input
-            .prepare_request(question.plan(), Fetch::All, false)?
-            .aggregate_sync()
+impl<D: DriverBase> PreparedRequest<D> {
+    fn reporting(mut self, input: InputCounter) -> Self {
+        self.driver.track_input(input);
+        self
     }
 }
 
-impl<D: SyncDriver, T: Queryable, A: DerivedAccess, I: Input<D, T>> Executor
-    for Dataset<'_, D, T, A, I>
-{
-    type Error = StorageError;
+// Direct and monitored terminals share preparation. Each run attaches its
+// own observer to the driver clone, never to the dataset or a saved plan.
+macro_rules! dataset_executors {
+    ([$($access:tt)*] $($borrow:tt)*) => {
+        impl<D: SyncDriver, T: Queryable, A: $($access)*, I: Input<D, T>> Executor for $($borrow)* Dataset<'_, D, T, A, I> {
+            type Error = StorageError;
+            fn exec_fetch<Out: FromRow>(&self, plan: &LogicalPlan<T>, fetch: Fetch) -> Result<Vec<Out>, Self::Error> {
+                self.fetch_reporting(plan, fetch, InputCounter::default())
+            }
+            fn exec_count(&self, plan: &LogicalPlan<T>) -> Result<usize, Self::Error> {
+                self.count_reporting(plan, InputCounter::default())
+            }
+            fn exec_aggregate<Out: FromRow>(&self, question: &Question<T, Measures<Out>>) -> Result<Out, Self::Error> {
+                self.aggregate_reporting(question, InputCounter::default())
+            }
+            fn fetch_reporting<Out: FromRow>(&self, plan: &LogicalPlan<T>, fetch: Fetch, input: InputCounter) -> Result<Vec<Out>, Self::Error> {
+                self.input.prepare_request(plan, fetch, false)?.reporting(input).fetch_sync()
+            }
+            fn count_reporting(&self, plan: &LogicalPlan<T>, input: InputCounter) -> Result<usize, Self::Error> {
+                self.input.prepare_request(plan, Fetch::All, false)?.reporting(input).count_sync()
+            }
+            fn aggregate_reporting<Out: FromRow>(&self, question: &Question<T, Measures<Out>>, input: InputCounter) -> Result<Out, Self::Error> {
+                self.input.prepare_request(question.plan(), Fetch::All, false)?.reporting(input).aggregate_sync()
+            }
+        }
 
-    fn exec_fetch<Out: FromRow>(
-        &self,
-        plan: &LogicalPlan<Self::Entity>,
-        fetch: Fetch,
-    ) -> Result<Vec<Out>, Self::Error> {
-        (&self).exec_fetch(plan, fetch)
-    }
-
-    fn exec_count(&self, plan: &LogicalPlan<Self::Entity>) -> Result<usize, Self::Error> {
-        (&self).exec_count(plan)
-    }
-
-    fn exec_aggregate<Out: FromRow>(
-        &self,
-        question: &Question<Self::Entity, Measures<Out>>,
-    ) -> Result<Out, Self::Error> {
-        (&self).exec_aggregate(question)
-    }
-}
-
-impl<'d, D: AsyncDriver<'d> + 'd, T: Queryable, A: DerivedAccess, I: Input<D, T>> AsyncExecutor
-    for Dataset<'d, D, T, A, I>
-{
-    type Error = StorageError;
-    type FetchFuture<Out: FromRow> = BoxFuture<'d, Result<Vec<Out>, StorageError>>;
-    type CountFuture = BoxFuture<'d, Result<usize, StorageError>>;
-    type AggregateFuture<Out: FromRow> = BoxFuture<'d, Result<Out, StorageError>>;
-
-    fn fetch_async<Out: FromRow + Send>(
-        self,
-        plan: LogicalPlan<T>,
-        fetch: Fetch,
-    ) -> Self::FetchFuture<Out> {
-        (&self).fetch_async(plan, fetch)
-    }
-
-    fn count_async(self, plan: LogicalPlan<T>) -> Self::CountFuture {
-        (&self).count_async(plan)
-    }
-
-    fn aggregate_async<Out: FromRow + Send>(
-        self,
-        question: Question<T, Measures<Out>>,
-    ) -> Self::AggregateFuture<Out> {
-        (&self).aggregate_async(question)
-    }
-}
-
-impl<'d, D: AsyncDriver<'d> + 'd, T: Queryable, A, I: Input<D, T>> AsyncExecutor
-    for &Dataset<'d, D, T, A, I>
-{
-    type Error = StorageError;
-    type FetchFuture<Out: FromRow> = BoxFuture<'d, Result<Vec<Out>, StorageError>>;
-    type CountFuture = BoxFuture<'d, Result<usize, StorageError>>;
-    type AggregateFuture<Out: FromRow> = BoxFuture<'d, Result<Out, StorageError>>;
-
-    fn fetch_async<Out: FromRow + Send>(
-        self,
-        plan: LogicalPlan<Self::Entity>,
-        fetch: Fetch,
-    ) -> Self::FetchFuture<Out> {
-        PreparedRequest::fetch_async(self.input.prepare_request(&plan, fetch, false))
-    }
-
-    fn count_async(self, plan: LogicalPlan<Self::Entity>) -> Self::CountFuture {
-        PreparedRequest::count_async(self.input.prepare_request(&plan, Fetch::All, false))
-    }
-
-    fn aggregate_async<Out: FromRow + Send>(
-        self,
-        question: Question<Self::Entity, Measures<Out>>,
-    ) -> Self::AggregateFuture<Out> {
-        PreparedRequest::aggregate_async(self.input.prepare_request(
-            question.plan(),
-            Fetch::All,
-            false,
-        ))
+        impl<'d, D: AsyncDriver<'d> + 'd, T: Queryable, A: $($access)*, I: Input<D, T>> AsyncExecutor for $($borrow)* Dataset<'d, D, T, A, I> {
+            type Error = StorageError;
+            type FetchFuture<Out: FromRow> = BoxFuture<'d, Result<Vec<Out>, StorageError>>;
+            type CountFuture = BoxFuture<'d, Result<usize, StorageError>>;
+            type AggregateFuture<Out: FromRow> = BoxFuture<'d, Result<Out, StorageError>>;
+            fn fetch_async<Out: FromRow + Send>(self, plan: LogicalPlan<T>, fetch: Fetch) -> Self::FetchFuture<Out> {
+                self.fetch_reporting_async(plan, fetch, InputCounter::default())
+            }
+            fn count_async(self, plan: LogicalPlan<T>) -> Self::CountFuture {
+                self.count_reporting_async(plan, InputCounter::default())
+            }
+            fn aggregate_async<Out: FromRow + Send>(self, question: Question<T, Measures<Out>>) -> Self::AggregateFuture<Out> {
+                self.aggregate_reporting_async(question, InputCounter::default())
+            }
+            fn fetch_reporting_async<Out: FromRow + Send>(self, plan: LogicalPlan<T>, fetch: Fetch, input: InputCounter) -> Self::FetchFuture<Out> {
+                PreparedRequest::fetch_async(self.input.prepare_request(&plan, fetch, false).map(|req| req.reporting(input)))
+            }
+            fn count_reporting_async(self, plan: LogicalPlan<T>, input: InputCounter) -> Self::CountFuture {
+                PreparedRequest::count_async(self.input.prepare_request(&plan, Fetch::All, false).map(|req| req.reporting(input)))
+            }
+            fn aggregate_reporting_async<Out: FromRow + Send>(self, question: Question<T, Measures<Out>>, input: InputCounter) -> Self::AggregateFuture<Out> {
+                PreparedRequest::aggregate_async(self.input.prepare_request(question.plan(), Fetch::All, false).map(|req| req.reporting(input)))
+            }
+        }
     }
 }
+dataset_executors!([DerivedAccess]);
+dataset_executors!([Sized] &);
 
 // Both receiver forms prepare directly from a borrow. A cursor on &dataset
 // must not clone the input tree just to dispatch an owned physical request.

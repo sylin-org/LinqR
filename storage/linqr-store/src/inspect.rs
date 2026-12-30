@@ -37,6 +37,10 @@ pub enum StepKind {
     Index,
     /// Explicit sorting operator.
     Sort,
+    /// Native operations supplying a bounded local execution.
+    StorePrefix,
+    /// Work performed on candidates admitted under an explicit limit.
+    LocalResidual,
     /// Any other provider-specific operation.
     Other,
 }

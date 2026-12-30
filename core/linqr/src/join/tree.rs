@@ -216,6 +216,13 @@ impl<L: Queryable, R: Queryable> Queryable for Pair<L, R> {
     fn schema() -> &'static Schema {
         crate::flat::schema::<Self>()
     }
+    fn source_leaf(field: FieldId) -> (&'static Schema, FieldId) {
+        if usize::from(field.0) < L::LEAVES {
+            L::source_leaf(field)
+        } else {
+            R::source_leaf(FieldId(field.0 - L::LEAVES as u16))
+        }
+    }
     fn make_proxy_at(probe: crate::capture::Probe, field: u16) -> Self::Proxy {
         PairProxy(
             L::make_proxy_at(probe, field),
@@ -267,6 +274,9 @@ where
     }
     fn schema() -> &'static Schema {
         crate::flat::schema::<Self>()
+    }
+    fn source_leaf(field: FieldId) -> (&'static Schema, FieldId) {
+        R::source_leaf(field)
     }
     fn make_proxy_at(probe: crate::capture::Probe, field_base: u16) -> Self::Proxy {
         R::make_opt_proxy_at(probe, field_base)

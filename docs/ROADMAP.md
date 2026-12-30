@@ -10,6 +10,14 @@ adoption. Earlier milestones include migration examples and superseded syntax.
 
 ## Invariant hardening
 
+- Array element definitions used to lose column notes, and projection schemas
+  alone could not identify the source of a renamed field. Elements retain their
+  notes. Bound plans expose each forwarded leaf and the inputs of computed slots.
+- A single unsupported operation used to prevent a native query from running.
+  The default remains strict. On one relation, `dataset.locally(max_candidates)`
+  lets a native prefix feed the shared input evaluator. Mandatory scopes stay
+  with the provider, and exceeding the allowance fails the run.
+
 - Keep the public columnar `dataset_name` fallback for `parquet.dataset`.
   The Parquet adapter re-exports this helper and uses it for default reads,
   writes and clears. Moving the spelling into the adapter would change direct

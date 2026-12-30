@@ -67,6 +67,7 @@ Read each row independently. `open` stands for `tickets.query(|t| t.open)`.
 | `order_by` | Sort stably. Ascending is the default. A second `order_by` becomes primary. Use a tuple to keep the first key primary. | `open.order_by(\|t\| (t.points.desc(), t.id))` |
 | `skip` / `take` | Accept a count or `Option<usize>` in stage order. `None` adds no window. `take(0)` selects no rows. | `open.skip(10).take(5)` |
 | `select` | Project a field, tuple, computed value, or `#[derive(Projection)]` struct. | `open.select(\|t\| (t.id, t.points))` |
+| `projection_origins` | Inspect [forwarded leaves and calculations](QUERY.md#project-and-reuse-rows) in output order. | `plan.projection_origins()` |
 | `select_fields` | Import `linqr_wire::SelectFields` to present permitted paths as JSON. A trusted plan takes `&[FieldId]` for `ScalarRow` output. | `table.under(&permit).select_fields(&["id", "title"])?.all()?` |
 | `distinct` | Deduplicate rows or projected values. | `open.select(\|t\| t.owner).distinct()` |
 | `group_by` + `top` / `bottom` | Keep the highest or lowest `n` rows per partition (or `.order_by(..).skip(..).take(..)`). | `tickets.group_by(\|t\| t.owner).top(3, \|t\| (t.points, t.id))` |
@@ -200,6 +201,7 @@ On vectors whose elements implement `Ord`, call `LinqSource::max(&tickets, |t| t
 
 | Use | What it does | Example |
 | --- | --- | --- |
+| `Dataset::locally` | Allow [bounded local completion](PROVIDERS.md#bounded-local-completion) on one relation. | `table.locally(100).query(waiting.test()).count().await?` |
 | `verify` | Verify live SQLite or PostgreSQL table schema, nullability, unique keys, and `COLLATE "C"` (`SchemaDrift`). | `table.verify().await?` or `db.blocking().table::<Ticket>().verify()?` |
 | `IndexDialect::advise_indexes` | Suggest indexes from logical plans with the `linqr-store` feature `sql`. | `IndexDialect::Postgres.advise_indexes([&plan])` |
 

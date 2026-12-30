@@ -7,7 +7,9 @@ use crate::group::Group;
 use crate::ir::{
     EvalError, LogicalPlan, LogicalStage, Plan, Projected, Scalar, ScalarRow, SortDir, WholeRowMode,
 };
-use crate::monitor::{ActiveRun, Observe, Reporting, RunFacts, RunReport, unmonitored_report};
+use crate::monitor::{
+    ActiveRun, InputCounter, Observe, Reporting, RunFacts, RunReport, unmonitored_report,
+};
 #[cfg(feature = "policy")]
 use crate::policy::Policy;
 use crate::query::{

@@ -244,22 +244,12 @@ impl SqliteTarget {
     }
 }
 
-impl StoreFixture for SqliteTarget {
-    const NAME: &'static str = "linqr-sqlite";
-    const SIGNED_STORAGE: bool = true;
-
-    fn seed<T: TckEntity>(
+impl SqliteTarget {
+    fn load<T: TckEntity>(
         &self,
         slot: usize,
         seed: &[T],
-    ) -> Result<
-        linqr_store::Dataset<
-            '_,
-            impl SyncDriver<Explanation = Result<linqr_store::ExecutionPlan, StorageError>>,
-            T,
-        >,
-        StorageError,
-    > {
+    ) -> Result<linqr_store::Dataset<'_, SqliteDriver<linqr::SyncAdapter>, T>, StorageError> {
         let name = format!("_tck_{slot}_{}", T::schema().entity.to_lowercase());
         {
             let mut created = self.created.lock().unwrap();
@@ -273,10 +263,55 @@ impl StoreFixture for SqliteTarget {
     }
 }
 
+impl StoreFixture for SqliteTarget {
+    const NAME: &'static str = "linqr-sqlite";
+    const SIGNED_STORAGE: bool = true;
+    fn seed<T: TckEntity>(
+        &self,
+        slot: usize,
+        rows: &[T],
+    ) -> Result<
+        linqr_store::Dataset<
+            '_,
+            impl SyncDriver<Explanation = Result<linqr_store::ExecutionPlan, StorageError>>,
+            T,
+        >,
+        StorageError,
+    > {
+        self.load(slot, rows)
+    }
+}
+
+struct LocalTarget<'a>(&'a SqliteTarget);
+impl StoreFixture for LocalTarget<'_> {
+    const NAME: &'static str = "linqr-sqlite (bounded)";
+    const SIGNED_STORAGE: bool = true;
+    fn seed<T: TckEntity>(
+        &self,
+        slot: usize,
+        rows: &[T],
+    ) -> Result<
+        linqr_store::Dataset<
+            '_,
+            impl SyncDriver<Explanation = Result<linqr_store::ExecutionPlan, StorageError>>,
+            T,
+        >,
+        StorageError,
+    > {
+        Ok(self.0.load(slot, rows)?.locally(256))
+    }
+}
+
 #[test]
 fn sqlite_is_certified_and_every_mutant_wrapped_around_it_is_caught() {
     let target = SqliteTarget::new();
     let report = certify(&target).unwrap_or_else(|why| panic!("{why}"));
+    let local = certify(&LocalTarget(&target)).unwrap_or_else(|why| panic!("{why}"));
+    assert!(
+        local
+            .verified_capabilities
+            .contains(&CapabilityTag::TextPattern)
+    );
     matrix::check(&report);
     let expected: Vec<_> = CapabilityTag::ALL
         .iter()

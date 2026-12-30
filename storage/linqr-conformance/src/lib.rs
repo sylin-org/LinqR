@@ -90,7 +90,7 @@ mod sync_fixture;
 use seeds::*;
 pub use sync_fixture::StoreFixture;
 mod async_fixture;
-pub use async_fixture::{AsyncStoreFixture, certify_async};
+pub use async_fixture::{AsyncStoreFixture, certify_async, certify_local_async};
 
 #[cfg(feature = "proptest")]
 mod arbitrary;

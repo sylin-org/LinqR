@@ -105,6 +105,67 @@ struct MockSyncCursor {
     total: Option<u64>,
 }
 
+impl AppendSteps for Result<String, StorageError> {
+    fn append_steps(self, _: Vec<crate::PlanStep>) -> Self {
+        self
+    }
+}
+
+impl SplitDriver for MockSyncDriver {
+    fn check_native(&self, template: &PhysicalTemplate) -> Result<(), StorageError> {
+        if template
+            .nodes
+            .iter()
+            .any(|node| matches!(node.op, crate::ExprNode::Matches(..)))
+        {
+            return Err(StorageError::unsupported("wildcard"));
+        }
+        Ok(())
+    }
+
+    fn check_values(&self, _: &[Scalar]) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn local_completion_never_opens_a_cursor_for_an_unpushable_scope() {
+    let driver = MockSyncDriver::new(1, vec![]);
+    let table = Db::new(driver.clone()).table::<Order>();
+    let hidden = Order::rule(|o| o.secret.matches_pattern("sealed*", None));
+    let local = table.locally(10);
+    let scoped = local.under(&hidden);
+    assert!(matches!(
+        scoped.take(1).count(),
+        Err(StorageError::Unsupported(_))
+    ));
+    assert!(matches!(
+        scoped.take(0).select(|o| o.id).all(),
+        Err(StorageError::Unsupported(_))
+    ));
+    assert!(matches!(
+        scoped.query(|o| o.id > 3).explain(),
+        Err(StorageError::Unsupported(_))
+    ));
+    let restricted = Permit::from(hidden);
+    assert!(matches!(
+        local.under(&restricted).count(),
+        Err(GuardedError::Source(StorageError::Unsupported(_)))
+    ));
+    let opaque = table
+        .scoped(|o| o.tenant == 42)
+        .locally(10)
+        .opaque(&[crate::FieldId(1)]);
+    assert!(matches!(opaque.count(), Err(StorageError::Unsupported(_))));
+    let permit = Permit::from(Order::rule(|o| o.tenant == 42));
+    let masked = table.locally(10).opaque(&[crate::FieldId(1)]);
+    assert!(matches!(
+        masked.under(&permit).take(1).count(),
+        Err(GuardedError::Source(StorageError::Unsupported(_)))
+    ));
+    assert!(driver.calls().is_empty());
+}
+
 impl SyncCursor for MockSyncCursor {
     type Item = Vec<Scalar>;
     type Error = StorageError;

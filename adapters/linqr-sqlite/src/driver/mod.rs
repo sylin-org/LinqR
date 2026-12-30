@@ -481,6 +481,21 @@ macro_rules! sqlite_identity {
     };
 }
 
+impl<F> linqr_store::SplitDriver for SqliteDriver<F>
+where
+    Self: DriverBase,
+{
+    fn check_native(&self, template: &PhysicalTemplate) -> Result<(), StorageError> {
+        use linqr_store::PlanCompiler;
+        crate::SqliteCompiler::compile(template)
+            .map(drop)
+            .map_err(StorageError::unsupported)
+    }
+    fn check_values(&self, params: &[Scalar]) -> Result<(), StorageError> {
+        validate_and_bind_params(&[], params).map(drop)
+    }
+}
+
 impl DriverBase for SqliteDriver<linqr::SyncAdapter> {
     type Family = linqr::SyncAdapter;
     type Explanation = Result<ExecutionPlan, StorageError>;

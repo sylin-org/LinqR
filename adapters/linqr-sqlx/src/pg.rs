@@ -882,6 +882,21 @@ impl<'a> PostgresDriver<'a> {
     }
 }
 
+impl linqr_store::SplitDriver for PostgresDriver<'_> {
+    fn check_native(&self, template: &PhysicalTemplate) -> Result<(), StorageError> {
+        if self.pgvector {
+            PostgresPgVectorChunkCompiler::compile(template)
+        } else {
+            PostgresChunkCompiler::compile(template)
+        }
+        .map(drop)
+        .map_err(StorageError::unsupported)
+    }
+    fn check_values(&self, params: &[Scalar]) -> Result<(), StorageError> {
+        bind_postgres_params(&[], params, self.pgvector).map(drop)
+    }
+}
+
 impl<'a> DriverBase for PostgresDriver<'a> {
     type Family = linqr::AsyncAdapter;
     type Explanation = ExplainFuture<'a>;

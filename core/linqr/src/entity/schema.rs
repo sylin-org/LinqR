@@ -311,7 +311,7 @@ impl ColumnDef {
             required_in: None,
             validates: self.validates,
             variants: self.variants,
-            notes: &[],
+            notes: self.notes,
         })
     }
 }

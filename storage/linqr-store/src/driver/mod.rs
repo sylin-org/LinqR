@@ -32,6 +32,8 @@ use std::task::{Context, Poll};
 
 mod dataset;
 mod exec;
+mod local;
+pub use local::*;
 #[cfg(test)]
 mod tests;
 mod traits;

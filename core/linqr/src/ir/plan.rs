@@ -726,6 +726,22 @@ impl<T: Queryable> From<Rule<T>> for Plan<T> {
         Self::from_logical(filter.logical)
     }
 }
+/// Origin of a projected leaf, in the order emitted by either projection frontend.
+/// The same output type can be bound to different inputs on different plans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnOrigin {
+    /// An unmodified input leaf. Its opaque notes are on `schema.col(field)`.
+    Direct {
+        /// Original input schema, including for a joined projection.
+        schema: &'static Schema,
+        /// Leaf index relative to that schema.
+        field: FieldId,
+    },
+    /// An operator, group output or literal. Use [`LogicalPlan::visit_projection_sources`]
+    /// to inspect its operands without assigning them to the result.
+    Derived,
+}
+
 /// Read-only query instructions passed to evaluators and compilers.
 /// Clones share an immutable snapshot. Extending a shared query creates a new snapshot.
 pub struct LogicalPlan<T: Queryable> {
@@ -874,6 +890,37 @@ impl<T: Queryable> LogicalPlan<T> {
             Snapshot::Inline { .. } => &[],
             Snapshot::Built(data) => &data.projections,
         }
+    }
+
+    /// Classify each explicit projection slot without allocating. An entity
+    /// selection has no explicit slots, just like [`Self::projections`].
+    pub fn projection_origins(&self) -> impl ExactSizeIterator<Item = ColumnOrigin> + '_ {
+        self.projections()
+            .iter()
+            .map(|&id| match self.arena().node(id) {
+                ExprNode::Field(f) => {
+                    let (schema, field) = T::source_leaf(*f);
+                    ColumnOrigin::Direct { schema, field }
+                }
+                _ => ColumnOrigin::Derived,
+            })
+    }
+
+    /// Visit the input leaves of one explicit projection slot in expression
+    /// order, including repeats. A literal has none. Returns false for a missing slot.
+    pub fn visit_projection_sources(
+        &self,
+        slot: usize,
+        mut visit: impl FnMut(&'static Schema, FieldId),
+    ) -> bool {
+        let Some(&id) = self.projections().get(slot) else {
+            return false;
+        };
+        self.visit_column_expr(id, ColumnUsage::Project, &mut |f, _| {
+            let (schema, field) = T::source_leaf(f);
+            visit(schema, field);
+        });
+        true
     }
 
     /// Keys read by a cursor window even after its output has been reprojected.

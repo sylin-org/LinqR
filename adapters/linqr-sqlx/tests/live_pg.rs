@@ -68,6 +68,14 @@ fn postgres_is_certified_across_its_supported_capabilities_and_every_mutant_is_c
         fixture: Fixture::connect(&rt, &uri).unwrap(),
     };
     let report = certify_async(&target).unwrap_or_else(|why| panic!("{why}"));
+    let local =
+        linqr_conformance::certify_local_async(&target, 256).unwrap_or_else(|why| panic!("{why}"));
+    for cap in [
+        CapabilityTag::TextPattern,
+        CapabilityTag::ExactDecimalDivision,
+    ] {
+        assert!(local.verified_capabilities.contains(&cap), "{cap:?}");
+    }
     matrix::check(&report);
     let expected: Vec<CapabilityTag> = CapabilityTag::ALL
         .iter()

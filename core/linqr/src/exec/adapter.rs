@@ -20,9 +20,10 @@ where
     where
         Mon: Observe<Out>,
     {
-        run_sync_rows(
+        rows_with_input(
             monitor,
-            || source.exec_fetch(question.plan(), Fetch::All),
+            InputCounter::new(Mon::ACTIVE && S::COUNTS_INPUT),
+            |input| source.fetch_reporting(question.plan(), Fetch::All, input),
             Ok,
         )
     }
@@ -45,9 +46,10 @@ where
     where
         Mon: Observe<Out>,
     {
-        run_sync_rows(
+        rows_with_input(
             monitor,
-            || source.exec_fetch(question.plan(), Fetch::First),
+            InputCounter::new(Mon::ACTIVE && S::COUNTS_INPUT),
+            |input| source.fetch_reporting(question.plan(), Fetch::First, input),
             |rows| Ok(rows.into_iter().next()),
         )
     }
@@ -71,9 +73,10 @@ where
     where
         Mon: Observe<Out>,
     {
-        run_sync_rows(
+        rows_with_input(
             monitor,
-            || source.exec_fetch(question.plan(), Fetch::All),
+            InputCounter::new(Mon::ACTIVE && S::COUNTS_INPUT),
+            |input| source.fetch_reporting(question.plan(), Fetch::All, input),
             |rows| Ok(Dest::from_vec(rows)),
         )
     }
@@ -95,11 +98,15 @@ where
     where
         Mon: Observe<C::Value>,
     {
-        run_sync_scalar(monitor, || {
-            source
-                .exec_count(question.plan())
-                .map(|n| question.terminal().finish(n))
-        })
+        scalar_with_input(
+            monitor,
+            InputCounter::new(Mon::ACTIVE && S::COUNTS_INPUT),
+            |input| {
+                source
+                    .count_reporting(question.plan(), input)
+                    .map(|n| question.terminal().finish(n))
+            },
+        )
     }
 }
 
@@ -120,7 +127,11 @@ where
     where
         Mon: Observe<Out>,
     {
-        run_sync_scalar(monitor, || source.exec_aggregate(question))
+        scalar_with_input(
+            monitor,
+            InputCounter::new(Mon::ACTIVE && S::COUNTS_INPUT),
+            |input| source.aggregate_reporting(question, input),
+        )
     }
 }
 
@@ -142,17 +153,21 @@ where
     where
         Mon: Observe<SeekPage<Out>>,
     {
-        run_sync_scalar(monitor, || {
-            let layout = question
-                .layout()
-                .map_err(|e| e.map_source(S::Error::from))?;
-            let rows: Vec<ScalarRow> = source
-                .exec_fetch(question.plan(), Fetch::All)
-                .map_err(SeekError::Source)?;
-            layout
-                .finish(rows.into_iter().map(ScalarRow::into_vec))
-                .map_err(|e| SeekError::Source(S::Error::from(EvalError::Decode(e))))
-        })
+        scalar_with_input(
+            monitor,
+            InputCounter::new(Mon::ACTIVE && S::COUNTS_INPUT),
+            |input| {
+                let layout = question
+                    .layout()
+                    .map_err(|e| e.map_source(S::Error::from))?;
+                let rows: Vec<ScalarRow> = source
+                    .fetch_reporting(question.plan(), Fetch::All, input)
+                    .map_err(SeekError::Source)?;
+                layout
+                    .finish(rows.into_iter().map(ScalarRow::into_vec))
+                    .map_err(|e| SeekError::Source(S::Error::from(EvalError::Decode(e))))
+            },
+        )
     }
 }
 
@@ -176,10 +191,12 @@ where
         Mon: Observe<Self::Item>,
     {
         let policy = question.terminal();
-        run_sync_rows(
+        rows_with_input(
             monitor,
-            || {
-                let rows: Vec<S::Entity> = source.exec_fetch(question.plan(), Fetch::All)?;
+            InputCounter::new(Mon::ACTIVE && S::COUNTS_INPUT),
+            |input| {
+                let rows: Vec<S::Entity> =
+                    source.fetch_reporting(question.plan(), Fetch::All, input)?;
                 policy.audit_rows(rows).map_err(Into::into)
             },
             Ok,
@@ -295,13 +312,15 @@ where
     fn answer_async(binding: Q, source: S, monitor: Mon) -> Self::Fut {
         let (plan, _op) = binding.detach().into_parts();
         let start = Instant::now();
-        ObserveRowsFuture::new(
-            source.fetch_async::<Out>(plan, Fetch::All),
+        let input = InputCounter::new(Mon::ACTIVE && S::COUNTS_INPUT);
+        Self::Fut::new(
+            source.fetch_reporting_async::<Out>(plan, Fetch::All, input.clone()),
             monitor,
             start,
             RunFacts::unknown(),
             Ok,
         )
+        .with_input(input)
     }
 }
 
@@ -326,13 +345,15 @@ where
     fn answer_async(binding: Q, source: S, monitor: Mon) -> Self::Fut {
         let (plan, _op) = binding.detach().into_parts();
         let start = Instant::now();
-        ObserveRowsFuture::new(
-            source.fetch_async::<Out>(plan, Fetch::First),
+        let input = InputCounter::new(Mon::ACTIVE && S::COUNTS_INPUT);
+        Self::Fut::new(
+            source.fetch_reporting_async::<Out>(plan, Fetch::First, input.clone()),
             monitor,
             start,
             RunFacts::unknown(),
             |rows| Ok(rows.into_iter().next()),
         )
+        .with_input(input)
     }
 }
 
@@ -359,13 +380,15 @@ where
     fn answer_async(binding: Q, source: S, monitor: Mon) -> Self::Fut {
         let (plan, _op) = binding.detach().into_parts();
         let start = Instant::now();
-        ObserveRowsFuture::new(
-            source.fetch_async::<Out>(plan, Fetch::All),
+        let input = InputCounter::new(Mon::ACTIVE && S::COUNTS_INPUT);
+        Self::Fut::new(
+            source.fetch_reporting_async::<Out>(plan, Fetch::All, input.clone()),
             monitor,
             start,
             RunFacts::unknown(),
             |rows| Ok(Dest::from_vec(rows)),
         )
+        .with_input(input)
     }
 }
 
@@ -383,12 +406,14 @@ where
     fn answer_async(binding: Q, source: S, monitor: Mon) -> Self::Fut {
         let (plan, answer) = binding.detach().into_parts();
         let start = Instant::now();
+        let input = InputCounter::new(Mon::ACTIVE && S::COUNTS_INPUT);
         ObserveScalarFuture::new(
-            FinishCount(source.count_async(plan), answer),
+            FinishCount(source.count_reporting_async(plan, input.clone()), answer),
             monitor,
             start,
             RunFacts::output(1),
         )
+        .with_input(input)
     }
 }
 
@@ -407,12 +432,14 @@ where
     fn answer_async(binding: Q, source: S, monitor: Mon) -> Self::Fut {
         let question = binding.detach();
         let start = Instant::now();
+        let input = InputCounter::new(Mon::ACTIVE && S::COUNTS_INPUT);
         ObserveScalarFuture::new(
-            source.aggregate_async(question),
+            source.aggregate_reporting_async(question, input.clone()),
             monitor,
             start,
             RunFacts::output(1),
         )
+        .with_input(input)
     }
 }
 
@@ -438,6 +465,7 @@ where
 
     fn answer_async(binding: Q, source: S, monitor: Mon) -> Self::Fut {
         let start = Instant::now();
+        let input = InputCounter::new(Mon::ACTIVE && S::COUNTS_INPUT);
         let layout = match binding
             .question()
             .layout()
@@ -453,12 +481,12 @@ where
         };
         let (plan, _) = binding.detach().into_parts();
         let inner = FinishSeekFuture {
-            fut: source.fetch_async::<ScalarRow>(plan, Fetch::All),
+            fut: source.fetch_reporting_async::<ScalarRow>(plan, Fetch::All, input.clone()),
             layout,
             _types: PhantomData,
         };
         PrecheckedFuture::Running(
-            ObserveScalarFuture::new(inner, monitor, start, RunFacts::output(1)),
+            ObserveScalarFuture::new(inner, monitor, start, RunFacts::output(1)).with_input(input),
             std::convert::identity,
         )
     }
@@ -489,10 +517,11 @@ where
     fn answer_async(binding: Q, source: S, monitor: Mon) -> Self::Fut {
         let (plan, policy) = binding.detach().into_parts();
         let start = Instant::now();
+        let input = InputCounter::new(Mon::ACTIVE && S::COUNTS_INPUT);
         let fut = ExplainAuditFuture {
-            fut: source.fetch_async::<S::Entity>(plan, Fetch::All),
+            fut: source.fetch_reporting_async::<S::Entity>(plan, Fetch::All, input.clone()),
             policy,
         };
-        ObserveRowsFuture::new(fut, monitor, start, RunFacts::unknown(), Ok)
+        Self::Fut::new(fut, monitor, start, RunFacts::unknown(), Ok).with_input(input)
     }
 }

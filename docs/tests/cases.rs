@@ -294,6 +294,7 @@ mod readme {
         example!(provider_filter);
         assert_eq!(local, 2);
         example!(ticket_table);
+        { example!(bounded_pattern); }
         { example!(local_shortlist); }
         assert_eq!((stored, direct), (2, 2));
         example!(pg_waiting);

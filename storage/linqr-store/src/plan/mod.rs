@@ -162,7 +162,7 @@ fn window_param(params: &[Scalar], id: ParamId) -> u64 {
     n
 }
 
-fn next_slot(existing: usize, additional: usize) -> Result<ParamId, EvalError> {
+pub(crate) fn next_slot(existing: usize, additional: usize) -> Result<ParamId, EvalError> {
     // Shared inputs are individually bounded, but their combined parameter indexes
     // and independent window bindings must also fit the representation.
     if additional == 0 {

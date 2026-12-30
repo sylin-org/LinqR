@@ -233,6 +233,20 @@ impl<'a, D, T: Queryable, Access> Dataset<'a, D, T, Access> {
     }
 }
 
+impl<'a, D: SplitDriver, T: Queryable, A: ScopableAccess> Dataset<'a, D, T, A> {
+    /// Permit local completion over at most `max_candidates` native rows per
+    /// execution. Fully native queries keep their original execution path.
+    /// The new handle retains this table's binding and sealed scope.
+    pub fn locally(&self, max_candidates: usize) -> Dataset<'a, Local<D>, T, A> {
+        Dataset::bind(StoreJoin {
+            driver: Local::new(self.input.driver.clone(), max_candidates),
+            relation: self.input.relation.clone(),
+            cross_database: self.input.cross_database,
+            _lt: PhantomData,
+        })
+    }
+}
+
 impl<'a, D: DriverBase, T: Queryable, A: ScopableAccess> ScopeExt for &Dataset<'a, D, T, A> {
     type Scoped = ScopedDataset<'a, D, T>;
 

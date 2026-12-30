@@ -72,13 +72,23 @@ where
 pub struct ObserveScalarFuture<Fut, Out, Mon: Observe<Out>> {
     fut: Fut,
     run: Option<ActiveRun<Out, Mon>>,
+    input: InputCounter,
 }
 
 impl<Fut, Out, Mon: Observe<Out>> ObserveScalarFuture<Fut, Out, Mon> {
+    pub(crate) fn with_input(mut self, input: InputCounter) -> Self {
+        self.input = input;
+        self
+    }
+
     /// Wraps a scalar future with execution monitoring and run facts.
     pub fn new(fut: Fut, monitor: Mon, dispatch_start: Instant, facts: RunFacts) -> Self {
         let run = Mon::ACTIVE.then(|| ActiveRun::begin(monitor, dispatch_start, facts));
-        Self { fut, run }
+        Self {
+            fut,
+            run,
+            input: InputCounter::default(),
+        }
     }
 }
 
@@ -94,7 +104,9 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let result = std::task::ready!(Pin::new(&mut this.fut).poll(cx));
+        let result = Pin::new(&mut this.fut).poll(cx);
+        this.input.flush(&mut this.run);
+        let result = std::task::ready!(result);
         Poll::Ready(finish_scalar(this.run.take(), result))
     }
 }
@@ -103,17 +115,24 @@ where
 pub struct ObserveRowsFuture<Fut, Out, Dest, Mon: Observe<Out>, Map> {
     fut: Fut,
     run: Option<ActiveRun<Out, Mon>>,
+    input: InputCounter,
     map: Option<Map>,
     _dest: PhantomData<fn() -> Dest>,
 }
 
 impl<Fut, Out, Dest, Mon: Observe<Out>, Map> ObserveRowsFuture<Fut, Out, Dest, Mon, Map> {
+    pub(crate) fn with_input(mut self, input: InputCounter) -> Self {
+        self.input = input;
+        self
+    }
+
     /// Wraps a row-fetching future with execution monitoring and a final mapping step.
     pub fn new(fut: Fut, monitor: Mon, dispatch_start: Instant, facts: RunFacts, map: Map) -> Self {
         let run = Mon::ACTIVE.then(|| ActiveRun::begin(monitor, dispatch_start, facts));
         Self {
             fut,
             run,
+            input: InputCounter::default(),
             map: Some(map),
             _dest: PhantomData,
         }
@@ -136,7 +155,9 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let result = std::task::ready!(Pin::new(&mut this.fut).poll(cx));
+        let result = Pin::new(&mut this.fut).poll(cx);
+        this.input.flush(&mut this.run);
+        let result = std::task::ready!(result);
         let map = this
             .map
             .take()
@@ -197,18 +218,42 @@ pub(crate) fn run_sync_scalar<Out, Err: Display, Mon: Observe<Out>>(
     monitor: Mon,
     f: impl FnOnce() -> Result<Out, Err>,
 ) -> Result<(Out, RunReport), Err> {
-    let run = Mon::ACTIVE.then(|| ActiveRun::begin(monitor, Instant::now(), RunFacts::output(1)));
-    finish_scalar(run, f())
+    scalar_with_input(monitor, InputCounter::default(), |_| f())
+}
+
+pub(crate) fn scalar_with_input<Out, Err: Display, Mon: Observe<Out>>(
+    monitor: Mon,
+    input: InputCounter,
+    f: impl FnOnce(InputCounter) -> Result<Out, Err>,
+) -> Result<(Out, RunReport), Err> {
+    let mut run =
+        Mon::ACTIVE.then(|| ActiveRun::begin(monitor, Instant::now(), RunFacts::output(1)));
+    let result = f(input.clone());
+    input.flush(&mut run);
+    finish_scalar(run, result)
 }
 
 #[inline]
+#[cfg(any(feature = "policy", test))]
 pub(crate) fn run_sync_rows<Out, Dest, Err: Display, Mon: Observe<Out>>(
     monitor: Mon,
     fetch: impl FnOnce() -> Result<Vec<Out>, Err>,
     map: impl FnOnce(Vec<Out>) -> Result<Dest, Err>,
 ) -> Result<(Dest, RunReport), Err> {
-    let run = Mon::ACTIVE.then(|| ActiveRun::begin(monitor, Instant::now(), RunFacts::unknown()));
-    finish_rows(run, fetch(), map)
+    rows_with_input(monitor, InputCounter::default(), |_| fetch(), map)
+}
+
+pub(crate) fn rows_with_input<Out, Dest, Err: Display, Mon: Observe<Out>>(
+    monitor: Mon,
+    input: InputCounter,
+    fetch: impl FnOnce(InputCounter) -> Result<Vec<Out>, Err>,
+    map: impl FnOnce(Vec<Out>) -> Result<Dest, Err>,
+) -> Result<(Dest, RunReport), Err> {
+    let mut run =
+        Mon::ACTIVE.then(|| ActiveRun::begin(monitor, Instant::now(), RunFacts::unknown()));
+    let result = fetch(input.clone());
+    input.flush(&mut run);
+    finish_rows(run, result, map)
 }
 
 #[cfg(test)]

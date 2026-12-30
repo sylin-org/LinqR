@@ -11,7 +11,7 @@ pub struct Budget {
 }
 
 impl Budget {
-    pub(super) fn new(limit: usize, batch: usize) -> Self {
+    pub fn new(limit: usize, batch: usize) -> Self {
         Self {
             limit,
             batch,
@@ -19,11 +19,11 @@ impl Budget {
         }
     }
 
-    pub(super) fn pull_size(&self) -> usize {
+    pub fn pull_size(&self) -> usize {
         self.probe().min(self.batch)
     }
 
-    pub(super) fn probe(&self) -> usize {
+    pub fn probe(&self) -> usize {
         self.remaining
             .load(std::sync::atomic::Ordering::Relaxed)
             .saturating_add(1)
@@ -36,7 +36,7 @@ impl Budget {
         plan
     }
 
-    pub(super) fn admit(&self, count: usize) -> Result<(), SeamError> {
+    pub fn admit(&self, count: usize) -> Result<(), SeamError> {
         use std::sync::atomic::Ordering::Relaxed;
         // The tree drives one branch at a time. A pending async pull owns
         // that turn until it completes or the entire cursor is dropped.

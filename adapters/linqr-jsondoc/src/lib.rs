@@ -522,6 +522,19 @@ impl JsonDocDriver {
     }
 }
 
+impl linqr_store::SplitDriver for JsonDocDriver {
+    fn check_native(&self, template: &PhysicalTemplate) -> Result<(), StorageError> {
+        JsonDocCompiler::compile(template)
+            .map(drop)
+            .map_err(StorageError::unsupported)
+    }
+    fn check_values(&self, params: &[Scalar]) -> Result<(), StorageError> {
+        params
+            .iter()
+            .try_for_each(|v| v.validate().map_err(StorageError::value))
+    }
+}
+
 impl DriverBase for JsonDocDriver {
     type Family = linqr::SyncAdapter;
     type Explanation = Result<ExecutionPlan, StorageError>;

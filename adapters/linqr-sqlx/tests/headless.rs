@@ -103,6 +103,18 @@ fn certify(fail: bool) -> anyhow::Result<()> {
         fail,
     };
     let report = certify_async(&fixture);
+    if !fail {
+        let local = linqr_conformance::certify_local_async(&fixture, 256)
+            .unwrap_or_else(|why| panic!("{why}"));
+        for cap in [
+            CapabilityTag::CaseFold,
+            CapabilityTag::CheckedSum,
+            CapabilityTag::GroupByAggregate,
+            CapabilityTag::TextPattern,
+        ] {
+            assert!(local.verified_capabilities.contains(&cap), "{cap:?}");
+        }
+    }
     // Dropping the pool can leave its SQLite worker holding the file on
     // Windows. Wait for release while the runtime can still drive cleanup.
     rt.block_on(async {

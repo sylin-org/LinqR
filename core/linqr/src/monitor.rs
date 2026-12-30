@@ -3,7 +3,41 @@
 
 use std::fmt::Display;
 use std::marker::PhantomData;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::{Duration, Instant};
+
+/// Per-execution input reporting for materializing executors. The source
+/// starts reporting only when it can count actual inputs. A cursor reports
+/// its deltas directly instead.
+#[derive(Default, Clone)]
+pub struct InputCounter(Option<Arc<AtomicUsize>>);
+
+impl InputCounter {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self(enabled.then(|| Arc::new(AtomicUsize::new(0))))
+    }
+
+    /// Publish the cumulative input count. Zero is a known empty input.
+    pub fn report(&self, seen: usize) {
+        if let Some(counter) = &self.0 {
+            counter.store(seen.saturating_add(1), Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn flush<Item, M: Observe<Item>>(&self, run: &mut Option<ActiveRun<Item, M>>) {
+        if let (Some(counter), Some(run)) = (&self.0, run)
+            && let Some(seen) = counter.load(Ordering::Relaxed).checked_sub(1)
+            && run.progress.seen != Some(seen as u64)
+        {
+            run.progress.facts.observes_input = true;
+            run.progress.seen = Some(seen as u64);
+            run.monitor.on_progress(run.progress);
+        }
+    }
+}
 
 /// Facts for this execution. Input and result counts refer to different sets of rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

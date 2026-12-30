@@ -47,9 +47,9 @@ pub mod vector;
 
 pub use cache::{ArtifactCache, ArtifactCacheStats, PlanCompiler};
 pub use driver::{
-    AsyncDriver, Collection, Dataset, Db, DriverBase, Open, PhysicalRequest, RelatedDataset,
-    ScopedCollection, ScopedDataset, ScopedTable, Sealed, StoreJoin, StoreJoinedSource, SyncDriver,
-    Table, VerifySchema,
+    AsyncDriver, CandidateLimit, Collection, Dataset, Db, DriverBase, Local, Open, PhysicalRequest,
+    RelatedDataset, ScopedCollection, ScopedDataset, ScopedTable, Sealed, SplitDriver, StoreJoin,
+    StoreJoinedSource, SyncDriver, Table, VerifySchema,
 };
 pub use inspect::*;
 pub use linqr::{AsyncCursor, ReadyCursor, RunFacts, SyncCursor};

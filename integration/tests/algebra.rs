@@ -418,6 +418,18 @@ fn proptest_pipeline_equivalence() {
         sqlite_db.replace_rows(&dataset).unwrap();
         json_db.replace(&dataset).unwrap();
 
+        let local = sql_table.locally(dataset.len());
+        let documents = json_coll.locally(dataset.len());
+        let split = Product::plan()
+            .query(|p| p.price < threshold && p.name.matches_pattern("*a*", None))
+            .order_by(|p| (p.price, p.id)).skip(1).take(4).select(|p| (p.id, p.discount));
+        let explicit = Product::plan()
+            .query(q!(|p| p.price < threshold && p.name.matches_pattern("*a*", None)))
+            .order_by(q!(|p| (p.price, p.id))).skip(1).take(4).select(q!(|p| (p.id, p.discount)));
+        let expected = split.on(&dataset).all().unwrap();
+        prop_assert_eq!(explicit.on(&documents).all().unwrap(), &expected[..]);
+        prop_assert_eq!(rt.block_on(async { split.on(&local).all().await }).unwrap(), expected);
+
         let below = dataset.iter().any(|p| p.price < threshold);
         prop_assert_eq!(dataset.query(|p| p.price < threshold).exists().unwrap(), below);
         prop_assert_eq!(dataset.query(q!(|p| p.price < threshold)).exists().unwrap(), below);

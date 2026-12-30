@@ -85,6 +85,43 @@ let tenant_table = table.scoped(|t| t.tenant_id == current_tenant);
 The scope stays in effect even if a later filter accepts every row.
 For column permissions, see [the wire adapter](../adapters/linqr-wire/README.md).
 
+## Bounded local completion
+
+By default, a native query fails if the adapter cannot execute an operation.
+To match a wildcard on the [ticket table](#try-the-ticket-queries), allow up
+to three candidates per execution. SQLite filters out the closed ticket.
+The local evaluator checks the three open tickets and returns one ID.
+
+<!-- example: bounded_pattern -->
+```rust
+let limited = table.locally(3);
+let matches = limited
+    .query(|t| t.open && t.assignee.unwrap_or("").matches_pattern("J?", None))
+    .select(|t| t.id)
+    .all().await?;
+assert_eq!(matches, [42]);
+```
+
+The allowance covers rows entering local evaluation. Reading a fourth candidate
+stops the cursor with `StorageError::Unsupported`. Inspect
+`error.reason::<linqr_store::CandidateLimit>()` to distinguish this case.
+A streaming caller may already have received rows. A fully native execution
+uses no local allowance.
+
+On a single SQLite, PostgreSQL, MongoDB or JSON document source, the provider
+keeps mandatory predicates and any safe initial filters and ordering. A scope
+it cannot enforce fails before reading. A split keeps result windows, groups
+and reductions local. The provider can limit transfer to one row beyond the
+allowance to detect overflow. Use `explain()` to see `STORE_PREFIX` and
+`LOCAL_RESIDUAL`, including the reason and cap. The run report records
+candidates in `progress.seen` and results in `progress.yielded`.
+
+Use `.locally(n).opaque(&[field])` when the provider cannot compare a stored
+leaf. Add `.decode_with(|field, value| ...)` to restore each requested opaque
+cell to its logical scalar before local evaluation. Stored values must still
+fit the adapter's representation. A mandatory scope using an opaque leaf is
+refused. For joins across sources, use `locally((left, right), max_rows)`.
+
 ## Choose an adapter
 
 Use `plan.on(source)` to bind a [saved plan](QUERY.md#rules-plans-and-questions) or `ask` to answer a saved question. Use `?` on a synchronous answer and `.await?` on an asynchronous answer. Unsupported operations return a typed [`StorageError`](#errors).

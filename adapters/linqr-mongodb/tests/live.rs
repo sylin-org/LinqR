@@ -141,6 +141,19 @@ fn mongodb_is_certified_across_its_supported_capabilities_and_every_mutant_is_ca
         names: [target.left.name(), target.right.name()],
     };
     assert_capabilities(certify_async(&fixture).unwrap_or_else(|why| panic!("{why}")));
+    let local = certify_local_async(&fixture, 256).unwrap_or_else(|why| panic!("{why}"));
+    for cap in [
+        CapabilityTag::CaseFold,
+        CapabilityTag::BytesOrder,
+        CapabilityTag::TextPattern,
+    ] {
+        assert!(local.verified_capabilities.contains(&cap), "{cap:?}");
+    }
+    assert!(
+        !local
+            .verified_capabilities
+            .contains(&CapabilityTag::SubMillisecondTimestamps)
+    );
 }
 
 struct AsyncMongo<'a> {

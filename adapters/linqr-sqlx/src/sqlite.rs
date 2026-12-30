@@ -383,6 +383,19 @@ impl SqlxSqliteDriver<'_> {
     }
 }
 
+impl linqr_store::SplitDriver for SqlxSqliteDriver<'_> {
+    fn check_native(&self, template: &PhysicalTemplate) -> Result<(), StorageError> {
+        SqliteChunkCompiler::compile(template)
+            .map(drop)
+            .map_err(StorageError::unsupported)
+    }
+    fn check_values(&self, params: &[Scalar]) -> Result<(), StorageError> {
+        bind_relational_params(&[], params, RelationalDialect::SqliteHeadless)
+            .map(drop)
+            .map_err(map_value_issue)
+    }
+}
+
 impl<'a> DriverBase for SqlxSqliteDriver<'a> {
     type Family = linqr::AsyncAdapter;
     type Explanation = ExplainFuture<'a>;

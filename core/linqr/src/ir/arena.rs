@@ -437,8 +437,7 @@ impl PlanArena {
         if self.params.iter().any(|p| p.validate().is_err()) {
             return true;
         }
-        let effects = self.nodes[id.0 as usize].effects;
-        effects.checked || effects.validates
+        self.nodes[id.0 as usize].can_error()
     }
 
     /// Returns the lowest-index field bit referenced by `id`, or `u16::MAX` if none.

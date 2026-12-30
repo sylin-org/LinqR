@@ -31,6 +31,12 @@ pub trait DriverBase: Clone {
     /// Disable this if a name can bind to a source with repeated observations.
     const ASSUME_UNIQUE_KEYS: bool = true;
 
+    /// Enable a counter only for materialized answers that request observation.
+    const COUNTS_INPUT: bool = false;
+
+    /// Attach a fresh counter to this execution's driver clone.
+    fn track_input(&mut self, _input: linqr::monitor::InputCounter) {}
+
     /// Record a keyset requirement on the execution handle for this request.
     /// Drivers that defer key evidence must check it in the read snapshot.
     fn require_unique_key(

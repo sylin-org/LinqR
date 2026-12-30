@@ -94,7 +94,7 @@ mod chrono_support {
                     "leap-second chrono::DateTime<Utc> cannot be represented as UTC microseconds",
                 ));
             }
-            if nanos % 1_000 != 0 {
+            if !nanos.is_multiple_of(1_000) {
                 return Err(EncodeError::new(format!(
                     "chrono::DateTime<Utc> has sub-microsecond precision ({nanos} ns)"
                 )));
@@ -208,7 +208,7 @@ mod time_support {
                 )));
             }
             let nanos = self.nanosecond();
-            if nanos % 1_000 != 0 {
+            if !nanos.is_multiple_of(1_000) {
                 return Err(EncodeError::new(format!(
                     "time::OffsetDateTime has sub-microsecond precision ({nanos} ns)"
                 )));

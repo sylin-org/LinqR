@@ -108,9 +108,9 @@ pub enum ExprNode<E = ExprId, P = ParamId> {
 }
 
 impl<E, P> ExprNode<E, P> {
-    // Shared by scoped construction and substitution into a different arena.
-    // Each child is visited before its parameter, in evaluation order.
-    pub(super) fn map_ids<C>(
+    /// Substitute child and parameter IDs when copying into another arena.
+    /// Each child is visited before its parameter, in evaluation order.
+    pub fn map_ids<C>(
         self,
         cx: &mut C,
         expr: impl Fn(&mut C, E) -> ExprId,
@@ -835,6 +835,24 @@ pub struct TypedNode {
     pub op: ExprNode,
     /// Static evaluation effects (fallibility, validation, field mask).
     pub effects: Effects,
+}
+
+impl TypedNode {
+    /// Combine already typed predicates in evaluation order, preserving their
+    /// checked operations and field dependencies without reordering them.
+    pub fn conjunction(nodes: &[Self], operands: Vec<ExprId>) -> Self {
+        let op = ExprNode::And(operands);
+        Self {
+            effects: op.effects(ValueType::BOOL, nodes),
+            ty: ValueType::BOOL,
+            op,
+        }
+    }
+
+    /// Whether a checked operation or a field validation can fail with valid parameters.
+    pub fn can_error(&self) -> bool {
+        self.effects.checked || self.effects.validates
+    }
 }
 
 /// Static properties only. A cached template never depends on the current parameter values.

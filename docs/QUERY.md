@@ -341,6 +341,17 @@ let summaries = tickets.query(|t| t.tenant_id == 42 && t.open)
     .select(|t| Summary(t.id, t.meta.priority, t.points * 2)).all()?;
 ```
 
+On a saved plan, `plan.projection_origins()` walks explicit output slots in
+declaration order. For the selection above, `id` and `priority` yield
+`linqr::ir::ColumnOrigin::Direct { schema, field }`. Read `schema.col(field).notes`
+for the original leaf, including a leaf reached through an optional nested row.
+The same output type can forward different fields in another query.
+
+`weight` yields `ColumnOrigin::Derived`. Call
+`plan.visit_projection_sources(2, |schema, field| ...)` to inspect the inputs
+to that calculation. A literal has no input leaves. Array element definitions
+retain the notes attached to the array column.
+
 ## Apply a plan to different collections
 
 <!-- example: map -->

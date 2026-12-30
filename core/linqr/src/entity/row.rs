@@ -150,6 +150,12 @@ pub trait Queryable: FromRow + 'static {
     /// Returns the static value-free [`Schema`] describing this entity.
     fn schema() -> &'static Schema;
 
+    /// Resolve a flattened leaf to its original input. Joined rows dispatch
+    /// to the corresponding side. Nested paths stay relative to the root.
+    fn source_leaf(field: FieldId) -> (&'static Schema, FieldId) {
+        (Self::schema(), field)
+    }
+
     /// Both frontends use this layout. Only ordinary closures supply probe decisions.
     fn make_proxy_at(probe: crate::capture::Probe, field_base: u16) -> Self::Proxy;
     /// Constructs a capture proxy starting at column `0`.

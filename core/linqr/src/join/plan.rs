@@ -107,6 +107,22 @@ pub trait AskInputs: Sized {
 }
 
 impl<P: InputPlan, T: Queryable, O, M> MultiPlan<P, Plan<T, O, M>> {
+    /// Classify the output slots using the original input schemas.
+    pub fn projection_origins(
+        &self,
+    ) -> impl ExactSizeIterator<Item = crate::ir::ColumnOrigin> + '_ {
+        self.tail.projection_origins()
+    }
+
+    /// Visit the original input leaves referenced by an output slot.
+    pub fn visit_projection_sources(
+        &self,
+        slot: usize,
+        visit: impl FnMut(&'static crate::ir::Schema, crate::ir::FieldId),
+    ) -> bool {
+        self.tail.visit_projection_sources(slot, visit)
+    }
+
     fn map<Q>(&self, f: impl FnOnce(&Plan<T, O, M>) -> Q) -> MultiPlan<P, Q> {
         MultiPlan {
             inputs: self.inputs.clone(),

@@ -4,6 +4,8 @@ use std::borrow::Cow;
 
 mod joins;
 use joins::Inputs;
+mod stream;
+pub(crate) use stream::StreamingInput;
 
 // ============================================================================
 // Reference evaluators (single-relation & multi-relation)
@@ -793,22 +795,13 @@ impl crate::PhysicalRequest<'_> {
             return Ok(FusedCursor::buffered(output, exact));
         }
         let mut rows = inputs.remove(0);
-        let mut selection =
-            bind_selection::<StorageError>(&tpl.blocks, &params, |_, _| unreachable!())?;
+        let mut stream = StreamingInput::new(tpl, params)?;
         let output = std::iter::from_fn(move || {
-            let scan = Scan::<StorageError>::new(&tpl, &params, &|_| unreachable!("flat scan"));
-            let row = selection
-                .try_next(&mut rows, |id, row| {
-                    scan.eval_base(row, *id)
-                        .map(|v| v == Scalar::Bool(true))
-                        .map_err(classify)
-                })
-                .transpose()?;
-            Some(row.and_then(|row| {
-                let mut out = scan.project_row(&tpl, &row).map_err(classify)?;
-                restore_output_enums(&tpl, std::slice::from_mut(&mut out));
-                Ok(out)
-            }))
+            stream
+                .next(&mut rows)
+                .and_then(|row| row.map(|row| stream.project(&row)).transpose())
+                .map_err(classify)
+                .transpose()
         });
         if exact {
             Ok(FusedCursor::buffered(

@@ -301,6 +301,27 @@ impl AsyncCursor for MongoCursor {
     }
 }
 
+macro_rules! split_driver {
+    ($driver:ident) => {
+        impl linqr_store::SplitDriver for $driver<'_> {
+            fn check_native(&self, template: &PhysicalTemplate) -> Result<(), StorageError> {
+                use linqr_store::PlanCompiler;
+                crate::MongoCompiler::compile(template)
+                    .map(drop)
+                    .map_err(StorageError::unsupported)
+            }
+            fn check_values(&self, params: &[Scalar]) -> Result<(), StorageError> {
+                params
+                    .iter()
+                    .try_for_each(|v| crate::bind_scalar(v).map(drop))
+            }
+        }
+    };
+}
+split_driver!(MongoDriver);
+#[cfg(feature = "sync")]
+split_driver!(MongoSyncDriver);
+
 impl<'a> DriverBase for MongoDriver<'a> {
     type Family = AsyncAdapter;
     type Explanation = ExplainFuture<'a>;

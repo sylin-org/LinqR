@@ -149,7 +149,7 @@ impl<F> RowSelection<F> {
         self.start.done |= n == 0;
     }
 
-    pub(crate) fn exhausted(&self) -> bool {
+    pub fn exhausted(&self) -> bool {
         self.start.done
     }
 
