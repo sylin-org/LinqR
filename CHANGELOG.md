@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.2
+
+- Retrieve declared rules with `T::declared_policy()?` and a `T: DeclaredPolicy` bound. Duplicate codes, duplicate predicates and capture failures return `RuleError`. Named structs can explicitly declare an empty policy with `#[linqr(no_policy)]`.
+- Bare `#[must]` and `#[should]` use the method name as the rule code. Private predicates need no separate caller, and registrations respect conditional compilation. Derives, `#[rules]` and `q!` can use a renamed dependency or a facade re-export.
+- Grouped queries can page by the complete group key even when the input contains repeated observations. Analytic windows preserve row choices and reject ambiguous replay. PostgreSQL checks partition sums after evaluation and preserves exact decimal division.
+
+### Upgrading from 0.4.1
+
+Update LinqR crates together. Import `linqr::prelude::*` or bring `linqr::policy::DeclaredPolicy` into scope. Both legacy `policy()` constructors are deprecated. Use `Policy::<T>::new()` to start empty and `T::declared_policy()?` to load declared checks. Keep explicit codes for rules whose identifiers must survive method renames. See the [domain rules guide](https://github.com/sylin-org/LinqR/blob/v0.4.2/docs/QUERY.md#domain-rules-permit-guards-and-standing-query-routing).
+
 ## 0.4.1
 
 - Use `plan.projection_origins()` to find the source schema and field of a forwarded column, including optional nested fields and joined inputs. For computed columns, `visit_projection_sources()` visits the input leaves. Array elements retain their column notes.
