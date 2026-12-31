@@ -96,13 +96,13 @@ impl Order {
     }
 
     #[should]
-    #[cfg_attr(all(), cfg(any()))]
+    #[cfg_attr(test, cfg(any()))]
     fn also_disabled(&self) -> bool {
         self.missing
     }
 
     #[must]
-    #[cfg(all())]
+    #[cfg(test)]
     fn assigned_has_owner(&self) -> bool {
         !self.assigned || self.owner.is_some()
     }
