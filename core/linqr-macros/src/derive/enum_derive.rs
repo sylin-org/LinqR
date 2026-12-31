@@ -67,7 +67,7 @@ fn to_delimited_case(variant: &str, sep: char, upper: bool) -> String {
     out
 }
 
-pub fn queryable_enum(input: &DeriveInput) -> Result<Ts> {
+pub fn queryable_enum(input: &DeriveInput, root: &syn::Path) -> Result<Ts> {
     let Data::Enum(data) = &input.data else {
         return Err(Error::new(
             input.span(),
@@ -104,7 +104,6 @@ pub fn queryable_enum(input: &DeriveInput) -> Result<Ts> {
         }
     }
     let name = &input.ident;
-    let root = quote! { ::linqr };
     let idents: Vec<_> = data.variants.iter().map(|v| &v.ident).collect();
     let mut names: Vec<String> = Vec::with_capacity(idents.len());
     let mut seen: Vec<(String, &syn::Ident)> = Vec::with_capacity(idents.len());

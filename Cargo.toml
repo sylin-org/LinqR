@@ -24,6 +24,7 @@ members = [
     "integration",
     "integration/live",
     "integration/edition-2021",
+    "integration/facade-consumer",
     "docs/tests",
 ]
 

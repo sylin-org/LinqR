@@ -15,31 +15,41 @@ use syn::{
 
 mod derive;
 mod guard;
+mod paths;
 mod rules;
 
+/// Capture an expression, optionally through a re-export with `q!(crate = facade::api; |t| t.id)`.
 #[proc_macro]
 pub fn q(input: TokenStream) -> TokenStream {
-    let QInput { entity, closure } = parse_macro_input!(input as QInput);
-    match expand(entity.as_ref(), &closure) {
+    let QInput {
+        krate,
+        entity,
+        closure,
+    } = parse_macro_input!(input as QInput);
+    match expand(entity.as_ref(), &closure, &krate) {
         Ok(ts) => ts.into(),
         Err(e) => e.to_compile_error().into(),
     }
 }
 
-/// The one declaration an entity needs.
+/// The one declaration an entity needs. Set `#[linqr(crate = facade::api)]`
+/// to use a renamed library or a re-export.
 #[proc_macro_derive(Queryable, attributes(linqr))]
 pub fn derive_queryable(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as syn::DeriveInput);
-    derive::queryable(&input)
+    let mut input = parse_macro_input!(input as syn::DeriveInput);
+    paths::derive_root(&mut input)
+        .and_then(|root| derive::queryable(&input, &root))
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
 }
 
+/// Supports the same `#[linqr(crate = path)]` option as `Queryable`.
 /// A named output row usable in `.select(..)`, `.group_by(..).select(..)`, and `.aggregate(..)`.
 #[proc_macro_derive(Projection, attributes(linqr))]
 pub fn derive_projection(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as syn::DeriveInput);
-    derive::projection(&input)
+    let mut input = parse_macro_input!(input as syn::DeriveInput);
+    paths::derive_root(&mut input)
+        .and_then(|root| derive::projection(&input, &root))
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
 }
@@ -48,6 +58,7 @@ pub fn derive_projection(input: TokenStream) -> TokenStream {
 /// and optionally harvests `#[must]` / `#[should]` methods into `DeclaredPolicy::declared_policy()`.
 /// Bare attributes use the method name as the code. Supply a fixed code and optional
 /// description with e.g. `#[must("CAPACITY", "Capacity exceeded")]`.
+/// Use `#[rules(crate = facade::api)]` to route generated code and nested `q!` through a re-export.
 #[proc_macro_attribute]
 pub fn rules(args: TokenStream, input: TokenStream) -> TokenStream {
     let item = parse_macro_input!(input as Item);
@@ -67,12 +78,20 @@ pub fn guard(args: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 struct QInput {
+    krate: syn::Path,
     entity: Option<syn::Type>,
     closure: ExprClosure,
 }
 
 impl syn::parse::Parse for QInput {
     fn parse(input: syn::parse::ParseStream) -> Result<Self> {
+        let krate = if input.peek(Token![crate]) && input.peek2(Token![=]) {
+            let path = paths::setting(input)?;
+            input.parse::<Token![;]>()?;
+            path
+        } else {
+            paths::default_root()
+        };
         let starts_closure =
             input.peek(Token![|]) || input.peek(Token![||]) || input.peek(Token![move]);
         let entity = if starts_closure {
@@ -83,6 +102,7 @@ impl syn::parse::Parse for QInput {
             Some(ty)
         };
         Ok(QInput {
+            krate,
             entity,
             closure: input.parse()?,
         })
@@ -100,7 +120,8 @@ struct RowBinding {
     fields: Ident,
 }
 
-struct Cx {
+struct Cx<'a> {
+    krate: &'a syn::Path,
     rows: Vec<RowBinding>,
     locals: RefCell<Vec<Ident>>,
     bound: RefCell<Vec<Ident>>,
@@ -111,7 +132,7 @@ fn id(name: &str) -> Ident {
     Ident::new(name, Span::call_site())
 }
 
-fn expand(entity: Option<&syn::Type>, closure: &ExprClosure) -> Result<Ts> {
+fn expand(entity: Option<&syn::Type>, closure: &ExprClosure, krate: &syn::Path) -> Result<Ts> {
     let bad = || {
         Error::new(
             closure.inputs.span(),
@@ -151,12 +172,13 @@ fn expand(entity: Option<&syn::Type>, closure: &ExprClosure) -> Result<Ts> {
             };
             field_inits.push(quote! {
                 #[allow(unused_variables)]
-                let #fields = ::linqr::explicit::fields_of(#px);
+                let #fields = #krate::explicit::fields_of(#px);
             });
             rows.push(RowBinding { row, px, fields });
         }
         let primary_px = rows[0].px.clone();
         let cx = Cx {
+            krate,
             rows,
             locals: RefCell::default(),
             bound: RefCell::default(),
@@ -171,12 +193,12 @@ fn expand(entity: Option<&syn::Type>, closure: &ExprClosure) -> Result<Ts> {
         return Ok(quote! {
             #capture |#(#params),*| {
                 #[allow(unused_imports)]
-                use ::linqr::expression::{ops as #ops, Cap as #cap};
+                use #krate::expression::{ops as #ops, Cap as #cap};
                 #(#field_inits)*
                 #(#helpers)*
-                ::linqr::explicit::with_arena(#primary_px, |#arena| {
+                #krate::explicit::with_arena(#primary_px, |#arena| {
                     #hoist
-                    ::linqr::explicit::Q(::linqr::explicit::QRoot::root(#root, #arena))
+                    #krate::explicit::Q(#krate::explicit::QRoot::root(#root, #arena))
                 })
             }
         });
@@ -203,7 +225,7 @@ fn expand(entity: Option<&syn::Type>, closure: &ExprClosure) -> Result<Ts> {
         Some(Pat::Ident(pi)) => match entity {
             Some(ty) => (
                 pi.ident.clone(),
-                quote! { #px: &<#ty as ::linqr::entity::Queryable>::Proxy },
+                quote! { #px: &<#ty as #krate::entity::Queryable>::Proxy },
             ),
             None => (pi.ident.clone(), quote! { #px }),
         },
@@ -217,13 +239,14 @@ fn expand(entity: Option<&syn::Type>, closure: &ExprClosure) -> Result<Ts> {
         Some(Pat::Wild(_)) => match entity {
             Some(ty) => (
                 format_ident!("__unused_row"),
-                quote! { #px: &<#ty as ::linqr::entity::Queryable>::Proxy },
+                quote! { #px: &<#ty as #krate::entity::Queryable>::Proxy },
             ),
             None => (format_ident!("__unused_row"), quote! { #px }),
         },
         _ => return Err(bad()),
     };
     let cx = Cx {
+        krate,
         rows: vec![RowBinding {
             row: row.clone(),
             px: px.clone(),
@@ -237,7 +260,7 @@ fn expand(entity: Option<&syn::Type>, closure: &ExprClosure) -> Result<Ts> {
     cx.bound.borrow_mut().extend(names.iter().cloned());
     if let Some(body) = names
         .is_empty()
-        .then(|| direct_body(&row, &closure.body, &px))
+        .then(|| direct_body(&row, &closure.body, &px, krate))
         .flatten()
     {
         let capture = &closure.capture;
@@ -251,21 +274,21 @@ fn expand(entity: Option<&syn::Type>, closure: &ExprClosure) -> Result<Ts> {
     let (arena, ops, cap) = (id("__a"), id("__ops"), id("__Cap"));
     let arguments = (!names.is_empty()).then(|| {
         quote! {
-            let (#(#names,)*) = ::linqr::explicit::with_arena(#px, |#arena|
+            let (#(#names,)*) = #krate::explicit::with_arena(#px, |#arena|
                 (#(#arena.argument::<#types>(),)*));
         }
     });
     let predicate = quote! {
         #capture |#param| {
             #[allow(unused_imports)]
-            use ::linqr::expression::{ops as #ops, Cap as #cap};
+            use #krate::expression::{ops as #ops, Cap as #cap};
             #[allow(unused_variables)]
-            let #fields = ::linqr::explicit::fields_of(#px);
+            let #fields = #krate::explicit::fields_of(#px);
             #arguments
             #(#helpers)*
-            ::linqr::explicit::with_arena(#px, |#arena| {
+            #krate::explicit::with_arena(#px, |#arena| {
                 #hoist
-                ::linqr::explicit::Q(::linqr::explicit::QRoot::root(#root, #arena))
+                #krate::explicit::Q(#krate::explicit::QRoot::root(#root, #arena))
             })
         }
     };
@@ -274,9 +297,9 @@ fn expand(entity: Option<&syn::Type>, closure: &ExprClosure) -> Result<Ts> {
     }
     let template = Ident::new("__linqr_template", Span::mixed_site());
     Ok(quote! {{
-        let #template = <#entity as ::linqr::Queryable>::rule(#predicate);
-        move |#(#names: #types),*| ::linqr::expression::bind_arguments(
-            &#template, [#(::linqr::ColumnType::to_scalar(&#names)),*])
+        let #template = <#entity as #krate::Queryable>::rule(#predicate);
+        move |#(#names: #types),*| #krate::expression::bind_arguments(
+            &#template, [#(#krate::ColumnType::to_scalar(&#names)),*])
     }})
 }
 
@@ -292,7 +315,7 @@ fn comparison(op: &BinOp, reverse: bool) -> Option<(&'static str, &'static str)>
     })
 }
 
-fn direct_body(row: &Ident, body: &Expr, px: &Ident) -> Option<Ts> {
+fn direct_body(row: &Ident, body: &Expr, px: &Ident, krate: &syn::Path) -> Option<Ts> {
     fn ungroup(mut e: &Expr) -> &Expr {
         loop {
             e = match e {
@@ -341,8 +364,8 @@ fn direct_body(row: &Ident, body: &Expr, px: &Ident) -> Option<Ts> {
     let body = ungroup(body);
     if let Some((path, access)) = field(row, body) {
         return Some(quote! {
-            ::linqr::explicit::direct_field(#px, #path, |__arena| {
-                let __fields = ::linqr::explicit::fields_of(#px); #access
+            #krate::explicit::direct_field(#px, #path, |__arena| {
+                let __fields = #krate::explicit::fields_of(#px); #access
             })
         });
     }
@@ -364,10 +387,10 @@ fn direct_body(row: &Ident, body: &Expr, px: &Ident) -> Option<Ts> {
     let method = Ident::new(method, b.op.span());
     let op = Ident::new(op, b.op.span());
     Some(quote! {
-        let __fields = ::linqr::explicit::fields_of(#px);
-        ::linqr::explicit::direct_compare(#px, #path, ::linqr::ir::CmpOp::#op,
-            ::linqr::expression::Cap(&(#value)), |__arena| #access,
-            |__arena, __field, __value| ::linqr::expression::ops::#method(__arena, __field, __value))
+        let __fields = #krate::explicit::fields_of(#px);
+        #krate::explicit::direct_compare(#px, #path, #krate::ir::CmpOp::#op,
+            #krate::expression::Cap(&(#value)), |__arena| #access,
+            |__arena, __field, __value| #krate::expression::ops::#method(__arena, __field, __value))
     })
 }
 
@@ -512,7 +535,7 @@ impl<'ast, F: Fn(&Ident) -> bool> Visit<'ast> for MentionFinder<F> {
     }
 }
 
-impl Cx {
+impl Cx<'_> {
     fn find_row(&self, ident: &Ident) -> Option<&RowBinding> {
         self.rows.iter().find(|r| r.row == *ident)
     }
@@ -558,6 +581,7 @@ impl Cx {
     }
 
     fn tr(&self, e: &Expr) -> Result<Tr> {
+        let krate = self.krate;
         let (arena_id, ops_id) = (id("__a"), id("__ops"));
         if !self.mentions_row(e) {
             return Ok(Tr::Captured(e.to_token_stream()));
@@ -659,7 +683,7 @@ impl Cx {
                 let path = &st.path;
                 Ok(Tr::Row(quote! { {
                     #(#lets)*
-                    type __LinqrShape = <#path as ::linqr::explicit::ProjectionLiteral>::Shape;
+                    type __LinqrShape = <#path as #krate::explicit::ProjectionLiteral>::Shape;
                     __LinqrShape { #(#inits,)* }
                 } }))
             }
@@ -890,8 +914,8 @@ impl Cx {
                         let #name = #func(#(#args),*);
                     });
                 Ok(Tr::Row(quote! {{
-                    let predicate: ::linqr::explicit::Ex<bool> =
-                        ::linqr::explicit::QRoot::root(#name, #arena_id);
+                    let predicate: #krate::explicit::Ex<bool> =
+                        #krate::explicit::QRoot::root(#name, #arena_id);
                     predicate
                 }}))
             }
@@ -964,11 +988,11 @@ impl Cx {
 
                 let check_arms = m.arms.iter().map(|arm| {
                     let (pat, guard) = arm_parts(arm);
-                    let guard = guard.map(|_| quote! { if ::linqr::explicit::guard() });
+                    let guard = guard.map(|_| quote! { if #krate::explicit::guard() });
                     quote_spanned! { pat.span()=> #pat #guard => (), }
                 });
                 let check = quote_spanned! { m.match_token.span()=>
-                    ::linqr::explicit::match_check(&#os, |__v| match __v { #(#check_arms)* });
+                    #krate::explicit::match_check(&#os, |__v| match __v { #(#check_arms)* });
                 };
 
                 let lv = self.tr(&last.body)?;

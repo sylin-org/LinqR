@@ -88,7 +88,7 @@ pub(super) fn has_transparent_attr(attrs: &[syn::Attribute]) -> Result<bool> {
     Ok(found)
 }
 
-pub(super) fn transparent_struct(input: &DeriveInput) -> Result<Ts> {
+pub(super) fn transparent_struct(input: &DeriveInput, root: &syn::Path) -> Result<Ts> {
     if !input.generics.params.is_empty() {
         return Err(Error::new(
             input.generics.span(),
@@ -150,7 +150,6 @@ pub(super) fn transparent_struct(input: &DeriveInput) -> Result<Ts> {
 
     let name = &input.ident;
     let inner = &inner_field.ty;
-    let root = quote! { ::linqr };
 
     let is_ordered = !explicit_unordered && !is_known_unordered(inner);
     let is_numeric = explicit_numeric || is_known_numeric(inner);

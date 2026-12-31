@@ -1917,6 +1917,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "linqr-facade-consumer"
+version = "0.4.1"
+dependencies = [
+ "linqr-edition-2021",
+]
+
+[[package]]
 name = "linqr-fixture"
 version = "0.4.1"
 dependencies = [

@@ -1,4 +1,4 @@
-error: Queryable: a struct takes no #[linqr(..)] option; where an entity is stored is decided by an adapter, through that adapter's own attribute
+error: unknown #[linqr(..)] struct option. Specify storage names through the adapter's own attribute
  --> tests/ui/storage_name_on_entity.rs:5:9
   |
 5 | #[linqr(table = "people")]

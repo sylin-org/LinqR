@@ -11,11 +11,12 @@ use syn::{
 };
 
 pub fn expand_rules(args: Tokens, input: Item) -> syn::Result<Tokens> {
-    if !args.is_empty() {
-        return Err(Error::new_spanned(args, "rules takes no arguments"));
-    }
     match input {
-        Item::Impl(item) => expand_impl(item),
+        Item::Impl(item) => expand_impl(item, &crate::paths::rules_root(args)?),
+        Item::Struct(_) if !args.is_empty() => Err(Error::new_spanned(
+            args,
+            "set the library path on the derive with #[linqr(crate = path)]",
+        )),
         Item::Struct(mut item) => {
             for field in &mut item.fields {
                 let mut label = None;
@@ -90,7 +91,7 @@ fn harvest_doc(attrs: &[Attribute]) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join(" "))
 }
 
-fn expand_impl(mut item: ItemImpl) -> syn::Result<Tokens> {
+fn expand_impl(mut item: ItemImpl, root: &syn::Path) -> syn::Result<Tokens> {
     let Type::Path(entity) = item.self_ty.as_ref().clone() else {
         return Err(Error::new_spanned(
             item.self_ty,
@@ -221,8 +222,8 @@ fn expand_impl(mut item: ItemImpl) -> syn::Result<Tokens> {
         };
         methods.push(quote! {
             #(#attrs)*
-            #vis fn #name(#inputs) -> <#col_ty as ::linqr::capture::RuleOutput>::Proxy {
-                ::linqr::capture::eval_explicit_rule::<#entity, #col_ty, _>(
+            #vis fn #name(#inputs) -> <#col_ty as #root::capture::RuleOutput>::Proxy {
+                #root::capture::eval_explicit_rule::<#entity, #col_ty, _>(
                     self,
                     |__p| __p.#q_name(#(#arg_idents),*),
                 )
@@ -230,29 +231,29 @@ fn expand_impl(mut item: ItemImpl) -> syn::Result<Tokens> {
 
             #(#attrs)*
             #[doc(hidden)]
-            #vis fn #q_name(#inputs) -> ::linqr::explicit::Q<::linqr::explicit::Ex<#col_ty>> {
-                (::linqr::q!(#entity => |#receiver| #explicit))(self)
+            #vis fn #q_name(#inputs) -> #root::explicit::Q<#root::explicit::Ex<#col_ty>> {
+                (#root::q!(crate = #root; #entity => |#receiver| #explicit))(self)
             }
         });
     }
 
     let policy_block = (!declared_invariants.is_empty()).then(|| {
         quote! {
-            impl ::linqr::policy::DeclaredPolicy for #entity {
+            impl #root::policy::DeclaredPolicy for #entity {
                 fn declared_policy() -> ::core::result::Result<
-                    ::linqr::policy::Policy<Self>, ::linqr::policy::RuleError
+                    #root::policy::Policy<Self>, #root::policy::RuleError
                 > {
-                    let mut __policy = ::linqr::policy::Policy::<Self>::new();
+                    let mut __policy = #root::policy::Policy::<Self>::new();
                     #(#declared_invariants)*
                     ::core::result::Result::Ok(__policy)
                 }
             }
             impl #entity {
-                /// Returns the [`Policy`](::linqr::policy::Policy) declared by `#[must(..)]` and
+                /// Returns the `Policy` declared by `#[must(..)]` and
                 /// `#[should(..)]` methods in this `#[rules]` block.
                 #[deprecated(note = "use DeclaredPolicy::declared_policy() to handle declaration errors")]
-                pub fn policy() -> ::linqr::policy::Policy<Self> {
-                    <Self as ::linqr::policy::DeclaredPolicy>::declared_policy()
+                pub fn policy() -> #root::policy::Policy<Self> {
+                    <Self as #root::policy::DeclaredPolicy>::declared_policy()
                         .expect("invalid declarative policy")
                 }
             }

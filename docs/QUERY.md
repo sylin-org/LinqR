@@ -663,6 +663,13 @@ redundant or contradictory rules (`policy.audit_rules()`). The report lists a ru
 not decide in `unchecked_codes`, and `is_clean()` is true only when that list and the issues
 are both empty.
 
+The macros default to `::linqr`. When a facade re-exports LinqR at `facade::api`,
+use `#[linqr(crate = facade::api)]` on types deriving `Queryable` or `Projection`,
+`#[rules(crate = facade::api)]` on each impl, and
+`q!(crate = facade::api; |t| t.points > 0)` for explicit expressions.
+An impl passes its path through to its generated expressions. A quoted module
+path such as `"facade::api"` works too.
+
 `policy.rule(code)` borrows the ordinary `Rule<T>` behind a declaration.
 It returns `None` for an unknown code. A finding names a condition that
 **failed**. Given that condition, `rule.failing()` selects other rows

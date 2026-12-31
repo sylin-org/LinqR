@@ -1,4 +1,5 @@
 //! Models consumed by the integration test as a separate crate.
+pub use linqr as api;
 use linqr::prelude::*;
 
 #[derive(Queryable)]

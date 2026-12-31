@@ -52,7 +52,7 @@ struct FieldAttrs {
 
 /// `note("owner", "key", "value")`: carried into the schema untouched. Written by an adapter's
 /// own attribute, not by hand.
-fn parse_note(m: &syn::meta::ParseNestedMeta) -> Result<Ts> {
+fn parse_note(m: &syn::meta::ParseNestedMeta, root: &syn::Path) -> Result<Ts> {
     let content;
     syn::parenthesized!(content in m.input);
     let parts =
@@ -60,10 +60,10 @@ fn parse_note(m: &syn::meta::ParseNestedMeta) -> Result<Ts> {
     let [owner, key, value] = parts.iter().collect::<Vec<_>>()[..] else {
         return Err(m.error("a note is `note(\"owner\", \"key\", \"value\")`"));
     };
-    Ok(quote! { ::linqr::entity::Note { owner: #owner, key: #key, value: #value } })
+    Ok(quote! { #root::entity::Note { owner: #owner, key: #key, value: #value } })
 }
 
-fn field_attrs(attrs: &[syn::Attribute]) -> Result<FieldAttrs> {
+fn field_attrs(attrs: &[syn::Attribute], root: &syn::Path) -> Result<FieldAttrs> {
     let mut out = FieldAttrs {
         val: false,
         key: false,
@@ -91,7 +91,7 @@ fn field_attrs(attrs: &[syn::Attribute]) -> Result<FieldAttrs> {
                 out.default_expr = Some(expr);
                 Ok(())
             } else if m.path.is_ident("note") {
-                out.notes.push(parse_note(&m)?);
+                out.notes.push(parse_note(&m, root)?);
                 Ok(())
             } else {
                 Err(m.error("unknown #[linqr(..)] field option (expected `val`, `key`, `skip`, `ignore`, or `default = \"...\"`)"))
@@ -126,17 +126,17 @@ pub(super) fn named_fields(
     Ok(named.named.clone())
 }
 
-pub fn queryable(input: &DeriveInput) -> Result<Ts> {
+pub fn queryable(input: &DeriveInput, root: &syn::Path) -> Result<Ts> {
     if transparent::has_transparent_attr(&input.attrs)? {
-        return transparent::transparent_struct(input);
+        return transparent::transparent_struct(input, root);
     }
     if matches!(input.data, Data::Enum(_)) {
-        return queryable_enum(input);
+        return queryable_enum(input, root);
     }
-    struct_row(input, false)
+    struct_row(input, false, root)
 }
 
-pub(super) fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
+pub(super) fn struct_row(input: &DeriveInput, projection: bool, root: &syn::Path) -> Result<Ts> {
     let named = named_fields(input, "Queryable")?;
     let name = &input.ident;
     let vis = &input.vis;
@@ -145,7 +145,6 @@ pub(super) fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
     let opt_proxy = format_ident!("{name}OptProxy");
     let opt_fields = format_ident!("{name}OptFields");
     let opt_leaf = format_ident!("{name}OptLeaf");
-    let root = quote! { ::linqr };
     let q = quote! { #root::entity::Queryable };
 
     let mut notes: Vec<Ts> = Vec::new();
@@ -153,7 +152,7 @@ pub(super) fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
     for a in input.attrs.iter().filter(|a| a.path().is_ident("linqr")) {
         a.parse_nested_meta(|m| {
             if m.path.is_ident("note") {
-                notes.push(parse_note(&m)?);
+                notes.push(parse_note(&m, root)?);
                 Ok(())
             } else if !projection && m.path.is_ident("no_policy") {
                 if empty_policy.is_some() {
@@ -170,7 +169,7 @@ pub(super) fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
                 });
                 Ok(())
             } else {
-                Err(m.error("Queryable: a struct takes no #[linqr(..)] option; where an entity is stored is decided by an adapter, through that adapter's own attribute"))
+                Err(m.error("unknown #[linqr(..)] struct option. Specify storage names through the adapter's own attribute"))
             }
         })?;
     }
@@ -211,7 +210,7 @@ pub(super) fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
         let fname = f.ident.as_ref().unwrap();
         let fty = &f.ty;
         let fvis = &f.vis;
-        let attrs = field_attrs(&f.attrs)?;
+        let attrs = field_attrs(&f.attrs, root)?;
         if attrs.default_expr.is_some() && !attrs.skip {
             return Err(Error::new(
                 f.span(),

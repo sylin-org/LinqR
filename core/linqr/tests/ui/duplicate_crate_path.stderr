@@ -1,0 +1,5 @@
+error: duplicate `crate` option in #[linqr(..)]
+ --> tests/ui/duplicate_crate_path.rs:5:9
+  |
+5 | #[linqr(crate = "linqr")]
+  |         ^^^^^

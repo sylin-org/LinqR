@@ -1,0 +1,17 @@
+[package]
+name = "linqr-facade-consumer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[test]]
+name = "paths"
+path = "paths.rs"
+
+[dev-dependencies]
+facade = { package = "linqr-edition-2021", path = "../edition-2021" }
