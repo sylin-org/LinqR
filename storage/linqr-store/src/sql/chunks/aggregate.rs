@@ -350,6 +350,10 @@ fn compile_analytic_segment(
 
     let mut select_slots = Vec::with_capacity(spec.slots.len());
     let mut out_cols = Vec::with_capacity(spec.slots.len());
+    // pg_checked binds its argument in a scalar SELECT. Feed it column references
+    // only, so OVER always runs in the SELECT that owns the partition.
+    let mut checks = Vec::new();
+    let mut prefixes = Vec::new();
     for (slot_idx, &slot) in spec.slots.iter().enumerate() {
         let col_alias = format!("{}g{generation}_{slot_idx}", ctx.syn);
         let mut expr_chunks = match slot {
@@ -423,41 +427,27 @@ fn compile_analytic_segment(
                         let val =
                             render_sum_input(ctx, dialect, expr, total, current_alias, binds)?;
                         let over = render_over(Some(frame), binds)?;
-                        match total {
-                            ValueKind::I64 | ValueKind::Duration => {
-                                let mut c = ChunkList::from_raw("CAST(COALESCE(SUM(");
-                                c.append(val);
-                                c.push_raw(")");
-                                c.append(over);
-                                c.push_raw(", 0) AS BIGINT)");
-                                c
+                        if total == ValueKind::Decimal && frame != WindowFrame::RUNNING {
+                            if frame != WindowFrame::PARTITION {
+                                return Err(RelationalShapeRefusal::UnsupportedOperator(
+                                    "decimal window sum requires a running or full partition frame",
+                                ));
                             }
-                            ValueKind::U64 => {
-                                let mut sum_expr = ChunkList::from_raw("COALESCE(SUM(");
-                                sum_expr.append(val);
-                                sum_expr.push_raw(")");
-                                sum_expr.append(over);
-                                sum_expr.push_raw(", 0::numeric)");
-                                pg_check_u64(sum_expr)
-                            }
-                            ValueKind::F64 => {
-                                let mut sum_expr = ChunkList::from_raw("COALESCE(SUM(CAST(");
-                                sum_expr.append(val);
-                                sum_expr.push_raw(" AS DOUBLE PRECISION))");
-                                sum_expr.append(over);
-                                sum_expr.push_raw(", 0::double precision)");
-                                pg_check_f64(sum_expr)
-                            }
-                            ValueKind::Decimal => {
-                                let mut sum_expr = ChunkList::from_raw("COALESCE(SUM(");
-                                sum_expr.append(val);
-                                sum_expr.push_raw(")");
-                                sum_expr.append(over);
-                                sum_expr.push_raw(", 0::numeric)");
-                                pg_check_decimal(sum_expr)
-                            }
-                            _ => unreachable!(),
+                            // Check every prefix at the evaluation fence. A later
+                            // negative term can otherwise hide an earlier overflow.
+                            let prefix = format!("{col_alias}_prefix");
+                            let mut running = ChunkList::from_raw("SUM(");
+                            running.append(val.clone());
+                            running.push_raw(")");
+                            running.append(render_over(Some(WindowFrame::RUNNING), binds)?);
+                            running.push_raw(&format!(" AS {prefix}"));
+                            select_slots.push(running);
+                            prefixes.push(prefix);
                         }
+                        if let Some(check) = pg_sum_check(total) {
+                            checks.push((slot_idx, check(ChunkList::from_raw(col_alias.clone()))));
+                        }
+                        pg_sum(total, val, ChunkList::new(), over)
                     }
                 }
             }
@@ -527,49 +517,16 @@ fn compile_analytic_segment(
             AnalyticSlot::Window(
                 op @ (WindowOp::Min { expr, frame } | WindowOp::Max { expr, frame }),
             ) => {
-                let fn_name = if matches!(op, WindowOp::Max { .. }) {
-                    "MAX"
-                } else {
-                    "MIN"
-                };
                 let over = render_over(Some(frame), binds)?;
-                match ctx.ty(expr).kind {
-                    ValueKind::Bool if dialect.is_pg() => {
-                        let mut c = ChunkList::from_raw(format!("({fn_name}(CASE WHEN "));
-                        emit_expr(ctx, dialect, expr, current_alias, binds, &mut c)?;
-                        c.push_raw(" THEN 1 ELSE 0 END)");
-                        c.append(over);
-                        c.push_raw(" = 1)");
-                        c
-                    }
-                    ValueKind::Enum(meta) => {
-                        let mut c = ChunkList::from_raw(format!("CASE {fn_name}("));
-                        emit_ranked(ctx, dialect, expr, current_alias, binds, &mut c)?;
-                        c.push_raw(")");
-                        c.append(over);
-                        for (i, v) in meta.variants.iter().enumerate() {
-                            let value = v.replace('\'', "''");
-                            c.push_raw(&format!(" WHEN {i} THEN '{value}'"));
-                        }
-                        c.push_raw(" END");
-                        c
-                    }
-                    ValueKind::Uuid if dialect.is_pg() => {
-                        let mut c = ChunkList::from_raw(format!("CAST({fn_name}(CAST("));
-                        emit_expr(ctx, dialect, expr, current_alias, binds, &mut c)?;
-                        c.push_raw(" AS TEXT))");
-                        c.append(over);
-                        c.push_raw(" AS UUID)");
-                        c
-                    }
-                    _ => {
-                        let mut c = ChunkList::from_raw(format!("{fn_name}("));
-                        emit_binary(ctx, dialect, expr, current_alias, binds, &mut c)?;
-                        c.push_raw(")");
-                        c.append(over);
-                        c
-                    }
-                }
+                render_extreme(
+                    ctx,
+                    dialect,
+                    expr,
+                    matches!(op, WindowOp::Max { .. }),
+                    current_alias,
+                    binds,
+                    over,
+                )?
             }
             AnalyticSlot::Window(_) => {
                 return Err(RelationalShapeRefusal::UnsupportedOperator(
@@ -593,6 +550,24 @@ fn compile_analytic_segment(
     if fenced {
         win_sql.push_raw(dialect.fence());
     }
+    if !checks.is_empty() {
+        let mut values: Vec<_> = out_cols.iter().cloned().map(ChunkList::from_raw).collect();
+        for (i, mut checked) in checks {
+            checked.push_raw(&format!(" AS {}", out_cols[i]));
+            values[i] = checked;
+        }
+        for name in &prefixes {
+            let mut checked = pg_check_decimal(ChunkList::from_raw(name.clone()));
+            checked.push_raw(&format!(" AS {name}"));
+            values.push(checked);
+        }
+        let mut checked = ChunkList::from_raw("SELECT ");
+        checked.append(ChunkList::join(values, ", "));
+        checked.push_raw(" FROM (");
+        checked.append(win_sql);
+        checked.push_raw(") AS _raw_window");
+        win_sql = checked;
+    }
     let next_alias = format!("_q{}", *alias_seq);
     *alias_seq += 1;
     let mut source = ChunkList::from_raw("(");
@@ -601,6 +576,7 @@ fn compile_analytic_segment(
         let columns = out_cols.join(", ");
         let marker = out_cols
             .iter()
+            .chain(&prefixes)
             .map(|c| format!("CASE WHEN {c} IS NULL THEN 0 ELSE 1 END"))
             .collect::<Vec<_>>()
             .join(" + ");
@@ -617,6 +593,40 @@ fn compile_analytic_segment(
     *current_alias = next_alias;
     *current_cols = out_cols;
     Ok(())
+}
+
+// A plain aggregate orders its arguments. An analytic sum orders its
+// partition in OVER. Both have the same numeric domain and empty value.
+fn pg_sum(total: ValueKind, val: ChunkList, order: ChunkList, over: ChunkList) -> ChunkList {
+    let (start, end) = match total {
+        ValueKind::I64 | ValueKind::Duration => ("CAST(COALESCE(SUM(", ", 0) AS BIGINT)"),
+        ValueKind::F64 => ("COALESCE(SUM(CAST(", ", 0::double precision)"),
+        ValueKind::U64 | ValueKind::Decimal => ("COALESCE(SUM(", ", 0::numeric)"),
+        _ => unreachable!("validated sum total kind"),
+    };
+    let mut sum = ChunkList::from_raw(start);
+    sum.append(val);
+    if total == ValueKind::F64 {
+        sum.push_raw(" AS DOUBLE PRECISION)");
+    }
+    if !order.is_empty() {
+        sum.push_raw(" ORDER BY ");
+        sum.append(order);
+    }
+    sum.push_raw(")");
+    sum.append(over);
+    sum.push_raw(end);
+    sum
+}
+
+fn pg_sum_check(total: ValueKind) -> Option<fn(ChunkList) -> ChunkList> {
+    match total {
+        ValueKind::I64 | ValueKind::Duration => None, // BIGINT cast checks these inline.
+        ValueKind::U64 => Some(pg_check_u64),
+        ValueKind::F64 => Some(pg_check_f64),
+        ValueKind::Decimal => Some(pg_check_decimal),
+        _ => unreachable!("validated sum total kind"),
+    }
 }
 
 fn render_sum_input(
@@ -829,11 +839,7 @@ pub(super) fn render_aggregate_op(
                 RelationalDialect::Postgres | RelationalDialect::PostgresPgVector => {
                     if pg_checked && matches!(total, ValueKind::F64 | ValueKind::Decimal) {
                         let sval = format!("{alias}.{}sval_{op_idx}", ctx.syn);
-                        let check = if total == ValueKind::Decimal {
-                            pg_check_decimal
-                        } else {
-                            pg_check_f64
-                        };
+                        let check = pg_sum_check(total).expect("checked prefix sum");
                         let prefix = check(ChunkList::from_raw(format!(
                             "{alias}.{}rsum_{op_idx}",
                             ctx.syn
@@ -847,42 +853,16 @@ pub(super) fn render_aggregate_op(
                         return Ok(c);
                     }
                     let val = render_sum_input(ctx, dialect, expr, total, alias, binds)?;
-                    match total {
-                        ValueKind::I64 | ValueKind::Duration => {
-                            let mut c = ChunkList::from_raw("CAST(COALESCE(SUM(");
-                            c.append(val);
-                            c.push_raw("), 0) AS BIGINT)");
-                            Ok(c)
-                        }
-                        ValueKind::U64 => {
-                            let mut sum_expr = ChunkList::from_raw("COALESCE(SUM(");
-                            sum_expr.append(val);
-                            sum_expr.push_raw("), 0::numeric)");
-                            Ok(pg_check_u64(sum_expr))
-                        }
-                        ValueKind::F64 => {
-                            let order = render_order(ctx, dialect, ordering, alias, binds)?;
-                            let mut sum_expr = ChunkList::from_raw("SUM(CAST(");
-                            sum_expr.append(val);
-                            sum_expr.push_raw(" AS DOUBLE PRECISION)");
-                            if !order.is_empty() {
-                                sum_expr.push_raw(" ORDER BY ");
-                                sum_expr.append(order);
-                            }
-                            sum_expr.push_raw(")");
-                            let mut c = ChunkList::from_raw("COALESCE(");
-                            c.append(sum_expr);
-                            c.push_raw(", 0::double precision)");
-                            Ok(pg_check_f64(c))
-                        }
-                        ValueKind::Decimal => {
-                            let mut sum_expr = ChunkList::from_raw("COALESCE(SUM(");
-                            sum_expr.append(val);
-                            sum_expr.push_raw("), 0::numeric)");
-                            Ok(pg_check_decimal(sum_expr))
-                        }
-                        _ => unreachable!("validated sum total kind"),
-                    }
+                    let order = if total == ValueKind::F64 {
+                        render_order(ctx, dialect, ordering, alias, binds)?
+                    } else {
+                        ChunkList::new()
+                    };
+                    let sum = pg_sum(total, val, order, ChunkList::new());
+                    Ok(match pg_sum_check(total) {
+                        Some(check) => check(sum),
+                        None => sum,
+                    })
                 }
             }
         }
@@ -946,36 +926,65 @@ pub(super) fn render_aggregate_op(
                 }
             }
         }
-        AggregateOp::Min { expr } | AggregateOp::Max { expr } => {
-            let is_max = matches!(op, AggregateOp::Max { .. });
-            let fn_name = if is_max { "MAX" } else { "MIN" };
-            match ctx.ty(expr).kind {
-                ValueKind::Enum(meta) => {
-                    let ranked = render_ranked(ctx, dialect, expr, alias, binds)?;
-                    let mut c = ChunkList::from_raw(format!("CASE {fn_name}("));
-                    c.append(ranked);
-                    c.push_raw(")");
-                    for (i, v) in meta.variants.iter().enumerate() {
-                        let escaped = v.replace('\'', "''");
-                        c.push_raw(&format!(" WHEN {i} THEN '{escaped}'"));
-                    }
-                    c.push_raw(" END");
-                    Ok(c)
-                }
-                ValueKind::Bool if !dialect.bool_as_integer() => {
-                    let pg_fn = if is_max { "BOOL_OR(" } else { "BOOL_AND(" };
-                    let mut c = ChunkList::from_raw(pg_fn);
-                    c.append(render_expr(ctx, dialect, expr, alias, binds)?);
-                    c.push_raw(")");
-                    Ok(c)
-                }
-                _ => {
-                    let mut c = ChunkList::from_raw(format!("{fn_name}("));
-                    c.append(render_binary(ctx, dialect, expr, alias, binds)?);
-                    c.push_raw(")");
-                    Ok(c)
-                }
-            }
-        }
+        AggregateOp::Min { expr } | AggregateOp::Max { expr } => render_extreme(
+            ctx,
+            dialect,
+            expr,
+            matches!(op, AggregateOp::Max { .. }),
+            alias,
+            binds,
+            ChunkList::new(),
+        ),
     }
+}
+
+/// Ordinary and framed extrema have the same null and ordering semantics.
+fn render_extreme(
+    ctx: &ExprCtx<'_>,
+    dialect: RelationalDialect,
+    expr: ExprId,
+    is_max: bool,
+    alias: &str,
+    binds: &mut Vec<BindRecipe>,
+    over: ChunkList,
+) -> Result<ChunkList, RelationalShapeRefusal> {
+    let name = if is_max { "MAX" } else { "MIN" };
+    let kind = ctx.ty(expr).kind;
+    let mut c = match kind {
+        ValueKind::Enum(_) => {
+            let mut c = ChunkList::from_raw(format!("CASE {name}("));
+            c.append(render_ranked(ctx, dialect, expr, alias, binds)?);
+            c
+        }
+        ValueKind::Bool if !dialect.bool_as_integer() => {
+            let mut c = ChunkList::from_raw(if is_max { "BOOL_OR(" } else { "BOOL_AND(" });
+            c.append(render_expr(ctx, dialect, expr, alias, binds)?);
+            c
+        }
+        ValueKind::Uuid if dialect.is_pg() => {
+            let mut c = ChunkList::from_raw(format!("CAST({name}(CAST("));
+            c.append(render_expr(ctx, dialect, expr, alias, binds)?);
+            c.push_raw(" AS TEXT)");
+            c
+        }
+        _ => {
+            let mut c = ChunkList::from_raw(format!("{name}("));
+            c.append(render_binary(ctx, dialect, expr, alias, binds)?);
+            c
+        }
+    };
+    c.push_raw(")");
+    c.append(over);
+    match kind {
+        ValueKind::Enum(meta) => {
+            for (i, v) in meta.variants.iter().enumerate() {
+                let escaped = v.replace('\'', "''");
+                c.push_raw(&format!(" WHEN {i} THEN '{escaped}'"));
+            }
+            c.push_raw(" END");
+        }
+        ValueKind::Uuid if dialect.is_pg() => c.push_raw(" AS UUID)"),
+        _ => {}
+    }
+    Ok(c)
 }

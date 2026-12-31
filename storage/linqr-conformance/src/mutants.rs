@@ -882,6 +882,12 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
         true,
     )?;
     caught(
+        "Mutant::IsolatedUnsignedWindowDriver",
+        isolate_unsigned_window,
+        &[AnalyticWindow],
+        true,
+    )?;
+    caught(
         "Mutant::AnalyticWindowSabotageDriver",
         sabotage_analytic_window,
         &[AnalyticWindow],

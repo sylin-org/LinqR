@@ -36,6 +36,112 @@ struct Target<'a> {
     fixture: Fixture<'a>,
 }
 
+#[test]
+fn checked_windows_use_the_partition_and_keep_nulls_and_decimal_prefix_errors() {
+    use linqr::FrameBound::{CurrentRow, Preceding};
+    let Some(uri) = discover_uri() else { return };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let fixture = Fixture::connect(&rt, &uri).unwrap();
+    #[derive(Queryable)]
+    struct Entry {
+        id: u64,
+        units: u64,
+        flag: Option<bool>,
+        price: Decimal,
+        weight: f64,
+    }
+    let mut rows = [1u64, 2, 3].map(|id| Entry {
+        id,
+        units: id,
+        flag: (id > 1).then_some(id == 2),
+        price: id.to_string().parse().unwrap(),
+        weight: id as f64,
+    });
+    let table = fixture.load(0, &rows).unwrap();
+    let window = || Entry::plan().window().order_by(|e| e.id);
+    let plan = window()
+        .select(|w| {
+            (
+                w.id,
+                w.running_sum(w.units),
+                w.partition().sum(w.price),
+                w.running_sum(w.price),
+                w.running_sum(w.weight),
+                w.partition().sum(w.weight),
+                w.running_min(w.flag),
+                w.running_max(w.flag),
+            )
+        })
+        .order_by(|r| r.0);
+    let sliding = window().select(|w| w.rows(Preceding(1), CurrentRow).sum(w.price));
+    let previous = window()
+        .select(|w| {
+            let frame = w.rows(Preceding(1), Preceding(1));
+            (
+                w.id,
+                frame.count(),
+                frame.min(w.flag),
+                frame.max(w.flag),
+                frame.sum(w.units),
+            )
+        })
+        .order_by(|r| r.0);
+    rt.block_on(async {
+        let totals = plan.on(&table).all().await.unwrap();
+        assert_eq!(totals, plan.on(&rows[..]).all().unwrap());
+        assert_eq!(totals[0].6, None);
+        assert_eq!(totals[1].6, Some(true));
+        assert_eq!(totals[2].6, Some(false));
+        assert_eq!(totals[2].7, Some(true));
+        // The first frame is empty. The second contains one null flag.
+        assert_eq!(
+            previous.on(&table).all().await.unwrap(),
+            [
+                (1, 0, None, None, 0),
+                (2, 1, None, None, 1),
+                (3, 1, Some(true), Some(true), 2),
+            ]
+        );
+        assert_eq!(totals[2].1, 6);
+        assert_eq!(totals[0].2, "6".parse::<Decimal>().unwrap());
+        assert_eq!(totals[1].4, 3.0);
+        assert!(matches!(
+            sliding.on(&table).all().await,
+            Err(StorageError::Unsupported(_))
+        ));
+        let budgeted = table.clone().locally(3);
+        assert_eq!(
+            sliding.on(&budgeted).all().await.unwrap(),
+            sliding.on(&rows[..]).all().unwrap()
+        );
+    });
+    for (row, value) in rows
+        .iter_mut()
+        .zip(["79228162514264337593543950335", "1", "-1"])
+    {
+        row.price = value.parse().unwrap();
+    }
+    let table = fixture.load(0, &rows).unwrap();
+    rt.block_on(async {
+        for checked in [
+            window().select(|w| w.running_sum(w.price)),
+            window().select(|w| w.partition().sum(w.value(q!(|e| e.price)))),
+        ] {
+            assert!(matches!(
+                checked.on(&table).all().await,
+                Err(StorageError::Eval(EvalError::ArithmeticOverflow))
+            ));
+            assert!(matches!(
+                checked.on(&table).take(1).count().await,
+                Err(StorageError::Eval(EvalError::ArithmeticOverflow))
+            ));
+        }
+    });
+}
+
 impl AsyncStoreFixture for Target<'_> {
     type Driver = linqr_sqlx::PostgresDriver<'static>;
     const NAME: &'static str = "linqr-sqlx (postgres)";

@@ -1,12 +1,106 @@
 # Implementation roadmap
 
-## M14 priorities
+## M15 priorities
 
 [Implemented work](#shipped-milestones) · [Deferred work](#deferred-work) · [Known verification gaps](#known-verification-gaps) · [Path to 1.0.0](#path-to-100)
 
 Use the [quicksheet](QUICKSHEET.md) as the working API during [Prelude](../VISION.md#prelude).
 Earlier milestones record design choices and migrations. The [query reference](QUERY.md)
 and [provider matrix](PROVIDERS.md#conformance-matrix) describe what callers can rely on.
+
+M15 asks whether two ways of requesting the same answer agree on the rows,
+the first error and the work a reader can observe. The references below
+identify defects (D), risks (R) and opportunities (O) from the architecture
+review of [23ca288](https://github.com/sylin-org/LinqR/tree/23ca288).
+Each milestone starts with a small answer calculated independently of LinqR.
+Exercise both frontends, the relevant provider capabilities and a deliberately
+wrong implementation before trusting agreement between evaluators.
+
+### M15.1 Analytic window results
+
+**Implemented.** Which previous price should a report show? A flag on today's row can
+choose between yesterday's prices. A flag on yesterday's row can instead
+choose which price enters the history. Those requests give different answers.
+
+- **D1** Window functions, frames, offsets and inputs stay fixed across capture.
+  A row-dependent choice used to keep the last replay's function or move the
+  condition inside the window. Ambiguous choices now fail capture with
+  `InvalidOperands`. [Choose the input](QUERY.md#row-preserving-analytic-windows)
+  with `w.value(...)` or the result in a following `select`. A checked condition
+  must run even when the two outcomes are identical.
+- **D2, D6** For units 1, 2, 3, PostgreSQL used to return each unsigned
+  input as its own sum. It now returns running totals 1, 3, 6 and partition
+  totals 6, 6, 6. It checks every prefix of running and full-partition
+  Decimal sums and refuses other Decimal sum frames on strict reads.
+  Boolean extrema ignore nulls. JsonDoc uses the shared mean for floating
+  values and preserves exact addition for integer inputs.
+
+[Provider certification](../storage/linqr-conformance/src/suites/analytic.rs)
+detects sums evaluated over one row. [Generated reports](../integration/tests/algebra.rs)
+check both ways of choosing a price against an independent calculation.
+[PostgreSQL](../adapters/linqr-sqlx/tests/live_pg.rs) and
+[JsonDoc](../adapters/linqr-jsondoc/tests/conformance.rs) exercise overflow,
+nulls and precision at the storage boundary.
+
+### M15.2 Which rows survive
+
+Choose one result per team after sorting by descending ID, then by score
+within each team. Tied scores must retain the earlier order.
+
+- **D3, R2** Carry inherited tie breakers into group windows. Keep peer
+  ranking separate. Establish where bindings can promise unique keys and use
+  repeated-key mode for history. Check continuation with repeated IDs.
+- **D4** Extract join keys only across safe predicates. With mismatched IDs
+  and a zero divisor, a leading division fails and a leading equality guards
+  it. Check ordinary joins, membership and federation.
+- Use the existing partial-order comparator in generated tests whenever the
+  output reveals the keys. Swapping ties is legal. Reversing two keys fails.
+
+### M15.3 Evaluation and type guarantees
+
+The first accepted row overflows. The next row fails its filter. Return the
+overflow unless a real barrier has to consume the filter first.
+
+- **D5, D11** Deliver selected rows directly to checked consumers. Verify
+  local batches, the independent first-group oracle, document stages and
+  SQLite sums. Retain required checks on shifted operands, discarded
+  partition keys and redundant sort keys.
+- **D7, D8** Preserve row ownership through prepared seeks and composition.
+  Keep computed rows out of the borrowing executor. Align typed and dynamic
+  measure eligibility, including nullable extrema. Duration sums stay valid.
+- **D10, R6** Check endpoint meaning and provider widths before execution,
+  including large shifts, empty frames and constant document ranks. Define
+  how to judge floating means under cancellation before changing rounding.
+
+### M15.4 Streaming and recovery
+
+A reader can cancel while a filter is still rejecting inputs. Report every
+inspected candidate once and only the outputs actually delivered.
+
+- **D9, D12, R7** Carry the feed allowance across ready rows, flush input
+  progress on suspension and bound tally arithmetic. Test ready callbacks,
+  interrupted pulls, resumption and exhaustion at the counter limit.
+- **R1, R3** Pin each in-memory Parquet dataset once per request. Interleave
+  replacement with a self-join and require the aliases to agree. Release cache
+  locks before disposing of evicted artifacts that may inspect the cache.
+- **R5, O3** Separate atomic listeners from independent recovery. Preserve
+  identity and revision floors through lost baselines. Represent only reachable
+  keyed states if that removes duplicated recovery decisions.
+
+### M15.5 Work proportional to the request
+
+Measure visits, transfers and accumulator steps on fixed answers. Keep an
+optimization only when it removes work without changing checks or delivery.
+
+- **R4** Import a shared expression once per field mapping and generation.
+  Doubling the same expression repeatedly should grow visits linearly.
+- **O1** Reuse fixed right inputs for membership within a traversal. Charge
+  every actual transfer and preserve keyed probes.
+- **O2** Count clipped frames by length and reuse full-partition answers.
+  Compare a single large partition with many small ones. Keep ordered checks
+  on running and sliding totals.
+
+## M14 priorities
 
 ### M14.1 Result order and pagination
 

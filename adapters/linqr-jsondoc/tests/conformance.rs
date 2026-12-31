@@ -14,6 +14,69 @@ use linqr_conformance::*;
 use linqr_jsondoc::*;
 use linqr_store::{StorageError, SyncDriver};
 
+#[test]
+fn window_mean_of_extreme_values_stays_finite_and_skips_nulls() {
+    use linqr_conformance::fixture::Measurement;
+    let rows = [None, Some(f64::MAX), Some(f64::MAX), Some(-f64::MAX)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, drift)| Measurement {
+            id: i as u64,
+            ratio: 0.0,
+            level: 0.0,
+            drift,
+        })
+        .collect::<Vec<_>>();
+    let db = JsonDoc::new();
+    db.insert(&rows).unwrap();
+    let docs = db.collection::<Measurement>();
+    let plan = Measurement::plan()
+        .window()
+        .order_by(|m| m.id)
+        .select(|w| (w.id, w.running_avg(w.drift), w.partition().avg(w.drift)))
+        .order_by(|r| r.0);
+    let means = plan.on(&docs).all().unwrap();
+    assert_eq!(means, plan.on(&rows).all().unwrap());
+    assert_eq!(means[0].1, None);
+    assert_eq!(means[2].1, Some(f64::MAX));
+    assert_eq!(
+        means[3].1,
+        (&docs).order_by(|m| m.id).avg(|m| m.drift).unwrap()
+    );
+    assert!(
+        means
+            .iter()
+            .all(|r| (r.2.unwrap() / f64::MAX - 1.0 / 3.0).abs() < f64::EPSILON)
+    );
+}
+
+#[test]
+fn integer_window_mean_adds_before_rounding() {
+    #[derive(Queryable)]
+    struct Sample {
+        id: i64,
+        value: i64,
+    }
+    let rows = [
+        Sample {
+            id: 1,
+            value: (1_i64 << 53) + 1,
+        },
+        Sample {
+            id: 2,
+            value: -(1_i64 << 53),
+        },
+    ];
+    let db = JsonDoc::new();
+    db.insert(&rows).unwrap();
+    let table = db.collection::<Sample>();
+    let plan = Sample::plan()
+        .window()
+        .order_by(|s| s.id)
+        .select(|w| w.partition().avg(w.value(q!(|s| s.value))));
+    assert_eq!(plan.on(&table).all().unwrap(), [Some(0.5), Some(0.5)]);
+}
+
 /// The adapter the conformance kit drives via `JsonDoc` and `SyncDriver`.
 #[derive(Clone)]
 struct JsonDocTarget(JsonDocDb);

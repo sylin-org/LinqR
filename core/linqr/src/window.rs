@@ -74,6 +74,11 @@ pub trait AnalyticShape {
     type Out: FromRow;
     #[doc(hidden)]
     const INPUTS: usize;
+    /// Window results are fixed across probes. Only row expressions participate in replay.
+    #[doc(hidden)]
+    fn same_windows(&self, _other: &Self) -> bool {
+        true
+    }
     #[doc(hidden)]
     fn visit_inputs(&mut self, owner: BuilderId, sink: &mut dyn FnMut(LeafTerm)) -> bool;
     #[doc(hidden)]
@@ -82,25 +87,15 @@ pub trait AnalyticShape {
 
 impl<Out: ColumnType> AnalyticShape for WindowSlot<Out> {
     type Out = Out;
-    const INPUTS: usize = 1;
-    fn visit_inputs(&mut self, owner: BuilderId, sink: &mut dyn FnMut(LeafTerm)) -> bool {
-        if self.owner != owner {
-            return false;
-        }
-        match self.slot.expr() {
-            Some(id) => sink(LeafTerm::Expr(id)),
-            None => sink(LeafTerm::Bool(false)),
-        }
-        true
+    const INPUTS: usize = 0;
+    fn same_windows(&self, other: &Self) -> bool {
+        self.slot == other.slot
     }
-    fn push_slots(&self, ids: &mut std::vec::IntoIter<ExprId>, emit: &mut dyn FnMut(AnalyticSlot)) {
-        let next = ids.next().expect("window slot input");
-        let slot = if self.slot.expr().is_some() {
-            self.slot.remap(&mut |_| next)
-        } else {
-            self.slot
-        };
-        emit(slot);
+    fn visit_inputs(&mut self, owner: BuilderId, _: &mut dyn FnMut(LeafTerm)) -> bool {
+        self.owner == owner
+    }
+    fn push_slots(&self, _: &mut std::vec::IntoIter<ExprId>, emit: &mut dyn FnMut(AnalyticSlot)) {
+        emit(self.slot);
     }
 }
 
@@ -138,6 +133,9 @@ macro_rules! tuple_analytic_shape {
         {
             type Out = ($($name::Out,)+);
             const INPUTS: usize = 0 $(+ $name::INPUTS)+;
+            fn same_windows(&self, other: &Self) -> bool {
+                true $(&& self.$idx.same_windows(&other.$idx))+
+            }
             fn visit_inputs(&mut self, owner: BuilderId, sink: &mut dyn FnMut(LeafTerm)) -> bool {
                 true $(&& self.$idx.visit_inputs(owner, sink))+
             }
@@ -371,7 +369,7 @@ fn capture_analytic<T: Queryable, Sh: AnalyticShape>(
     arena: &mut PlanArena,
     f: impl Fn(Window<'_, T>) -> Sh,
 ) -> Result<Vec<AnalyticSlot>, CaptureError> {
-    let mut captured = None;
+    let mut captured: Option<Sh> = None;
     let ids = capture_values::<T, _, _, _>(
         arena,
         Sh::INPUTS,
@@ -386,7 +384,15 @@ fn capture_analytic<T: Queryable, Sh: AnalyticShape>(
             if !shape.visit_inputs(owner, sink) {
                 return Err(CaptureError::ForeignCapture);
             }
-            captured = Some(shape);
+            // A choice between two lags belongs to the current row. Moving
+            // that choice into the operand would test the previous row.
+            if let Some(first) = &captured {
+                if !first.same_windows(&shape) {
+                    return Err(CaptureError::InvalidOperands);
+                }
+            } else {
+                captured = Some(shape);
+            }
             Ok(())
         },
     );
@@ -510,6 +516,8 @@ impl<T: Queryable> PlanWindowed<T> {
 
     /// Enriches every surviving row with the selected row and window expressions, returning a
     /// reusable projected [`Plan<T, Sh::Out, Projected>`].
+    /// Use [`Window::value`] for a conditional operand. To choose between window
+    /// results on the current row, return both and apply a following `select`.
     pub fn select<Sh, F>(mut self, f: F) -> Plan<T, Sh::Out, Projected>
     where
         Sh: AnalyticShape,

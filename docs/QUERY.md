@@ -525,7 +525,22 @@ let ranked = tickets
     .all()?;
 ```
 
-Analytic windows compose cleanly with downstream `.query(..)`, `.order_by(..)`, `.skip(..)`, `.take(..)`, and `q!` selectors (`w.value(q!(|t| t.points))`), and push down to SQL `OVER (PARTITION BY ... ORDER BY ... ROWS BETWEEN ...)` (with checked window functions on managed SQLite and PostgreSQL) and document `$setWindowFields`.
+The row that makes a decision matters. To use the **previous row's flag**,
+choose the input with `w.lag(w.value(|t| if t.open { t.points } else { 0.into() }), 1)`.
+The same selector can use `w.value(q!(|t| if t.open { t.points } else { 0 }))`.
+
+To use the **current row's flag**, select the flag and both window results,
+then choose in a following `select`. For example,
+`.select(|w| (w.open, w.running_count(), w.partition().count()))`
+followed by `.select(|r| if r.0.is_true() { r.1 } else { r.2 })`
+returns the running count for open rows and the full count for closed rows.
+Choosing a window function, frame, offset or operand by branching in the
+outer window selector fails capture. A branch with no row expression to
+carry its check also fails capture.
+
+Use `query`, `order_by`, `skip` and `take` on the results as usual. SQL providers
+use `OVER` and document providers use `$setWindowFields` for supported
+[window operations](PROVIDERS.md#conformance-matrix).
 
 ## Joins and relationships
 

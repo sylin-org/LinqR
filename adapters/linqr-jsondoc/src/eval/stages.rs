@@ -41,6 +41,33 @@ pub(super) fn sum_add(acc: &mut Option<JVal>, val: JVal) -> Result<(), StorageEr
     Ok(())
 }
 
+fn window_mean(frame: &[JVal]) -> Result<JVal, StorageError> {
+    let mut values = frame.iter().filter(|v| !v.is_null_or_missing()).peekable();
+    let Some(first) = values.peek() else {
+        return Ok(JVal::Null);
+    };
+    // The document compiler widens integers to Decimal. Keep their sum
+    // exact until division, even beyond the 53-bit precision of a double.
+    if !matches!(first, JVal::F64(_)) {
+        let mut sum = None;
+        let mut count = 0usize;
+        for v in values.clone() {
+            sum_add(&mut sum, v.clone())?;
+            count += 1;
+        }
+        if let Some(total) = sum.as_ref().and_then(JVal::as_f64) {
+            return Ok(JVal::F64(total / count as f64));
+        }
+    }
+    // Even if an intermediate total is out of range, the mean can be finite.
+    let mut avg = linqr::ir::AggregateAcc::Avg(Default::default());
+    for value in values {
+        let x = value.as_f64().ok_or(EvalError::ArithmeticOverflow)?;
+        avg.step_scalar(Scalar::F64(linqr_store::Real(x)))?;
+    }
+    scalar_to_jval(&avg.finish()?)
+}
+
 // Preserve the native document expression evaluator while sharing row demand.
 pub(super) fn run_stages(
     mut stages: &[DocVal],
@@ -512,39 +539,7 @@ pub(super) fn run_stages(
                             }
                             for i in 0..n {
                                 let range = frame_slice(i, n, start_b, end_b);
-                                let mut count = 0u64;
-                                let mut acc_f64 = 0.0f64;
-                                let mut mean_f64 = 0.0f64;
-                                let mut acc_dec: Option<JVal> = None;
-                                let mut is_float = false;
-                                for v in &evald[range] {
-                                    if v.is_null_or_missing() {
-                                        continue;
-                                    }
-                                    count += 1;
-                                    if matches!(v, JVal::F64(_)) {
-                                        is_float = true;
-                                    }
-                                    if let Some(x) = v.as_f64() {
-                                        acc_f64 += x;
-                                        mean_f64 += (x - mean_f64) / (count as f64);
-                                    }
-                                    if !is_float {
-                                        sum_add(&mut acc_dec, v.clone())?;
-                                    }
-                                }
-                                if count == 0 {
-                                    vals.push(JVal::Null);
-                                } else if !is_float
-                                    && let Some(sum_val) = acc_dec
-                                    && let Some(sum_f) = sum_val.as_f64()
-                                {
-                                    vals.push(JVal::F64(sum_f / (count as f64)));
-                                } else if acc_f64.is_finite() {
-                                    vals.push(JVal::F64(acc_f64 / (count as f64)));
-                                } else {
-                                    vals.push(JVal::F64(mean_f64));
-                                }
+                                vals.push(window_mean(&evald[range])?);
                             }
                         } else {
                             return Err(StorageError::engine(format!(

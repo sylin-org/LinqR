@@ -6,6 +6,51 @@ pub(crate) fn analytic<D: ConformanceTarget>(
     outcomes: &mut Vec<TckOutcome>,
     seed: &[Product],
 ) {
+    // A shared capture error can fool every provider. Pin the answers before
+    // comparing the unfused and fused plans with the driver's result.
+    {
+        let rows = [1, 2, 3].map(|id| Product {
+            id,
+            tenant_id: if id == 3 { 2 } else { 3 },
+            available: id != 2,
+            ..seed[0].clone()
+        });
+        let plan = Product::plan()
+            .window()
+            .order_by(|p| p.id)
+            .select(|w| {
+                let chosen = w.value(|p| if p.available { p.tenant_id } else { p.id });
+                (
+                    w.id,
+                    w.available,
+                    w.lag(w.tenant_id, 1),
+                    w.lag(w.id, 1),
+                    w.lag(chosen, 1),
+                    w.running_sum(w.id),
+                    w.partition().sum(w.id),
+                )
+            })
+            .select(|r| (r.0, if r.1.is_true() { r.2 } else { r.3 }, r.4, r.5, r.6))
+            .order_by(|r| r.0);
+        assert_eq!(
+            plan.on(&rows[..]).all().unwrap(),
+            [
+                (1, None, None, 1, 6),
+                (2, Some(1), Some(3), 3, 6),
+                (3, Some(3), Some(2), 6, 6),
+            ]
+        );
+        check_projected(
+            driver,
+            outcomes,
+            &rows,
+            "analytic_choice_and_unsigned_totals",
+            CapabilityTag::AnalyticWindow,
+            &plan,
+            OrderState::TotalOrder,
+        );
+    }
+
     // 1. Partitioned `row_number`, `lag`, `lead`, and running aggregates over a tie-free order.
     {
         let plan_c = Product::plan()

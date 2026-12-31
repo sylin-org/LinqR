@@ -268,6 +268,14 @@ PostgreSQL reads also accept `SMALLINT` and `INTEGER` for integer columns and co
 Stored unsigned fields and bound values must fit `BIGINT`. Unsigned arithmetic and sums
 use `NUMERIC` intermediates and check the full `u64` result range. For example, adding
 two rows of 6,000,000,000,000,000,000 returns 12,000,000,000,000,000,000.
+
+PostgreSQL checks running and full-partition `Decimal` window sums after
+each addition. A later subtraction cannot erase an earlier overflow.
+Other `Decimal` sum frames return `StorageError::Unsupported` on a native
+read. For those frames, use an explicit candidate budget with `locally`
+on a single dataset if local completion is appropriate. Nullable Boolean
+minima and maxima ignore nulls and return null for an empty or all-null frame.
+
 Timestamps represent UTC instants at microsecond
 precision. Infinite dates and times and values outside the shared finite range return
 `StorageError::Value`.

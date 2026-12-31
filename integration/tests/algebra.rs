@@ -2832,6 +2832,36 @@ fn proptest_analytic_window_oracles_agree() {
         parquet.replace_named("products", &rows).unwrap();
         redb.replace_named("products", &rows).unwrap();
 
+        // Decide on the current row, then contrast that with deciding on
+        // the input to lag. Compute the answers without using a LinqR plan.
+        let ambiguous = Product::plan().window().order_by(|p| p.id).select(|w| {
+            (w.id, if w.available { w.lag(w.price, 1) } else { w.lag(w.price + 10, 1) })
+        });
+        prop_assert_eq!(ambiguous.capture_error(), Some(linqr::CaptureError::InvalidOperands));
+        let choices = Product::plan().window().order_by(|p| p.id).select(|w| {
+            let price = w.value(|p| if p.available { p.price } else { p.price + 10 });
+            (w.id, w.available, w.lag(w.price, 1), w.lag(w.price + 10, 1),
+                w.lag(price, 1), w.running_sum(w.id), w.partition().sum(w.id))
+        }).select(|r| (r.0, if r.1.is_true() { r.2 } else { r.3 }, r.4, r.5, r.6))
+            .order_by(|r| r.0);
+        let explicit = Product::plan().window().order_by(q!(|p| p.id)).select(|w| {
+            let price = w.value(q!(|p| if p.available { p.price } else { p.price + 10 }));
+            (w.id, w.available, w.lag(w.price, 1), w.lag(w.value(q!(|p| p.price + 10)), 1),
+                w.lag(price, 1), w.running_sum(w.id), w.partition().sum(w.id))
+        }).select(q!(|r| (r.0, if r.1 { r.2 } else { r.3 }, r.4, r.5, r.6)))
+            .order_by(q!(|r| r.0));
+        let total = rows.iter().map(|p| p.id).sum::<u64>();
+        let mut running = 0;
+        let answers: Vec<_> = rows.iter().enumerate().map(|(i, p)| {
+            let prev = i.checked_sub(1).map(|j| &rows[j]);
+            running += p.id;
+            (p.id, prev.map(|v| if p.available { v.price } else { v.price + 10 }),
+                prev.map(|v| if v.available { v.price } else { v.price + 10 }), running, total)
+        }).collect();
+        prop_assert_eq!(choices.on(&rows).all().unwrap(), answers.clone());
+        prop_assert_eq!(explicit.on(sq).all().unwrap(), answers.clone());
+        prop_assert_eq!(choices.on(jd).all().unwrap(), answers.clone());
+
         let p_c = Product::plan()
             .window_by(|p| p.category)
             .order_by(|p| (p.price, p.id))
@@ -2890,17 +2920,19 @@ fn proptest_analytic_window_oracles_agree() {
 
         if let Some(pg_fix) = &pg {
             let ds = pg_fix.load(0, &rows).unwrap();
-            let (pg_win, pg_rank) = rt.block_on(async {
+            let (pg_win, pg_rank, pg_choices) = rt.block_on(async {
                 let a = p_c.on(&ds).all().await.unwrap();
                 let b = rank_plan.on(&ds).all().await.unwrap();
-                (a, b)
+                (a, b, explicit.on(&ds).all().await.unwrap())
             });
+            prop_assert_eq!(pg_choices, answers.clone());
             prop_assert_eq!(pg_win, expected.clone());
             prop_assert_eq!(pg_rank, expected_rank.clone());
         }
 
         if let Some(m_fix) = &mongo {
             let ds = m_fix.load(&rows).unwrap();
+            prop_assert_eq!(choices.on(&ds).all().unwrap(), answers);
             prop_assert_eq!(p_c.on(&ds).all().unwrap(), expected);
             prop_assert_eq!(rank_plan.on(&ds).all().unwrap(), expected_rank);
         }

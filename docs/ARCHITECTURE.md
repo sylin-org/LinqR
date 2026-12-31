@@ -233,6 +233,20 @@ share the exact struct name without leaking `*Proj` wrapper types.
 | `Vector(u16)` | `Vector(VectorData)` | `linqr::Vector<N>` (`1 <= N <= 65535`, finite `f32`, `-0.0 == 0.0`, exact `l2_distance`, `cosine_distance`, `inner_product`) |
 | `Sym` | `Sym` | unit enums with `#[derive(Queryable)]` (ordered by declaration position) |
 
+### Which row owns a window decision?
+
+The [window selector](../core/linqr/src/window.rs) captures a fixed window
+operation for each result. Every replay must agree on the operator, frame,
+offset and interned operand. Only row expressions enter the decision diagram.
+An input selector passed to `w.value` has its own capture. A later projection
+can branch on the completed results. This distinction keeps a decision on
+the current row from moving to the row read by `lag`.
+
+In PostgreSQL, the select that reads the partition computes the sums.
+A following projection checks the resulting column values. Full-partition
+Decimal sums retain a running total for the evaluation fence to check before
+a later filter or limit can discard any rows.
+
 ### What a predicate tells its consumers
 
 The [expression model](../core/linqr/src/ir/mod.rs) owns operand order, null

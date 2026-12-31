@@ -6,6 +6,110 @@ use linqr::prelude::*;
 use linqr_fixture::*;
 use std::cell::Cell;
 
+#[test]
+fn analytic_replay_cannot_change_the_window_or_move_the_choice_inside_it() {
+    use linqr::CaptureError;
+    let window = || Product::plan().window().order_by(|p| p.id);
+    let invalid = Some(CaptureError::InvalidOperands);
+    assert_eq!(
+        window()
+            .select(|w| (
+                w.id,
+                if w.available {
+                    w.running_count()
+                } else {
+                    w.partition().count()
+                }
+            ))
+            .capture_error(),
+        invalid
+    );
+    assert_eq!(
+        window()
+            .select(|w| (
+                w.id,
+                (
+                    w.rank(),
+                    if w.available {
+                        w.lag(w.price, 1)
+                    } else {
+                        w.lag(w.price + 10, 1)
+                    }
+                )
+            ))
+            .capture_error(),
+        invalid
+    );
+    assert_eq!(
+        window()
+            .select(|w| { (w.id, w.lag(w.price, if w.available { 1 } else { 2 })) })
+            .capture_error(),
+        invalid
+    );
+    assert_eq!(
+        window()
+            .select(|w| {
+                (
+                    w.id,
+                    if w.available {
+                        w.rank()
+                    } else {
+                        w.dense_rank()
+                    },
+                )
+            })
+            .capture_error(),
+        invalid
+    );
+
+    // A checked condition with identical outcomes still has to run. With
+    // no row expression to carry it the plan must be refused.
+    assert_eq!(
+        window()
+            .select(|w| {
+                let _checked = 1 / (w.price - 400) > 0;
+                w.running_count()
+            })
+            .capture_error(),
+        invalid
+    );
+    assert_eq!(
+        window()
+            .select(|w| {
+                let _checked = 1 / (w.price - 400) > 0;
+                (w.running_count(), w.id)
+            })
+            .on(&sample_rows())
+            .all(),
+        Err(EvalError::DivisionByZero)
+    );
+}
+
+#[test]
+fn a_lagged_choice_and_a_choice_between_lags_use_different_rows() {
+    let rows = vec![(1_i64, true, 3_i64), (2, false, 3), (3, true, 2)];
+    let window = || <(i64, bool, i64)>::plan().window().order_by(|s| s.0);
+    let plan = window()
+        .select(|w| {
+            let chosen = w.value(|s| if s.1.is_true() { s.2 } else { s.0 });
+            (w.0, w.1, w.lag(w.2, 1), w.lag(w.0, 1), w.lag(chosen, 1))
+        })
+        .select(|r| (r.0, if r.1.is_true() { r.2 } else { r.3 }, r.4));
+    let explicit = window()
+        .select(|w| {
+            let chosen = w.value(q!(|s| if s.1 { s.2 } else { s.0 }));
+            (w.0, w.1, w.lag(w.2, 1), w.lag(w.0, 1), w.lag(chosen, 1))
+        })
+        .select(q!(|r| (r.0, if r.1 { r.2 } else { r.3 }, r.4)));
+    let expected = vec![
+        (1, None, None),
+        (2, Some(1), Some(3)),
+        (3, Some(3), Some(2)),
+    ];
+    assert_eq!(plan.on(&rows).all().unwrap(), expected);
+    assert_eq!(explicit.on(&rows).all().unwrap(), expected);
+}
+
 fn sample_rows() -> Vec<Product> {
     vec![
         Product {

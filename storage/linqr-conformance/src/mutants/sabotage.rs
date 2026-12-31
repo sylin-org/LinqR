@@ -512,6 +512,27 @@ pub(super) fn flip_duration_sign(scalar: &mut Scalar) {
     }
 }
 
+/// Simulate a checked sum accidentally evaluated inside a one-row subquery.
+pub(super) fn isolate_unsigned_window(t: &mut PhysicalTemplate) {
+    for seg in &mut t.groups {
+        if let SegmentOp::Analytic(spec) = &mut seg.op {
+            for slot in &mut spec.slots {
+                if let linqr::ir::AnalyticSlot::Window(linqr::ir::WindowOp::Sum {
+                    total: linqr::ir::ValueKind::U64,
+                    frame,
+                    ..
+                }) = slot
+                {
+                    *frame = linqr::WindowFrame::rows(
+                        linqr::FrameBound::CurrentRow,
+                        linqr::FrameBound::CurrentRow,
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Drops partition keys and widens sliding frames on analytic window segments.
 pub(super) fn sabotage_analytic_window(t: &mut PhysicalTemplate) {
     for seg in &mut t.groups {
