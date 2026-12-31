@@ -652,6 +652,9 @@ are refused. If errors may contain sensitive values, configure
 
 `#[rules]` on an `impl Entity` block lowers methods across `&T`, unadorned closures and `q!`,
 and harvests `#[must]` / `#[should]` doc-comments into `Entity::declared_policy()?`.
+Bare attributes use the method name as the code. For a code that survives method
+renames use `#[must("CAPACITY")]` or `#[should("SIZE", "Split large tickets")]`.
+An explicit description takes precedence over doc comments, then `Rule CODE`.
 Use `T: DeclaredPolicy` for generic retrieval. A named struct can opt into an empty
 declaration with `#[linqr(no_policy)]` instead of declaring invariants. For an
 independent set of checks, start with `Policy::<T>::new()`. `Policy<T>`

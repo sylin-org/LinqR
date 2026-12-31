@@ -2,6 +2,7 @@
 
 use proc_macro2::{Group, Ident, TokenStream as Tokens, TokenTree};
 use quote::{ToTokens, format_ident, quote};
+use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream};
 use syn::visit_mut::{self, VisitMut};
 use syn::{
@@ -169,7 +170,14 @@ fn expand_impl(mut item: ItemImpl) -> syn::Result<Tokens> {
                         "#[must(..)] and #[should(..)] require a zero-argument `&self -> bool` rule method",
                     ));
                 }
-                let spec: RuleSpec = attr.parse_args()?;
+                let spec = if matches!(&attr.meta, Meta::Path(_)) {
+                    RuleSpec {
+                        code: LitStr::new(&sig.ident.unraw().to_string(), sig.ident.span()),
+                        description: None,
+                    }
+                } else {
+                    attr.parse_args::<RuleSpec>()?
+                };
                 let code = spec.code;
                 let desc = spec
                     .description

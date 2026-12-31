@@ -188,7 +188,7 @@ On vectors whose elements implement `Ord`, call `LinqSource::max(&tickets, |t| t
 | `T::rule` | Name a reusable condition. Bind with `waiting.on(source)` or lend `waiting.test()` to a predicate slot. | `let waiting = Ticket::rule(\|t\| t.open && t.assignee.is_none());` |
 | `except(&other)` | Keep rows accepted by this filter and rejected by the other. | `let newly_eligible = after.except(&before).count();` |
 | `Rule::matches`, `Delta::matching` | Evaluate a `Rule<T>` on one row or classify `(before, after)` into a `Delta`. | `Delta::matching(&active, Some(&old), Some(&new))?` |
-| `#[rules]` with `#[must]` and `#[should]` | Collect required (`Must`) and advisory (`Warn`) checks. Slice with `policy.only(severity)`. | `let policy = Ticket::declared_policy()?;` |
+| `#[rules]` with `#[must]` and `#[should]` | Use method names as codes or supply a code and optional description. Slice with `policy.only(severity)`. | `let policy = Ticket::declared_policy()?;` |
 | `policy.rule(code)` | Borrow the condition that passes a named check. A missing code gives `None`. | `policy.rule("size").map(\|rule\| rule.failing())` |
 | `passing` / `failing` | Select rows meeting all required checks or failing at least one. | `tickets.query(policy.failing().test()).count()?` |
 | `validate` / `validate_batch` | Accept the original input or return it with violations or an evaluation error. | `policy.validate(ticket)?` |

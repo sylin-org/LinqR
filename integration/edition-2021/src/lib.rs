@@ -38,3 +38,28 @@ impl Repeated {
         self.points > 0
     }
 }
+
+#[rules]
+impl Estimate {
+    /// Points must be positive.
+    #[must]
+    pub fn positive(&self) -> bool {
+        self.points > 0
+    }
+
+    #[should]
+    pub fn sized(&self) -> bool {
+        self.points <= 8
+    }
+
+    /// Explicit text takes precedence.
+    #[should("TARGET", "Aim for five")]
+    pub fn target(&self) -> bool {
+        self.points == 5
+    }
+}
+
+#[derive(Queryable)]
+pub struct Estimate {
+    pub points: i64,
+}

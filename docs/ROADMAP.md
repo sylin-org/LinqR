@@ -188,7 +188,7 @@ driver. Broader version and provider coverage remains part of the
   Both legacy `policy()` constructors are deprecated. Replace the blanket
   constructor with `Policy::<T>::new()` and the generated inherent constructor
   with `T::declared_policy()?`. The latter legacy constructor still panics on
-  invalid declarations.
+  invalid declarations. Bare `#[must]` and `#[should]` use method-name codes.
 
 - Array element definitions used to lose column notes, and projection schemas
   alone could not identify the source of a renamed field. Elements retain their
