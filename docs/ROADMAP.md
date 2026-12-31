@@ -1,12 +1,64 @@
 # Implementation roadmap
 
-This document tracks what has landed in [LinqR:Prelude](../VISION.md#prelude), what remains open before `1.0.0`, and the verification gaps we want to close. For the current implementation, see [Architecture](ARCHITECTURE.md), [Query reference](QUERY.md), and the [provider matrix](PROVIDERS.md#conformance-matrix).
+## M14 priorities
 
-[Shipped milestones](#shipped-milestones) · [Execution and integration](#execution-and-integration) · [M10 consumer design](#m10--rules-questions-and-answers) · [M11 discovery](#m110--name-what-travels) · [M12 documentation](#m120--public-documentation) · [Path to 1.0.0](#path-to-100) · [Open core questions](#core) · [Live subscriptions](#live-subscriptions) · [Adapters](#adapters) · [Known verification gaps](#known-verification-gaps)
+[Implemented work](#shipped-milestones) · [Deferred work](#deferred-work) · [Known verification gaps](#known-verification-gaps) · [Path to 1.0.0](#path-to-100)
 
-The [quicksheet](QUICKSHEET.md) is the working API baseline as of
-[M12.4](#m124--one-predicate-vocabulary). Keep that surface steady during
-adoption. Earlier milestones include migration examples and superseded syntax.
+Use the [quicksheet](QUICKSHEET.md) as the working API during [Prelude](../VISION.md#prelude).
+Earlier milestones record design choices and migrations. The [query reference](QUERY.md)
+and [provider matrix](PROVIDERS.md#conformance-matrix) describe what callers can rely on.
+
+### M14.1 Result order and pagination
+
+**Implemented.** A report counts observations by site and sensor. Several
+sensors have the same count, and some readings have no sensor. Ordering by
+count, site and sensor lets the reader page through every group exactly once
+on unchanged input.
+
+Storage used to require unique entity keys for every cursor. It now asks
+for that guarantee only when the page relies on it. A complete group key
+identifies each summary even if the observations repeat. A count alone or
+a partial group key still fails. The [call and cursor format](QUERY.md#order-windows-and-keyset-pagination)
+stay the same.
+
+[Generated reports](../integration/tests/algebra.rs) compare both frontends
+with independently ordered pages. [History tests](../adapters/linqr-sqlite/tests/history.rs)
+cover hidden keys, permissions and candidate limits. [Provider certification](PROVIDERS.md#conformance-matrix)
+checks that a resumed page filters the completed groups and respects null order.
+
+### M14.2 Bounded local execution conformance
+
+**Next.** Move the [SQLite boundary cases](../adapters/linqr-sqlite/tests/local.rs)
+into shared certification for providers that support [local completion](PROVIDERS.md#bounded-local-completion).
+Keep separate evidence for native and budgeted runs. Check zero, exact and
+exceeded allowances, early termination, cancellation, opaque fields, first
+errors and the rows already delivered on failure. Compare the explanation
+with measured candidates and results. Without a budget, unsupported operations
+must still fail. The store must enforce every mandatory scope before transfer.
+
+### M14.3 Streaming resource benchmarks
+
+Extend the [resource tests](../integration/tests/resource_limits.rs) with
+reproducible multi-GB workloads. Vary row width, group cardinality and ordering.
+Measure time to first row, peak retained memory, bytes transferred and work
+after an early drop. Compare streaming with buffering for sorts, groups and
+exact totals. A candidate count alone cannot bound the bytes in a row.
+
+### M14.4 Provider parity
+
+Use [measured refusals](PROVIDERS.md#conformance-matrix) and real workloads
+to choose the next operation. Candidates include exact decimal division,
+checked SQLx SQLite expressions and aggregates, Unicode case folding and
+analytic windows. Require matching answers and first errors before claiming
+support. Extend live coverage to sharded MongoDB and non-x86 targets.
+
+### M14.5 Upgrade compatibility
+
+Build a small downstream application and an external adapter against a released
+baseline. Change only dependency versions and rerun them against the candidate.
+Compare results, order, errors, cursor behavior, observed work, permitted
+reads and stored schema compatibility. Record intentional changes here during
+Prelude. Use that evidence to decide which [contracts can be frozen](#path-to-100).
 
 ## Invariant hardening
 
@@ -32,7 +84,7 @@ adoption. Earlier milestones include migration examples and superseded syntax.
 - `Date::start()` now returns `Option<Timestamp>`. Handle `None` for midnight outside the microsecond range. Wire timestamps apply the offset before checking this range.
 - A failed measure update preserves the previous snapshot. A keyed view that loses its baseline retains its revision floor. Start a new view to change streams.
 
-- History inputs now preserve secondary ordering and refuse seeks on repeated keys. Mark other such datasets with `without_unique_keys()`.
+- History inputs preserve secondary ordering and refuse seeks that depend on a unique entity key. Mark other such datasets with `without_unique_keys()`.
 - Parquet `clear` and `clear_named` now return `Result`. Propagate deletion failures with `?`.
 - Parquet clear and replacement could delete or overwrite a file behind a registration. They now refuse on a collision. Call `unregister_named(name)` to expose the managed dataset before deliberately changing it.
 - Qdrant refuses mandatory filters it cannot send exactly. Only authorized internal hosts may opt into `allow_host_scope_filtering()`. Approximate ranking could consume a limit before a local mandatory check. Such queries now scroll and apply scope before ranking.
@@ -1330,19 +1382,21 @@ During [LinqR:Prelude](../VISION.md#prelude), APIs and storage mappings may chan
 2. Stabilizing `linqr-store`'s `PhysicalTemplate`, `DriverBase`/`SyncDriver`/`AsyncDriver`, and five compiler families (`sql`, `doc`, `columnar`, `kv`, `vector`); `linqr-conformance` and `linqr-fixture` are now publishable for out-of-tree adapter certification.
 3. Closing the live-database and resource-limit verification gaps below across supported PostgreSQL, MongoDB, and Qdrant versions.
 
-## Core
+## Deferred work
 
-These open questions will be prioritized as concrete workloads require them:
+### Core
 
-| Question | Evidence needed |
-| --- | --- |
-| How can capture stay cheap on small inputs? | Measure fresh and saved predicates over nullable fields and text alongside the [native loop](VERIFICATION.md#the-open-tickets-benchmark). A reused closure site must observe current values. |
-| Which combinations of fields establish a unique order after projection and grouping? | Composite `#[linqr(key)]` establishes entity sort and `seek_after` uniqueness; extend proof coverage to projected and grouped shapes across consecutive pages with ties and missing values. |
-| How should queries over group members and related rows compose? | Per-group Top-K windows (`group_by(..).top`/`bottom`/`order_by(..).skip(..).take(..)`), row-preserving analytic windows (`.window()` / `.window_by(..)`), correlated semi-joins, and non-equijoin inner/left outer joins are implemented and certified across all tiers. |
-| Which field types merit a portable representation? | `#[linqr(transparent)]` newtypes, homogeneous `Vec<T>` (`T: ArrayElem`) array columns, and signed microsecond `Duration` columns with checked temporal arithmetic are implemented and certified across SQL, document, columnar, KV, and vector engines. |
-| Which collection queries can yield earlier? | Compare time to first row and retained memory for incremental traversal, owned sets, and maps while preserving the first observable error on short reads. |
+Grouping, analytic windows, related-row predicates, arrays, transparent types
+and durations have [implementation records](#shipped-milestones). Keep these
+two performance questions open until measurements justify a change.
 
-## Live subscriptions
+- Compare fresh and saved predicates over small nullable and text inputs with
+  a [native loop](VERIFICATION.md#the-open-tickets-benchmark). A reused closure
+  site must observe current bindings.
+- Compare time to first row and retained memory for incremental traversal,
+  owned sets and maps. Preserve the first observable error on short reads.
+
+### Live subscriptions
 
 [Stream state and capture](../adapters/linqr-stream/README.md#attach-the-latest-state)
 now cover two cases that used to require caller-managed state. `with_signal`
@@ -1365,12 +1419,13 @@ acquisition costs. Neither rule belongs in the library.
   update time and peak memory. Keep one reconciliation state per subscription.
 - **Keep the [key-only projection control](VERIFICATION.md#wire-ablation-study) experimental.** Verify composite keys, veils, denied fields, key changes, and fallible projections before generalizing the shortcut.
 
-## Adapters
+### Adapters
 
-- Exact arithmetic: extend provider support for decimal division only where exact quotients, division by zero, inexact results, and overflow stay distinct, and benchmark ordered reductions on large groups before changing execution strategies.
-- Relational plans: compare index advice against actual query plans under repeated sorts, windows, and declaration-ordered enums, and check when a mapped column should vary between two bindings of the same Rust entity.
-- Documents: measure index use for expressions and enum ordering, extend replica-set coverage (`rs0` and non-default collations are verified) to sharded clusters, and require a stable unique order before comparing paged results.
-- Validation: evaluate a bridge for the Rust `validator` crate that keeps rule definitions, severities, and field paths in one policy.
+Measure ordered reductions on large groups before changing execution
+strategies. Compare index advice with actual plans for repeated sorts, windows,
+enum ordering and document expressions. Revisit per-binding column mappings
+or a `validator` bridge when a workload demonstrates the need. Track gaps in
+existing provider behavior under [M14.4](#m144-provider-parity).
 
 <a id="8-horizon"></a>
 See [M8](#m8--thin-adapters) for the comparison of planned and observed work.
@@ -1379,8 +1434,8 @@ See [M8](#m8--thin-adapters) for the comparison of planned and observed work.
 
 | Area | Next check |
 | --- | --- |
-| Live databases | CI requires live Qdrant, PostgreSQL 17 with `pgvector`, and MongoDB 9.0; local/release runs also verify PostgreSQL 16, MongoDB `rs0` replica sets, and non-default collations. Remaining work: sharded MongoDB clusters and non-x86 architectures. |
-| Resource limits | Wide 64-column entities, 10,000-group aggregations, 10,000-row analytic windows, and tight-pool mid-wait cancellation are verified; remaining work covers multi-GB out-of-core streaming benchmarks. |
+| Live databases | The [workflow](../.github/workflows/ci.yml) defines the required services. Replica sets and non-default collations have separate coverage. Sharding and non-x86 execution remain open under [M14.4](#m144-provider-parity). |
+| Resource limits | [Wide rows, large groups, windows and cancellation](../integration/tests/resource_limits.rs) have tests. Multi-GB measurements remain open under [M14.3](#m143-streaming-resource-benchmarks). |
 | Optimizations | Test proposed caches against updates and changed parameter bindings. Cross-run totals require an immutable snapshot or an explicit version contract. |
 | Portability | Reuse the same datasets across execution modes, comparing values, ordering, and first observable error. |
 

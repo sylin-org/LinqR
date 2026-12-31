@@ -291,7 +291,7 @@ where
     SqliteDriver<F>: DriverBase,
 {
     /// Query entity columns using the driver's ordinary execution family.
-    /// Observations may repeat an entity key. Secondary sort terms matter and keyset paging is refused.
+    /// Observations may repeat an entity key. Only seeks with an independent group key are valid.
     pub fn table(&self) -> Table<'static, SqliteDriver<F>, T> {
         Table::named(self.driver.clone(), self.name.clone()).without_unique_keys()
     }

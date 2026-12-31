@@ -499,6 +499,7 @@ MongoDB (sync and async) and Qdrant run against live servers.
 | `CountAndCheckedSum` |  | verified | refused | verified | verified | verified | verified | verified | verified | verified |
 | `WholeQueryExtremesAndAvg` |  | verified | refused | verified | verified | verified | verified | verified | verified | verified |
 | `GroupByAggregate` |  | verified | refused | verified | verified | verified | verified | verified | verified | verified |
+| `GroupedSeek` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
 | `MultiBlockStageBarrier` |  | verified | refused | verified | verified | verified | verified | verified | verified | verified |
 | `StringContains` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
 | `StringEndsWith` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |

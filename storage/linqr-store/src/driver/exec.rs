@@ -169,7 +169,7 @@ pub(super) trait Input<D: DriverBase, T: Queryable>: Clone {
 impl<D: DriverBase> StoreJoin<'_, D> {
     fn with_plan<T: Queryable>(mut self, plan: &LogicalPlan<T>) -> Self {
         let relation = Arc::make_mut(&mut self.relation);
-        if !plan.cursor_keys().is_empty() {
+        if plan.cursor_requires_entity_key() {
             relation.meta_mut().seek = Some(seek_key(relation));
         }
         relation.push_plan(plan);
@@ -210,7 +210,7 @@ impl<D: DriverBase, T: Queryable> Input<D, T> for StoreJoin<'_, D> {
         }
         let (template, params, mut bindings) =
             lower_dataset(&self.relation, plan, fetch, D::ASSUME_UNIQUE_KEYS)?;
-        if !plan.cursor_keys().is_empty() {
+        if plan.cursor_requires_entity_key() {
             bindings[0].seek = Some(seek_key(&self.relation));
         }
         let (driver, names) = self.bind_inputs(bindings)?;

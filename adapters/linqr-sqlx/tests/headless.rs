@@ -110,6 +110,7 @@ fn certify(fail: bool) -> anyhow::Result<()> {
             CapabilityTag::CaseFold,
             CapabilityTag::CheckedSum,
             CapabilityTag::GroupByAggregate,
+            CapabilityTag::GroupedSeek,
             CapabilityTag::TextPattern,
         ] {
             assert!(local.verified_capabilities.contains(&cap), "{cap:?}");
@@ -338,9 +339,21 @@ async fn sqlite_seeks_check_the_current_binding_on_pools_and_transactions() -> a
             Err(SeekError::Source(e)) if e.is_refusal())
         );
     }
+    let report = Sample::plan()
+        .group_by(|r| r.value)
+        .select(|g| (g.key(), g.count()))
+        .order_by(|r| r.0);
+    let first = report.on(&history).seek_after(None, 1).await?;
+    assert_eq!(first.items, [(1, 1)]);
     let mut tx = pool.begin().await?;
     let tx_db = SqlxSqlite::tx(&mut tx);
     let named = tx_db.table_named::<Sample>("history");
+    let last = report
+        .on(&named)
+        .seek_after(first.next_cursor.as_ref(), 1)
+        .await?;
+    assert_eq!(last.items, [(2, 1)]);
+    assert!(!last.has_more);
     assert!(matches!(named.order_by(|r| r.id).seek_after(None, 1).await,
         Err(SeekError::Source(e)) if e.is_refusal()));
     tx.rollback().await?;

@@ -191,7 +191,8 @@ impl<D, T: Queryable> Dataset<'_, D, T, Open> {
         })
     }
 
-    /// Retain secondary sort keys and refuse keyset pagination on repeated observations.
+    /// Retain secondary sort keys and refuse seeks that rely on unique entity keys.
+    /// A complete group key still identifies each group.
     pub fn without_unique_keys(mut self) -> Self {
         self.input.relation =
             Arc::new(Arc::unwrap_or_clone(self.input.relation).without_unique_keys());

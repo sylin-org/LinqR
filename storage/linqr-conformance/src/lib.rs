@@ -182,6 +182,8 @@ capabilities! {
     UnsignedAndFloatArith,
     /// Ordering on `Option<T>` (`None` first in `Asc`, last in `Desc`) and stateless `seek_after` keyset pagination.
     OptionOrder,
+    /// Consecutive keyset pages ordered by a measure and a complete nullable composite group key.
+    GroupedSeek,
     /// Multi-column equijoin (`a.k1 == b.k1 && a.k2 == b.k2`) and `left_join` preserving unmatched left rows with `None` right columns.
     CompositeAndLeftJoin,
     /// Fixed-dimension `Vector<N>` storage, equality, and exact `l2_distance`, `cosine_distance`, and `inner_product` with pre-filtering.

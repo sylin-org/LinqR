@@ -9,7 +9,7 @@
 use crate::entity::{DecodeError, FromRow, Queryable, SymVal};
 use crate::ir::{
     CmpOp, EnumMeta, EvalError, ExprId, ExprNode, FieldId, LogicalPlan, LogicalStage, OrderState,
-    Plan, PlanArena, Real, Scalar, SortDir, SortSpec, ValueKind, ValueType,
+    Plan, PlanArena, Real, Scalar, SortDir, SortSpec, UniqueDomain, ValueKind, ValueType,
 };
 use crate::value::Decimal;
 use std::convert::Infallible;
@@ -784,7 +784,7 @@ impl<T: Queryable> LogicalPlan<T> {
         let stages = self.stages();
 
         let src_arena = self.arena();
-        let eff = self.effective_order(OrderState::UnorderedBag);
+        let (eff, domain) = self.order_with_domain(OrderState::UnorderedBag);
         if eff.keys.is_empty() {
             return Err(SeekError::RequiresOrderBy);
         }
@@ -822,22 +822,23 @@ impl<T: Queryable> LogicalPlan<T> {
             })
             .collect();
 
-        let has_group = self.has_group();
+        // Only entity rows can borrow an implicit tie-breaker from the source.
+        // Group keys must be covered by the actual order in this generation.
         if !eff.keys_unique {
-            if !has_group && !T::KEY.is_empty() {
-                for &pk in T::KEY {
-                    let expr = data.arena.intern(ExprNode::Field(pk));
-                    if !effective_keys.iter().any(|k| k.expr == expr) {
-                        effective_keys.push(SortSpec {
-                            expr,
-                            dir: SortDir::Asc,
-                        });
-                    }
-                }
-            } else {
+            let UniqueDomain::Entity(key @ [_, ..]) = domain else {
                 return Err(SeekError::RequiresUniqueSortKey);
+            };
+            for &pk in key {
+                let expr = data.arena.intern(ExprNode::Field(pk));
+                if !effective_keys.iter().any(|k| k.expr == expr) {
+                    effective_keys.push(SortSpec {
+                        expr,
+                        dir: SortDir::Asc,
+                    });
+                }
             }
         }
+        data.cursor_requires_entity_key = matches!(domain, UniqueDomain::Entity(_));
 
         if effective_keys.len() > MAX_CURSOR_KEYS {
             return Err(SeekError::InvalidCursor(format!(
@@ -855,7 +856,7 @@ impl<T: Queryable> LogicalPlan<T> {
             .push(LogicalStage::Take(limit.saturating_add(1)));
 
         // 5. Projections: `[out_0..out_{k-1}, key_0..key_{m-1}]`.
-        let mut projections: Vec<ExprId> = if self.projections().is_empty() && !has_group {
+        let mut projections: Vec<ExprId> = if self.projections().is_empty() && !self.has_group() {
             (0..T::LEAVES)
                 .map(|i| data.arena.intern(ExprNode::Field(FieldId(i as u16))))
                 .collect()

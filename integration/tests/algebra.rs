@@ -984,6 +984,29 @@ proptest! {
     }
 }
 
+// A fixed input must yield exactly the independently ordered chunks, including
+// an empty first page. Bound the loop even if a cursor fails to advance.
+fn check_pages<T: std::fmt::Debug + PartialEq>(
+    expected: &[T],
+    size: usize,
+    mut read: impl FnMut(Option<&Cursor>) -> SeekPage<T>,
+) -> Result<(), TestCaseError> {
+    let mut cursor = None;
+    let mut remaining = expected;
+    loop {
+        let page = read(cursor.as_ref());
+        let (chunk, rest) = remaining.split_at(size.min(remaining.len()));
+        prop_assert_eq!(page.items.as_slice(), chunk);
+        prop_assert_eq!(page.has_more, !rest.is_empty());
+        prop_assert_eq!(page.next_cursor.is_some(), page.has_more);
+        if rest.is_empty() {
+            return Ok(());
+        }
+        cursor = page.next_cursor;
+        remaining = rest;
+    }
+}
+
 #[test]
 fn proptest_grouped_and_aggregate_oracle_equivalence() {
     let (parquet, redb) = input_stores();
@@ -1165,6 +1188,36 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
         prop_assert_eq!(&fused_scalars, &sql_scalars);
         prop_assert_eq!(&fused_scalars, &doc_scalars);
 
+        // Repeated composite keys collapse before paging. Counts tie and
+        // missing reviewers sort last in descending order.
+        let mut counts = std::collections::BTreeMap::new();
+        for row in &filtered {
+            *counts.entry((row.done, row.meta.reviewer.clone())).or_insert(0u64) += 1;
+        }
+        let mut expected_pages: Vec<_> = counts.into_iter().collect();
+        expected_pages.sort_by(|((a, x), n), ((b, y), m)| {
+            m.cmp(n).then_with(|| y.cmp(x)).then_with(|| a.cmp(b))
+        });
+        let size = window_take + 1;
+        let pages = base.clone()
+            .group_by(|w| (w.done, w.meta.reviewer))
+            .select(|g| (g.key(), g.count()))
+            .order_by(|r| (r.1.desc(), r.0.1.desc(), r.0.0));
+        let explicit_pages = base_q.clone()
+            .group_by(q!(|w| (w.done, w.meta.reviewer)))
+            .select(|g| (g.key(), g.count()))
+            .order_by(q!(|r| (r.1.desc(), r.0.1.desc(), r.0.0)));
+        prop_assert_eq!(pages.on(slice).all().unwrap(), &expected_pages[..]);
+        check_pages(&expected_pages, size, |cursor| {
+            explicit_pages.on(slice).seek_after(cursor, size).unwrap()
+        })?;
+        check_pages(&expected_pages, size, |cursor| {
+            rt.block_on(async { pages.on(sqlite_tbl).seek_after(cursor, size).await }).unwrap()
+        })?;
+        check_pages(&expected_pages, size, |cursor| {
+            explicit_pages.on(docs).seek_after(cursor, size).unwrap()
+        })?;
+
         let by_reviewer = base
             .clone()
             .group_by(|w| w.meta.reviewer)
@@ -1199,6 +1252,9 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
             }
             prop_assert_eq!(&grouped.on(table).all().unwrap(), &expected_groups);
             prop_assert_eq!(&by_reviewer_q.on(table).all().unwrap(), &expected_reviewers);
+            check_pages(&expected_pages, size, |cursor| {
+                pages.on(table).seek_after(cursor, size).unwrap()
+            })?;
         });
 
         if let Some(pg) = &pg {
@@ -1216,6 +1272,9 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
             }
             prop_assert_eq!(rt.block_on(async { grouped.on(table).all().await }).unwrap(), expected_groups.clone());
             prop_assert_eq!(rt.block_on(async { by_reviewer_q.on(table).all().await }).unwrap(), expected_reviewers.clone());
+            check_pages(&expected_pages, size, |cursor| {
+                rt.block_on(async { explicit_pages.on(table).seek_after(cursor, size).await }).unwrap()
+            })?;
         }
 
         if let Some(scratch) = &scratch {
@@ -1240,6 +1299,9 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
             }
             prop_assert_eq!(grouped.on(mongo).all().unwrap(), expected_groups);
             prop_assert_eq!(by_reviewer_q.on(mongo).all().unwrap(), expected_reviewers);
+            check_pages(&expected_pages, size, |cursor| {
+                pages.on(mongo).seek_after(cursor, size).unwrap()
+            })?;
         }
     });
 }

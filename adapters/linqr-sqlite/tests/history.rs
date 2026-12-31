@@ -344,6 +344,89 @@ async fn repeated_history_keys_keep_secondary_order_and_refuse_seek() -> anyhow:
     Ok(())
 }
 
+#[tokio::test]
+async fn history_pages_complete_groups_with_ties_nulls_and_hidden_keys() -> anyhow::Result<()> {
+    use linqr::guard::GuardedError;
+
+    let db = Sqlite::in_memory()?;
+    let history = db.open_history::<Metric>("readings", Unbounded)?;
+    let reading = |id, label: Option<&str>, value| Metric {
+        id,
+        value,
+        label: label.map(str::to_owned),
+    };
+    history.append(&[
+        reading(2, Some("b"), 6),
+        reading(1, None, 1),
+        reading(1, Some("a"), 4),
+        reading(2, None, 5),
+        reading(1, None, 2),
+        reading(2, Some("a"), 3),
+        reading(1, Some("a"), 7),
+        reading(3, None, 99),
+    ])?;
+    let table = history.table();
+    let report = Metric::plan()
+        .group_by(|m| (m.id, m.label))
+        .select(|g| (g.key(), g.count(), g.value.sum()));
+    let ordered = report.clone().order_by(|r| (r.1.desc(), r.0.0, r.0.1));
+    let sums = ordered.clone().select(|r| r.2);
+    let scoped = table.scoped(|m| m.id <= 2);
+    let permit = Permit::from(Metric::rule(|m| m.id <= 2));
+    let restricted = table.under(&permit);
+    // The scope excludes the eighth row before transfer. Opaque labels force
+    // grouping and pagination into the same local evaluator as other inputs.
+    let local = scoped.locally(7).opaque(&[Metric::F_LABEL]);
+    let small = scoped.locally(6).opaque(&[Metric::F_LABEL]);
+    assert!(matches!(
+        sums.on(&small).seek_after(None, 1).await,
+        Err(SeekError::Source(e)) if e.reason::<linqr_store::CandidateLimit>().is_some()
+    ));
+    let expected = [3, 11, 5, 3, 6];
+    assert_eq!(sums.on(&scoped).all().await?, expected);
+    for size in [1, 2, 3, 5, 6] {
+        let mut cursor = None;
+        for (index, chunk) in expected.chunks(size).enumerate() {
+            let question = sums.seek_after(cursor.as_ref(), size);
+            let page = scoped.ask(&question).await?;
+            assert_eq!(restricted.ask(&question).await?, page);
+            assert_eq!(local.ask(&question).await?, page);
+            assert_eq!(page.items, chunk);
+            let more = (index + 1) * size < expected.len();
+            assert_eq!(page.has_more, more);
+            assert_eq!(page.next_cursor.is_some(), more);
+            cursor = page.next_cursor;
+        }
+    }
+
+    // A scope does not make a partial group key unique. Hiding a key in
+    // the answer does not make its value safe to include in a cursor.
+    let partial = report.order_by(|r| (r.1.desc(), r.0.0));
+    assert!(matches!(
+        partial.on(&scoped).seek_after(None, 1).await,
+        Err(SeekError::RequiresUniqueSortKey)
+    ));
+    let hidden = Permit::new(
+        Metric::rule(|m| m.id <= 2),
+        Guard::allow_unclassified().with(Privacy),
+        (),
+    );
+    assert!(matches!(
+        table.under(&hidden).ask(&sums.seek_after(None, 1)).await,
+        Err(GuardedError::Denied(_))
+    ));
+
+    // The result projection can change after preparing a window. An earlier
+    // entity seek still requires a unique source key even if a group follows.
+    let window = Metric::plan()
+        .order_by(|m| m.value)
+        .prepare_seek(None, 2)?
+        .into_windowed_plan();
+    let grouped = window.group_by(|m| m.id).select(|g| g.key());
+    assert!(matches!(grouped.on(&table).all().await, Err(e) if e.is_refusal()));
+    Ok(())
+}
+
 #[test]
 fn matching_sqlite_affinity_does_not_prove_compatibility() -> anyhow::Result<()> {
     #[derive(Queryable)]

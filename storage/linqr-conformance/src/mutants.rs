@@ -583,7 +583,12 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
     caught(
         "Mutant::HavingDroppingDriver",
         drop_having,
-        &[GroupByAggregate, InnerJoinProjectAndGroup, AnalyticWindow],
+        &[
+            GroupByAggregate,
+            GroupedSeek,
+            InnerJoinProjectAndGroup,
+            AnalyticWindow,
+        ],
         true,
     )?;
     caught(
@@ -803,6 +808,7 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
             GroupByAggregate,
             DistinctStage,
             OptionOrder,
+            GroupedSeek,
         ],
         true,
     )?;

@@ -902,47 +902,38 @@ fn composite_keys_work_across_vec_sqlite_and_jsondoc() {
     assert_eq!(doc_order[0], (2, 10, 5));
     assert_eq!(doc_order[1], (1, 10, 20));
 
-    // 3. Stateless seek_after pages losslessly across duplicate points and duplicate ids
-    let seek_plan = TenantTicket::plan().order_by(|t| t.points);
-    let mut vec_paged = Vec::new();
-    let mut cursor = None;
-    loop {
-        let page = seek_plan.on(&seed).seek_after(cursor.as_ref(), 2).unwrap();
-        vec_paged.extend(page.items);
-        if page.next_cursor.is_none() {
-            break;
+    // Points tie across tenants. Projecting away the tenant must preserve
+    // both the complete tie-breaker and the position encoded in the cursor.
+    let ranked = TenantTicket::plan().order_by(|t| t.points);
+    let visible = TenantTicket::plan()
+        .select(q!(|t| (t.id, t.points)))
+        .order_by(q!(|r| r.1));
+    let mut expected = seed.clone();
+    expected.sort_by_key(|t| (t.points, t.tenant_id, t.id));
+    for size in [1, 2, 3, 4, 5] {
+        let mut cursor = None;
+        for (index, chunk) in expected.chunks(size).enumerate() {
+            let whole = ranked.seek_after(cursor.as_ref(), size);
+            let page = seed.ask(&whole).unwrap();
+            assert_eq!(page.items, chunk);
+            assert_eq!(sql_table.ask(&whole).unwrap(), page);
+            assert_eq!(doc_coll.ask(&whole).unwrap(), page);
+            let projected = visible.seek_after(cursor.as_ref(), size);
+            let rows = seed.ask(&projected).unwrap();
+            assert_eq!(
+                rows.items,
+                chunk.iter().map(|t| (t.id, t.points)).collect::<Vec<_>>()
+            );
+            assert_eq!(sql_table.ask(&projected).unwrap(), rows);
+            assert_eq!(doc_coll.ask(&projected).unwrap(), rows);
+            let more = (index + 1) * size < expected.len();
+            assert_eq!(page.has_more, more);
+            assert_eq!(page.next_cursor.is_some(), more);
+            assert_eq!(rows.has_more, more);
+            assert_eq!(rows.next_cursor, page.next_cursor);
+            cursor = page.next_cursor;
         }
-        cursor = page.next_cursor;
     }
-    let mut sql_paged = Vec::new();
-    let mut cursor = None;
-    loop {
-        let page = seek_plan
-            .on(&sql_table)
-            .seek_after(cursor.as_ref(), 2)
-            .unwrap();
-        sql_paged.extend(page.items);
-        if page.next_cursor.is_none() {
-            break;
-        }
-        cursor = page.next_cursor;
-    }
-    let mut doc_paged = Vec::new();
-    let mut cursor = None;
-    loop {
-        let page = seek_plan
-            .on(&doc_coll)
-            .seek_after(cursor.as_ref(), 2)
-            .unwrap();
-        doc_paged.extend(page.items);
-        if page.next_cursor.is_none() {
-            break;
-        }
-        cursor = page.next_cursor;
-    }
-    assert_eq!(vec_paged.len(), 4);
-    assert_eq!(sql_paged, vec_paged);
-    assert_eq!(doc_paged, vec_paged);
 }
 
 #[test]

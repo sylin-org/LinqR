@@ -61,12 +61,19 @@ pub(crate) fn pagination<D: ConformanceTarget>(
             driver: &D,
             outcomes: &mut Vec<TckOutcome>,
             seed: &[T],
+            capability: CapabilityTag,
             case_name: &'static str,
             plan: Plan<T, Out, M>,
             page_size: usize,
         ) {
             let mut cursor: Option<linqr::Cursor> = None;
+            let mut remaining = seed.len() + 1;
             loop {
+                assert!(
+                    remaining > 0,
+                    "reference cursor did not advance on {case_name}"
+                );
+                remaining -= 1;
                 let mem_page = seed
                     .ask(&plan.seek_after(cursor.as_ref(), page_size))
                     .expect("reference seek_after succeeded");
@@ -81,7 +88,7 @@ pub(crate) fn pagination<D: ConformanceTarget>(
                 match driver.execute_projected(seed, &tpl, &params) {
                     Ok(raw_rows) => match prepared.finish_rows(raw_rows) {
                         Ok(actual_page) if actual_page == mem_page => {
-                            outcomes.push(TckOutcome::Verified(CapabilityTag::OptionOrder));
+                            outcomes.push(TckOutcome::Verified(capability));
                             if !actual_page.has_more {
                                 break;
                             }
@@ -90,7 +97,7 @@ pub(crate) fn pagination<D: ConformanceTarget>(
                         Ok(actual_page) => {
                             outcomes.push(TckOutcome::Failed {
                                 case_name,
-                                capability: CapabilityTag::OptionOrder,
+                                capability,
                                 reason: format!(
                                     "seek page mismatch: expected {mem_page:?}, got {actual_page:?}"
                                 ),
@@ -100,20 +107,20 @@ pub(crate) fn pagination<D: ConformanceTarget>(
                         Err(err) => {
                             outcomes.push(TckOutcome::Failed {
                                 case_name,
-                                capability: CapabilityTag::OptionOrder,
+                                capability,
                                 reason: format!("seek finish_rows failed: {err:?}"),
                             });
                             break;
                         }
                     },
                     Err(e) if e.is_refusal() => {
-                        outcomes.push(TckOutcome::Unsupported(CapabilityTag::OptionOrder));
+                        outcomes.push(TckOutcome::Unsupported(capability));
                         break;
                     }
                     Err(other) => {
                         outcomes.push(TckOutcome::Failed {
                             case_name,
-                            capability: CapabilityTag::OptionOrder,
+                            capability,
                             reason: format!("unexpected seek error: {other:?}"),
                         });
                         break;
@@ -126,6 +133,7 @@ pub(crate) fn pagination<D: ConformanceTarget>(
             driver,
             outcomes,
             readings,
+            cap,
             "seek_after_nullable_i32_asc_whole_row",
             Reading::plan().order_by(|r| (r.offset, r.id)),
             2,
@@ -134,6 +142,7 @@ pub(crate) fn pagination<D: ConformanceTarget>(
             driver,
             outcomes,
             readings,
+            cap,
             "seek_after_nullable_i32_desc_whole_row_explicit",
             Reading::plan().order_by(q!(|r| ((r.offset, SortDir::Desc), r.id))),
             2,
@@ -142,6 +151,7 @@ pub(crate) fn pagination<D: ConformanceTarget>(
             driver,
             outcomes,
             seed,
+            cap,
             "seek_after_nullable_i64_asc_projected",
             Product::plan()
                 .select(|p| (p.id, p.discount, p.tag))
@@ -152,11 +162,27 @@ pub(crate) fn pagination<D: ConformanceTarget>(
             driver,
             outcomes,
             seed,
+            cap,
             "seek_after_nullable_string_desc_projected_explicit",
             Product::plan()
                 .select(q!(|p| (p.id, p.discount, p.tag)))
                 .order_by(q!(|r| ((r.2, SortDir::Desc), r.0))),
             2,
+        );
+
+        // The resume predicate must run on completed groups. Neither component
+        // alone identifies a group, and a page boundary falls on a null key.
+        check_seek(
+            driver,
+            outcomes,
+            seed,
+            CapabilityTag::GroupedSeek,
+            "seek_after_composite_group",
+            Product::plan()
+                .group_by(|p| (p.available, p.discount))
+                .select(|g| (g.key(), g.count()))
+                .order_by(|r| (r.1.desc(), r.0.1, r.0.0.desc())),
+            1,
         );
     }
 }

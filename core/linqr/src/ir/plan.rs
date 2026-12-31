@@ -372,6 +372,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
             plan.cursor_keys
                 .extend(other.cursor_keys().iter().copied().map(&mut import));
             if let Snapshot::Built(data) = &other.snapshot {
+                plan.cursor_requires_entity_key |= data.cursor_requires_entity_key;
                 plan.cursor_stage = plan
                     .cursor_stage
                     .or(data.cursor_stage.map(|index| start + index));
@@ -766,6 +767,8 @@ pub(crate) struct PlanData<T: Queryable> {
     pub(crate) projections: Vec<ExprId>,
     // Key expressions consumed by bounded cursor windows, independent of the final output.
     pub(crate) cursor_keys: Vec<ExprId>,
+    // Preserve the proof at the cursor window. Later stages may change the row domain.
+    pub(crate) cursor_requires_entity_key: bool,
     // The stage that resumes after a cursor's position. It compares the cursor keys and
     // nothing else, so it is a use of the cursor and not a filter the caller wrote.
     pub(crate) cursor_stage: Option<usize>,
@@ -799,6 +802,7 @@ impl<T: Queryable> Clone for PlanData<T> {
             stages: self.stages.clone(),
             projections: self.projections.clone(),
             cursor_keys: self.cursor_keys.clone(),
+            cursor_requires_entity_key: self.cursor_requires_entity_key,
             cursor_stage: self.cursor_stage,
             local: OnceLock::new(),
         }
@@ -929,6 +933,12 @@ impl<T: Queryable> LogicalPlan<T> {
             Snapshot::Inline { .. } => &[],
             Snapshot::Built(data) => &data.cursor_keys,
         }
+    }
+
+    /// Whether any prepared cursor depends on uniqueness of the input entity key.
+    /// A complete group key establishes its own order even on repeated observations.
+    pub fn cursor_requires_entity_key(&self) -> bool {
+        matches!(&self.snapshot, Snapshot::Built(data) if data.cursor_requires_entity_key)
     }
 
     /// Returns the terminal reduction requested for this plan (rows, count, or measures).
@@ -1300,6 +1310,13 @@ pub struct EffectiveOrder {
 impl<T: Queryable> LogicalPlan<T> {
     /// Computes the authoritative [`EffectiveOrder`] across all stages starting from `initial`.
     pub fn effective_order(&self, initial: OrderState) -> EffectiveOrder {
+        self.order_with_domain(initial).0
+    }
+
+    pub(crate) fn order_with_domain(
+        &self,
+        initial: OrderState,
+    ) -> (EffectiveOrder, UniqueDomain<'_>) {
         let data = self.data();
         let arena = &data.arena;
         let mut state = initial;
@@ -1373,12 +1390,13 @@ impl<T: Queryable> LogicalPlan<T> {
             }
         }
 
-        EffectiveOrder {
+        let order = EffectiveOrder {
             state,
             keys,
             keys_unique,
             has_nondeterministic_window,
-        }
+        };
+        (order, domain)
     }
 
     /// Computes semantic `OrderState` starting from `initial` (`UnorderedBag` for a source with no row order, `TotalOrder` for a slice).
@@ -1399,6 +1417,7 @@ impl<T: Queryable> PlanData<T> {
             stages: Vec::new(),
             projections: Vec::new(),
             cursor_keys: Vec::new(),
+            cursor_requires_entity_key: false,
             cursor_stage: None,
             local: OnceLock::new(),
         }

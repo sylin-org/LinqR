@@ -292,7 +292,33 @@ let composite = tickets.order_by(|t| (t.meta.priority.desc(), t.id)).all()?;
 let cheap_then_open = tickets.order_by(|t| t.points).take(2).query(|t| t.open).all()?;
 ```
 
-For stateless keyset pagination over a totally ordered query, call `.seek_after(cursor.as_ref(), limit)` to get a `SeekPage<Out>` with `items` and `next_cursor: Option<Cursor>`. On a detached plan this builds a reusable single-page question: LinqR prepares the cursor comparison, any implicit tie-breaker, and the one-row lookahead once per complete query, and `query.ask(&page)` inherits the query's order (resolving the unique key even if a projection hides it). Passing the question to `source.ask(&page)` checks every key, including hidden keys, and applies the source's row scope. Build a fresh question for each subsequent cursor. Treat cursors as opaque in application code, keeping in mind that they encode ordering values reversibly. Guards check both projection and cursor access for every key (following a cursor does not require filter permission on the key), and masked keys cannot be used in cursors, so choose a public unique sort key for paged endpoints.
+Use `seek_after(cursor.as_ref(), limit)` to request one page at a time. Start
+with `None`. Each `SeekPage` contains `items`, `has_more` and a `next_cursor`
+for the next request. On unchanged input, following the cursors returns the
+ordered result exactly once. Each page is a separate read.
+
+Choose an order that distinguishes every row in the result.
+
+- For individual tickets, LinqR fills in missing parts of the declared entity
+  key as ascending tie-breakers. The key can be hidden by a projection. A
+  history that allows the same ticket to appear twice cannot use that key.
+- For a report grouped by tenant and priority, two groups might have the same
+  count. Sort by count and both parts of the group key, for example
+  `order_by(|r| (r.1.desc(), r.0.0, r.0.1))` after
+  `select(|g| (g.key(), g.count()))`. The groups are unique even when tickets
+  repeat. Sorting by count and tenant alone returns
+  `SeekError::RequiresUniqueSortKey`.
+
+On a detached plan, `seek_after` builds a reusable question for one page.
+`query.ask(&page)` inherits the query's order. LinqR prepares the comparison,
+tie-breakers and one-row lookahead once for the complete query. Build a fresh
+question for each subsequent cursor.
+
+`source.ask(&page)` applies the source's row scope. Treat cursors as opaque
+in application code. Their order values are reversible, so guards check
+projection and cursor access even for hidden keys. A masked key cannot be
+used in a cursor. Following the cursor does not require filter permission
+on those keys.
 
 Malformed page requests fail before reading from the source. Guards check explicit fields even when a window prevents preparing the order, and check implicit keys once the order is known (including for zero limits or invalid cursors), with access denials taking precedence over `SeekError` (`GuardedError::Denied` vs `GuardedError::Source(SeekError::…)`).
 

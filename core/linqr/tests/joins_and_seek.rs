@@ -616,6 +616,39 @@ struct DeptTicket {
 }
 
 #[test]
+fn prepared_cursors_distinguish_hidden_entity_keys_from_group_keys() {
+    #[derive(Queryable)]
+    struct Reading {
+        #[linqr(key)]
+        site: i64,
+        #[linqr(key)]
+        sensor: i64,
+        value: i64,
+    }
+
+    let raw = Reading::plan()
+        .order_by(|r| (r.value.desc(), r.site))
+        .select(|r| r.value)
+        .prepare_seek(None, 1)
+        .unwrap();
+    // The hidden sensor completes the entity key.
+    assert!(raw.logical_plan().cursor_requires_entity_key());
+    assert_eq!(raw.logical_plan().cursor_keys().len(), 3);
+
+    let report = Reading::plan()
+        .group_by(q!(|r| (r.site, r.sensor)))
+        .select(|g| (g.key(), g.count()))
+        .order_by(q!(|r| r.0.1))
+        .query(q!(|r| r.1 > 0))
+        .order_by(q!(|r| (r.1.desc(), r.0.0)))
+        .select(q!(|r| r.1))
+        .prepare_seek(None, 1)
+        .unwrap();
+    assert!(!report.logical_plan().cursor_requires_entity_key());
+    assert_eq!(report.logical_plan().cursor_keys().len(), 3);
+}
+
+#[test]
 fn seek_after_preserves_inherited_sort_keys_and_directions_across_intervening_filters() {
     let tickets = vec![
         DeptTicket {
