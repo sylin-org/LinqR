@@ -191,7 +191,10 @@ fn expand_impl(mut item: ItemImpl, root: &syn::Path) -> syn::Result<Tokens> {
                 } else {
                     format_ident!("warn")
                 };
+                let name = &sig.ident;
+                // Tie the declaration to its row predicate without running it.
                 declared_invariants.push(quote! {
+                    let _: fn(&Self) -> bool = Self::#name;
                     __policy = __policy
                         .#builder_fn(#code, #desc, |__p| __p.#q_name())?;
                 });

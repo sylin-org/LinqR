@@ -1,4 +1,5 @@
 //! The only dependency is a facade. Even one hard-coded library path fails here.
+#![deny(dead_code)]
 use engine::prelude::*;
 use facade::api as engine;
 
@@ -76,5 +77,33 @@ fn re_export_covers_every_generated_path() -> Result<(), Box<dyn std::error::Err
         Some("points")
     );
     assert!(Empty::declared_policy()?.is_empty());
+    Ok(())
+}
+
+#[derive(Queryable)]
+#[linqr(crate = engine)]
+pub struct Order {
+    pub assigned: bool,
+    pub owner: Option<u64>,
+}
+
+#[engine::rules(crate = engine)]
+impl Order {
+    #[must]
+    fn assigned_has_owner(&self) -> bool {
+        !self.assigned || self.owner.is_some()
+    }
+}
+
+#[test]
+fn private_invariants_need_no_separate_row_caller() -> Result<(), RuleError> {
+    let invalid = Order {
+        assigned: true,
+        owner: None,
+    };
+    assert_eq!(
+        Order::declared_policy()?.explain(&invalid)[0].code,
+        "assigned_has_owner"
+    );
     Ok(())
 }
