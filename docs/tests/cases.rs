@@ -1150,11 +1150,12 @@ async fn rust_files() -> anyhow::Result<()> {
 }
 
 #[test]
-fn policy_and_index_advice() {
+fn policy_and_index_advice() -> Result<(), linqr::policy::RuleError> {
     example!(policy_and_indexes);
     assert!(Ticket { id: 1, points: 2 }.estimated());
     assert_eq!(policy.len(), 1);
     assert!(!advice.indexes.is_empty());
+    Ok(())
 }
 
 mod diagnostics {
