@@ -1209,7 +1209,7 @@ mod diagnostics {
             assert!(quoted > 0, "{case} quotes nothing");
             cases += 1;
         }
-        assert_eq!(cases, 15);
+        assert_eq!(cases, 16);
     }
 
     #[tokio::test]

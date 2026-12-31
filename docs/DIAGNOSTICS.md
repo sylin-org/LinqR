@@ -20,7 +20,8 @@ Each message is quoted from a [recorded UI test](VERIFICATION.md#test-coverage),
 | … is not a query value | [A projection has more than eight values](#a-projection-has-more-than-eight-values) |
 | mismatched types, with a tuple where you expected the row | [A saved plan changes the row type](#a-saved-plan-changes-the-row-type) |
 | evaluation panicked: Option<Nested> requires … | [An optional nested struct has only optional fields](#an-optional-nested-struct-has-only-optional-fields) |
-| Queryable: a struct takes no #[linqr(..)] option | [A table name was put on the entity](#a-table-name-was-put-on-the-entity) |
+| duplicate `crate` option | [The library path was set twice](#the-library-path-was-set-twice) |
+| unknown #[linqr(..)] struct option | [A table name was put on the entity](#a-table-name-was-put-on-the-entity) |
 
 ## The source answers only with `.await`
 
@@ -235,11 +236,22 @@ struct Profile { verified: bool, note: Option<String> }
 struct User { id: u64, profile: Option<Profile> }
 ```
 
+## The library path was set twice
+
+<!-- recorded: core/linqr/tests/ui/duplicate_crate_path -->
+```text
+error: duplicate `crate` option in #[linqr(..)]
+5 | #[linqr(crate = "linqr")]
+```
+
+Keep one `#[linqr(crate = path)]` on each derived type. If a facade already
+supplies the path, remove the additional option on the model.
+
 ## A table name was put on the entity
 
 <!-- recorded: core/linqr/tests/ui/storage_name_on_entity -->
 ```text
-error: Queryable: a struct takes no #[linqr(..)] option; where an entity is stored is decided by an adapter, through that adapter's own attribute
+error: unknown #[linqr(..)] struct option. Specify storage names through the adapter's own attribute
 5 | #[linqr(table = "people")]
 ```
 
