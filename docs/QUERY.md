@@ -651,7 +651,10 @@ are refused. If errors may contain sensitive values, configure
 ## Domain rules, `Permit` guards, and standing-query routing
 
 `#[rules]` on an `impl Entity` block lowers methods across `&T`, unadorned closures and `q!`,
-and harvests `#[must]` / `#[should]` doc-comments into `Entity::policy()`. `Policy<T>`
+and harvests `#[must]` / `#[should]` doc-comments into `Entity::declared_policy()?`.
+Use `T: DeclaredPolicy` for generic retrieval. A named struct can opt into an empty
+declaration with `#[linqr(no_policy)]` instead of declaring invariants. For an
+independent set of checks, start with `Policy::<T>::new()`. `Policy<T>`
 validates batches, explains failed clauses, audits sources (`.audit(&policy)`), and checks for
 redundant or contradictory rules (`policy.audit_rules()`). The report lists a rule it could
 not decide in `unchecked_codes`, and `is_clean()` is true only when that list and the issues

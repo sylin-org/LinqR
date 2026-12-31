@@ -185,8 +185,8 @@ The first page holds `[1, 4]`, the second `[5]`. A third pull returns `None`.
 A disk can be down to its last MiB. A reading of -1 MiB would make us wonder about the collector.
 
 ```rust
-let valid =
-    Volume::policy().must("free", "Free space cannot be negative", |v| v.free_mib >= 0)?;
+let valid = Policy::<Volume>::new()
+    .must("free", "Free space cannot be negative", |v| v.free_mib >= 0)?;
 let bad = Volume {
     free_mib: -1,
     ..volumes[0].clone()

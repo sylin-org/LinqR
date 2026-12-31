@@ -97,7 +97,7 @@ fn direct_answers_on_collections_and_saved_questions() -> Result<(), EvalError> 
     );
     #[cfg(feature = "policy")]
     {
-        let audit = items.audit(&Item::policy())?;
+        let audit = items.audit(&Item::declared_policy().unwrap())?;
         assert_eq!(audit.len(), 1);
         assert_eq!(audit[0].0.id, 20);
         assert_eq!(audit[0].1[0].code, "PRICE_POS");
@@ -523,7 +523,7 @@ fn questions_and_groupings_can_share_a_plan() {
     let _ = plan.bottom(2, |i| i.score);
     let _ = plan.group_by(|i| i.name);
     #[cfg(feature = "policy")]
-    let _ = plan.audit(&Item::policy());
+    let _ = plan.audit(&Item::declared_policy().unwrap());
     let items = sample_items();
     assert_eq!(
         items.ask(&plan.count()).unwrap(),

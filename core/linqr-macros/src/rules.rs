@@ -242,6 +242,7 @@ fn expand_impl(mut item: ItemImpl) -> syn::Result<Tokens> {
             impl #entity {
                 /// Returns the [`Policy`](::linqr::policy::Policy) declared by `#[must(..)]` and
                 /// `#[should(..)]` methods in this `#[rules]` block.
+                #[deprecated(note = "use DeclaredPolicy::declared_policy() to handle declaration errors")]
                 pub fn policy() -> ::linqr::policy::Policy<Self> {
                     <Self as ::linqr::policy::DeclaredPolicy>::declared_policy()
                         .expect("invalid declarative policy")

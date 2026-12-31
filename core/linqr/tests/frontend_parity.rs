@@ -649,7 +649,7 @@ mod policy_tests {
 
     #[test]
     fn declarative_rules_harvest_docs_validate_and_explain_clauses() {
-        let policy = Order::policy();
+        let policy = Order::declared_policy().unwrap();
         assert_eq!(policy.len(), 2);
 
         let valid = Order { id: 1, total: 250 };
@@ -1627,10 +1627,10 @@ fn enum_rename_all_and_per_variant_rename_preserve_declaration_order() {
 #[test]
 fn policy_composition_is_ordinary_rule_composition_with_independent_bindings() {
     use linqr::policy::RuleError;
-    let min = Ticket::policy()
+    let min = Policy::<Ticket>::new()
         .must("min", "Minimum", |t| t.points >= 5)
         .unwrap();
-    let large = Ticket::policy()
+    let large = Policy::<Ticket>::new()
         .warn("large", "Large", q!(|t| t.points >= 8))
         .unwrap();
     let open = Ticket::rule(|t| t.open);
@@ -1650,7 +1650,7 @@ fn policy_composition_is_ordinary_rule_composition_with_independent_bindings() {
     assert_eq!(passing.params_unredacted(), [Scalar::I64(5)]);
     assert_eq!(eight.params_unredacted(), [Scalar::I64(8)]);
 
-    let same = Ticket::policy()
+    let same = Policy::<Ticket>::new()
         .warn("again", "Another code", q!(|t| t.points >= 5))
         .unwrap();
     assert!(matches!(
@@ -1691,7 +1691,7 @@ fn policy_composition_is_ordinary_rule_composition_with_independent_bindings() {
         rows.query(rules.failing().test()).count().unwrap(),
         rejected.len()
     );
-    for advisory in [large, Ticket::policy()] {
+    for advisory in [large, Policy::<Ticket>::new()] {
         assert_eq!(
             rows.query(advisory.passing().test()).count().unwrap(),
             rows.len()
@@ -1706,7 +1706,9 @@ fn policy_composition_is_ordinary_rule_composition_with_independent_bindings() {
 fn a_derived_policy_keeps_the_original_rules_and_refuses_duplicates() {
     use linqr::policy::RuleError;
     let open = Ticket::rule(|t| t.open);
-    let rules = Ticket::policy().must("open", "Open", open.test()).unwrap();
+    let rules = Policy::<Ticket>::new()
+        .must("open", "Open", open.test())
+        .unwrap();
     let saved = rules.passing();
     let failures = rules.failing();
     assert!(matches!(
@@ -1717,7 +1719,7 @@ fn a_derived_policy_keeps_the_original_rules_and_refuses_duplicates() {
         rules.clone().must("also", "Same rule", q!(|t| t.open)),
         Err(RuleError::DuplicatePredicate)
     ));
-    let sized = Ticket::policy()
+    let sized = Policy::<Ticket>::new()
         .must("sized", "Size", |t| t.points > 10)
         .unwrap();
     let stricter = rules.and(&sized).unwrap();

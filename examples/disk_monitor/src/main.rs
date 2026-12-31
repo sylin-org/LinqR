@@ -159,8 +159,8 @@ async fn main() -> Result<()> {
     println!("10  Cursor pages    {first:?} then {last:?}");
 
     // 11. Validate inputs. A low reading can be valid. A negative reading cannot.
-    let valid =
-        Volume::policy().must("free", "Free space cannot be negative", |v| v.free_mib >= 0)?;
+    let valid = Policy::<Volume>::new()
+        .must("free", "Free space cannot be negative", |v| v.free_mib >= 0)?;
     let bad = Volume {
         free_mib: -1,
         ..volumes[0].clone()

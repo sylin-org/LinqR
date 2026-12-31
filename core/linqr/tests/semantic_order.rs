@@ -67,7 +67,7 @@ fn a_refused_combination_never_becomes_an_unrestricted_scope() {
 
     // Each declaration fits. Each distinct bound contributes a parameter
     // and a comparison, sharing one field in the combined rule.
-    let mut policy = Row::policy();
+    let mut policy = Policy::<Row>::new();
     for n in 0..linqr::ir::MAX_ARENA_NODES / 2 {
         policy = policy
             .must(n.to_string(), "Minimum", |r| r.x >= n as i64)

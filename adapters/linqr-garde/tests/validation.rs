@@ -237,7 +237,7 @@ fn validation_keeps_warnings_out_and_reports_evaluation_errors_at_the_field() {
         count: i64,
     }
     let item = Item { count: 0 };
-    let policy = Item::policy()
+    let policy = Policy::<Item>::new()
         .warn("empty", "Missing items", |i| i.count > 0)
         .unwrap();
     assert!(policy.validate_garde(&item).is_ok());

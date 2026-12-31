@@ -8,7 +8,7 @@
 //!
 //! ```
 //! use garde::Validate;
-//! use linqr::policy::{Policy, PolicyExt};
+//! use linqr::policy::Policy;
 //! use linqr::prelude::*;
 //! use linqr_garde::GardePolicyExt;
 //!
@@ -30,7 +30,7 @@
 //! }
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let policy = Order::policy().must("capacity", "Quantity exceeds capacity", |o| {
+//!     let policy = Policy::<Order>::new().must("capacity", "Quantity exceeds capacity", |o| {
 //!         o.quantity <= o.capacity
 //!     })?;
 //!

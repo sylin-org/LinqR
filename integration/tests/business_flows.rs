@@ -229,7 +229,7 @@ fn orders_and_shipping() -> anyhow::Result<()> {
     assert_eq!(next.unwrap().id, 3);
 
     // Can we release this order?
-    let release = Order::policy().must("open", "Order already closed", ready.test())?;
+    let release = Policy::<Order>::new().must("open", "Order already closed", ready.test())?;
     assert!(release.validate(&orders[1]).is_err());
     assert!(release.validate(&orders[2]).is_ok());
     Ok(())

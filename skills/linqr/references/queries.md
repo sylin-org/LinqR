@@ -48,7 +48,7 @@ impl Ticket {
     fn non_negative(&self) -> bool { self.points >= 0 }
 }
 
-fn main() -> Result<(), linqr::EvalError> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tickets = vec![
         Ticket { id: 1, tenant_id: 42, open: true, assignee: None, points: 3, priority: Priority::Low },
         Ticket { id: 2, tenant_id: 42, open: true, assignee: Some("Jo".into()), points: 8, priority: Priority::High },
@@ -85,7 +85,7 @@ fn main() -> Result<(), linqr::EvalError> {
     assert_eq!(added, vec![Summary { id: 2, points: 8 }]);
 
     assert!(tickets[0].non_negative());
-    let policy = Ticket::policy();
+    let policy = Ticket::declared_policy()?;
     let points = policy.rule("POINTS").expect("declared above");
     assert!(!tenant.query(points.failing().test()).exists()?);
     assert!(tenant.audit(&policy)?.is_empty());

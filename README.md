@@ -193,7 +193,7 @@ Require an open, unassigned ticket. Flag estimates over eight points for review.
 
 <!-- example: readme_trust -->
 ```rust
-let rules = Ticket::policy()
+let rules = Policy::<Ticket>::new()
     .must("waiting", "Choose an open ticket without an owner", waiting.test())?
     .warn("large", "Review estimates over eight points", |t| t.points <= 8)?;
 

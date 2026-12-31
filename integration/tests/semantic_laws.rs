@@ -465,7 +465,7 @@ fn explaining_a_rejection_precedes_the_next_rows_arithmetic() -> anyhow::Result<
     use linqr::policy::Rejected;
     let mut rows = tickets();
     rows[1].points = i64::MAX;
-    let policy = Ticket::policy()
+    let policy = Policy::<Ticket>::new()
         .must("eligible", "First row is ineligible", |t| t.id > 2)?
         .must("ratio", "Check ratio independently", |t| {
             10 / (t.id - 2) > 0
@@ -777,7 +777,7 @@ async fn a_warning_can_fail_an_audit_but_cannot_change_a_decision() -> anyhow::R
     docs.replace_named("tickets", &rows)?;
     let collection = docs.collection_named::<Ticket>("tickets");
     let required = Ticket::rule(|t| t.id != 5);
-    let rules = Ticket::policy()
+    let rules = Policy::<Ticket>::new()
         .must("eligible", "Eligibility required", required.test())?
         .warn("ratio", "Check ratio", |t| t.points / (t.id - 5) > 0)?;
 

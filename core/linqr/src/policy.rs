@@ -208,9 +208,12 @@ pub trait DeclaredPolicy: Queryable {
     fn declared_policy() -> Result<Policy<Self>, RuleError>;
 }
 
-/// Starts a [`Policy`] directly from an entity type (`Order::policy()`), mirroring `Order::plan()`.
+/// Compatibility constructor for an empty [`Policy`]. This never reads declarations.
 pub trait PolicyExt: Queryable {
     /// Creates an empty [`Policy`] for `Self`.
+    #[deprecated(
+        note = "use Policy::<T>::new() for an empty policy or T::declared_policy() for declarations"
+    )]
     fn policy() -> Policy<Self> {
         Policy::new()
     }
@@ -600,12 +603,12 @@ mod tests {
         let r2 = Item::rule(|i| i.points > 0);
         let combined = r1.and(|i| i.points > 0);
         let intersected = &r1 & &r2;
-        let base = Item::policy()
+        let base = Policy::<Item>::new()
             .must("open", "must be open", r1.test())
             .unwrap();
         let passing = base.passing();
 
-        let p = Item::policy()
+        let p = Policy::<Item>::new()
             .must("combo", "open and positive", combined.test())
             .unwrap()
             .must("id", "positive id", |i| i.id > 0)
@@ -638,14 +641,14 @@ mod tests {
             Err(RuleError::DuplicatePredicate)
         ));
 
-        let from_passing = Item::policy()
+        let from_passing = Policy::<Item>::new()
             .must("pass", "passes base", passing.test())
             .unwrap()
             .must("pos", "positive", |i| i.points > 0)
             .unwrap();
         assert!(from_passing.validate(&items[1]).is_err());
 
-        let always = Item::policy()
+        let always = Policy::<Item>::new()
             .must("all", "always true", Rule::<Item>::empty().test())
             .unwrap()
             .must("id", "positive id", |i| i.id > 0)

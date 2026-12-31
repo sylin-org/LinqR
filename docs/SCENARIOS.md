@@ -321,9 +321,9 @@ and preserves it on rejection or evaluation error.
 
 <!-- example: rules -->
 ```rust
-use linqr::policy::PolicyExt;
+use linqr::policy::Policy;
 
-let rules = Ticket::policy()
+let rules = Policy::<Ticket>::new()
     .must("active", "Ticket must be open", |t| t.open)?
     .warn("sized", "Estimate points before dispatch", |t| t.points > 0)?;
 
@@ -433,7 +433,7 @@ let (rows, _) = ranked
 ```rust
 let rate = Invoice::rule(|i| i.quantity > 0 && i.total / i.quantity > 0);
 let rejected_ids = invoices.query(rate.failing().test()).select(|i| i.id).all()?;
-let rules = Invoice::policy().must("rate", "Unit price must be positive", rate.test())?;
+let rules = Policy::<Invoice>::new().must("rate", "Unit price must be positive", rate.test())?;
 let violations = db.audit(&rules).await?;
 ```
 

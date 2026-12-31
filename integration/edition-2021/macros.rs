@@ -130,7 +130,7 @@ fn control_flow_and_rules_expand_inside_q() {
 
 #[test]
 fn rules_projections_and_batches_expand() {
-    let policy = Order::policy();
+    let policy = Order::declared_policy().unwrap();
     assert!(policy.validate_batch(Orders(orders())).is_ok());
     assert!(policy
         .validate_batch(Orders(vec![order(9, 1, Stage::Draft, -5, None)]))
@@ -257,7 +257,10 @@ fn a_name_reserved_in_2024_stays_usable() {
         [Reading { gen: 40 }, Reading { gen: -3 }]
     );
     assert_eq!(rows.select(|t| Reading(t.gen)).all().unwrap().len(), 2);
-    assert!(Turbine::policy().validate(&rows[1]).is_err());
+    assert!(Turbine::declared_policy()
+        .unwrap()
+        .validate(&rows[1])
+        .is_err());
     assert_eq!(
         Turbine::schema()
             .columns

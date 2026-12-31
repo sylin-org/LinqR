@@ -957,7 +957,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Policy audit: clean vs advisories/violations vs authorization error stay distinct.
-    let policy = Ticket::policy();
+    let policy = Ticket::declared_policy()?;
     let clean_rows = vec![ticket(1, 1, true, 8, 5, "Clean", "ada")];
     assert!(clean_rows[0].non_negative_points() && clean_rows[0].large_ticket_should_be_split());
     assert!(clean_rows.audit(&policy)?.is_empty());

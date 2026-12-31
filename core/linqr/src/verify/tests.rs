@@ -361,7 +361,7 @@ fn f32_ulp_boundary_subnormals_and_decimal_96bit_intervals_are_sound_and_complet
 
 #[test]
 fn policy_audit_rules_detects_redundant_and_contradictory_rules() {
-    let policy = Deal::policy()
+    let policy = Policy::<Deal>::new()
         .must("POSITIVE_MIN", "min_price >= 100", |d| d.min_price >= 100)
         .unwrap()
         .must("REDUNDANT_NONNEG", "min_price >= 0", |d| d.min_price >= 0)
@@ -396,7 +396,7 @@ fn policy_audit_rules_detects_redundant_and_contradictory_rules() {
 #[test]
 fn an_audit_with_an_undecided_rule_is_not_clean() {
     // `contains` is outside what the audit decides.
-    let undecided = Deal::policy()
+    let undecided = Policy::<Deal>::new()
         .must("MENTIONS_X", "code mentions x", |d| d.code.contains("x"))
         .unwrap();
     let report = undecided.audit_rules();
@@ -405,7 +405,7 @@ fn an_audit_with_an_undecided_rule_is_not_clean() {
     assert!(!report.is_clean());
 
     // A decided rule beside an undecided one leaves exactly that one unchecked, once.
-    let mixed = Deal::policy()
+    let mixed = Policy::<Deal>::new()
         .must("POSITIVE_MIN", "min_price >= 100", |d| d.min_price >= 100)
         .unwrap()
         .must("MENTIONS_X", "code mentions x", |d| d.code.contains("x"))
@@ -416,7 +416,7 @@ fn an_audit_with_an_undecided_rule_is_not_clean() {
     assert_eq!(report.unchecked_codes, ["MENTIONS_X"]);
     assert!(!report.is_clean());
 
-    let decided = Deal::policy()
+    let decided = Policy::<Deal>::new()
         .must("POSITIVE_MIN", "min_price >= 100", |d| d.min_price >= 100)
         .unwrap()
         .warn("CAPPED", "ceiling < 500", |d| d.ceiling < 500)

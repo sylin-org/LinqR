@@ -11,7 +11,7 @@ use futures_util::Stream;
 use linqr::Decimal;
 use linqr::entity::ColumnDef;
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError, guard};
-use linqr::policy::{PolicyExt, rules};
+use linqr::policy::{Policy, rules};
 use linqr::prelude::*;
 use linqr_conformance::fixture::Tier;
 use linqr_garde::GardePolicyExt;
@@ -762,7 +762,7 @@ async fn satellites_rules_garde_cedar_and_multi_relation_guard_join_work_togethe
     let lines = sample_lines();
 
     assert!(orders[0].valid_customer() && orders[0].valid_tax_rate());
-    let policy = InvoiceOrder::policy()
+    let policy = Policy::<InvoiceOrder>::new()
         .must("ORD-CUST", "Customer tag must contain '.'", |o| {
             o.valid_customer()
         })

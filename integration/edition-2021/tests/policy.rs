@@ -77,3 +77,10 @@ fn duplicate_code_in_one_block_returns_an_error() {
     let row = Ticket { points: 1 };
     assert!(row.positive() && row.small());
 }
+
+#[test]
+#[allow(deprecated)]
+fn legacy_constructors_keep_their_distinct_behavior() {
+    assert_eq!(Ticket::policy().len(), 1);
+    assert!(<Ticket as PolicyExt>::policy().is_empty());
+}

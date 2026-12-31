@@ -88,7 +88,7 @@ from the previous block to audit the original tickets before `Ok(())`.
 <!-- example: wiki_handoff -->
 ```rust
 let ready = !&waiting;
-let handoff = Ticket::policy().must("owner", "Assign an owner", ready.test())?;
+let handoff = Policy::<Ticket>::new().must("owner", "Assign an owner", ready.test())?;
 let findings = tickets.audit(&handoff)?;
 for (ticket, issues) in &findings {
     println!("Ticket {}: {}", ticket.id, issues[0].description);

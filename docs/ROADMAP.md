@@ -185,7 +185,10 @@ driver. Broader version and provider coverage remains part of the
   the same declarations as a concrete caller. Duplicate codes now return
   `RuleError::DuplicateCode` at construction, including in one block.
   `#[linqr(no_policy)]` explicitly supplies an empty implementation.
-
+  Both legacy `policy()` constructors are deprecated. Replace the blanket
+  constructor with `Policy::<T>::new()` and the generated inherent constructor
+  with `T::declared_policy()?`. The latter legacy constructor still panics on
+  invalid declarations.
 
 - Array element definitions used to lose column notes, and projection schemas
   alone could not identify the source of a renamed field. Elements retain their
@@ -766,7 +769,7 @@ before relying on a particular first row.
 
 | Case | Intent | Proposed Rust | Expected outcome |
 | --- | --- | --- | --- |
-| P1 | Declare required and advisory rules | `let rules = Ticket::policy().must("active", "Open the ticket", open.test())?.warn("size", "Estimate it", sized.test())?;` | Stable codes and severity survive every audit. A duplicate code fails at construction. |
+| P1 | Declare required and advisory rules | `let rules = Policy::<Ticket>::new().must("active", "Open the ticket", open.test())?.warn("size", "Estimate it", sized.test())?;` | Stable codes and severity survive every audit. A duplicate code fails at construction. |
 | P2 | Accept one submitted value | `rules.validate(ticket)` | Return the value on success. Preserve the submission with violations or the first evaluation error on failure. |
 | P3 | Restrict both inputs | `orders.under(&buyer).join(items.under(&seller).on(\|o, i\| o.id == i.order_id)).select(\|o, i\| (o.id, i.item_value)).all().await?` | Check each role independently before any caller stage. Reject an unsupported grant instead of dropping column checks. |
 | P4 | Present the allowed fields | `table.under(&permit).select(\|t\| (t.id, t.title)).all().await?` | Project typed fields only when allowed. Apply veils at presentation. Display permission alone cannot authorize filtering or sorting on a masked field. |

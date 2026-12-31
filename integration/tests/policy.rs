@@ -1,4 +1,4 @@
-use linqr::policy::{Policy, PolicyExt, rules};
+use linqr::policy::{Policy, rules};
 use linqr::prelude::*;
 use linqr_live::mongo as live;
 use linqr_mongodb::{Mongo, MongoArtifact, to_document};
@@ -52,7 +52,7 @@ fn invoices() -> Vec<Invoice> {
 }
 
 fn billing_policy() -> anyhow::Result<Policy<Invoice>> {
-    Ok(Invoice::policy()
+    Ok(Policy::<Invoice>::new()
         .must(
             "billable",
             "Invoice has been paid and meets the minimum charge",
@@ -68,7 +68,7 @@ fn visible_to(tenant: i64) -> Rule<Invoice> {
 }
 
 fn visibility_policy(visible: &Rule<Invoice>) -> anyhow::Result<Policy<Invoice>> {
-    Ok(Invoice::policy().must(
+    Ok(Policy::<Invoice>::new().must(
         "tenant",
         "Invoice belongs to the active tenant",
         visible.test(),

@@ -1,7 +1,7 @@
 //! One rebate policy for intake, a live feed, and a PostgreSQL backfill.
 mod comparison;
 
-use linqr::policy::{Policy, PolicyExt};
+use linqr::policy::Policy;
 use linqr::prelude::*;
 use linqr_sqlx::PushFilter;
 use linqr_stream::Feed;
@@ -16,7 +16,7 @@ struct Invoice {
 }
 
 fn eligibility(minimum: i64) -> anyhow::Result<Policy<Invoice>> {
-    Ok(Invoice::policy().must(
+    Ok(Policy::<Invoice>::new().must(
         "rebate",
         "A paid invoice must meet the minimum price per unit",
         |i| i.paid && i.units > 0 && i.cents / i.units >= minimum,

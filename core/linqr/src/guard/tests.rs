@@ -707,7 +707,7 @@ fn audit_checks_each_diagnostic_even_when_selection_stops_at_a_constant() {
         }
     }
 
-    let policy = Order::policy()
+    let policy = Policy::<Order>::new()
         .must("hold", "Review all orders", |_| false)
         .unwrap()
         .warn("budget", "Review cost", |o| o.budget < Decimal::new(200, 0))
