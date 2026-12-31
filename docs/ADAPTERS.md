@@ -45,7 +45,7 @@ Report unsupported shapes before execution when the limitation is known during c
 | Driver implementation | Implement `DriverBase` (`default_relation_name`, `same_database`, `explain_request`, `explain_error`) plus [`InputDriver`](#supplying-native-rows) for shared execution, or `SyncDriver` (`query_rows_sync`, `query_count_sync`, `query_exists_sync`, `open_cursor_sync`) or `AsyncDriver`, then wrap it in `linqr_store::Db::new(driver)`. A borrowed `Dataset<D, T>` automatically implements `LinqSource`, `Executor` / `AsyncExecutor`, `JoinSource`, `RowSource`, and `ExplainSource`. | [Store driver shell](../storage/linqr-store/src/driver/mod.rs) |
 | Compiler | Implement `PlanCompiler::compile(&PhysicalTemplate) -> Result<Self::Artifact, Self::Refusal>`. | [Store contract](../storage/linqr-store/src/lib.rs) |
 | Database boundary | Bind this invocation's values and relation names, execute the native command, and decode its result into canonical `Scalar`s. | [SQLite driver](../adapters/linqr-sqlite/src/lib.rs) · [MongoDB driver](../adapters/linqr-mongodb/src/driver.rs) |
-| Tests | Use `StoreFixture` with `certify(&fixture)` or `AsyncStoreFixture` with `certify_async(&fixture)`. Reuse one real relation per schema and input slot. The async fixture supplies `block_on`, so call the suite outside its runtime. | [SQLite target](../adapters/linqr-sqlite/tests/provider.rs) · [PostgreSQL live target](../adapters/linqr-sqlx/tests/live_pg.rs) · [MongoDB live target](../adapters/linqr-mongodb/tests/live.rs) |
+| Tests | Reuse one real relation per schema and input slot across [native and budgeted certification](#verify-before-claiming-support). The async fixture supplies `block_on`, so call the suite outside its runtime. | [SQLite target](../adapters/linqr-sqlite/tests/provider.rs) · [PostgreSQL live target](../adapters/linqr-sqlx/tests/live_pg.rs) · [MongoDB live target](../adapters/linqr-mongodb/tests/live.rs) |
 
 Use `SyncAdapter` when the terminal returns its answer directly and
 `AsyncAdapter` when the terminal returns a future. A driver can expose
@@ -350,13 +350,25 @@ The kit re-exports its test data as `linqr_conformance::fixture`. If you
 use Git or local paths, take all LinqR crates from the same revision and
 source so Cargo resolves one copy of each type.
 
-Start with the [JSON document fixture](../adapters/linqr-jsondoc/tests/conformance.rs)
-for a synchronous adapter. Implement `StoreFixture::seed` and pass the fixture
-to `certify(&fixture)`. For an async adapter, follow the [PostgreSQL test](../adapters/linqr-sqlx/tests/live_pg.rs)
-and call `certify_async(&fixture)` outside the runtime. Check the returned
-report’s `verified_capabilities` against the operations your adapter promises.
-
 ## Verify before claiming support
+
+Seed one dataset per schema and input slot. Keep the same binding for
+subsequent cases and replace the rows. Choose the fixture for your driver.
+
+| Driver | Implement | Native run | Budgeted run |
+| --- | --- | --- | --- |
+| [Synchronous](../adapters/linqr-parquet/tests/provider.rs) | `StoreFixture::seed` | `certify(&fixture)` | — |
+| [Synchronous with `SplitDriver`](../adapters/linqr-jsondoc/tests/conformance.rs) | `SplitStoreFixture::seed_split` | `certify(&fixture)` | `certify_local(&fixture, limit)` |
+| [Asynchronous](../adapters/linqr-sqlx/tests/live_pg.rs) | `AsyncStoreFixture::seed` and `block_on` | `certify_async(&fixture)` | `certify_local_async(&fixture, limit)` with `SplitDriver` |
+
+The kit supplies `StoreFixture` for any `SplitStoreFixture`. Call the async
+suite outside the fixture's runtime. Compare `verified_capabilities` with
+your native promises only when `local_budget` is `None`.
+
+A budgeted run first exercises [fixed boundary cases](../storage/linqr-conformance/src/local.rs)
+with their own allowances. It then runs the same capability and mutation
+suite with your chosen limit. `local_budget` records that limit. Individual
+operations can still run entirely at the store.
 
 Run the adapter conformance suites from the repository root:
 
@@ -365,7 +377,7 @@ cargo test --locked -p linqr-sqlite --test provider
 cargo test --locked -p linqr-jsondoc
 cargo test --locked -p linqr-parquet
 cargo test --locked -p linqr-redb
-cargo test --locked -p linqr-sqlx --test live_pg -- --include-ignored
+cargo test --locked -p linqr-sqlx --tests -- --include-ignored
 cargo test --locked -p linqr-mongodb --test live -- --include-ignored
 cargo test --locked -p linqr-qdrant -- --include-ignored
 ```

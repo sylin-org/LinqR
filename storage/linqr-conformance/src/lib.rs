@@ -84,11 +84,12 @@ macro_rules! store_contract {
 
 const PRIVATE_TENANT: u64 = 812_375_409;
 
+mod local;
 mod seeds;
 mod suites;
 mod sync_fixture;
 use seeds::*;
-pub use sync_fixture::StoreFixture;
+pub use sync_fixture::{SplitStoreFixture, StoreFixture, certify_local};
 mod async_fixture;
 pub use async_fixture::{AsyncStoreFixture, certify_async, certify_local_async};
 
@@ -226,6 +227,8 @@ pub enum TckOutcome {
 #[derive(Clone, Debug)]
 pub struct TckReport {
     pub driver_name: &'static str,
+    /// Candidate allowance used for the capability suite. Native runs have no allowance.
+    pub local_budget: Option<usize>,
     pub outcomes: Vec<TckOutcome>,
     pub verified_capabilities: BTreeSet<CapabilityTag>,
     pub missing_mandatory: Vec<CapabilityTag>,
@@ -484,6 +487,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
 
     TckReport {
         driver_name: driver.name(),
+        local_budget: None,
         outcomes,
         verified_capabilities,
         missing_mandatory,

@@ -230,15 +230,13 @@ fn headless_sql_refuses_arithmetic_it_cannot_evaluate_exactly() {
     use linqr_conformance::fixture::LedgerLine;
 
     let decimal = LedgerLine::plan().select(q!(|l| l.unit_price / l.qty));
-    for error in [
-        compile_sqlite(&decimal).unwrap_err(),
-        compile_postgres(&decimal).unwrap_err(),
-    ] {
-        assert!(matches!(
-            error.reason::<SqlxRefusal>(),
-            Some(SqlxRefusal::UncheckedDecimalArithmetic),
-        ));
-    }
+    assert!(compile_postgres(&decimal).is_ok());
+    assert!(matches!(
+        compile_sqlite(&decimal)
+            .unwrap_err()
+            .reason::<SqlxRefusal>(),
+        Some(SqlxRefusal::UncheckedDecimalArithmetic),
+    ));
     let integer = Record::plan().select(|r| r.id + 1);
     assert!(matches!(
         compile_sqlite(&integer)

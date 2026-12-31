@@ -76,4 +76,15 @@ deprecation period. Pin an exact version or Git revision in `Cargo.toml`.
 Use the documentation for that revision. The [migration table](ROADMAP.md#m124--one-predicate-vocabulary)
 covers named conditions and frozen rules.
 
+Run `python -B scripts/check-upgrade.py` to exercise the [downstream reader](../integration/upgrade/main.rs)
+and its [external adapter](../integration/upgrade/adapter.rs). The script
+builds the same Rust sources against published crates and this checkout.
+Pass `--baseline 0.4.1` to select a specific published version.
+
+Each build opens a managed SQLite file created by the other, resumes its
+cursor, checks the permitted IDs and appends a row. The reader also checks a
+denied column, division by zero, a strict native refusal, bounded completion,
+candidate counts and early drop. The script uses temporary data under
+`target/` and leaves your databases alone.
+
 After upgrading, rebuild your queries and compare returned rows, ordering, empty inputs, and errors against your fixtures, including scoped handles and database pushdown. Unsupported shapes return typed errors, while index selection, cache residency, and timings can change independently of query results.

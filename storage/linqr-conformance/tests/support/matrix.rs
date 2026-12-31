@@ -52,6 +52,9 @@ fn claim(tag: CapabilityTag, verified: bool, profile: &str) -> &'static str {
 }
 
 pub fn compare(report: &TckReport, document: &str) -> Result<(), String> {
+    if report.local_budget.is_some() {
+        return Err("a budgeted run cannot certify native capabilities".into());
+    }
     if !report.is_compliant() {
         return Err("failed, incomplete or inconsistent certification".into());
     }

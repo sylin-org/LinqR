@@ -9,8 +9,7 @@ repository.workspace = true
 publish.workspace = true
 license.workspace = true
 
-# Empty on purpose: the allocation benchmark implements `GlobalAlloc`, which the
-# workspace lints forbid.
+# Benchmarks share a counting GlobalAlloc. The workspace forbids unsafe code.
 [lints]
 
 [dev-dependencies]
@@ -54,6 +53,10 @@ harness = false
 
 [[bench]]
 name = "capture_allocations"
+harness = false
+
+[[bench]]
+name = "streaming"
 harness = false
 
 [[bench]]

@@ -18,17 +18,18 @@ use linqr_store::{StorageError, SyncDriver};
 #[derive(Clone)]
 struct JsonDocTarget(JsonDocDb);
 
-impl StoreFixture for JsonDocTarget {
+impl SplitStoreFixture for JsonDocTarget {
     const NAME: &'static str = "linqr-jsondoc";
 
-    fn seed<T: TckEntity>(
+    fn seed_split<T: TckEntity>(
         &self,
         slot: usize,
         rows: &[T],
     ) -> Result<
         linqr_store::Dataset<
             '_,
-            impl SyncDriver<Explanation = Result<linqr_store::ExecutionPlan, StorageError>>,
+            impl SyncDriver<Explanation = Result<linqr_store::ExecutionPlan, StorageError>>
+            + linqr_store::SplitDriver,
             T,
         >,
         StorageError,
@@ -41,7 +42,15 @@ impl StoreFixture for JsonDocTarget {
 
 #[test]
 fn jsondoc_is_certified_and_every_mutant_wrapped_around_it_is_caught() {
-    let report = certify(&JsonDocTarget(JsonDoc::new())).unwrap_or_else(|why| panic!("{why}"));
+    let fixture = JsonDocTarget(JsonDoc::new());
+    let report = certify(&fixture).unwrap_or_else(|why| panic!("{why}"));
+    let local = certify_local(&fixture, 256).unwrap_or_else(|why| panic!("{why}"));
+    assert_eq!(local.local_budget, Some(256));
+    assert!(
+        local
+            .verified_capabilities
+            .contains(&CapabilityTag::TextPattern)
+    );
     matrix::check(&report);
     let expected: Vec<_> = CapabilityTag::ALL
         .iter()

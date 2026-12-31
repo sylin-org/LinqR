@@ -117,7 +117,22 @@ fn emit_arith_expr(
             }
             RelationalDialect::Postgres | RelationalDialect::PostgresPgVector => {
                 if op == ArithOp::Div {
-                    return Err(RelationalShapeRefusal::UncheckedDecimalArithmetic);
+                    // PostgreSQL's numeric / rounds. At scale 28 a nonzero remainder
+                    // proves that the quotient is inexact, even if its coefficient
+                    // would also overflow. MOD reports a zero divisor first (22012).
+                    // Like pg_check_finite_f64, use a distinct SQLSTATE (2201F)
+                    // and a row-dependent expression so CASE stays lazy. Bind the
+                    // operands once, then reuse the normal decimal range check.
+                    let mut raw = ChunkList::from_raw(
+                        "(SELECT CASE WHEN MOD(n, d) <> 0 THEN POWER(-ABS(d), 0.5) \
+                         ELSE DIV(n, d) * 1e-28::numeric END FROM (SELECT CAST(",
+                    );
+                    emit_expr(ctx, dialect, l, col_prefix, binds, &mut raw)?;
+                    raw.push_raw(" AS numeric) * 1e28::numeric AS n, CAST(");
+                    emit_expr(ctx, dialect, r, col_prefix, binds, &mut raw)?;
+                    raw.push_raw(" AS numeric) AS d OFFSET 0) AS _quotient)");
+                    out.append(pg_check_decimal(raw));
+                    return Ok(());
                 }
                 let mut raw = ChunkList::from_raw("(");
                 emit_expr(ctx, dialect, l, col_prefix, binds, &mut raw)?;

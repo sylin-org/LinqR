@@ -75,7 +75,10 @@ cargo test --locked -p linqr-qdrant --tests -- --include-ignored
 cargo run --locked --release --manifest-path examples/eligibility/Cargo.toml
 ```
 
-See [Verification and performance](docs/VERIFICATION.md) for what each test suite covers and how to run benchmarks.
+Run `python -B scripts/check-upgrade.py` for the [downstream upgrade](docs/COMPATIBILITY.md#upgrading)
+and `python -B scripts/check-shards.py` for the [two-shard fixture](docs/VERIFICATION.md#live-topologies)
+with Docker. Use the [streaming benchmark](docs/VERIFICATION.md#streaming-resource-measurements)
+to check how much input a reader consumes before its first result.
 
 ## Documentation, wiki, and skill sync
 

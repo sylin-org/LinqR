@@ -324,6 +324,10 @@ fn published_profiles_reject_changed_results_and_stripped_conditions() {
     let mut report = run_conformance_suite(&ReferenceDriver);
     report.driver_name = "linqr-parquet";
     matrix::check(&report);
+    // Identical answers under an explicit allowance cannot substantiate the native profile.
+    report.local_budget = Some(256);
+    assert!(matrix::compare(&report, matrix::MATRIX).is_err());
+    report.local_budget = None;
     let stripped = matrix::MATRIX.replace("verified by rejecting the value", "verified");
     assert!(
         matrix::compare(&report, &stripped)

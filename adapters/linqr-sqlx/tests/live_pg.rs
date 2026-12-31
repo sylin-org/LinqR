@@ -83,9 +83,7 @@ fn postgres_is_certified_across_its_supported_capabilities_and_every_mutant_is_c
         .filter(|capability| {
             !matches!(
                 capability,
-                CapabilityTag::ExactDecimalDivision
-                    | CapabilityTag::TextPattern
-                    | CapabilityTag::VectorDistance
+                CapabilityTag::TextPattern | CapabilityTag::VectorDistance
             )
         })
         .collect();
@@ -452,6 +450,13 @@ fn fixtures_keep_table_identity_and_reset_each_input_independently() {
         .unwrap()
     };
     let first = oid();
+    // Keep one checkout busy, read through another, then retire the
+    // original connection. The same two tables must survive both events.
+    let pool = fixture.pool().clone();
+    let held = rt.block_on(pool.acquire()).unwrap();
+    assert_eq!(oid(), first);
+    rt.block_on(held.close()).unwrap();
+    assert_eq!(oid(), first);
     fixture.load::<Item>(0, &[]).unwrap();
     assert_eq!(oid(), first);
     assert_eq!(
@@ -471,6 +476,17 @@ fn fixtures_keep_table_identity_and_reset_each_input_independently() {
             .unwrap(),
         1
     );
+    drop(fixture);
+    for name in [left.name(), right.name()] {
+        let gone = rt
+            .block_on(
+                sqlx::query_scalar::<_, bool>("SELECT to_regclass($1) IS NULL")
+                    .bind(name)
+                    .fetch_one(&pool),
+            )
+            .unwrap();
+        assert!(gone);
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -417,6 +417,30 @@ pub(crate) fn decimal<D: ConformanceTarget>(driver: &D, outcomes: &mut Vec<TckOu
                 .order_by(|l| l.id),
         );
 
+        // A unit price can require more significant digits than an engine's
+        // default quotient. Neither a rounded value nor eager evaluation of
+        // the rejected zero-quantity row is acceptable.
+        let precision = [
+            line(1, "79228162514264337593543950335", "1e1"),
+            line(
+                2,
+                "12345678901234567890123456789",
+                "-10000000000000000000000000000",
+            ),
+            line(3, "0", "0"),
+        ];
+        check_projected(
+            driver,
+            outcomes,
+            &precision,
+            "decimal_division_preserves_all_digits_after_guard",
+            capability,
+            &LedgerLine::plan()
+                .query(q!(|l| l.qty != zero))
+                .order_by(|l| l.id)
+                .select(q!(|l| l.unit_price / l.qty)),
+            OrderState::TotalOrder,
+        );
         let plan = LedgerLine::plan().select(q!(|l| l.unit_price / l.qty));
         for (row, expected, case_name) in [
             (

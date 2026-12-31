@@ -207,6 +207,7 @@ pub(crate) fn map_sqlx_error(err: sqlx::Error) -> StorageError {
             Some("22012") => return EvalError::DivisionByZero.into(),
             Some("22003") | Some("22008") => return EvalError::ArithmeticOverflow.into(),
             Some("2201E") => return EvalError::NonFiniteFloat.into(),
+            Some("2201F") => return EvalError::InexactDivision.into(),
             _ => {}
         }
     }

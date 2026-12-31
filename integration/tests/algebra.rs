@@ -418,17 +418,36 @@ fn proptest_pipeline_equivalence() {
         sqlite_db.replace_rows(&dataset).unwrap();
         json_db.replace(&dataset).unwrap();
 
-        let local = sql_table.locally(dataset.len());
-        let documents = json_coll.locally(dataset.len());
+        // The store can filter and order these candidates. The local wildcard
+        // stops after the skipped match and four deliveries, or at exhaustion.
+        let mut candidates: Vec<_> = dataset.iter().filter(|p| p.price < threshold).collect();
+        candidates.sort_by_key(|p| (p.price, p.id));
+        let mut seen = 0;
+        let expected_split: Vec<_> = candidates.iter().inspect(|_| seen += 1)
+            .filter(|p| p.name.contains('a')).skip(1).take(4)
+            .map(|p| (p.id, p.discount)).collect();
         let split = Product::plan()
             .query(|p| p.price < threshold && p.name.matches_pattern("*a*", None))
             .order_by(|p| (p.price, p.id)).skip(1).take(4).select(|p| (p.id, p.discount));
         let explicit = Product::plan()
             .query(q!(|p| p.price < threshold && p.name.matches_pattern("*a*", None)))
             .order_by(q!(|p| (p.price, p.id))).skip(1).take(4).select(q!(|p| (p.id, p.discount)));
-        let expected = split.on(&dataset).all().unwrap();
-        prop_assert_eq!(explicit.on(&documents).all().unwrap(), &expected[..]);
-        prop_assert_eq!(rt.block_on(async { split.on(&local).all().await }).unwrap(), expected);
+        prop_assert_eq!(split.on(&dataset).all().unwrap(), &expected_split[..]);
+        let check_split = |(rows, report): (Vec<_>, RunReport)| {
+            prop_assert_eq!(rows, &expected_split[..]);
+            prop_assert_eq!(report.progress.seen, Some(seen as u64));
+            prop_assert_eq!(report.progress.yielded, expected_split.len() as u64);
+            Ok(())
+        };
+        check_split(explicit.on(&json_coll.locally(seen)).measure().all().unwrap())?;
+        check_split(rt.block_on(async { split.on(&sql_table.locally(seen)).measure().all().await }).unwrap())?;
+        if seen > 0 {
+            let limit = seen - 1;
+            let sql = rt.block_on(async { explicit.on(&sql_table.locally(limit)).all().await });
+            let doc = split.on(&json_coll.locally(limit)).all();
+            prop_assert!(matches!(sql, Err(StorageError::Unsupported(_))));
+            prop_assert!(matches!(doc, Err(StorageError::Unsupported(_))));
+        }
 
         let below = dataset.iter().any(|p| p.price < threshold);
         prop_assert_eq!(dataset.query(|p| p.price < threshold).exists().unwrap(), below);
@@ -631,6 +650,7 @@ fn proptest_pipeline_equivalence() {
 
         if let Some(pg) = &pg {
             let table = &pg.load(0, &dataset).unwrap();
+            check_split(rt.block_on(async { explicit.on(&table.locally(seen)).measure().all().await }).unwrap())?;
             for saved in [&plan, &plan_q] {
                 let actual = rt.block_on(async { saved.on(table).all().await }).unwrap();
                 prop_assert!(rows_match_by_order_state(&oracle_a, &actual, order_state), "PostgreSQL rows for {steps:?}");
@@ -642,6 +662,7 @@ fn proptest_pipeline_equivalence() {
 
         if let Some(scratch) = &scratch {
             let mongo = scratch.load(&dataset).unwrap();
+            check_split(split.on(&mongo.locally(seen)).measure().all().unwrap())?;
             let mongo_rel = mongo.name().to_owned();
             let art = MongoCompiler::compile(&tpl_rows).unwrap();
             let mongo_c: Vec<Product> = run_raw_rows(mongo.driver(), &mongo_rel, &tpl_rows, &params_rows);
@@ -1569,6 +1590,32 @@ fn proptest_cross_topology_oracles() {
 
         let zero = linqr::Decimal::ZERO;
 
+        // Unit prices are in cents and quantities run from 1 to 8. Three
+        // additional places cover every terminating quotient in this range.
+        let unit_prices: Result<Vec<_>, _> = lines.iter().map(|l| {
+            let price = l.unit_price;
+            let units = price.mantissa() * 10_i128.pow(5 - u32::from(price.scale()));
+            let qty = l.qty.mantissa();
+            if units % qty == 0 {
+                Ok(Decimal::try_new(units / qty, 5).unwrap())
+            } else {
+                Err(EvalError::InexactDivision)
+            }
+        }).collect();
+        let shares = LedgerLine::plan().order_by(|l| l.id).select(|l| l.unit_price / l.qty);
+        let shares_q = LedgerLine::plan().order_by(q!(|l| l.id)).select(q!(|l| l.unit_price / l.qty));
+        prop_assert_eq!(shares.on(&lines).all(), unit_prices.clone());
+        prop_assert_eq!(shares_q.on(&lines).all(), unit_prices.clone());
+        let check_shares = |result: Result<Vec<Decimal>, StorageError>| {
+            let actual = result.map_err(|error| match error {
+                StorageError::Eval(e) => e,
+                other => panic!("unexpected unit price failure: {other}"),
+            });
+            prop_assert_eq!(actual, unit_prices.clone());
+            Ok(())
+        };
+        check_shares(rt.block_on(async { shares.on(sq_lines).all().await }))?;
+
         let distinct_plan = LedgerOrder::plan()
             .query(move |o| o.tenant_id == 1 && o.customer.contains(needle))
             .select(|o| o.region)
@@ -1672,6 +1719,7 @@ fn proptest_cross_topology_oracles() {
             let pg_lines_owned = fixture.load(1, &lines).unwrap();
             let pg_orders = &pg_orders_owned;
             let pg_lines = &pg_lines_owned;
+            check_shares(rt.block_on(async { shares_q.on(pg_lines).all().await }))?;
             let (pg_regions, pg_without, pg_rollup) = rt.block_on(async {
                 let r1 = distinct_plan_q.on(pg_orders).all().await.unwrap();
                 let r2 = pg_orders

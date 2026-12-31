@@ -12,19 +12,16 @@ use linqr::prelude::*;
 use linqr_conformance::fixture::EmbeddingDoc;
 use linqr_conformance::*;
 use linqr_live::pgvector_uri as discover_pgvector_uri;
+use linqr_live::postgres::Fixture;
 use linqr_live::unique_name as next_table_name;
-use linqr_sqlx::{Db, Postgres, PostgresDriver, StorageError};
+use linqr_sqlx::{Postgres, PostgresDriver, StorageError};
 use linqr_store::SchemaDrift;
 use linqr_store::sql::IndexDialect;
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
-use std::cell::RefCell;
-use std::collections::HashMap;
 
 struct PgVectorFixture<'a> {
     rt: &'a tokio::runtime::Runtime,
-    db: Db<'static, PostgresDriver<'static>>,
-    tables: RefCell<HashMap<(usize, &'static str), String>>,
+    fixture: Fixture<'a>,
 }
 
 async fn ensure_pgvector_extension(pool: &PgPool) -> Result<(), sqlx::Error> {
@@ -49,31 +46,12 @@ async fn ensure_pgvector_extension(pool: &PgPool) -> Result<(), sqlx::Error> {
 
 impl<'a> PgVectorFixture<'a> {
     fn connect(rt: &'a tokio::runtime::Runtime, uri: &str) -> Result<Self, StorageError> {
-        let pool: PgPool = rt
-            .block_on(async {
-                let pool = PgPoolOptions::new()
-                    .max_connections(1)
-                    .max_lifetime(None)
-                    .idle_timeout(None)
-                    .after_connect(|conn, _| {
-                        Box::pin(async move {
-                            sqlx::query("SET search_path TO pg_temp, public, pg_catalog")
-                                .execute(conn)
-                                .await?;
-                            Ok(())
-                        })
-                    })
-                    .connect(uri)
-                    .await?;
-                ensure_pgvector_extension(&pool).await?;
-                Ok::<_, sqlx::Error>(pool)
-            })
+        let fixture = Fixture::connect(rt, uri)?;
+        rt.block_on(ensure_pgvector_extension(fixture.pool()))
             .map_err(StorageError::engine)?;
-        let db = Postgres::from_pool(pool).with_pgvector();
         Ok(Self {
             rt,
-            db,
-            tables: RefCell::new(HashMap::new()),
+            fixture: fixture.with_pgvector(),
         })
     }
 }
@@ -92,27 +70,7 @@ impl AsyncStoreFixture for PgVectorFixture<'_> {
         slot: usize,
         seed: &[T],
     ) -> Result<linqr_store::Dataset<'static, Self::Driver, T>, StorageError> {
-        let key = (slot, T::schema().entity);
-        let name = if let Some(existing) = self.tables.borrow().get(&key) {
-            let name = existing.clone();
-            let sql = format!("DELETE FROM pg_temp.\"{}\"", name.replace('"', "\"\""));
-            self.rt
-                .block_on(
-                    sqlx::query(sqlx::AssertSqlSafe(sql))
-                        .execute(self.db.pool().expect("pool fixture")),
-                )
-                .map_err(StorageError::engine)?;
-            name
-        } else {
-            let created =
-                next_table_name(&format!("tck_{slot}_{}", T::schema().entity.to_lowercase()));
-            self.rt
-                .block_on(self.db.create_temp_table_named::<T>(&created))?;
-            self.tables.borrow_mut().insert(key, created.clone());
-            created
-        };
-        self.rt.block_on(self.db.insert_named::<T>(&name, seed))?;
-        Ok(self.db.dataset_named(name))
+        self.fixture.load(slot, seed)
     }
 }
 
@@ -141,15 +99,18 @@ fn pgvector_is_certified_across_vector_distance_and_every_mutant_is_caught() {
     let fixture = PgVectorFixture::connect(&rt, &uri).unwrap();
     let report = certify_async(&fixture).unwrap_or_else(|why| panic!("{why}"));
     matrix::check(&report);
+    let local =
+        linqr_conformance::certify_local_async(&fixture, 256).unwrap_or_else(|why| panic!("{why}"));
+    assert_eq!(local.local_budget, Some(256));
+    assert!(
+        local
+            .verified_capabilities
+            .contains(&CapabilityTag::TextPattern)
+    );
     let expected: Vec<CapabilityTag> = CapabilityTag::ALL
         .iter()
         .copied()
-        .filter(|capability| {
-            !matches!(
-                capability,
-                CapabilityTag::ExactDecimalDivision | CapabilityTag::TextPattern
-            )
-        })
+        .filter(|capability| *capability != CapabilityTag::TextPattern)
         .collect();
     assert_eq!(
         report

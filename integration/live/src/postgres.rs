@@ -5,9 +5,9 @@ use std::any::TypeId;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-/// One private session per sequential test suite. PostgreSQL removes its temporary
-/// tables on disconnect, even when a failing case unwinds. Separate input positions
-/// keep self-joins independent. Load outside the runtime, before reading each case.
+/// One uniquely named table per schema and independent input. Pool connections
+/// can be replaced, so the tables belong to the suite rather than one session.
+/// Load and drop the fixture outside its runtime.
 pub struct Fixture<'a> {
     rt: &'a tokio::runtime::Runtime,
     db: Db<'static, PostgresDriver<'static>>,
@@ -19,17 +19,9 @@ impl<'a> Fixture<'a> {
         let pool = rt
             .block_on(async {
                 sqlx::postgres::PgPoolOptions::new()
-                    .max_connections(1)
-                    .max_lifetime(None)
-                    .idle_timeout(None)
-                    .after_connect(|conn, _| {
-                        Box::pin(async move {
-                            sqlx::query("SET search_path TO pg_temp, pg_catalog")
-                                .execute(conn)
-                                .await?;
-                            Ok(())
-                        })
-                    })
+                    // A cursor can still be returning its connection when the
+                    // next read starts. Leave room for that read to proceed.
+                    .max_connections(2)
                     .connect(uri)
                     .await
             })
@@ -41,6 +33,15 @@ impl<'a> Fixture<'a> {
         })
     }
 
+    pub fn pool(&self) -> &sqlx::PgPool {
+        self.db.pool().expect("fixture owns a pool")
+    }
+
+    pub fn with_pgvector(mut self) -> Self {
+        self.db = self.db.with_pgvector();
+        self
+    }
+
     pub fn load<T: Queryable>(
         &self,
         slot: usize,
@@ -50,20 +51,27 @@ impl<'a> Fixture<'a> {
         let key = (TypeId::of::<T>(), slot);
         let name = if let Some(name) = names.get(&key) {
             // The fixture chose this name, and it is quoted.
-            let sql = sqlx::AssertSqlSafe(format!("DELETE FROM pg_temp.{}", quote_ident(name)));
+            let sql = sqlx::AssertSqlSafe(format!("DELETE FROM {}", quote_ident(name)));
             self.rt
-                .block_on(sqlx::query(sql).execute(self.db.pool().expect("pool fixture")))
+                .block_on(sqlx::query(sql).execute(self.pool()))
                 .map_err(StorageError::engine)?;
             name.clone()
         } else {
-            let name = format!("linqr_fixture_{}", names.len());
-            self.rt
-                .block_on(self.db.create_temp_table_named::<T>(&name))?;
-            names.insert(key, name.clone());
-            name
+            let name = crate::unique_name("fixture");
+            let table = self.rt.block_on(self.db.create_table_named(&name, rows))?;
+            names.insert(key, name);
+            return Ok(table);
         };
         self.rt.block_on(self.db.insert_named(&name, rows))?;
         Ok(self.db.table_named(name))
+    }
+}
+
+impl Drop for Fixture<'_> {
+    fn drop(&mut self) {
+        for name in self.names.get_mut().values() {
+            crate::check_cleanup(self.rt.block_on(self.db.drop_table(name)));
+        }
     }
 }
 

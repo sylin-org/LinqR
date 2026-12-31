@@ -155,6 +155,7 @@ report a vulnerability in LinqR, see the [security policy](../SECURITY.md).
 | Scalar, keyed and window streams share a finite collector and yield at the same poll budget | `adapters/linqr-stream/src/changes.rs`, `adapters/linqr-stream/tests/{feed,keyed,window}.rs` |
 | Key moves, repeated edits, duplicate detection, final batch capacity and clone counts | `adapters/linqr-stream/tests/keyed.rs`, `integration/tests/keyed_changes.rs` |
 | `#[rules]` (`#[must]` / `#[should]`), `Policy<T>`, `Guard`, `Permit<'_, T>`, `verify` and `Router<T>` | `core/linqr/src/{policy.rs, guard.rs, verify.rs, router.rs}`, `integration/tests/{guard.rs, policy.rs, nullable_algebra.rs}` |
+| A wildcard runs over four authorized candidates. Tests compare the split explanation with monitor counts, drop a cursor, retry after cancellation, and check how many rows were delivered before overflow. Opaque prices exercise guards, grouping and keyset reads. | [Shared local contract](../storage/linqr-conformance/src/local.rs), [generated candidate counts](../integration/tests/algebra.rs), [SQLite diagnostics](../adapters/linqr-sqlite/tests/local.rs) |
 | A local join charges native rows across all branches and starts fresh for the next execution. A repeated key fits one batch probe but exceeds the same budget when probed again on a later cursor pull. | [Mixed SQLite and collection reads](../integration/tests/seam.rs) |
 | A typed SQLx builder binds a rule after a caller parameter, refuses unchecked SQLite arithmetic before changing the statement, and executes against an uncommitted transaction. | [SQLx bindings](../adapters/linqr-sqlx/tests/transaction.rs) |
 | Federated field pruning, checked projections for bounded counts and sums, duplicate and composite keys, signed zero, predicate short-circuiting, and windowed right inputs | [`integration/tests/seam.rs`](../integration/tests/seam.rs), [`core/linqr/tests/join_api.rs`](../core/linqr/tests/join_api.rs) |
@@ -170,7 +171,8 @@ report a vulnerability in LinqR, see the [security policy](../SECURITY.md).
 | Independent Rust expectations and multi-oracle property tests across Vec, SQLite, JsonDoc, Parquet, redb, PostgreSQL, MongoDB and Qdrant | `integration/tests/algebra.rs`, `integration/tests/algebra/observable.rs`, `integration/tests/algebra/composed.rs` |
 | File selection, live membership and startup | `adapters/linqr-fs/tests/files.rs` |
 
-PostgreSQL reuses temporary tables per session. MongoDB reuses collections
+PostgreSQL reuses uniquely named tables across pooled connections, then drops
+them at fixture teardown. MongoDB reuses collections
 within each suite. The product, nested, grouped and join properties also
 run on Parquet and redb. Qdrant uses a private collection for nearest
 neighbors, cosine errors and optional vectors. Only explicit, nonblank test URIs authorize access.
@@ -180,6 +182,53 @@ Fixture names include a random run identifier. Cleanup errors fail the suite.
 for the complete algebra run. Use `--include-ignored` for adapter
 reachability checks. Run the [SQLx checks](../adapters/linqr-sqlx/tests/live_pg.rs) to measure
 nested decimal SQL size separately from query execution.
+
+### Live topologies
+
+Run `python -B scripts/check-shards.py` with Docker to create an isolated
+MongoDB router, a configuration server and two single-member shards.
+The [test](../adapters/linqr-mongodb/tests/sharded.rs) checks that both
+shards contain rows and the collection keeps its UUID after replacement.
+It exercises ordered page resumption, scoped wildcard completion and
+overflow through the router. The script closes the cluster on exit.
+Use `--release` for the optimized build.
+
+The ARM64 workflow runs the native input contract and the PostgreSQL
+suite on an ARM64 Linux runner. To repeat it on an ARM host, set
+`LINQR_TEST_POSTGRES_URI` to a disposable PostgreSQL database and run
+
+```sh
+cargo test --locked -p linqr-store --no-default-features --test native_input
+cargo test --locked -p linqr-sqlx --test live_pg -- --include-ignored
+```
+
+### Streaming resource measurements
+
+How much of a report must you read to see the first sample? Run
+`cargo bench --locked -p linqr-integration --bench streaming` for the small
+check. Append `-- --full` for 2 GiB of generated payload per complete scan.
+Allow several GiB of free memory for the sort. The [benchmark](../integration/benches/streaming.rs)
+prints CSV and verifies both a complete traversal and a drop after one row.
+
+The [input driver](../integration/upgrade/adapter.rs) produces one sample
+at a time. Each contains two eight-byte integers and a 1 KiB or 16 KiB
+string. Every row matches. The report selects the ID, reverses its order,
+requests an exact total or counts samples at 8 and 65,536 sites.
+
+| Shape | Input before first delivery | What drives peak memory |
+| --- | --- | --- |
+| Source order | One sample | The current row |
+| Exact total | Entire scan | Buffered projected results |
+| Reverse order | Entire scan | Rows retained for sorting |
+| Count by site | Entire scan | Number of distinct sites |
+
+`first_us` includes opening the query. `peak_heap_bytes` measures live bytes
+requested from the Rust allocator above the starting level. `input_bytes`
+counts the generated fields handed to the evaluator. These figures exclude
+allocator overhead, database memory and network framing. The test requires
+the source reader to close on drop without another read. Compare timings
+on the same host and build profile. CI checks results and reads without a
+wall-clock threshold.
 
 ### Documentation tests
 

@@ -114,7 +114,11 @@ it cannot enforce fails before reading. A split keeps result windows, groups
 and reductions local. The provider can limit transfer to one row beyond the
 allowance to detect overflow. Use `explain()` to see `STORE_PREFIX` and
 `LOCAL_RESIDUAL`, including the reason and cap. The run report records
-candidates in `progress.seen` and results in `progress.yielded`.
+candidates in `progress.seen` and results in `progress.yielded`. The probe
+that exceeds the allowance counts as seen. It never counts as delivered.
+For example, if only the first and fourth candidates match and the allowance
+is three, a streaming reader can receive one row before the error. Its
+progress then shows four seen and one yielded.
 
 Use `.locally(n).opaque(&[field])` when the provider cannot compare a stored
 leaf. Add `.decode_with(|field, value| ...)` to restore each requested opaque
@@ -436,9 +440,10 @@ to decide how to handle a failure. Each provider attaches a specific cause.
 - `Engine(reason)` reports a database or driver failure or an invalid stored value, including
   `linqr::DecodeError` when a column falls outside its Rust type.
 
-Managed SQLite and JsonDoc support exact decimal division. PostgreSQL and MongoDB
-refuse it during compilation. Headless SQLite refuses arithmetic that needs managed
-checked functions.
+PostgreSQL, including the pgvector profile, checks the remainder before
+dividing a decimal. Dividing a charge of 10 by 4 returns 2.5. Dividing it
+by 3 reports `InexactDivision`, as on managed SQLite and JsonDoc. MongoDB
+and SQLx SQLite refuse the native operation.
 
 <!-- example: refusal -->
 ```rust
@@ -462,11 +467,13 @@ Use `reason::<T>()` to inspect a nested cause such as `SqliteRefusal`, `SqlxRefu
 
 ## Conformance matrix
 
-Each column shows what a provider can do by default. [Bounded local completion](#bounded-local-completion)
-requires an explicit candidate limit. For example, `TextPattern` covers glob
-patterns like `J?`. Managed SQLite refuses that operation by default. Its
-[certification test](../adapters/linqr-sqlite/tests/provider.rs) also checks
-that the same operation works with a candidate limit.
+Each column shows what a provider can do by default. The matrix accepts
+only native reports. [Bounded local completion](#bounded-local-completion)
+has a separate [certification run](ADAPTERS.md#verify-before-claiming-support)
+for managed SQLite (blocking and async), SQLx SQLite, PostgreSQL with and
+without pgvector, JsonDoc and MongoDB (sync and async). These runs check
+`TextPattern` with a candidate limit. A wildcard like `J?` can succeed
+there even when the native column below says `refused`.
 
 Each mode must pass the [mandatory cases](ADAPTERS.md#mandatory-certification-baseline).
 The kit also runs deliberately faulty drivers to check that it catches wrong answers.
@@ -507,7 +514,7 @@ MongoDB (sync and async) and Qdrant run against live servers.
 | `TextPattern` |  | refused | refused | refused | refused | refused | refused | verified | verified | verified |
 | `DistinctStage` |  | verified | refused | verified | verified | verified | verified | verified | verified | verified |
 | `DecimalColumnAndArith` |  | verified | refused | verified | verified | verified | verified | verified | verified | verified |
-| `ExactDecimalDivision` |  | verified | refused | refused | refused | verified | refused | verified | verified | verified |
+| `ExactDecimalDivision` |  | verified | refused | verified | verified | verified | refused | verified | verified | verified |
 | `UnsignedAndFloatArith` |  | verified | refused | verified | verified | verified | verified | verified | verified | verified |
 | `OptionOrder` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
 | `SemiJoinWithWithout` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |

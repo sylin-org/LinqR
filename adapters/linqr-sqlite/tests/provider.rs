@@ -231,25 +231,24 @@ async fn sync_and_async_scope_permit_seek_and_cache() -> anyhow::Result<()> {
 
 /// Reusable SQLite fixture across all TCK cases & mutants (DDL created once per table slot).
 struct SqliteTarget {
-    db: Db<'static, SqliteDriver<linqr::SyncAdapter>>,
+    db: Db<'static, SqliteDriver>,
+    rt: tokio::runtime::Runtime,
     created: Mutex<HashSet<String>>,
 }
 
 impl SqliteTarget {
     fn new() -> Self {
         Self {
-            db: Sqlite::in_memory().expect("in-memory sqlite").blocking(),
+            db: Sqlite::in_memory().expect("in-memory sqlite"),
+            rt: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
             created: Mutex::new(HashSet::new()),
         }
     }
-}
 
-impl SqliteTarget {
-    fn load<T: TckEntity>(
-        &self,
-        slot: usize,
-        seed: &[T],
-    ) -> Result<linqr_store::Dataset<'_, SqliteDriver<linqr::SyncAdapter>, T>, StorageError> {
+    fn load<T: TckEntity>(&self, slot: usize, seed: &[T]) -> Result<String, StorageError> {
         let name = format!("_tck_{slot}_{}", T::schema().entity.to_lowercase());
         {
             let mut created = self.created.lock().unwrap();
@@ -259,46 +258,45 @@ impl SqliteTarget {
             }
         }
         self.db.replace_rows_named(&name, seed)?;
-        Ok(self.db.dataset_named(name))
+        Ok(name)
     }
 }
 
-impl StoreFixture for SqliteTarget {
+impl AsyncStoreFixture for SqliteTarget {
     const NAME: &'static str = "linqr-sqlite";
     const SIGNED_STORAGE: bool = true;
+    type Driver = SqliteDriver;
+
+    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        self.rt.block_on(future)
+    }
+
     fn seed<T: TckEntity>(
         &self,
         slot: usize,
         rows: &[T],
-    ) -> Result<
-        linqr_store::Dataset<
-            '_,
-            impl SyncDriver<Explanation = Result<linqr_store::ExecutionPlan, StorageError>>,
-            T,
-        >,
-        StorageError,
-    > {
-        self.load(slot, rows)
+    ) -> Result<linqr_store::Dataset<'static, Self::Driver, T>, StorageError> {
+        Ok(self.db.dataset_named(self.load(slot, rows)?))
     }
 }
 
-struct LocalTarget<'a>(&'a SqliteTarget);
-impl StoreFixture for LocalTarget<'_> {
-    const NAME: &'static str = "linqr-sqlite (bounded)";
+impl SplitStoreFixture for SqliteTarget {
+    const NAME: &'static str = "linqr-sqlite";
     const SIGNED_STORAGE: bool = true;
-    fn seed<T: TckEntity>(
+    fn seed_split<T: TckEntity>(
         &self,
         slot: usize,
         rows: &[T],
     ) -> Result<
         linqr_store::Dataset<
             '_,
-            impl SyncDriver<Explanation = Result<linqr_store::ExecutionPlan, StorageError>>,
+            impl SyncDriver<Explanation = Result<linqr_store::ExecutionPlan, StorageError>>
+            + linqr_store::SplitDriver,
             T,
         >,
         StorageError,
     > {
-        Ok(self.0.load(slot, rows)?.locally(256))
+        Ok(self.db.blocking().dataset_named(self.load(slot, rows)?))
     }
 }
 
@@ -306,7 +304,16 @@ impl StoreFixture for LocalTarget<'_> {
 fn sqlite_is_certified_and_every_mutant_wrapped_around_it_is_caught() {
     let target = SqliteTarget::new();
     let report = certify(&target).unwrap_or_else(|why| panic!("{why}"));
-    let local = certify(&LocalTarget(&target)).unwrap_or_else(|why| panic!("{why}"));
+    let local = certify_local(&target, 256).unwrap_or_else(|why| panic!("{why}"));
+    let worker = certify_async(&target).unwrap_or_else(|why| panic!("{why}"));
+    let worker_local = certify_local_async(&target, 256).unwrap_or_else(|why| panic!("{why}"));
+    assert_eq!(worker.verified_capabilities, report.verified_capabilities);
+    assert_eq!(
+        worker_local.verified_capabilities,
+        local.verified_capabilities
+    );
+    assert_eq!(worker_local.local_budget, Some(256));
+    assert_eq!(local.local_budget, Some(256));
     assert!(
         local
             .verified_capabilities

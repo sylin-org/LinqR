@@ -905,7 +905,7 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
     Ok(report)
 }
 
-fn check_scope(plan: &ExecutionPlan) -> Result<(), &'static str> {
+pub(super) fn check_scope(plan: &ExecutionPlan) -> Result<(), &'static str> {
     let literal = PRIVATE_TENANT.to_string();
     if plan.logical.contains(&literal) {
         return Err("scoped explain disclosed a private value in the logical description");

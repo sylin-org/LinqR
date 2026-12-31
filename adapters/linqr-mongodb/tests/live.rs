@@ -24,18 +24,19 @@ struct MongoTarget {
     right: Fixture,
 }
 
-impl StoreFixture for MongoTarget {
+impl SplitStoreFixture for MongoTarget {
     const NAME: &'static str = "linqr-mongodb";
     const SIGNED_STORAGE: bool = true;
 
-    fn seed<T: TckEntity>(
+    fn seed_split<T: TckEntity>(
         &self,
         slot: usize,
         rows: &[T],
     ) -> Result<
         linqr_store::Dataset<
             '_,
-            impl SyncDriver<Explanation = Result<linqr_store::ExecutionPlan, StorageError>>,
+            impl SyncDriver<Explanation = Result<linqr_store::ExecutionPlan, StorageError>>
+            + linqr_store::SplitDriver,
             T,
         >,
         StorageError,
@@ -126,6 +127,8 @@ fn mongodb_is_certified_across_its_supported_capabilities_and_every_mutant_is_ca
     };
     assert_capabilities(certify(&target).unwrap_or_else(|why| panic!("{why}")));
 
+    let sync_local = certify_local(&target, 256).unwrap_or_else(|why| panic!("{why}"));
+
     // Reuse the scratch collection names and their drop guards. Seeding
     // and querying both go through the native asynchronous client.
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -142,6 +145,11 @@ fn mongodb_is_certified_across_its_supported_capabilities_and_every_mutant_is_ca
     };
     assert_capabilities(certify_async(&fixture).unwrap_or_else(|why| panic!("{why}")));
     let local = certify_local_async(&fixture, 256).unwrap_or_else(|why| panic!("{why}"));
+    assert_eq!(local.local_budget, Some(256));
+    assert_eq!(
+        sync_local.verified_capabilities,
+        local.verified_capabilities
+    );
     for cap in [
         CapabilityTag::CaseFold,
         CapabilityTag::BytesOrder,

@@ -28,37 +28,61 @@ checks that a resumed page filters the completed groups and respects null order.
 
 ### M14.2 Bounded local execution conformance
 
-**Next.** Move the [SQLite boundary cases](../adapters/linqr-sqlite/tests/local.rs)
-into shared certification for providers that support [local completion](PROVIDERS.md#bounded-local-completion).
-Keep separate evidence for native and budgeted runs. Check zero, exact and
-exceeded allowances, early termination, cancellation, opaque fields, first
-errors and the rows already delivered on failure. Compare the explanation
-with measured candidates and results. Without a budget, unsupported operations
-must still fail. The store must enforce every mandatory scope before transfer.
+**Implemented.** Four authorized products reach a wildcard filter. Two
+match. An allowance of four returns both. At three, the reader can receive
+the first match before the fourth candidate closes the cursor with an error.
+Dropping the cursor after one match reports a cancellation instead.
+
+These checks used to live in the SQLite adapter. The [shared contract](../storage/linqr-conformance/src/local.rs)
+runs on both timing families. It checks native refusals, store-enforced
+scopes, opaque decoding, the first observable error, and the work reported
+by `explain()` and `Monitor`. [Generated queries](../integration/tests/algebra.rs)
+compare windowed results and candidate counts with a Rust iterator.
+
+Query syntax and execution are unchanged. Synchronous fixtures that support
+splits implement `SplitStoreFixture` once in place of `StoreFixture`.
+[Certification](ADAPTERS.md#verify-before-claiming-support) keeps native and
+budgeted reports separate. Code constructing a `TckReport` directly supplies
+`local_budget` (`None` for native runs).
 
 ### M14.3 Streaming resource benchmarks
 
-Extend the [resource tests](../integration/tests/resource_limits.rs) with
-reproducible multi-GB workloads. Vary row width, group cardinality and ordering.
-Measure time to first row, peak retained memory, bytes transferred and work
-after an early drop. Compare streaming with buffering for sorts, groups and
-exact totals. A candidate count alone cannot bound the bytes in a row.
+**Implemented.** A reader opens a report for one sample ID and can close it
+after the first delivery. The [streaming benchmark](VERIFICATION.md#streaming-resource-measurements)
+checks how much input that costs. An ordinary read consumes one row.
+A reverse sort, grouping and an exact total all read the entire generated
+source before the first delivery. Sorting 2 GiB of payload took over 2 GiB
+of live heap even though the reader requested only IDs. Grouping costs
+grew with the number of sites.
 
 ### M14.4 Provider parity
 
-Use [measured refusals](PROVIDERS.md#conformance-matrix) and real workloads
-to choose the next operation. Candidates include exact decimal division,
-checked SQLx SQLite expressions and aggregates, Unicode case folding and
-analytic windows. Require matching answers and first errors before claiming
-support. Extend live coverage to sharded MongoDB and non-x86 targets.
+**Implemented.** What is the exact charge per unit? PostgreSQL and its
+pgvector profile used to refuse decimal division. Both now return 2.5 for
+10 divided by 4 and report `InexactDivision` for 10 divided by 3. The
+[shared cases](../storage/linqr-conformance/src/suites/decimal.rs) check a
+zero divisor, overflow and precision. [Generated invoices](../integration/tests/algebra.rs)
+compare both frontends with integer arithmetic.
+
+[Topology tests](VERIFICATION.md#live-topologies) cover a collection with
+rows on two MongoDB shards and PostgreSQL on ARM64. The [provider matrix](PROVIDERS.md#conformance-matrix)
+keeps the remaining refusals visible, including SQLx SQLite checked arithmetic
+and MongoDB Unicode case folding.
 
 ### M14.5 Upgrade compatibility
 
-Build a small downstream application and an external adapter against a released
-baseline. Change only dependency versions and rerun them against the candidate.
-Compare results, order, errors, cursor behavior, observed work, permitted
-reads and stored schema compatibility. Record intentional changes here during
-Prelude. Use that evidence to decide which [contracts can be frozen](#path-to-100).
+**Implemented.** A reader saves a page cursor and updates its dependencies
+before finishing the report. The [upgrade check](COMPATIBILITY.md#upgrading)
+builds one application and one external input driver against the released
+baseline and this checkout. Both directions preserve the managed SQLite
+file, cursor, authorized results, error kinds and observed work.
+
+Keep the tested calls, cursor round trip and `InputDriver` interface as
+candidates for stabilization. The grouped pagination extension in M14.1,
+`TckReport` field in M14.2 and native PostgreSQL operation in M14.4 are
+intentional differences. This exercise covers one schema and one external
+driver. Broader version and provider coverage remains part of the
+[path to 1.0](#path-to-100).
 
 ## Invariant hardening
 
@@ -1434,8 +1458,8 @@ See [M8](#m8--thin-adapters) for the comparison of planned and observed work.
 
 | Area | Next check |
 | --- | --- |
-| Live databases | The [workflow](../.github/workflows/ci.yml) defines the required services. Replica sets and non-default collations have separate coverage. Sharding and non-x86 execution remain open under [M14.4](#m144-provider-parity). |
-| Resource limits | [Wide rows, large groups, windows and cancellation](../integration/tests/resource_limits.rs) have tests. Multi-GB measurements remain open under [M14.3](#m143-streaming-resource-benchmarks). |
+| Live databases | The [workflow](../.github/workflows/ci.yml) defines the required services. [Two populated shards and ARM64](VERIFICATION.md#live-topologies) extend the default services. Check more server versions and failover during a read. |
+| Resource limits | [Wide rows, large groups, windows and cancellation](../integration/tests/resource_limits.rs) have tests. The [2 GiB benchmark](VERIFICATION.md#streaming-resource-measurements) measures generated input. Measure wire traffic and server memory separately for remote providers. |
 | Optimizations | Test proposed caches against updates and changed parameter bindings. Cross-run totals require an immutable snapshot or an explicit version contract. |
 | Portability | Reuse the same datasets across execution modes, comparing values, ordering, and first observable error. |
 

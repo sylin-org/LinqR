@@ -44,5 +44,9 @@ name = "live"
 required-features = ["sync"]
 
 [[test]]
+name = "sharded"
+required-features = ["sync"]
+
+[[test]]
 name = "cardinality"
 required-features = ["sync"]
