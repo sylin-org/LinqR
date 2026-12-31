@@ -149,10 +149,25 @@ pub(super) fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
     let q = quote! { #root::entity::Queryable };
 
     let mut notes: Vec<Ts> = Vec::new();
+    let mut empty_policy = None;
     for a in input.attrs.iter().filter(|a| a.path().is_ident("linqr")) {
         a.parse_nested_meta(|m| {
             if m.path.is_ident("note") {
                 notes.push(parse_note(&m)?);
+                Ok(())
+            } else if !projection && m.path.is_ident("no_policy") {
+                if empty_policy.is_some() {
+                    return Err(m.error("duplicate no_policy"));
+                }
+                empty_policy = Some(quote! {
+                    impl #root::policy::DeclaredPolicy for #name {
+                        fn declared_policy() -> ::core::result::Result<
+                            #root::policy::Policy<Self>, #root::policy::RuleError
+                        > {
+                            ::core::result::Result::Ok(#root::policy::Policy::new())
+                        }
+                    }
+                });
                 Ok(())
             } else {
                 Err(m.error("Queryable: a struct takes no #[linqr(..)] option; where an entity is stored is decided by an adapter, through that adapter's own attribute"))
@@ -834,6 +849,8 @@ pub(super) fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
                 ::core::option::Option::Some(#root::collections::prepared::Rows::Values(items))
             }
         }
+
+        #empty_policy
 
         impl #q for #name {
             type Proxy = #proxy;

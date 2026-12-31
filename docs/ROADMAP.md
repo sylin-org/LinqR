@@ -180,6 +180,13 @@ driver. Broader version and provider coverage remains part of the
 
 ## Invariant hardening
 
+- The blanket `PolicyExt::policy()` starts empty even when the concrete model
+  declares rules. Use `T: DeclaredPolicy` and `T::declared_policy()?` to check
+  the same declarations as a concrete caller. Duplicate codes now return
+  `RuleError::DuplicateCode` at construction, including in one block.
+  `#[linqr(no_policy)]` explicitly supplies an empty implementation.
+
+
 - Array element definitions used to lose column notes, and projection schemas
   alone could not identify the source of a renamed field. Elements retain their
   notes. Bound plans expose each forwarded leaf and the inputs of computed slots.

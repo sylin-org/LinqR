@@ -45,7 +45,7 @@ pub fn derive_projection(input: TokenStream) -> TokenStream {
 }
 
 /// Defines domain methods usable on `&Entity`, in unadorned query closures, and in `q!`,
-/// and optionally harvests `#[must("CODE")]` / `#[should("CODE")]` methods into `Entity::policy()`.
+/// and optionally harvests `#[must("CODE")]` / `#[should("CODE")]` methods into `DeclaredPolicy::declared_policy()`.
 #[proc_macro_attribute]
 pub fn rules(args: TokenStream, input: TokenStream) -> TokenStream {
     let item = parse_macro_input!(input as Item);

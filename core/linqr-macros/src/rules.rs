@@ -109,7 +109,6 @@ fn expand_impl(mut item: ItemImpl) -> syn::Result<Tokens> {
     let proxy = format_ident!("{}Proxy", segment.ident);
     let mut methods = Vec::new();
     let mut declared_invariants = Vec::new();
-    let mut codes = std::collections::HashSet::new();
 
     for member in &mut item.items {
         let ImplItem::Fn(method) = member else {
@@ -172,12 +171,6 @@ fn expand_impl(mut item: ItemImpl) -> syn::Result<Tokens> {
                 }
                 let spec: RuleSpec = attr.parse_args()?;
                 let code = spec.code;
-                if !codes.insert(code.value()) {
-                    return Err(Error::new(
-                        code.span(),
-                        format!("duplicate rule code `{}`", code.value()),
-                    ));
-                }
                 let desc = spec
                     .description
                     .map(|d| d.value())
@@ -191,8 +184,7 @@ fn expand_impl(mut item: ItemImpl) -> syn::Result<Tokens> {
                 };
                 declared_invariants.push(quote! {
                     __policy = __policy
-                        .#builder_fn(#code, #desc, |__p| __p.#q_name())
-                        .expect("declarative #[rules] invariant is valid and unique");
+                        .#builder_fn(#code, #desc, |__p| __p.#q_name())?;
                 });
             } else {
                 kept_attrs.push(attr);
@@ -238,13 +230,21 @@ fn expand_impl(mut item: ItemImpl) -> syn::Result<Tokens> {
 
     let policy_block = (!declared_invariants.is_empty()).then(|| {
         quote! {
+            impl ::linqr::policy::DeclaredPolicy for #entity {
+                fn declared_policy() -> ::core::result::Result<
+                    ::linqr::policy::Policy<Self>, ::linqr::policy::RuleError
+                > {
+                    let mut __policy = ::linqr::policy::Policy::<Self>::new();
+                    #(#declared_invariants)*
+                    ::core::result::Result::Ok(__policy)
+                }
+            }
             impl #entity {
                 /// Returns the [`Policy`](::linqr::policy::Policy) declared by `#[must(..)]` and
                 /// `#[should(..)]` methods in this `#[rules]` block.
                 pub fn policy() -> ::linqr::policy::Policy<Self> {
-                    let mut __policy = ::linqr::policy::Policy::<Self>::new();
-                    #(#declared_invariants)*
-                    __policy
+                    <Self as ::linqr::policy::DeclaredPolicy>::declared_policy()
+                        .expect("invalid declarative policy")
                 }
             }
         }

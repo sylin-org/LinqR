@@ -154,7 +154,9 @@ pub mod prelude {
     pub use crate::monitor::{Monitor, Observe, Progress, RunFacts, RunReport};
     #[cfg(feature = "policy")]
     #[cfg_attr(docsrs, doc(cfg(feature = "policy")))]
-    pub use crate::policy::{Policy, PolicyExt, Rejected, RuleSeverity, Violation};
+    pub use crate::policy::{
+        DeclaredPolicy, Policy, PolicyExt, Rejected, RuleError, RuleSeverity, Violation,
+    };
     pub use crate::query::{FirstRow, LinqSource, Query, SortDirection};
     pub use crate::question::Question;
     #[cfg(feature = "router")]

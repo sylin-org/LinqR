@@ -189,6 +189,25 @@ impl<T: Queryable> Default for Policy<T> {
     }
 }
 
+/// The policy declared on a model. Use this bound when generic code must
+/// enforce the same rules as a concrete caller.
+///
+/// An invariant-bearing [`#[rules]`](macro@rules) implementation provides this
+/// trait. A named struct may explicitly opt into an empty declaration with
+/// `#[derive(Queryable)] #[linqr(no_policy)]`. To construct independent rules
+/// for any queryable type, start with [`Policy::new`].
+///
+/// ```compile_fail
+/// use linqr::prelude::*;
+/// fn missing<T: Queryable>() -> Result<Policy<T>, RuleError> {
+///     T::declared_policy()
+/// }
+/// ```
+pub trait DeclaredPolicy: Queryable {
+    /// Capture and check all declarations in order, propagating [`RuleError`].
+    fn declared_policy() -> Result<Policy<Self>, RuleError>;
+}
+
 /// Starts a [`Policy`] directly from an entity type (`Order::policy()`), mirroring `Order::plan()`.
 pub trait PolicyExt: Queryable {
     /// Creates an empty [`Policy`] for `Self`.
@@ -201,7 +220,8 @@ impl<T: Queryable> PolicyExt for T {}
 /// Convenience re-exports for declaring and evaluating policies.
 pub mod prelude {
     pub use super::{
-        Clause, Policy, PolicyExt, Rejected, RuleError, RuleSeverity, Triage, Violation, rules,
+        Clause, DeclaredPolicy, Policy, PolicyExt, Rejected, RuleError, RuleSeverity, Triage,
+        Violation, rules,
     };
 }
 

@@ -17,6 +17,8 @@ workspace = true
 name = "macros"
 path = "macros.rs"
 
-[dev-dependencies]
+[dependencies]
 linqr = { workspace = true, features = ["full"] }
+
+[dev-dependencies]
 linqr-store = { workspace = true, features = ["sql"] }
