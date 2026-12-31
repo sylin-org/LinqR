@@ -91,6 +91,29 @@ fn harvest_doc(attrs: &[Attribute]) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join(" "))
 }
 
+// Keep conditional compilation in sync with the method. Other attributes
+// (such as inline or doc) may be invalid on a registration statement.
+fn collect_cfg(meta: &Meta, out: &mut Vec<Tokens>) -> syn::Result<()> {
+    if meta.path().is_ident("cfg") {
+        out.push(quote!(#meta));
+    } else if let Meta::List(list) = meta
+        && list.path.is_ident("cfg_attr")
+    {
+        let args =
+            list.parse_args_with(syn::punctuated::Punctuated::<Meta, Token![,]>::parse_terminated)?;
+        let mut args = args.iter();
+        let condition = args.next();
+        let mut nested = Vec::new();
+        for attr in args {
+            collect_cfg(attr, &mut nested)?;
+        }
+        if !nested.is_empty() {
+            out.push(quote!(cfg_attr(#condition, #(#nested),*)));
+        }
+    }
+    Ok(())
+}
+
 fn expand_impl(mut item: ItemImpl, root: &syn::Path) -> syn::Result<Tokens> {
     let Type::Path(entity) = item.self_ty.as_ref().clone() else {
         return Err(Error::new_spanned(
@@ -160,6 +183,10 @@ fn expand_impl(mut item: ItemImpl, root: &syn::Path) -> syn::Result<Tokens> {
         }
 
         let doc_summary = harvest_doc(&method.attrs);
+        let mut cfg = Vec::new();
+        for attr in &method.attrs {
+            collect_cfg(&attr.meta, &mut cfg)?;
+        }
         let mut kept_attrs = Vec::with_capacity(method.attrs.len());
         for attr in std::mem::take(&mut method.attrs) {
             let is_must = attr.path().is_ident("must");
@@ -194,9 +221,11 @@ fn expand_impl(mut item: ItemImpl, root: &syn::Path) -> syn::Result<Tokens> {
                 let name = &sig.ident;
                 // Tie the declaration to its row predicate without running it.
                 declared_invariants.push(quote! {
-                    let _: fn(&Self) -> bool = Self::#name;
-                    __policy = __policy
-                        .#builder_fn(#code, #desc, |__p| __p.#q_name())?;
+                    #(#[#cfg])*
+                    let __policy = {
+                        let _: fn(&Self) -> bool = Self::#name;
+                        __policy.#builder_fn(#code, #desc, |__p| __p.#q_name())?
+                    };
                 });
             } else {
                 kept_attrs.push(attr);
@@ -246,7 +275,7 @@ fn expand_impl(mut item: ItemImpl, root: &syn::Path) -> syn::Result<Tokens> {
                 fn declared_policy() -> ::core::result::Result<
                     #root::policy::Policy<Self>, #root::policy::RuleError
                 > {
-                    let mut __policy = #root::policy::Policy::<Self>::new();
+                    let __policy = #root::policy::Policy::<Self>::new();
                     #(#declared_invariants)*
                     ::core::result::Result::Ok(__policy)
                 }

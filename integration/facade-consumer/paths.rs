@@ -89,7 +89,20 @@ pub struct Order {
 
 #[engine::rules(crate = engine)]
 impl Order {
+    #[cfg(any())]
     #[must]
+    fn disabled(&self) -> bool {
+        self.missing
+    }
+
+    #[should]
+    #[cfg_attr(all(), cfg(any()))]
+    fn also_disabled(&self) -> bool {
+        self.missing
+    }
+
+    #[must]
+    #[cfg(all())]
     fn assigned_has_owner(&self) -> bool {
         !self.assigned || self.owner.is_some()
     }
@@ -105,5 +118,27 @@ fn private_invariants_need_no_separate_row_caller() -> Result<(), RuleError> {
         Order::declared_policy()?.explain(&invalid)[0].code,
         "assigned_has_owner"
     );
+    Ok(())
+}
+
+#[engine::rules(crate = engine)]
+impl Draft {
+    #[should]
+    #[cfg(any())]
+    fn disabled(&self) -> bool {
+        self.points > 0
+    }
+}
+
+#[derive(Queryable)]
+#[linqr(crate = engine)]
+pub struct Draft {
+    pub points: i64,
+}
+
+#[test]
+fn registration_follows_each_predicates_configuration() -> Result<(), RuleError> {
+    assert_eq!(Order::declared_policy()?.len(), 1);
+    assert!(Draft::declared_policy()?.is_empty());
     Ok(())
 }
