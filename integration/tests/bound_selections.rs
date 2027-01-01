@@ -1,7 +1,7 @@
 //! A consumer can rank a narrow projection and revalidate a winner on delivery.
 use linqr::entity::ColumnDef;
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError, Permit};
-use linqr::ir::{ExprNode, FieldValue};
+use linqr::ir::{ExprNode, FieldId, FieldValue, Scalar, ScalarRow};
 use linqr::prelude::*;
 use linqr_sqlite::Sqlite;
 use std::borrow::Cow;
@@ -127,6 +127,48 @@ fn only_a_direct_local_text_field_can_use_the_borrowed_path() -> anyhow::Result<
             Some(true)
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_fields_can_include_all_parts_of_a_generic_key() -> anyhow::Result<()> {
+    #[derive(Queryable)]
+    struct Edition {
+        #[linqr(key)]
+        book: i64,
+        title: String,
+        #[linqr(key)]
+        revision: i64,
+        notes: String,
+    }
+
+    fn keyed<T: HasKey>(text: FieldId) -> Vec<FieldId> {
+        let mut fields = T::KEY_FIELDS.to_vec();
+        fields.push(text);
+        fields
+    }
+
+    let fields = keyed::<Edition>(Edition::F_TITLE);
+    let input = Edition::plan().select_fields(&fields)?;
+    assert!(!input.needed_fields(false).contains(&Edition::F_NOTES));
+    let question = input.all();
+    let row = Edition {
+        book: 9,
+        title: "Rust".into(),
+        revision: 2,
+        notes: String::new(),
+    };
+    let rows = std::slice::from_ref(&row);
+    let db = Sqlite::in_memory()?;
+    let table = db.create_table::<Edition>()?;
+    db.insert(rows)?;
+    let expected = [ScalarRow::new(vec![
+        Scalar::I64(9),
+        Scalar::I64(2),
+        Scalar::Str("Rust".into()),
+    ])];
+    assert_eq!(rows.ask(&question)?, expected);
+    assert_eq!((&table).ask(&question).await?, expected);
     Ok(())
 }
 
