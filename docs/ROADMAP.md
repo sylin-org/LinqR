@@ -180,6 +180,23 @@ driver. Broader version and provider coverage remains part of the
 
 ## Invariant hardening
 
+- [Branching a bound query](adr/0061-reusing-bound-selections.md) requires
+  cloneable input and delivery handles. [Core tests](../core/linqr/tests/query_clone.rs)
+  cover deferred resolution, capture failures and scopes on both inputs.
+  [Consumer tests](../integration/tests/bound_selections.rs) run one projection
+  on SQLite and on a borrowed winner. They check both frontends, an unreadable
+  unused field, composite key order, a changed title, deletion, revocation and
+  a denied sort column in the original query. The consumer must compare the
+  current score inputs and decide whether to deliver the row.
+
+- [Provider fixtures](../integration/tests/relation_bindings.rs) use relation
+  metadata to bind restricted inputs before the first stage. SQLite covers
+  membership, retention, a global table, inner and left joins and both
+  relationship filters. MongoDB covers one collection. Giving the reference
+  evaluator unrestricted rows changes the answer. The fixtures rely on
+  trusted mappings and globally unique IDs. They establish no enforcement
+  guarantee for other drivers, nested document lookups or local completion.
+
 - The blanket `PolicyExt::policy()` starts empty even when the concrete model
   declares rules. Use `T: DeclaredPolicy` and `T::declared_policy()?` to check
   the same declarations as a concrete caller. Duplicate codes now return
