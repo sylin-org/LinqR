@@ -6,11 +6,48 @@ use super::*;
 /// Pure relational query pipeline bound to a source `I` resolving to `S`.
 /// `plan` is private so callers cannot mutate it directly or strip a handle's mandatory scope.
 /// Terminals return a result on synchronous sources and a future on async sources.
+///
+/// Cloning shares the plan until edited and clones the input and delivery handles.
+/// It does not resolve inputs, run the query or guarantee a shared snapshot.
+/// Each branch retains the scopes carried by its handles.
+///
+/// A single-use input prevents branching.
+/// ```compile_fail,E0599
+/// use linqr::prelude::*;
+/// #[derive(Queryable)]
+/// struct Ticket { id: i64 }
+/// struct Once;
+/// impl LinqSource for Once {
+///     type Entity = Ticket;
+///     type Family = ();
+/// }
+/// let _ = Once.take(1).clone();
+/// ```
+///
+/// Attach a stateful observer after branching.
+/// ```compile_fail,E0599
+/// use linqr::prelude::*;
+/// #[derive(Queryable)]
+/// struct Ticket { id: i64 }
+/// let rows = [Ticket { id: 1 }];
+/// let _ = rows.as_slice().take(1).on_progress(|_| {}).clone();
+/// ```
 pub struct Query<S: LinqSource, Out = <S as LinqSource>::Entity, Mode = WholeRow, I = S, D = ()> {
     pub(crate) delivery: D,
     pub(crate) source: I,
     pub(crate) plan: Plan<S::Entity, Out, Mode>,
     _marker: PhantomData<fn() -> Out>,
+}
+
+impl<S: LinqSource, Out, Mode, I: Clone, D: Clone> Clone for Query<S, Out, Mode, I, D> {
+    fn clone(&self) -> Self {
+        Self {
+            source: self.source.clone(),
+            delivery: self.delivery.clone(),
+            plan: self.plan.clone(),
+            _marker: PhantomData,
+        }
+    }
 }
 
 impl<S: LinqSource, O, M, I, D> Query<S, O, M, I, D> {

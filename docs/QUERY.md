@@ -179,6 +179,12 @@ one ticket. Use `top.on(&tickets)`, or append a saved selection after a stage
 with `then(&next)`. Later predicates see the surviving rows in the current shape.
 Bind a one-shot feed by value, as in `feed.query(&qualifies)`. A bound query consumes that input when you ask for an answer.
 
+When the input and delivery policy implement `Clone`, you can branch a bound
+query. For example, `let page = tickets.order_by(|t| t.id).take(10);`
+lets you ask `page.clone().count()?` and then `page.all()?`. Each branch
+retains its source restrictions and runs separately. Cloning does not read
+the source or pin a snapshot. Attach stateful observers to individual branches.
+
 A **question** fixes the answer shape. Save `let count = urgent.count();`
 and reuse `tickets.ask(&count)?` or `table.ask(&count).await?`.
 Borrowing the rule or selection to build another question shares its plan.
