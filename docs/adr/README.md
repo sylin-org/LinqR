@@ -74,3 +74,5 @@ a record and the code disagree, the code and the architecture document are right
 | [0057](0057-complete-wire-validation-and-keyed-snapshot-reconciliation.md) | Complete wire request validation, reusable answers, and keyed snapshot reconciliation | Refines 0046, 0048, 0054, and 0056. |
 | [0058](0058-incremental-keyed-cdc-and-sealed-router-subscriptions.md) | Incremental keyed CDC reconciliation and sealed router subscriptions | Refines 0048 and 0057. |
 | [0059](0059-explicit-time-sliding-windows-and-replay.md) | Explicit-time sliding windows and replay equivalence | Refines 0046 and 0057. |
+| [0060](0060-sustained-streams-and-managed-history.md) | Sustained conditions and managed history | |
+| [0061](0061-reusing-bound-selections.md) | Reusing a bound selection across reads | Refines 0048 and 0051. |
