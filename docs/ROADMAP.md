@@ -180,6 +180,12 @@ driver. Broader version and provider coverage remains part of the
 
 ## Invariant hardening
 
+- [Ordered lookup results](adr/0063-key-requests-and-ordered-lookups.md) preserve
+  the first position of each requested key and expose gaps to both frontends.
+  A membership filter alone loses this information. The existing `find`
+  terminal still returns the first matching row. `KeyRequest` lets a caller
+  select separate single and batch results without new derive output.
+
 - [Awaiting and refining bound queries](adr/0062-awaiting-and-refining-bound-queries.md)
   lets asynchronous callers write `query.await?` wherever they used
   `query.all().await?`. Synchronous queries still require a terminal.

@@ -96,9 +96,20 @@ impl QRoot for Pred {
 pub trait QRoot {
     type Out;
     fn root(self, a: &mut PlanArena) -> Self::Out;
+    /// Only a single leaf can use the deferred direct-field representation.
+    #[doc(hidden)]
+    fn direct(_id: ExprId) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
 }
 impl<T> QRoot for Ex<T> {
     type Out = Ex<T>;
+    fn direct(id: ExprId) -> Option<Self> {
+        Some(Ex::new(id))
+    }
     fn root(self, _: &mut PlanArena) -> Ex<T> {
         self
     }
@@ -412,16 +423,18 @@ pub(crate) fn run_explicit<T: Queryable, V, R>(
 pub(crate) use crate::ir::KnownExpr;
 
 #[doc(hidden)]
-pub fn direct_field<P: QProxy, C>(
+pub fn direct_field<P: QProxy, V: QRoot>(
     p: &P,
     path: &[&str],
-    lower: impl FnOnce(&mut PlanArena) -> Ex<C>,
-) -> Q<Ex<C>> {
+    lower: impl FnOnce(&mut PlanArena) -> V,
+) -> Q<V> {
     with_context(p, |ctx, base| {
         if let Some(field) = P::direct_field(path) {
             let expr = KnownExpr::Field(FieldId(base + field.0));
-            if ctx.defer(expr) {
-                return Q(Ex::new(expr.root()));
+            if let Some(value) = V::direct(expr.root())
+                && ctx.defer(expr)
+            {
+                return Q(value);
             }
         }
         Q(lower(&mut ctx.arena()))

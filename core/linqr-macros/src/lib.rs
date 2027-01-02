@@ -645,8 +645,15 @@ impl Cx<'_> {
                     );
                 };
                 members.reverse();
-                if members.iter().all(|m| matches!(m, Member::Unnamed(_))) {
-                    return Ok(Tr::Row(quote! { #row_id #(.#members)* .expr(#arena_id) }));
+                if matches!(members.last(), Some(Member::Unnamed(_))) {
+                    let nav = members.iter().map(|m| match m {
+                        Member::Named(n) => {
+                            let name = format_ident!("__{}", n, span = n.span());
+                            quote! { .#name() }
+                        }
+                        Member::Unnamed(i) => quote! { .#i },
+                    });
+                    return Ok(Tr::Row(quote! { #row_id #(#nav)* .expr(#arena_id) }));
                 }
                 if !members.iter().all(|m| matches!(m, Member::Named(_))) {
                     return self.unsupported(e, "mixed named and tuple field access");

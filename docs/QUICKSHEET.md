@@ -147,6 +147,12 @@ keeping existing grants, stages and observers.
 
 Queries borrow tables, collections, and reusable `scoped`/`under` handles directly.
 
+Use [`Lookup::try_new(keys, rows)`](QUERY.md#ordered-lookups) to put visible
+rows in first-request order. `found.get(key)` borrows a match and
+`found.missing_keys()` iterates the gaps. Import `linqr::lookup::Entry`
+explicitly when naming the row type. `linqr::lookup::KeyRequest` lets a
+host dispatch single keys and batches to separate callbacks.
+
 | Terminal | What it returns | Example |
 | --- | --- | --- |
 | `all` | All surviving rows (`Vec<&T>` on borrowed slices, `Vec<T>` on database `Dataset`s and `Feed`). | `open.all()?` or `table.query(\|t\| t.open).all().await?` |

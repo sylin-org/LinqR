@@ -50,6 +50,38 @@ struct Empty {
 }
 
 #[test]
+fn a_host_dispatches_nominal_keys_through_the_facade() -> Result<(), Box<dyn std::error::Error>> {
+    use engine::lookup::KeyRequest;
+
+    fn get<C, A: KeyRequest<Id, C>>(arg: A) -> A::Output<Option<Id>, Lookup<Id, Ticket>> {
+        let seed = || Ticket {
+            id: Id(4),
+            stage: Stage::Open,
+            points: 10,
+        };
+        arg.dispatch(
+            |key| [seed()].as_slice().find(key).unwrap().map(|r| r.id),
+            |keys| Lookup::try_new(keys, [seed()]).unwrap(),
+        )
+    }
+
+    assert_eq!(get(Id(4)), Some(Id(4)));
+    let found = get([Id(4), Id(2), Id(4)]);
+    assert_eq!(
+        found
+            .query(q!(crate = engine; |e| e.value.is_none()))
+            .select(q!(crate = engine; |e| e.key))
+            .all()?,
+        [Id(2)]
+    );
+    assert_eq!(
+        found.into_values().map(|t| t.id).collect::<Vec<_>>(),
+        [Id(4)]
+    );
+    Ok(())
+}
+
+#[test]
 fn re_export_covers_every_generated_path() -> Result<(), Box<dyn std::error::Error>> {
     let rows = vec![Ticket {
         id: Id(1),

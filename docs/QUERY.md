@@ -213,6 +213,39 @@ A query can also apply a saved question to its current output. For instance, `ti
 
 Both `count()` and `aggregate(...)` evaluate fallible expressions in the final projection on every row they consume: after `.select(|t| 12 / t.points)`, both report division by zero if a selected ticket has zero points, unless a later projection drops that expression or a window excludes the failing row.
 
+## Ordered lookups
+
+Suppose an inbox requests tickets 7, 2, 7 and 4. The source returns tickets
+4 and 7. Use `let found = Lookup::try_new([7, 2, 7, 4], rows)?;` to reconcile
+the authorized rows with the request. The result contains three entries in
+order, with a gap at 2. Duplicate or unexpected returned identities fail
+construction. A hidden ticket and an absent ticket both leave a gap.
+
+| Question | Expression | Answer |
+| --- | --- | --- |
+| Was 2 requested? | `found.contains_key(2)` | `true` |
+| Was 2 visible? | `found.get(2)` | `None` |
+| Was 9 requested? | `found.entry(9)` | `None` |
+| Which tickets are missing? | `found.query(\|e\| e.value.is_none()).select(\|e\| e.key).all()?` | `[2]` |
+| Which tickets are visible? | `found.into_values().map(\|t\| t.id).collect::<Vec<_>>()` | `[7, 4]` |
+
+Use `found.try_entry(key)?` to distinguish invalid keys from unrequested ones.
+Keys use the same conversions as `find`, including borrowed text, byte slices
+and composite tuples. Identity uses validated scalar values. A hash set supplies
+its own iteration order, which can differ across runs.
+
+Borrowing a lookup lends entries. `found.into_entries()` moves them into a
+vector. `found.into_source()` moves them into an owned query source. Both
+release the index without cloning the model. Querying the optional value
+requires a non-null column that distinguishes presence from absence.
+
+A framework can accept `A: linqr::lookup::KeyRequest<K, C>` and call
+`arg.dispatch(single, batch)`. Let the entity fix `K` and Rust infer `C`.
+The callbacks choose the result types. A byte vector is a single binary key
+for `K = Vec<u8>` and a batch for `K = u8`. Give an empty batch a type,
+such as `Vec::<u64>::new()`. The host should return an empty result before
+opening the source.
+
 ## Reading rows and pages
 
 Choose how to receive the selected rows before the first read. The source

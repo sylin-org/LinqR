@@ -77,3 +77,4 @@ a record and the code disagree, the code and the architecture document are right
 | [0060](0060-sustained-streams-and-managed-history.md) | Sustained conditions and managed history | |
 | [0061](0061-reusing-bound-selections.md) | Reusing a bound selection across reads | Refines 0048 and 0051. |
 | [0062](0062-awaiting-and-refining-bound-queries.md) | Awaiting and refining bound queries | Refines 0046 and 0061. |
+| [0063](0063-key-requests-and-ordered-lookups.md) | Key requests and ordered lookups | Refines 0055 and 0061. |

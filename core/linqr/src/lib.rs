@@ -152,6 +152,7 @@ pub mod prelude {
         Scalar, ScalarRow, SortDir, WholeRow, WindowFrame,
     };
     pub use crate::join::{AskInputs, IndexRelationships, Join, LeftJoin, On, Rel, With};
+    pub use crate::lookup::Lookup;
     pub use crate::monitor::{Monitor, Observe, Progress, RunFacts, RunReport};
     #[cfg(feature = "policy")]
     #[cfg_attr(docsrs, doc(cfg(feature = "policy")))]
@@ -200,6 +201,7 @@ pub use linqr_macros::guard;
 #[cfg_attr(docsrs, doc(cfg(feature = "policy")))]
 pub use linqr_macros::rules;
 pub use linqr_macros::{Projection, Queryable, q};
+pub use lookup::Lookup;
 pub use monitor::{Monitor, Observe, Progress, RunFacts, RunReport};
 pub use query::{
     AsyncExecutor, BoxFuture, Collect, Executor, Fetch, FirstRow, LinqSource, PlanAlgebraError,

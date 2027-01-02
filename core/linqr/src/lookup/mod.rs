@@ -1,6 +1,11 @@
 //! Typed key requests and ordered lookup results.
 use crate::exec::KeyArg;
 
+mod entry;
+pub use entry::Entry;
+mod ordered;
+pub use ordered::{Lookup, LookupError};
+
 /// Cardinality of a single key, including a composite key.
 pub enum One {}
 /// Cardinality of a batch, including an empty batch.

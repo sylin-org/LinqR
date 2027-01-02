@@ -104,6 +104,8 @@ impl<C: ColumnType> FlatProxy for Val<C> {
 
 pub trait FlatRow: FromRow {
     type Proxy: FlatProxy;
+    type Selection;
+    fn select_at(arena: &mut PlanArena, base: u16) -> Self::Selection;
     fn push_columns_at(
         prefix: &[&'static str],
         name: Option<&'static str>,
@@ -122,6 +124,10 @@ pub trait FlatRow: FromRow {
 
 impl<C: ColumnType> FlatRow for C {
     type Proxy = Val<C>;
+    type Selection = Ex<C>;
+    fn select_at(arena: &mut PlanArena, base: u16) -> Self::Selection {
+        Column(base, PhantomData).expr(arena)
+    }
     fn push_columns_at(
         prefix: &[&'static str],
         name: Option<&'static str>,
@@ -221,6 +227,16 @@ macro_rules! tuple_row {
         }
         impl<$($t: FlatRow),+> FlatRow for ($($t,)+) {
             type Proxy = ($($t::Proxy,)+);
+            type Selection = ($($t::Selection,)+);
+            fn select_at(arena: &mut PlanArena, base: u16) -> Self::Selection {
+                let mut cur = base;
+                ($({
+                    let expr = $t::select_at(arena, cur);
+                    cur += $t::WIDTH as u16;
+                    let _ = cur;
+                    expr
+                },)+)
+            }
             fn push_columns_at(
                 prefix: &[&'static str],
                 name: Option<&'static str>,
