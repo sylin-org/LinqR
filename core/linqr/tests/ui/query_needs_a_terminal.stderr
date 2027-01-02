@@ -4,9 +4,20 @@ error[E0277]: `Query<&[i64], i64, WholeRow, &[i64]>` is not a future
 4 |     let _ = rows.query(|r| *r > 0).await;
   |                                    ^^^^^ `Query<&[i64], i64, WholeRow, &[i64]>` is not a future
   |
-  = help: the trait `Future` is not implemented for `Query<&[i64], i64, WholeRow, &[i64]>`
+  = help: the trait `IntoFuture` is not implemented for `Query<&[i64], i64, WholeRow, &[i64]>`
   = note: Query<&[i64], i64, WholeRow, &[i64]> must be a future or must implement `IntoFuture` to be awaited
-  = note: required for `Query<&[i64], i64, WholeRow, &[i64]>` to implement `IntoFuture`
+help: the trait `IntoFuture` is conditionally implemented for `Query<S, Out, M, I, D>`
+ --> src/exec/terminals.rs
+  |
+  | / impl<S, Out, M, I, D> IntoFuture for Query<S, Out, M, I, D>
+  | | where
+  | |     S: LinqSource,
+  | |     I: crate::join::QueryInput<S>,
+  | |     D: Answer<S, Question<S::Entity, AllOp<Out, M>>>,
+  | |     QueryAnswer<S, AllOp<Out, M>, D>: IntoFuture,
+  | |_______________________________________----------^
+  |                                         |
+  |                                         unsatisfied requirement introduced here: `<() as linqr::exec::Answer<&[i64], Question<<&[i64] as linqr::LinqSource>::Entity, AllOp<i64, WholeRow>>>>::Output: IntoFuture`
 help: remove the `.await`
   |
 4 -     let _ = rows.query(|r| *r > 0).await;

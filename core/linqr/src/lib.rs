@@ -157,7 +157,7 @@ pub mod prelude {
     pub use crate::policy::{
         DeclaredPolicy, Policy, PolicyExt, Rejected, RuleError, RuleSeverity, Violation,
     };
-    pub use crate::query::{FirstRow, LinqSource, Query, SortDirection};
+    pub use crate::query::{FirstRow, LinqSource, Query, Refine, SortDirection};
     pub use crate::question::Question;
     #[cfg(feature = "router")]
     #[cfg_attr(docsrs, doc(cfg(feature = "router")))]
@@ -202,7 +202,7 @@ pub use linqr_macros::{Projection, Queryable, q};
 pub use monitor::{Monitor, Observe, Progress, RunFacts, RunReport};
 pub use query::{
     AsyncExecutor, BoxFuture, Collect, Executor, Fetch, FirstRow, LinqSource, PlanAlgebraError,
-    Query,
+    Query, Refine,
 };
 pub use question::{Cardinality, Question};
 pub use rows::{

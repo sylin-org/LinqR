@@ -23,7 +23,9 @@ bridge can use `linqr` directly. The core is what the project is measured by.
 - **Execution contracts carry logical intent.** Keep source timing out of query
   construction. A terminal on a synchronous source returns its result directly.
   An async source starts work on first poll. A detached terminal builds a question.
-  Require `all()` for materialization. Keep thread and runtime choices at the
+  Materialize through an explicit terminal or by directly awaiting an asynchronously
+  answerable bound query. `query.await` is exactly `query.all().await`. A detached
+  `Plan`, `Rule` or `Question` cannot be awaited. Keep thread and runtime choices at the
   endpoint. `Rows` drives pull-based row
   streaming and `.pages(n)` batching. `Monitor` / `Observe` observe execution lifecycle facts,
   items, percentages and timings outside the logical plan. `Executor` / `AsyncExecutor`

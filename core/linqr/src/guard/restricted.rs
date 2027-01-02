@@ -44,6 +44,22 @@ pub struct Restricted<'g, S: NarrowScope> {
 #[doc(hidden)]
 pub struct OwnedRestricted<'g, S: NarrowScope>(pub(crate) Restricted<'g, S>);
 
+impl<C, S: OneShotSource + crate::Refine<C>> crate::Refine<C> for Restricted<'_, S> {
+    fn refine(self, choice: C) -> Self {
+        Self {
+            source: self.source.refine(choice),
+            ..self
+        }
+    }
+}
+
+impl<C, S: NarrowScope + crate::Refine<C>> crate::Refine<C> for OwnedRestricted<'_, S> {
+    fn refine(mut self, choice: C) -> Self {
+        self.0.source = self.0.source.refine(choice);
+        self
+    }
+}
+
 impl<S: NarrowScope + Clone> Clone for Restricted<'_, S> {
     fn clone(&self) -> Self {
         Self {

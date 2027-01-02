@@ -107,6 +107,61 @@ impl<T: Queryable> NarrowScope for AsyncMockSource<T> {
 
 impl<T: Queryable> OneShotSource for AsyncMockSource<T> {}
 
+struct Region(&'static str);
+
+impl Refine<Region> for AsyncMockSource<Order> {
+    fn refine(self, choice: Region) -> Self {
+        self.narrow(&Order::rule(|o| o.region == choice.0))
+    }
+}
+
+#[test]
+fn refine_preserves_guard_and_delivery_until_first_poll() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let permit = Permit::new(
+        Order::rule(|o| o.id > 1),
+        Guard::allow_unclassified().with(OrderPolicy),
+        Ctx::default(),
+    );
+    let orders = || AsyncMockSource::new(sample_orders(), calls.clone());
+    let guarded = || orders().under(&permit);
+    let query = orders().take(1).refine(Region("EU"));
+    assert_eq!(query.source().rows.len(), 2);
+    drop(query.into_future());
+    let pending = guarded()
+        .take(1)
+        .select(|o| o.id)
+        .measure()
+        .refine(Region("EU"))
+        .into_future();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let (ids, report) = block_on_ready(pending).unwrap();
+    assert_eq!(ids, [2]);
+    assert_eq!(report.progress.yielded, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Losing either the grant or the choice would produce a row.
+    let ids = guarded().take(1).select(|o| o.id).refine(Region("NA"));
+    assert!(block_on_ready(ids.into_future()).unwrap().is_empty());
+    let ids = guarded()
+        .into_owned()
+        .take(1)
+        .select(|o| o.id)
+        .refine(Region("NA"));
+    assert!(block_on_ready(ids.into_future()).unwrap().is_empty());
+    let denied = guarded().take(1).select(|o| o.budget).refine(Region("EU"));
+    assert!(matches!(
+        block_on_ready(denied.into_future()),
+        Err(GuardedError::Denied(_))
+    ));
+    let denied = guarded().into_owned().take(1).refine(Region("EU"));
+    assert!(matches!(
+        block_on_ready(denied.into_future()),
+        Err(GuardedError::Denied(_))
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
 struct MockFetchFuture<T: Queryable, Out>(
     Option<(Vec<T>, LogicalPlan<T>, Fetch)>,
     PhantomData<fn() -> Out>,

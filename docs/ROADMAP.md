@@ -180,6 +180,12 @@ driver. Broader version and provider coverage remains part of the
 
 ## Invariant hardening
 
+- [Awaiting and refining bound queries](adr/0062-awaiting-and-refining-bound-queries.md)
+  lets asynchronous callers write `query.await?` wherever they used
+  `query.all().await?`. Synchronous queries still require a terminal.
+  Sources can now accept choices on a bound query through `Refine` without
+  reconstructing the plan or losing observers and permits.
+
 - [Branching a bound query](adr/0061-reusing-bound-selections.md) requires
   cloneable input and delivery handles. [Core tests](../core/linqr/tests/query_clone.rs)
   cover deferred resolution, capture failures and scopes on both inputs.

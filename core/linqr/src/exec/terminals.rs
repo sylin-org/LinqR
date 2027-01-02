@@ -271,6 +271,24 @@ impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>, D> Query<S, 
 }
 
 type QueryAnswer<S, Op, D = ()> = AnswerOf<S, Question<<S as LinqSource>::Entity, Op>, D>;
+
+/// Directly awaiting a bound query asks for all surviving rows.
+/// The source determines whether that answer can be awaited.
+impl<S, Out, M, I, D> IntoFuture for Query<S, Out, M, I, D>
+where
+    S: LinqSource,
+    I: crate::join::QueryInput<S>,
+    D: Answer<S, Question<S::Entity, AllOp<Out, M>>>,
+    QueryAnswer<S, AllOp<Out, M>, D>: IntoFuture,
+{
+    type Output = <QueryAnswer<S, AllOp<Out, M>, D> as IntoFuture>::Output;
+    type IntoFuture = <QueryAnswer<S, AllOp<Out, M>, D> as IntoFuture>::IntoFuture;
+
+    fn into_future(self) -> Self::IntoFuture {
+        self.all().into_future()
+    }
+}
+
 type MeasureAnswer<S, Out, D = ()> = QueryAnswer<S, Measures<Out>, D>;
 type ExtremaAnswer<S, O, P, D = ()> =
     MeasureAnswer<S, Option<<<P as IntoSelect<O>>::Out as crate::group::Measure>::Base>, D>;

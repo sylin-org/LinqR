@@ -136,8 +136,14 @@ controls the column mapping independently.
 
 ## Execute a terminal
 
-A collection or synchronous store returns a `Result`. Await an async
-source. On an unbound rule or plan the same call saves a question.
+A collection or synchronous store returns a `Result`. Materialize with an explicit
+terminal or directly await an asynchronous bound query. `query.await?` and
+`query.all().await?` collect the same rows. Detached rules, plans and questions
+cannot be awaited. A terminal on an unbound rule or plan saves a question.
+
+On a query with one stored source handle, `query.source()` borrows that handle.
+`query.refine(choice)` lets a source implementing `Refine` apply a choice while
+keeping existing grants, stages and observers.
 
 Queries borrow tables, collections, and reusable `scoped`/`under` handles directly.
 

@@ -6,6 +6,7 @@ use super::*;
 /// Pure relational query pipeline bound to a source `I` resolving to `S`.
 /// `plan` is private so callers cannot mutate it directly or strip a handle's mandatory scope.
 /// Terminals return a result on synchronous sources and a future on async sources.
+/// On an asynchronous source, `query.await` is shorthand for `query.all().await`.
 ///
 /// Cloning shares the plan until edited and clones the input and delivery handles.
 /// It does not resolve inputs, run the query or guarantee a shared snapshot.
@@ -57,6 +58,33 @@ impl<S: LinqSource, O, M, I, D> Query<S, O, M, I, D> {
             source: self.source,
             plan: self.plan,
             _marker: PhantomData,
+        }
+    }
+}
+
+/// A source that accepts a configuration choice before execution.
+///
+/// Implementors must preserve all existing row and column restrictions. A choice
+/// may narrow access but must never reset a grant or open the source.
+pub trait Refine<C>: LinqSource {
+    /// Apply the choice to this handle, retaining its authority.
+    fn refine(self, choice: C) -> Self;
+}
+
+impl<S: LinqSource, Out, M, D> Query<S, Out, M, S, D> {
+    /// Borrow the bound handle, including any scope or permit wrapper.
+    pub fn source(&self) -> &S {
+        &self.source
+    }
+
+    /// Apply a source-defined choice without changing the stages or observer.
+    pub fn refine<C>(self, choice: C) -> Self
+    where
+        S: Refine<C>,
+    {
+        Self {
+            source: self.source.refine(choice),
+            ..self
         }
     }
 }

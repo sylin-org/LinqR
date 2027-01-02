@@ -11,7 +11,8 @@ Stages run in the order you write them. Use `query` to filter rows. Write the co
 A terminal asks for an answer. Use `.count()?` on a collection or synchronous
 store and `.count().await?` on an asynchronous source. Choose `.all()` to
 materialize rows, `.first()` for an optional first match or `.rows()` for a
-cursor. A query without a terminal does no work.
+cursor. Directly awaiting an asynchronous bound query materializes the same
+answer as `.all().await`. Building the query does no work at the source.
 
 With the prelude imported, vectors, arrays and slices keep Rust’s `.first()`
 returning `Option<&T>`. For a fallible query use `tickets.query(|t| t.open).first()?`
