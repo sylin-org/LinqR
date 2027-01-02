@@ -47,11 +47,48 @@ impl KeyArg<String> for &str {
     }
 }
 
+impl KeyArg<Vec<u8>> for &[u8] {
+    fn push_key_scalars(self, out: &mut Vec<Scalar>) {
+        out.push(Scalar::Bytes(self.to_vec()));
+    }
+}
+
+impl<const N: usize> KeyArg<Vec<u8>> for &[u8; N] {
+    fn push_key_scalars(self, out: &mut Vec<Scalar>) {
+        self.as_slice().push_key_scalars(out);
+    }
+}
+
+// A borrowed batch of borrowed keys yields a second shared reference.
+impl<K: ColumnType> KeyArg<K> for &&K {
+    fn push_key_scalars(self, out: &mut Vec<Scalar>) {
+        (*self).push_key_scalars(out);
+    }
+}
+
+impl KeyArg<String> for &&str {
+    fn push_key_scalars(self, out: &mut Vec<Scalar>) {
+        (*self).push_key_scalars(out);
+    }
+}
+
+impl KeyArg<Vec<u8>> for &&[u8] {
+    fn push_key_scalars(self, out: &mut Vec<Scalar>) {
+        (*self).push_key_scalars(out);
+    }
+}
+
 macro_rules! tuple_key_arg {
     ($($k:ident : $a:ident . $i:tt),+) => {
         impl<$($k: ColumnType, $a: KeyArg<$k>),+> KeyArg<($($k,)+)> for ($($a,)+) {
             fn push_key_scalars(self, out: &mut Vec<Scalar>) {
                 $(self.$i.push_key_scalars(out);)+
+            }
+        }
+        impl<'a, $($k: ColumnType, $a),+> KeyArg<($($k,)+)> for &'a ($($a,)+)
+        where $(&'a $a: KeyArg<$k>),+ {
+            fn push_key_scalars(self, out: &mut Vec<Scalar>) {
+                $((&self.$i).push_key_scalars(out);)+
             }
         }
     };

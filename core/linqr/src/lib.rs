@@ -111,6 +111,7 @@ pub mod guard;
 pub mod inspect;
 pub mod ir;
 pub mod join;
+pub mod lookup;
 pub mod monitor;
 mod pattern;
 #[cfg(feature = "policy")]
