@@ -66,6 +66,18 @@ wait borrows the cursor without allocating. This lets a movable cursor
 travel with its task between threads, including across a local join.
 Rows, errors and observers can be `!Unpin`.
 
+Implement `AsyncCursor::check_delivery(&self)` if access can change between
+reading a row and releasing it. The default accepts delivery. Keep the check
+synchronous and free of I/O. Retain the checks required at open and poll time.
+Forward the hook through cursor wrappers, including after native exhaustion
+when a final batch can still contain rows.
+
+The traversal checks once per nonempty row or batch before observers run.
+The default `next_item()` checks a single row. Consumers that call
+`poll_next_item` directly must check before releasing their own batches.
+Test by interrupting `pull(2)` after one row, then resuming with `next()`
+or `pull(1)` under both valid and refused conditions.
+
 Keep cursor state independent of the worker handling a particular request.
 Test a reader paused at a batch boundary while a second query runs on the
 same connection. Exercise both sides of that boundary and two readers advancing

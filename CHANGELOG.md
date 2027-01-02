@@ -2,6 +2,7 @@
 
 ## 0.4.3
 
+- Sources can implement `AsyncCursor::check_delivery` to recheck access before observers or callers receive a row or batch, including after an interrupted pull.
 - Clone a bound query when its input and delivery handles support cloning. Each branch runs separately and retains its source restrictions.
 - Await an asynchronous bound query directly to collect the same answer as `.all().await`. Inspect a stored handle with `source()` and apply source-defined choices with `refine(choice)`, including through consuming permit wrappers.
 - Dispatch a single key or a batch with `linqr::lookup::KeyRequest`. Borrowed byte slices, composite keys and batches of borrowed text reuse `KeyArg`.

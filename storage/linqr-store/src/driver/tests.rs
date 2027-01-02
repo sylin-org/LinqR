@@ -228,6 +228,14 @@ struct MockAsyncDriver<'a> {
     rows: Vec<Vec<Scalar>>,
     calls: Arc<Mutex<Vec<RecordedCall>>>,
     tag: &'a str,
+    delivery: Arc<Mutex<Delivery>>,
+}
+
+#[derive(Default)]
+struct Delivery {
+    refuse: bool,
+    checks: usize,
+    pause_after_first: bool,
 }
 
 impl<'a> MockAsyncDriver<'a> {
@@ -237,6 +245,7 @@ impl<'a> MockAsyncDriver<'a> {
             rows,
             calls: Arc::new(Mutex::new(Vec::new())),
             tag,
+            delivery: Arc::default(),
         }
     }
 
@@ -294,16 +303,32 @@ impl DriverBase for MockAsyncDriver<'_> {
 
 struct MockAsyncCursor {
     rows: VecDeque<Vec<Scalar>>,
+    delivery: Arc<Mutex<Delivery>>,
+    pending: bool,
 }
 
 impl AsyncCursor for MockAsyncCursor {
     type Item = Vec<Scalar>;
     type Error = StorageError;
 
+    fn check_delivery(&self) -> Result<(), Self::Error> {
+        let mut state = self.delivery.lock().unwrap();
+        state.checks += 1;
+        if state.refuse {
+            return Err(StorageError::engine("delivery refused"));
+        }
+        Ok(())
+    }
+
     fn poll_next_item(
         &mut self,
-        _: &mut Context<'_>,
+        cx: &mut Context<'_>,
     ) -> Poll<Result<Option<Self::Item>, Self::Error>> {
+        if std::mem::take(&mut self.pending) {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        self.pending = std::mem::take(&mut self.delivery.lock().unwrap().pause_after_first);
         Poll::Ready(Ok(self.rows.pop_front()))
     }
 }
@@ -366,9 +391,91 @@ impl<'a> AsyncDriver<'a> for MockAsyncDriver<'a> {
             facts,
             MockAsyncCursor {
                 rows: self.rows.into(),
+                delivery: self.delivery,
+                pending: false,
             },
         ))))
     }
+}
+
+impl SplitDriver for MockAsyncDriver<'_> {
+    fn check_native(&self, _: &PhysicalTemplate) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    fn check_values(&self, _: &[Scalar]) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
+impl AppendSteps for BoxFuture<'static, Result<String, StorageError>> {
+    fn append_steps(self, _: Vec<crate::PlanStep>) -> Self {
+        self
+    }
+}
+
+#[test]
+fn guarded_decoding_rechecks_an_interrupted_pull_before_delivery() {
+    for refuse in [false, true] {
+        let driver = MockAsyncDriver::new(
+            1,
+            "guarded",
+            vec![vec![Scalar::I64(41)], vec![Scalar::I64(42)]],
+        );
+        driver.delivery.lock().unwrap().pause_after_first = true;
+        let table = Db::new(driver.clone()).table::<Order>();
+        let permit = Permit::from(Order::rule(|o| o.tenant == 1));
+        let guarded = table.under(&permit);
+        let mut rows = guarded.select(|o| o.id).stream();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(Box::pin(rows.pull(2)).as_mut().poll(&mut cx).is_pending());
+        assert_eq!(driver.delivery.lock().unwrap().checks, 0);
+        driver.delivery.lock().unwrap().refuse = refuse;
+        let resumed = block_on_ready(rows.pull(1));
+        assert_eq!(driver.delivery.lock().unwrap().checks, 1);
+        if refuse {
+            assert!(matches!(
+                resumed,
+                Err(PageError::Source(GuardedError::Source(
+                    StorageError::Engine(_)
+                )))
+            ));
+            assert_eq!(rows.position(), 0);
+            assert!(matches!(
+                block_on_ready(rows.next()),
+                Err(PageError::Closed)
+            ));
+        } else {
+            assert_eq!(resumed.unwrap(), Some(vec![41]));
+            assert_eq!(block_on_ready(rows.next()).unwrap(), Some(42));
+            assert_eq!(block_on_ready(rows.next()).unwrap(), None);
+            assert_eq!(driver.delivery.lock().unwrap().checks, 2);
+        }
+    }
+}
+
+#[test]
+fn local_completion_checks_the_native_cursor_after_input_exhaustion() {
+    let driver = MockAsyncDriver::new(
+        1,
+        "local",
+        vec![vec![Scalar::I64(42)], vec![Scalar::I64(41)]],
+    );
+    let table = Db::new(driver.clone()).table::<Order>();
+    let local = table.locally(8).opaque(&[crate::FieldId(0)]);
+    let mut rows = local.order_by(|o| o.id).select(|o| o.id).stream();
+    assert_eq!(block_on_ready(rows.next()).unwrap(), Some(41));
+    driver.delivery.lock().unwrap().refuse = true;
+    assert!(matches!(
+        block_on_ready(rows.pull(3)),
+        Err(PageError::Source(StorageError::Engine(_)))
+    ));
+    assert_eq!(rows.position(), 1);
+    assert!(matches!(
+        block_on_ready(rows.next()),
+        Err(PageError::Closed)
+    ));
+    assert_eq!(driver.delivery.lock().unwrap().checks, 2);
 }
 
 struct DenySecret;

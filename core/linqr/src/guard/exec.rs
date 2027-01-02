@@ -84,6 +84,10 @@ impl<C: AsyncCursor> AsyncCursor for GuardedCursor<C> {
         self.0.take_seen_input()
     }
 
+    fn check_delivery(&self) -> Result<(), Self::Error> {
+        self.0.check_delivery().map_err(GuardedError::Source)
+    }
+
     fn poll_next_item(
         &mut self,
         cx: &mut Context<'_>,

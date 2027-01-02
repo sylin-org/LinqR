@@ -465,6 +465,11 @@ where
                 };
                 rows.push(row);
             }
+            if !rows.is_empty() {
+                self.0
+                    .check_delivery()
+                    .map_err(|e| SeamError::Branch(Box::new(e)))?;
+            }
             self.1.chunk((!rows.is_empty()).then_some(rows))
         })
     }
@@ -975,3 +980,38 @@ deferred_rows!(AsyncSeam<'b, T>, |s| JoinTree::Source(
 deferred_rows!(&AsyncSeam<'b, T>, |s| JoinTree::Source(
     s.join_leaf(T::plan().into())
 ));
+
+#[test]
+fn a_branch_checks_each_nonempty_chunk_before_releasing_it() {
+    use std::task::{Context, Poll, Waker};
+
+    struct Branch(usize);
+    impl AsyncCursor for Branch {
+        type Item = ScalarRow;
+        type Error = std::io::Error;
+
+        fn poll_next_item(
+            &mut self,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<Option<ScalarRow>, Self::Error>> {
+            Poll::Ready(Ok(self.0.checked_sub(1).map(|remaining| {
+                self.0 = remaining;
+                ScalarRow::new(vec![])
+            })))
+        }
+
+        fn check_delivery(&self) -> Result<(), Self::Error> {
+            Err(std::io::Error::other("delivery refused"))
+        }
+    }
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut chunks = CursorChunks(Branch(2), Budget::new(10, 3));
+    assert!(matches!(chunks.next_chunk().as_mut().poll(&mut cx),
+        Poll::Ready(Err(SeamError::Branch(e))) if e.to_string() == "delivery refused"));
+    let mut empty = CursorChunks(Branch(0), Budget::new(10, 3));
+    assert!(matches!(
+        empty.next_chunk().as_mut().poll(&mut cx),
+        Poll::Ready(Ok(None))
+    ));
+}

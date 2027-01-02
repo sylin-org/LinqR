@@ -277,7 +277,10 @@ while let Some(page) = pages.pull(20).await? {
 
 If a timeout drops a pending `next` or `pull` future, the traversal still owns
 the open operation, cursor and partial batch. A subsequent read can use another
-size. A monitor observes each delivered item once. Dropping an unopened traversal
+size. A monitor observes each delivered item once. A source can recheck delivery
+even when the traversal already holds all requested rows. Refusal discards
+undelivered rows, leaves the output position unchanged and reports one source
+error before closing the traversal. Dropping an unopened traversal
 emits no events. Dropping one during startup reports the initial facts and cancellation.
 
 Once started, a traversal reports one terminal event. Dropping it before

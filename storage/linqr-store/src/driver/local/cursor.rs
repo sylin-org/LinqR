@@ -154,7 +154,11 @@ impl Completion {
                     continue;
                 }
             }
-            *source = None;
+            // Async delivery can still be refused after the native input ends.
+            // Keep its cursor through buffered output and the last partial batch.
+            if cx.is_none() {
+                *source = None;
+            }
             self.complete()?;
         }
         Poll::Ready(match &mut self.ready {
@@ -242,6 +246,13 @@ impl<C: SyncCursor<Item = Row, Error = StorageError>> SyncCursor for LocalCursor
 }
 impl<C: AsyncCursor<Item = Row, Error = StorageError>> AsyncCursor for LocalCursor<C> {
     cursor_facts!(AsyncCursor);
+    fn check_delivery(&self) -> Result<(), Self::Error> {
+        self.source
+            .as_ref()
+            .ok_or_else(|| StorageError::engine("local cursor is closed"))?
+            .check_delivery()
+    }
+
     fn poll_next_item(&mut self, cx: &mut Context<'_>) -> Poll<Pull> {
         if self.completion.is_none() {
             return self.source.as_mut().unwrap().poll_next_item(cx);

@@ -85,6 +85,17 @@ pub trait AsyncCursor {
         0
     }
 
+    /// Validate the current conditions for releasing rows, without advancing the cursor.
+    ///
+    /// A traversal calls this once per nonempty delivery before observing any item.
+    /// This includes retained rows after an interrupted wait and a short batch
+    /// after exhaustion. An error discards undelivered rows and closes the traversal.
+    /// Keep read-time checks in [`Self::poll_next_item`] and forward this hook
+    /// through cursor wrappers. A delivery check must never block or start I/O.
+    fn check_delivery(&self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     /// Poll the next row. Keep pending work and the registered waker in the
     /// cursor. Cancelling a wait must preserve the next result, including errors.
     fn poll_next_item(
@@ -96,7 +107,13 @@ pub trait AsyncCursor {
     fn next_item(
         &mut self,
     ) -> impl Future<Output = Result<Option<Self::Item>, Self::Error>> + Unpin {
-        std::future::poll_fn(|cx| self.poll_next_item(cx))
+        std::future::poll_fn(|cx| {
+            let item = std::task::ready!(self.poll_next_item(cx))?;
+            if item.is_some() {
+                self.check_delivery()?;
+            }
+            std::task::Poll::Ready(Ok(item))
+        })
     }
 }
 
@@ -369,22 +386,26 @@ where
                 }
                 Ok(item)
             }
-            Err(error) => {
-                self.buffer.clear();
-                let State::Active(_, run) = self.take_state() else {
-                    unreachable!()
-                };
-                run.fail(&error);
-                Err(error)
-            }
+            Err(error) => Err(self.fail_read(error)),
         }
     }
 
-    fn deliver<'b>(&mut self, items: impl IntoIterator<Item = &'b S::Item>, exhausted: bool)
-    where
-        S::Item: 'b,
-    {
-        if let State::Active(_, run) = &mut self.state {
+    fn fail_read(&mut self, error: S::Error) -> S::Error {
+        self.buffer.clear();
+        let State::Active(_, run) = self.take_state() else {
+            unreachable!()
+        };
+        run.fail(&error);
+        error
+    }
+
+    fn deliver(&mut self, items: &[S::Item], exhausted: bool) -> Result<(), S::Error> {
+        if let State::Active(cursor, run) = &mut self.state {
+            if !items.is_empty()
+                && let Err(error) = cursor.check_delivery()
+            {
+                return Err(self.fail_read(error));
+            }
             for item in items {
                 run.observe_item(item);
             }
@@ -395,19 +416,20 @@ where
                 self.state = State::Finished(run.complete());
             }
         }
+        Ok(())
     }
 
     // The buffer belongs to the traversal throughout every wait. An interrupted
     // pull may resume at a different size, including a single next().
-    fn batch(&mut self, size: usize) -> Option<Vec<S::Item>> {
+    fn batch(&mut self, size: usize) -> Result<Option<Vec<S::Item>>, S::Error> {
         let exhausted = self.buffer.len() < size;
         let batch = if self.buffer.len() <= size {
             Vec::from(mem::take(&mut self.buffer))
         } else {
             self.buffer.drain(..size).collect()
         };
-        self.deliver(&batch, exhausted);
-        (!batch.is_empty()).then_some(batch)
+        self.deliver(&batch, exhausted)?;
+        Ok((!batch.is_empty()).then_some(batch))
     }
 }
 
@@ -639,7 +661,7 @@ macro_rules! traversal {
                     Some(item) => Some(item),
                     None => self.read_one()$($wait)*?,
                 };
-                self.deliver(&item, item.is_none());
+                self.deliver(item.as_slice(), item.is_none())?;
                 Ok(item)
             }
 
@@ -667,7 +689,7 @@ macro_rules! traversal {
                     }
                     self.buffer.push_back(item);
                 }
-                Ok(self.batch(size))
+                self.batch(size).map_err(PageError::Source)
             }
         }
 
@@ -784,6 +806,14 @@ mod tests {
         opened: RunFacts,
         steps: VecDeque<Step>,
         open_error: Option<MockError>,
+        delivery: Arc<Mutex<Delivery>>,
+    }
+
+    #[derive(Default)]
+    struct Delivery {
+        refuse: bool,
+        checks: usize,
+        polls: usize,
     }
 
     enum Step {
@@ -799,6 +829,7 @@ mod tests {
                 opened,
                 steps: steps.into(),
                 open_error: None,
+                delivery: Arc::default(),
             }
         }
     }
@@ -806,16 +837,28 @@ mod tests {
     struct MockCursor {
         steps: VecDeque<Step>,
         seen_pending: bool,
+        delivery: Arc<Mutex<Delivery>>,
     }
 
     impl AsyncCursor for MockCursor {
         type Item = ItemRow;
         type Error = MockError;
 
+        fn check_delivery(&self) -> Result<(), MockError> {
+            let mut state = self.delivery.lock().unwrap();
+            state.checks += 1;
+            if state.refuse {
+                Err(MockError("delivery"))
+            } else {
+                Ok(())
+            }
+        }
+
         fn poll_next_item(
             &mut self,
             _: &mut Context<'_>,
         ) -> Poll<Result<Option<ItemRow>, MockError>> {
+            self.delivery.lock().unwrap().polls += 1;
             match self.steps.front() {
                 Some(Step::PendingThenItem(_)) if !self.seen_pending => {
                     self.seen_pending = true;
@@ -858,6 +901,7 @@ mod tests {
                     MockCursor {
                         steps: self.steps,
                         seen_pending: false,
+                        delivery: self.delivery,
                     },
                 )))
             }
@@ -874,6 +918,119 @@ mod tests {
         match poll_once(pinned.as_mut()) {
             Poll::Ready(out) => out,
             Poll::Pending => panic!("test future did not resolve immediately"),
+        }
+    }
+
+    #[test]
+    fn direct_cursor_wait_checks_only_nonempty_delivery() {
+        let mut cursor = MockCursor {
+            steps: VecDeque::from([Step::Item(ItemRow { id: 1 })]),
+            seen_pending: false,
+            delivery: Arc::default(),
+        };
+        cursor.delivery.lock().unwrap().refuse = true;
+        assert_eq!(
+            block_on_ready(cursor.next_item()),
+            Err(MockError("delivery"))
+        );
+        assert_eq!(block_on_ready(cursor.next_item()), Ok(None));
+        assert_eq!(cursor.delivery.lock().unwrap().checks, 1);
+    }
+
+    #[test]
+    fn interrupted_delivery_checks_retained_rows_before_observation() {
+        for single in [false, true] {
+            for refuse in [false, true] {
+                let source = MockSource::new(
+                    RunFacts::unknown(),
+                    RunFacts::unknown(),
+                    vec![
+                        Step::Item(ItemRow { id: 1 }),
+                        Step::Item(ItemRow { id: 2 }),
+                        Step::Item(ItemRow { id: 3 }),
+                        Step::PendingThenItem(ItemRow { id: 4 }),
+                    ],
+                );
+                let state = source.delivery.clone();
+                let events = Arc::new(Mutex::new(Vec::new()));
+                let monitor = Monitor::new()
+                    .on_item(|item: &ItemRow, _| {
+                        events.lock().unwrap().push(format!("item {}", item.id))
+                    })
+                    .on_error(|e, p| {
+                        events
+                            .lock()
+                            .unwrap()
+                            .push(format!("{e} error {}", p.yielded))
+                    })
+                    .on_cancel(|_| events.lock().unwrap().push("cancel".into()))
+                    .on_finish(|_| events.lock().unwrap().push("finish".into()));
+                let mut rows = source.observe(monitor).stream();
+                assert_eq!(block_on_ready(rows.next()), Ok(Some(ItemRow { id: 1 })));
+                assert!(poll_once(Box::pin(rows.pull(3)).as_mut()).is_pending());
+                assert_eq!(rows.position(), 1);
+                assert_eq!(state.lock().unwrap().checks, 1);
+                state.lock().unwrap().refuse = refuse;
+                let resumed = if single {
+                    block_on_ready(rows.next()).map(|v| v.map(|item| vec![item]))
+                } else {
+                    block_on_ready(rows.pull(1))
+                };
+                assert_eq!(state.lock().unwrap().polls, 4);
+                assert_eq!(state.lock().unwrap().checks, 2);
+                if refuse {
+                    assert_eq!(resumed, Err(PageError::Source(MockError("delivery"))));
+                    assert_eq!(rows.position(), 1);
+                    assert!(rows.is_closed() && rows.buffer.is_empty());
+                    assert!(rows.report().is_none());
+                    state.lock().unwrap().refuse = false;
+                    assert_eq!(block_on_ready(rows.next()), Err(PageError::Closed));
+                    assert_eq!(block_on_ready(rows.pull(1)), Err(PageError::Closed));
+                    drop(rows);
+                    assert_eq!(*events.lock().unwrap(), ["item 1", "delivery error 1"]);
+                    assert_eq!(state.lock().unwrap().checks, 2);
+                } else {
+                    assert_eq!(resumed, Ok(Some(vec![ItemRow { id: 2 }])));
+                    assert_eq!(
+                        block_on_ready(rows.pull(2)),
+                        Ok(Some(vec![ItemRow { id: 3 }, ItemRow { id: 4 }]))
+                    );
+                    assert_eq!(block_on_ready(rows.next()), Ok(None));
+                    assert_eq!(rows.position(), 4);
+                    drop(rows);
+                    assert_eq!(
+                        *events.lock().unwrap(),
+                        ["item 1", "item 2", "item 3", "item 4", "finish"]
+                    );
+                    assert_eq!(state.lock().unwrap().checks, 3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chunks_check_once_on_resumption_even_after_input_exhaustion() {
+        for size in [2, 3] {
+            let source = MockSource::new(
+                RunFacts::unknown(),
+                RunFacts::unknown(),
+                vec![
+                    Step::Item(ItemRow { id: 1 }),
+                    Step::PendingThenItem(ItemRow { id: 2 }),
+                ],
+            );
+            let state = source.delivery.clone();
+            let mut chunks = source.chunks(size).unwrap();
+            assert!(poll_once(Box::pin(chunks.next()).as_mut()).is_pending());
+            assert_eq!(state.lock().unwrap().checks, 0);
+            state.lock().unwrap().refuse = true;
+            assert_eq!(
+                block_on_ready(chunks.next()),
+                Err(PageError::Source(MockError("delivery")))
+            );
+            assert_eq!(chunks.position(), 0);
+            assert_eq!(block_on_ready(chunks.next()), Err(PageError::Closed));
+            assert_eq!(state.lock().unwrap().checks, 1);
         }
     }
 

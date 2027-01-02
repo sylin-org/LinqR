@@ -296,6 +296,10 @@ where
         self.inner.take_seen_input()
     }
 
+    fn check_delivery(&self) -> Result<(), Self::Error> {
+        self.inner.check_delivery()
+    }
+
     fn poll_next_item(
         &mut self,
         cx: &mut Context<'_>,

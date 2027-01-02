@@ -2,6 +2,10 @@
 
 ## Prelude migration for 0.4.3
 
+Previously a smaller resumed pull could deliver retained rows without another
+source poll. Sources can now implement `AsyncCursor::check_delivery` to validate
+each nonempty delivery. Existing implementations accept delivery by default.
+
 | Before | Now | Lifetime |
 | --- | --- | --- |
 | `query.rows()` | `query.stream()` | One traversal, `next()` or `pull(n)` |
