@@ -322,7 +322,7 @@ async fn sqlite_seeks_check_the_current_binding_on_pools_and_transactions() -> a
         .await?;
     let reader = SqlxSqlite::pool(&pool);
     let live = reader.table_named::<Sample>("live");
-    let page = live.order_by(|r| r.id).seek_after(None, 1).await?;
+    let page = live.order_by(|r| r.id).page(1).await?;
     let history = reader.table_named::<Sample>("history");
     assert_eq!(
         history
@@ -333,9 +333,9 @@ async fn sqlite_seeks_check_the_current_binding_on_pools_and_transactions() -> a
             .await?,
         [1]
     );
-    for after in [None, page.next_cursor.as_ref()] {
+    for after in [None, page.next.as_ref()] {
         assert!(
-            matches!(history.order_by(|r| r.id).seek_after(after, 1).await,
+            matches!(history.order_by(|r| r.id).page(1).after(after).await,
             Err(SeekError::Source(e)) if e.is_refusal())
         );
     }
@@ -343,18 +343,15 @@ async fn sqlite_seeks_check_the_current_binding_on_pools_and_transactions() -> a
         .group_by(|r| r.value)
         .select(|g| (g.key(), g.count()))
         .order_by(|r| r.0);
-    let first = report.on(&history).seek_after(None, 1).await?;
+    let first = report.on(&history).page(1).await?;
     assert_eq!(first.items, [(1, 1)]);
     let mut tx = pool.begin().await?;
     let tx_db = SqlxSqlite::tx(&mut tx);
     let named = tx_db.table_named::<Sample>("history");
-    let last = report
-        .on(&named)
-        .seek_after(first.next_cursor.as_ref(), 1)
-        .await?;
+    let last = report.on(&named).page(1).after(first.next.as_ref()).await?;
     assert_eq!(last.items, [(2, 1)]);
     assert!(!last.has_more);
-    assert!(matches!(named.order_by(|r| r.id).seek_after(None, 1).await,
+    assert!(matches!(named.order_by(|r| r.id).page(1).await,
         Err(SeekError::Source(e)) if e.is_refusal()));
     tx.rollback().await?;
     pool.close().await;

@@ -466,7 +466,7 @@ fn dynamic_scalar_row_projection_prunes_unused_columns() {
 }
 
 // ============================================================================
-// 7. Stateless keyset pagination .seek_after(cursor, limit) (S1)
+// 7. Stateless keyset pagination .page(limit).after(cursor) (S1)
 // ============================================================================
 
 #[derive(Queryable, Debug, PartialEq)]
@@ -477,7 +477,7 @@ struct RankedItem {
 }
 
 #[test]
-fn stateless_keyset_seek_after_handles_nullable_ties_projections_and_tampered_cursors() {
+fn stateless_keyset_page_handles_nullable_ties_projections_and_tampered_cursors() {
     // Deliberately unsorted input with non-unique nullable scores and distinct ids.
     let rows = vec![
         RankedItem {
@@ -540,11 +540,13 @@ fn stateless_keyset_seek_after_handles_nullable_ties_projections_and_tampered_cu
         let page: SeekPage<RankedItem> = rows
             .as_slice()
             .order_by(|r| r.score.desc())
-            .seek_after(cursor.as_ref(), 3)
+            .page(3)
+            .after(cursor.as_ref())
+            .run()
             .unwrap();
         page_sizes.push(page.items.len());
         visited.extend(page.items.iter().map(|r| (r.id, r.score)));
-        match page.next_cursor {
+        match page.next {
             Some(next) => cursor = Some(next),
             None => break,
         }
@@ -556,7 +558,8 @@ fn stateless_keyset_seek_after_handles_nullable_ties_projections_and_tampered_cu
     let asc_page = rows
         .as_slice()
         .order_by(|r| r.score)
-        .seek_after(None, 10)
+        .page(10)
+        .run()
         .unwrap();
     let asc_pairs: Vec<(u64, Option<i64>)> =
         asc_page.items.iter().map(|r| (r.id, r.score)).collect();
@@ -575,7 +578,7 @@ fn stateless_keyset_seek_after_handles_nullable_ties_projections_and_tampered_cu
             (8, Some(20)),
         ]
     );
-    assert!(asc_page.next_cursor.is_none());
+    assert!(asc_page.next.is_none());
 
     // Projected seek where `score` is NOT in the projected output.
     let mut proj_cursor: Option<Cursor> = None;
@@ -585,10 +588,12 @@ fn stateless_keyset_seek_after_handles_nullable_ties_projections_and_tampered_cu
             .as_slice()
             .order_by(|r| r.score.desc())
             .select(|r| r.id)
-            .seek_after(proj_cursor.as_ref(), 4)
+            .page(4)
+            .after(proj_cursor.as_ref())
+            .run()
             .unwrap();
         proj_ids.extend(page.items);
-        match page.next_cursor {
+        match page.next {
             Some(next) => proj_cursor = Some(next),
             None => break,
         }
@@ -601,7 +606,9 @@ fn stateless_keyset_seek_after_handles_nullable_ties_projections_and_tampered_cu
     let err = rows
         .as_slice()
         .order_by(|r| r.score.desc())
-        .seek_after(Some(&tampered), 3)
+        .page(3)
+        .after(&tampered)
+        .run()
         .unwrap_err();
     assert!(matches!(err, SeekError::InvalidCursor(_)));
 }
@@ -649,7 +656,7 @@ fn prepared_cursors_distinguish_hidden_entity_keys_from_group_keys() {
 }
 
 #[test]
-fn seek_after_preserves_inherited_sort_keys_and_directions_across_intervening_filters() {
+fn page_preserves_inherited_sort_keys_and_directions_across_intervening_filters() {
     let tickets = vec![
         DeptTicket {
             id: 1,
@@ -706,9 +713,9 @@ fn seek_after_preserves_inherited_sort_keys_and_directions_across_intervening_fi
     let mut cur = None;
     let mut paged_grouped = Vec::new();
     loop {
-        let page = grouped_q().seek_after(cur.as_ref(), 1).unwrap();
+        let page = grouped_q().page(1).after(cur.as_ref()).run().unwrap();
         paged_grouped.extend(page.items);
-        match page.next_cursor {
+        match page.next {
             Some(c) => cur = Some(c),
             None => break,
         }
@@ -721,7 +728,8 @@ fn seek_after_preserves_inherited_sort_keys_and_directions_across_intervening_fi
         .group_by(|t| t.department)
         .select(|g| (g.key(), g.count()))
         .order_by(|r| r.1)
-        .seek_after(None, 1);
+        .page(1)
+        .run();
     assert!(matches!(
         non_unique_grouped,
         Err(SeekError::RequiresUniqueSortKey)
@@ -745,9 +753,9 @@ fn seek_after_preserves_inherited_sort_keys_and_directions_across_intervening_fi
     let mut cur = None;
     let mut paged_desc_tie = Vec::new();
     loop {
-        let page = desc_tie_q().seek_after(cur.as_ref(), 1).unwrap();
+        let page = desc_tie_q().page(1).after(cur.as_ref()).run().unwrap();
         paged_desc_tie.extend(page.items);
-        match page.next_cursor {
+        match page.next {
             Some(c) => cur = Some(c),
             None => break,
         }
@@ -772,9 +780,9 @@ fn seek_after_preserves_inherited_sort_keys_and_directions_across_intervening_fi
     let mut cur = None;
     let mut paged_multi = Vec::new();
     loop {
-        let page = multi_sort_q().seek_after(cur.as_ref(), 2).unwrap();
+        let page = multi_sort_q().page(2).after(cur.as_ref()).run().unwrap();
         paged_multi.extend(page.items);
-        match page.next_cursor {
+        match page.next {
             Some(c) => cur = Some(c),
             None => break,
         }

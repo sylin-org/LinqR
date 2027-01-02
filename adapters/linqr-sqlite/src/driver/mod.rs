@@ -929,7 +929,7 @@ mod tests {
         let monitor = || Monitor::new().on_start(|_| panic!("unpolled execution started"));
         drop(table.observe(monitor()).count().into_future());
         drop(table.measure().count());
-        drop(table.observe(monitor()).seek_after(None, 0).into_future());
+        drop(table.observe(monitor()).page(0).into_future());
         assert!(driver.inner.worker.lock().unwrap().is_none());
 
         let mut rows = table.order_by(|r| r.id).stream();

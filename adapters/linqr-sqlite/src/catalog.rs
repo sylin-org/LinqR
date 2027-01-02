@@ -156,7 +156,7 @@ pub(crate) fn check_inputs(
         if seek_slots.contains(&index) {
             if matches!(binding, Binding::History) {
                 return Err(StorageError::unsupported(SqliteRefusal::History(
-                    "seek_after requires unique keys and history can repeat them",
+                    "page requires unique keys and history can repeat them",
                 )));
             }
             crate::driver::verify_physical(conn, schema, name)?;

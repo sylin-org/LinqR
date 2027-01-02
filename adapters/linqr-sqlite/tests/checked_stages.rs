@@ -382,7 +382,12 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
     );
     assert_eq!(layered().sum(|r| r.score).await?, 6);
     assert_eq!(
-        layered().select(|r| r.score).stream().pull(3).await?.unwrap(),
+        layered()
+            .select(|r| r.score)
+            .stream()
+            .pull(3)
+            .await?
+            .unwrap(),
         [3, 3]
     );
     assert!(layered().query(|r| r.id > 0).count().await.is_err());
@@ -439,7 +444,7 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
     }
 
     let ordered = Entry::plan().order_by(|r| r.score).select(|r| r.label);
-    let first = ordered.seek_after(None, 2);
+    let first = ordered.page(2);
     assert_eq!(first.plan().projections().len(), 3);
     let local = (&rows).under(&visible).ask(&first)?;
     assert_eq!(local.items, ["r2", "r3"]);
@@ -450,15 +455,37 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
             .explain(&first)
             .await?
             .logical
-            .contains("seek_after(limit=2)")
+            .contains("page(limit=2)")
     );
     assert_eq!(unscoped.await?.items, ["r1", "r2"]);
 
-    let next = ordered.seek_after(local.next_cursor.as_ref(), 2);
+    let next = ordered.page(2).after(local.next.as_ref());
     let last = table.under(&visible).ask(&next).await?;
     assert_eq!(last.items, ["r4", "r5"]);
     assert!(!last.has_more);
     assert_eq!((&rows).under(&visible).ask(&next)?, last);
+    let numbered = ordered.page(2).number(2).with_total();
+    let counted = table.under(&visible).ask(&numbered).await?;
+    assert_eq!(counted.items, last.items);
+    assert_eq!(counted.total, 4);
+    assert_eq!(
+        counted,
+        db.blocking()
+            .table::<Entry>()
+            .under(&visible)
+            .ask(&numbered)?
+    );
+    let resumed = table
+        .under(&visible)
+        .order_by(|r| r.score)
+        .select(|r| r.label)
+        .page(2)
+        .after(local.next)
+        .with_total()
+        .await?;
+    assert_eq!(counted, resumed);
+    assert!(matches!(table.under(&denied).ask(&numbered).await,
+        Err(GuardedError::Denied(d)) if d.field == "id"));
     // The implicit tie-breaker is absent from the user's projection.
     for page in [&first, &next] {
         assert!(matches!(table.under(&denied).ask(page).await,
@@ -470,12 +497,12 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
         .query(|r| r.id > 0)
         .order_by(|r| r.score)
         .select(|r| r.label)
-        .seek_after(None, 0);
+        .page(0);
     assert!(matches!(table.under(&denied).ask(&forbidden).await,
         Err(GuardedError::Denied(d)) if d.field == "id"));
-    let bad = "invalid".parse().unwrap();
-    let invalid_token = ordered.seek_after(Some(&bad), 2);
-    let zero = ordered.seek_after(None, 0);
+    let bad = "invalid";
+    let invalid_token = ordered.page(2).after(bad);
+    let zero = ordered.page(0);
     for page in [&invalid_token, &zero] {
         assert!(matches!((&rows).under(&denied).ask(page),
             Err(GuardedError::Denied(d)) if d.field == "id"));
@@ -517,12 +544,12 @@ async fn inspection_uses_the_prepared_question_or_its_refusal() -> anyhow::Resul
     assert_eq!(direct.ask(&saved)?[0].0.id, 2);
     assert_eq!((&table).audit(&policy).await?[0].0.id, 2);
 
-    let bad = "invalid".parse().unwrap();
+    let bad = "invalid";
     let ordered = Issue::plan().order_by(|r| r.id);
     for question in [
-        Issue::plan().seek_after(None, 0),
-        ordered.take(1).seek_after(None, 2),
-        ordered.seek_after(Some(&bad), 2),
+        Issue::plan().page(0),
+        ordered.take(1).page(2),
+        ordered.page(2).after(bad),
     ] {
         let inspection = table.explain(&question).await.unwrap_err();
         let refusal = inspection.reason::<SeekError>().unwrap().to_string();

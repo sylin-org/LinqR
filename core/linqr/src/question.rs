@@ -1,11 +1,11 @@
 //! Save a complete question and execute it against any compatible source.
 //!
 //! A [`Question`] combines a detached [`LogicalPlan`] over `T` with a terminal `K`
-//! (`all`, `first`, `count`, `exists`, `every`, `none`, `sum`, `aggregate`, `seek_after`, etc.).
+//! (`all`, `first`, `count`, `exists`, `every`, `none`, `sum`, `aggregate`, `page`, etc.).
 //! Call `source.ask(&question)` to get a result on sync sources or a future on async sources.
 
 use crate::ir::{AggregateOp, LogicalPlan, Plan};
-use crate::seek::{Cursor, SeekError, SeekLayout};
+use crate::seek::{CursorInput, Position, SeekError, SeekLayout};
 use crate::{Queryable, ScalarPresenter};
 use std::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
@@ -25,7 +25,7 @@ enum Input<T: Queryable> {
 
 struct Page<T: Queryable> {
     input: LogicalPlan<T>,
-    cursor: Option<Cursor>,
+    position: Position,
     limit: usize,
     prepared: OnceLock<(LogicalPlan<T>, Result<SeekLayout, SeekError>)>,
 }
@@ -33,7 +33,7 @@ struct Page<T: Queryable> {
 impl<T: Queryable> Page<T> {
     fn prepare(&self) -> &(LogicalPlan<T>, Result<SeekLayout, SeekError>) {
         self.prepared
-            .get_or_init(|| self.input.prepare_page(self.cursor.as_ref(), self.limit))
+            .get_or_init(|| self.input.prepare_page(&self.position, self.limit))
     }
 }
 
@@ -66,13 +66,13 @@ impl<T: Queryable, K> Question<T, K> {
 
     pub(crate) fn page(
         input: LogicalPlan<T>,
-        cursor: Option<Cursor>,
+        position: Position,
         limit: usize,
         terminal: K,
     ) -> Self {
         let page = Page {
             input,
-            cursor,
+            position,
             limit,
             prepared: OnceLock::new(),
         };
@@ -91,7 +91,7 @@ impl<T: Queryable, K> Question<T, K> {
             Input::Direct(plan) => Question::new(prefix.append_logical(plan), decoder),
             Input::Page(page) => Question::page(
                 prefix.append_logical(&page.input),
-                page.cursor.clone(),
+                page.position.clone(),
                 page.limit,
                 decoder,
             ),
@@ -150,6 +150,49 @@ impl<T: Queryable, K> Question<T, K> {
 }
 
 impl<T: Queryable, O> Question<T, crate::exec::SeekOp<O>> {
+    /// Include the matching population before the page window and cursor.
+    /// The count and page are separate reads unless the source pins a snapshot.
+    pub fn with_total(self) -> Question<T, crate::exec::SeekOp<O, RowCount>> {
+        Question {
+            input: self.input,
+            terminal: self.terminal.counted(),
+        }
+    }
+}
+
+impl<T: Queryable, O> Question<T, crate::exec::SeekOp<O, RowCount>> {
+    /// Count the population before the page's own cursor predicate and window.
+    pub fn count_plan(&self) -> LogicalPlan<T> {
+        let Input::Page(page) = &self.input else {
+            unreachable!("page question")
+        };
+        page.input.clone().counting(None)
+    }
+}
+
+impl<T: Queryable, O, C> Question<T, crate::exec::SeekOp<O, C>> {
+    /// Resume strictly after this cursor. A missing token selects the first page.
+    pub fn after(self, cursor: impl CursorInput) -> Self {
+        self.positioned(Position::After(cursor.into_cursor()))
+    }
+
+    /// Jump to a one-based page. Repeated or mixed positions are rejected.
+    pub fn number(self, number: usize) -> Self {
+        self.positioned(Position::Number(number))
+    }
+
+    fn positioned(self, position: Position) -> Self {
+        let Input::Page(page) = self.input else {
+            unreachable!("page question")
+        };
+        let position = if matches!(page.position, Position::First) {
+            position
+        } else {
+            Position::Conflict
+        };
+        Self::page(page.input.clone(), position, page.limit, self.terminal)
+    }
+
     pub(crate) fn layout(&self) -> Result<SeekLayout, SeekError> {
         let Input::Page(page) = &self.input else {
             unreachable!("seek question has a page")

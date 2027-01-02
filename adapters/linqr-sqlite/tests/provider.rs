@@ -1,6 +1,6 @@
 //! SQLite provider: live sync & async (`AsyncAdapter`) execution, sealed row scopes & `Permit`s,
 //! value-free cached artifacts, literal prefix/suffix matching, NUL guards, composite & left joins,
-//! `seek_after`, and capability certification with table fixture reuse.
+//! `page`, and capability certification with table fixture reuse.
 
 #[path = "../../../storage/linqr-conformance/tests/support/matrix.rs"]
 mod matrix;
@@ -188,13 +188,14 @@ async fn sync_and_async_scope_permit_seek_and_cache() -> anyhow::Result<()> {
         .await?;
     assert_eq!(permitted_ids, vec![3, 4]);
 
-    // 3. `.seek_after(..)` paginates cleanly.
-    let p1 = tenant_42.order_by(|p| p.id).seek_after(None, 1).await?;
+    // 3. `.page(..)` paginates cleanly.
+    let p1 = tenant_42.order_by(|p| p.id).page(1).await?;
     assert_eq!(p1.items.len(), 1);
     assert_eq!(p1.items[0].id, 3);
     let p2 = tenant_42
         .order_by(|p| p.id)
-        .seek_after(p1.next_cursor.as_ref(), 1)
+        .page(1)
+        .after(p1.next.as_ref())
         .await?;
     assert_eq!(p2.items.len(), 1);
     assert_eq!(p2.items[0].id, 4);

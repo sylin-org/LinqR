@@ -442,22 +442,23 @@ async fn live_pg_database_supports_row_scopes_joins_semi_joins_grouping_rows_and
     drop(pages);
     assert_eq!(events.into_inner().unwrap(), [("start", 0), ("cancel", 1)]);
 
-    // Keyset pagination `.seek_after(..)`:
+    // Keyset pagination `.page(..)`:
     let seek1 = (&tenant_orders)
         .order_by(|o| o.id)
         .select(|o| o.id)
-        .seek_after(None, 1)
+        .page(1)
         .await?;
     assert_eq!(seek1.items, vec![1]);
     assert!(seek1.has_more);
     let seek2 = (&tenant_orders)
         .order_by(|o| o.id)
         .select(|o| o.id)
-        .seek_after(seek1.next_cursor.as_ref(), 1)
+        .page(1)
+        .after(seek1.next.as_ref())
         .await?;
     assert_eq!(seek2.items, vec![2]);
     assert!(!seek2.has_more);
-    assert!(seek2.next_cursor.is_none());
+    assert!(seek2.next.is_none());
 
     // `.under(&permit)` row scope + column-level guard enforcement:
     #[guard]

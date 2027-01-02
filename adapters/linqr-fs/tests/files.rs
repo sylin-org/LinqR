@@ -639,7 +639,10 @@ fn a_file_dated_outside_the_nanosecond_range_is_listed_without_a_time() {
 fn exact_totals_count_selected_files_on_each_handle() {
     let dir = tree();
     let files = fs.files(dir.path());
-    let mut rows = (&files).query(|f| f.matches("**/*.rs")).with_total().stream();
+    let mut rows = (&files)
+        .query(|f| f.matches("**/*.rs"))
+        .with_total()
+        .stream();
     assert!(rows.next().unwrap().is_some());
     assert_eq!(rows.total(), Some(3));
     let scoped = (&files).under(&FileEntry::rule(|f| f.size > 1));

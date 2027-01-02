@@ -125,7 +125,7 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | Path | Tier | Contents |
 | --- | --- | --- |
 | `core/linqr-macros` | core | `#[derive(Queryable)]` (>128-column direct proxy fields, `Option<Nested>`, unit enums with optional `rename_all`/`rename`), `#[derive(Projection)]` (value constructors without `*Proj` leak), `q!` (single- and multi-row), `#[rules]` (`#[must]` / `#[should]`), `#[guard(..)]` |
-| `core/linqr` | core | entity contract, capture, logical plans (`ScalarRow`, backward column pruning), `Rows` / `Chunks` / `Monitor`, `seek_after`, composite & `left_join`, `Rel<A, B>`, in-memory execution, `policy`, `guard` (`Permit<'_, T>`), `verify`, `router` (`Router<T>`) |
+| `core/linqr` | core | entity contract, capture, logical plans (`ScalarRow`, backward column pruning), `Rows` / `Chunks` / `Monitor`, `page`, composite & `left_join`, `Rel<A, B>`, in-memory execution, `policy`, `guard` (`Permit<'_, T>`), `verify`, `router` (`Router<T>`) |
 | `core/linqr-fixture` | core | sample entities for workspace tests |
 | `storage/linqr-store` | storage | value-free `PhysicalTemplate`, `lower_to_physical`, `lower_join_to_physical`, `ArtifactCache`, `StorageError`, universal `Db<'a, D>` / `Dataset<'a, D, T>`, `sql` compiler (`pgvector` + `IndexDialect::advise_indexes`), `doc` pipeline compiler, `columnar` projection/row-group pruning compiler, `kv` order-preserving key-access compiler, `vector` pre-filter/Top-K search compiler, fused reference evaluators |
 | `storage/linqr-store-macros` | storage | `#[relational(..)]` table and column naming attribute |
@@ -155,7 +155,7 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | `entity` | `Queryable`, `QueryableEnum`, `HasKey` (1..=8 `#[linqr(key)]` fields or `id`), `Field`, `OptionalField`, `ColumnType`, `FromRow`, `RowAccess`, `Schema`, `ColumnDef`, `ProxyOf` |
 | `capture`, `explicit`, `expression` | unadorned-closure probe driver & MDD reducer, `q!` single- and multi-row AST lowering, typed `Ex<T>` operators |
 | `ir` | `#[non_exhaustive]` `Scalar`, `ScalarRow`, `PlanArena`, `ExprNode`, `Plan`, `LogicalStage`, backward `needed_fields`, reference evaluator |
-| `query`, `seek` | `Query`, `LinqSource`, `Rule<T>` (`&`, `\|`, `!`, `matches`), `Delta::matching`, `IntoFilter` / `IntoOrder` / `IntoSelect`, stateless keyset `Cursor` / `SeekPage` (`seek_after`) |
+| `query`, `seek` | `Query`, `LinqSource`, `Rule<T>` (`&`, `\|`, `!`, `matches`), `Delta::matching`, `IntoFilter` / `IntoOrder` / `IntoSelect`, stateless keyset `Cursor` / `SeekPage` (`page`) |
 | `exec`, `rows`, `monitor` | source-directed terminal answers, pull-based `Rows` / `Chunks`, `Monitor` / `Observe` / `RunFacts` / `Progress` / `RunReport` |
 | `group`, `join`, `seam` | `GroupBy` (`group_by`), `Group` for both `aggregate` and grouped projections, server-pushed `GroupSpec`, `Rel<A, B>`, `join` and `left_join` for pairs, `with` and `without` for parent rows, bounded cross-source joins with `locally((left, right), max_rows)` |
 | `collections` | 64-row bitmask scans, prefix first-hit seeking, associative `i128`/`u128` `.sum()`, zero-copy borrows and `retain_matching` |

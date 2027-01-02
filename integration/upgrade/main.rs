@@ -62,14 +62,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     let scope = (&table).scoped(|s| s.site == 1);
+    #[cfg(feature = "legacy-traversal")]
     let page = ids.on(&scope).seek_after(None, 2)?;
+    #[cfg(not(feature = "legacy-traversal"))]
+    let page = ids.on(&scope).page(2).run()?;
     assert_eq!(page.items, expected[..2]);
     assert!(page.has_more);
     if create {
+        #[cfg(feature = "legacy-traversal")]
         std::fs::write(&token, page.next_cursor.unwrap().as_str())?;
+        #[cfg(not(feature = "legacy-traversal"))]
+        std::fs::write(&token, page.next.unwrap().as_str())?;
     }
     let cursor: Cursor = std::fs::read_to_string(&token)?.parse()?;
+    #[cfg(feature = "legacy-traversal")]
     let rest = ids.on(&scope).seek_after(Some(&cursor), 2)?;
+    #[cfg(not(feature = "legacy-traversal"))]
+    let rest = ids.on(&scope).page(2).after(&cursor).run()?;
     assert_eq!(rest.items, expected[2..]);
     assert!(!rest.has_more);
 

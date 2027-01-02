@@ -148,7 +148,8 @@ async fn short_stage_sequences_preserve_results_and_first_error() -> anyhow::Res
                 );
                 // A single branch isolates post-join stages from join cardinality.
                 assert_eq!(
-                    drain(p.on(locally((&rows, docs), 10).0).stream().pull(size)).map_err(seam_eval),
+                    drain(p.on(locally((&rows, docs), 10).0).stream().pull(size))
+                        .map_err(seam_eval),
                     expected,
                     "sync seam cursor {p}"
                 );

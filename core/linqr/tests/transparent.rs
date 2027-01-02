@@ -261,11 +261,11 @@ fn transparent_arithmetic_aggregates_grouping_joins_key_seek_and_rules() {
     assert_eq!(rows.find(UserId(2)).unwrap().map(|r| r.id), Some(UserId(2)));
     assert_eq!(rows.find(UserId(999)).unwrap(), None);
 
-    // Keyset pagination (.seek_after) on transparent key
+    // Keyset pagination (.page) on transparent key
     let ordered = Invoice::plan().order_by(|i| i.id);
-    let page1 = ordered.on(&rows).seek_after(None, 2).unwrap();
-    let cursor = page1.next_cursor.unwrap();
-    let page2 = ordered.on(&rows).seek_after(Some(&cursor), 2).unwrap();
+    let page1 = ordered.on(&rows).page(2).run().unwrap();
+    let cursor = page1.next.unwrap();
+    let page2 = ordered.on(&rows).page(2).after(&cursor).run().unwrap();
     assert_eq!(
         page2.items.iter().map(|r| r.id).collect::<Vec<_>>(),
         vec![UserId(3)]

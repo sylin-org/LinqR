@@ -1,4 +1,4 @@
-//! Stateless keyset pagination (`seek_after`) over ordered queries.
+//! Stateless keyset pagination (`page`) over ordered queries.
 //!
 //! [`Plan::prepare_seek`] rewrites a sorted query into a single-round-trip
 //! [`PreparedSeek`] that applies a null-safe, direction-aware lexicographic seek
@@ -43,6 +43,46 @@ const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxy
 /// Opaque, URL-safe keyset pagination cursor.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Cursor(String);
+
+/// Cursor inputs are checked against the complete sort when the question is prepared.
+/// Omit `.after` for page one, or pass a typed option such as `None::<Cursor>`.
+pub trait CursorInput {
+    /// A missing token starts at the beginning.
+    fn into_cursor(self) -> Option<Cursor>;
+}
+
+impl CursorInput for Cursor {
+    fn into_cursor(self) -> Option<Cursor> {
+        Some(self)
+    }
+}
+
+impl CursorInput for String {
+    fn into_cursor(self) -> Option<Cursor> {
+        Some(Cursor(self))
+    }
+}
+
+impl<C: AsRef<str> + ?Sized> CursorInput for &C {
+    fn into_cursor(self) -> Option<Cursor> {
+        Some(Cursor(self.as_ref().to_owned()))
+    }
+}
+
+impl<C: CursorInput> CursorInput for Option<C> {
+    fn into_cursor(self) -> Option<Cursor> {
+        self.and_then(CursorInput::into_cursor)
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) enum Position {
+    #[default]
+    First,
+    After(Option<Cursor>),
+    Number(usize),
+    Conflict,
+}
 
 impl Cursor {
     /// Borrows the encoded URL-safe cursor token.
@@ -402,15 +442,45 @@ fn decode_token(bytes: &[u8], pos: &mut usize) -> Result<DecodedToken, String> {
     }
 }
 
-/// One page returned by [`Query::seek_after`](crate::Query::seek_after) or [`PreparedSeek::finish_rows`].
+/// One page returned by [`Query::page`](crate::Query::page) or [`PreparedSeek::finish_rows`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeekPage<T> {
     /// Rows included in this page, in the query's sort order.
     pub items: Vec<T>,
     /// Opaque cursor pointing to the last row when more rows follow, or `None` at the end.
-    pub next_cursor: Option<Cursor>,
+    pub next: Option<Cursor>,
     /// Whether at least one additional row exists after this page.
     pub has_more: bool,
+}
+
+/// A page with the matching population before any cursor or numbered offset.
+/// A changing source may expose different snapshots to the count and page reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CountedPage<T> {
+    /// Rows in query order.
+    pub items: Vec<T>,
+    /// Token for resuming after this page, if more rows follow.
+    pub next: Option<Cursor>,
+    /// Whether the page read found another row.
+    pub has_more: bool,
+    /// Count of all matching rows before pagination.
+    pub total: usize,
+}
+
+impl<T> SeekPage<T> {
+    pub(crate) fn counted(self, total: usize) -> CountedPage<T> {
+        let Self {
+            items,
+            next,
+            has_more,
+        } = self;
+        CountedPage {
+            items,
+            next,
+            has_more,
+            total,
+        }
+    }
 }
 
 /// Errors returned when preparing or executing keyset pagination.
@@ -419,11 +489,17 @@ pub struct SeekPage<T> {
 pub enum SeekError<E = EvalError> {
     /// The requested page limit was zero.
     ZeroLimit,
+    /// A page accepts only one position.
+    ConflictingPosition,
+    /// Page offset or lookahead exceeds the supported range.
+    WindowOverflow,
+    /// Page numbers start at one.
+    ZeroNumber,
     /// The plan does not end with an `order_by` stage.
     RequiresOrderBy,
     /// The trailing `order_by` does not include a unique key for a total order.
     RequiresUniqueSortKey,
-    /// The plan already contains a `skip` or `take` stage before `seek_after`.
+    /// The plan already contains a `skip` or `take` stage before `page`.
     WindowBeforeSeek,
     /// The supplied cursor token was malformed or mismatched the sort keys.
     InvalidCursor(String),
@@ -434,13 +510,18 @@ pub enum SeekError<E = EvalError> {
 impl<E: fmt::Display> fmt::Display for SeekError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ZeroNumber => f.write_str("Page numbers start at one"),
+            Self::WindowOverflow => {
+                f.write_str("Page offset or lookahead exceeds the supported range")
+            }
+            Self::ConflictingPosition => f.write_str("A page accepts only one position"),
             Self::ZeroLimit => f.write_str("seek limit must be greater than zero"),
-            Self::RequiresOrderBy => f.write_str("seek_after requires a trailing order_by"),
+            Self::RequiresOrderBy => f.write_str("page requires a trailing order_by"),
             Self::RequiresUniqueSortKey => {
-                f.write_str("seek_after requires a total order including a unique key")
+                f.write_str("page requires a total order including a unique key")
             }
             Self::WindowBeforeSeek => {
-                f.write_str("seek_after cannot be used on a plan that already has skip or take")
+                f.write_str("page cannot be used on a plan that already has skip or take")
             }
             Self::InvalidCursor(reason) => write!(f, "invalid seek cursor: {reason}"),
             Self::Source(err) => err.fmt(f),
@@ -460,6 +541,9 @@ impl<E: std::error::Error + 'static> std::error::Error for SeekError<E> {
 impl<E> SeekError<E> {
     pub(crate) fn map_source<E2>(self, f: impl FnOnce(E) -> E2) -> SeekError<E2> {
         match self {
+            Self::ZeroNumber => SeekError::ZeroNumber,
+            Self::WindowOverflow => SeekError::WindowOverflow,
+            Self::ConflictingPosition => SeekError::ConflictingPosition,
             Self::ZeroLimit => SeekError::ZeroLimit,
             Self::RequiresOrderBy => SeekError::RequiresOrderBy,
             Self::RequiresUniqueSortKey => SeekError::RequiresUniqueSortKey,
@@ -508,7 +592,7 @@ impl<T: Queryable, Out> fmt::Debug for PreparedSeek<T, Out> {
     }
 }
 
-impl<T: Queryable, Out> crate::Question<T, crate::exec::SeekOp<Out>> {
+impl<T: Queryable, Out, C> crate::Question<T, crate::exec::SeekOp<Out, C>> {
     /// Inspect deferred errors after the full set of requested columns has been checked.
     pub fn into_prepared_seek(self) -> Result<PreparedSeek<T, Out>, SeekError> {
         let layout = self.layout()?;
@@ -545,38 +629,60 @@ impl<T: Queryable, Out> PreparedSeek<T, Out> {
         self.exec_plan
     }
 
-    // Preserve the complete column demand even if binding a token fails.
-    // The only suffix built by seek_shape is the effective sort and lookahead.
-    pub(crate) fn bind_cursor(&mut self, cursor: Option<&Cursor>) -> Result<(), SeekError> {
-        // The prepared plan must include every cursor key even for an invalid request.
-        if self.layout.limit == 0 {
+    fn bind_position(&mut self, position: &Position) -> Result<(), SeekError> {
+        let size = self.layout.limit;
+        if size == 0 {
             return Err(SeekError::ZeroLimit);
         }
-        if let Some(cur) = cursor {
-            let data = self.exec_plan.data_mut();
-            let index = data.stages.len() - 2;
-            let LogicalStage::Sort(effective_keys) = &data.stages[index] else {
-                unreachable!("prepared seek ends with sort and take");
-            };
-            let tokens = cur.decode_tokens().map_err(SeekError::InvalidCursor)?;
-            if tokens.len() != effective_keys.len() {
-                return Err(SeekError::InvalidCursor(format!(
-                    "expected {} sort key values, got {}",
-                    effective_keys.len(),
-                    tokens.len()
-                )));
-            }
-            let mut vals = Vec::with_capacity(tokens.len());
-            for (idx, (tok, key_spec)) in tokens.into_iter().zip(effective_keys).enumerate() {
-                let ty = data.arena.ty(key_spec.expr);
-                vals.push(validate_cursor_token(tok, ty, idx)?);
-            }
-            let seek_pred = build_seek_predicate(&mut data.arena, effective_keys, &vals);
-            data.stages.insert(index, LogicalStage::Filter(seek_pred));
-            data.cursor_stage = Some(index);
+        let offset = match position {
+            Position::Conflict => return Err(SeekError::ConflictingPosition),
+            Position::Number(n) => n
+                .checked_sub(1)
+                .ok_or(SeekError::ZeroNumber)?
+                .checked_mul(size)
+                .ok_or(SeekError::WindowOverflow)?,
+            _ => 0,
+        };
+        offset
+            .checked_add(size)
+            .and_then(|n| n.checked_add(1))
+            .ok_or(SeekError::WindowOverflow)?;
+        if let Position::After(Some(token)) = position {
+            return self.bind_cursor(token);
+        }
+        if offset > 0 {
+            let stages = &mut self.exec_plan.data_mut().stages;
+            stages.insert(stages.len() - 1, LogicalStage::Skip(offset));
             self.exec_plan.validate().map_err(SeekError::Source)?;
         }
         Ok(())
+    }
+
+    // Preserve the complete column demand even if binding a token fails.
+    // The only suffix built by seek_shape is the effective sort and lookahead.
+    fn bind_cursor(&mut self, cur: &Cursor) -> Result<(), SeekError> {
+        let data = self.exec_plan.data_mut();
+        let index = data.stages.len() - 2;
+        let LogicalStage::Sort(effective_keys) = &data.stages[index] else {
+            unreachable!("prepared seek ends with sort and take");
+        };
+        let tokens = cur.decode_tokens().map_err(SeekError::InvalidCursor)?;
+        if tokens.len() != effective_keys.len() {
+            return Err(SeekError::InvalidCursor(format!(
+                "expected {} sort key values, got {}",
+                effective_keys.len(),
+                tokens.len()
+            )));
+        }
+        let mut vals = Vec::with_capacity(tokens.len());
+        for (idx, (tok, key_spec)) in tokens.into_iter().zip(effective_keys).enumerate() {
+            let ty = data.arena.ty(key_spec.expr);
+            vals.push(validate_cursor_token(tok, ty, idx)?);
+        }
+        let seek_pred = build_seek_predicate(&mut data.arena, effective_keys, &vals);
+        data.stages.insert(index, LogicalStage::Filter(seek_pred));
+        data.cursor_stage = Some(index);
+        self.exec_plan.validate().map_err(SeekError::Source)
     }
 
     /// Returns the compiled logical plan including cursor predicate, sort keys, and lookahead limit.
@@ -595,7 +701,7 @@ impl<T: Queryable, Out> PreparedSeek<T, Out> {
     }
 
     /// Consumes the `limit + 1` projected scalar rows returned by executing [`Self::logical_plan`],
-    /// decoding up to `limit` output items and building `next_cursor` iff `has_more` is `true`.
+    /// decoding up to `limit` output items and building `next` iff `has_more` is `true`.
     pub fn finish_rows(&self, raw_rows: Vec<Vec<Scalar>>) -> Result<SeekPage<Out>, DecodeError>
     where
         Out: FromRow,
@@ -630,14 +736,14 @@ impl SeekLayout {
             items.push(Out::take_row(&mut row)?);
         }
 
-        let next_cursor = match last_keys {
+        let next = match last_keys {
             Some(keys) => Some(Cursor::encode(&keys).map_err(DecodeError::new)?),
             None => None,
         };
 
         Ok(SeekPage {
             items,
-            next_cursor,
+            next,
             has_more,
         })
     }
@@ -751,7 +857,7 @@ impl<T: Queryable, Out: FromRow, M> Plan<T, Out, M> {
         cursor: Option<&Cursor>,
         limit: usize,
     ) -> Result<PreparedSeek<T, Out>, SeekError> {
-        let (exec_plan, layout) = self.prepare_page(cursor, limit);
+        let (exec_plan, layout) = self.prepare_page(&Position::After(cursor.cloned()), limit);
         Ok(PreparedSeek {
             exec_plan,
             layout: layout?,
@@ -763,12 +869,12 @@ impl<T: Queryable, Out: FromRow, M> Plan<T, Out, M> {
 impl<T: Queryable> LogicalPlan<T> {
     pub(crate) fn prepare_page(
         &self,
-        cursor: Option<&Cursor>,
+        position: &Position,
         limit: usize,
     ) -> (Self, Result<SeekLayout, SeekError>) {
         match self.seek_shape(limit) {
             Ok(mut page) => {
-                let layout = page.bind_cursor(cursor).map(|_| page.layout);
+                let layout = page.bind_position(position).map(|_| page.layout);
                 (page.exec_plan, layout)
             }
             Err(err) => (self.clone(), Err(err)),

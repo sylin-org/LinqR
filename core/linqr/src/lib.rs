@@ -167,7 +167,7 @@ pub mod prelude {
     pub use crate::rows::{AsyncForEach, Chunks, ChunksExt, ForEach, PageError, Rows, RowsExt};
     pub use crate::scoped::{ScopeExt, Scoped, Under};
     pub use crate::seam::{SeamError, locally};
-    pub use crate::seek::{Cursor, SeekError, SeekPage};
+    pub use crate::seek::{CountedPage, Cursor, SeekError, SeekPage};
     pub use crate::value::{Date, Decimal, Duration, Timestamp, Uuid, Vector};
     #[cfg(feature = "verify")]
     #[cfg_attr(docsrs, doc(cfg(feature = "verify")))]
@@ -213,6 +213,6 @@ pub use rows::{
     RowsExt, SyncCursor, SyncRowSource,
 };
 pub use scoped::{ScopeExt, Scoped, Under};
-pub use seek::{Cursor, SeekError, SeekPage};
+pub use seek::{CountedPage, Cursor, SeekError, SeekPage};
 pub use value::{Date, Decimal, Duration, Timestamp, Uuid, Vector};
 pub use window::{Window, WindowBy};

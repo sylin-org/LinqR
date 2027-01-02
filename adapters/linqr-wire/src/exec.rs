@@ -520,7 +520,7 @@ impl<T: Queryable> Questions for Requests<T, WireLimits> {
                     .cursor
                     .as_deref()
                     .map(|s| Cursor::from_str(s).expect("infallible"));
-                let question = projected.seek_after(cursor.as_ref(), take);
+                let question = projected.page(take).after(cursor.as_ref());
                 Intent::Page(
                     question,
                     fields,
@@ -601,7 +601,8 @@ impl<T: Queryable> PreparedAnswer<T> {
                 };
                 let page = fields
                     .project(base.clone())?
-                    .seek_after(cursor.as_ref(), *take);
+                    .page(*take)
+                    .after(cursor.as_ref());
                 Some(Intent::Page(page, fields, None, cursor.clone(), *take))
             }
             _ => None,
@@ -1028,7 +1029,7 @@ impl<T: Queryable, E: fmt::Display> Complete<'_, T, E> {
                 (
                     WireResponse::Page(WireSeekPage {
                         items: encode(&cols, &presenter, nested, &page.items),
-                        next_cursor: page.next_cursor.map(Cursor::into_string),
+                        next_cursor: page.next.map(Cursor::into_string),
                         has_more: page.has_more,
                     }),
                     report,

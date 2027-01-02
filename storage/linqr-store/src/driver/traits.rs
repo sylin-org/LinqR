@@ -48,7 +48,7 @@ pub trait DriverBase: Clone {
             Ok(())
         } else {
             Err(StorageError::unsupported(
-                "seek_after requires a verified unique key",
+                "page requires a verified unique key",
             ))
         }
     }

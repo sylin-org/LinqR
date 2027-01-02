@@ -543,7 +543,7 @@ async fn policy_decisions_propagate_the_same_first_error() -> anyhow::Result<()>
 fn a_saved_seek_observes_an_earlier_window() {
     use linqr::seek::SeekError;
     let rows = tickets();
-    let page = Ticket::plan().order_by(|t| t.id).seek_after(None, 1);
+    let page = Ticket::plan().order_by(|t| t.id).page(1);
     assert_eq!(rows.ask(&page).unwrap().items.len(), 1);
     assert!(matches!(
         rows.take(2).ask(&page),
@@ -556,8 +556,8 @@ fn a_cursor_reads_its_keys_as_cursor_use_wherever_its_stage_lands() {
     use linqr::guard::ColumnUsage;
     let rows = tickets();
     let ordered = || Ticket::plan().query(|t| t.points > 0).order_by(|t| t.id);
-    let first = rows.ask(&ordered().seek_after(None, 1)).unwrap();
-    let next = ordered().seek_after(first.next_cursor.as_ref(), 1);
+    let first = rows.ask(&ordered().page(1)).unwrap();
+    let next = ordered().page(1).after(first.next.as_ref());
     // A scope placed ahead moves the stage that resumes after the cursor.
     let scope = Ticket::rule(|t| !t.title.is_empty());
     let scoped = linqr::scoped::prepend_scope_logical(&scope, next.plan());
@@ -601,8 +601,8 @@ fn composed_seek_uses_the_source_key_and_inherited_order() -> anyhow::Result<()>
         id: 0
     }));
     let order = Ticket::plan().order_by(|t| t.id.desc());
-    let page = Ticket::plan().order_by(|t| t.points).seek_after(None, 1);
-    let inherit = Ticket::plan().seek_after(None, 1);
+    let page = Ticket::plan().order_by(|t| t.points).page(1);
+    let inherit = Ticket::plan().page(1);
     // Prime both standalone layouts. Neither can supply the order of the prefix.
     assert_eq!(rows.ask(&page)?.items[0].id, 2);
     assert!(matches!(
@@ -616,16 +616,19 @@ fn composed_seek_uses_the_source_key_and_inherited_order() -> anyhow::Result<()>
                 let direct = view
                     .on($source)
                     .order_by(|v| v.id)
-                    .seek_after(cursor.as_ref(), 1)?;
+                    .page(1)
+                    .after(cursor.as_ref())
+                    .run()?;
                 let saved = View::plan()
                     .order_by(|v| v.id)
-                    .seek_after(cursor.as_ref(), 1);
+                    .page(1)
+                    .after(cursor.as_ref());
                 let _ = saved.plan();
                 let actual = view.on($source).ask(&saved)?;
                 assert_eq!(actual.items.len(), 1);
                 assert_eq!(actual.items[0].title, expected);
-                assert_eq!(actual.next_cursor, direct.next_cursor);
-                cursor = actual.next_cursor;
+                assert_eq!(actual.next, direct.next);
+                cursor = actual.next;
             }
             assert!(cursor.is_none());
             assert_eq!(order.on($source).ask(&page)?.items[0].id, 5);

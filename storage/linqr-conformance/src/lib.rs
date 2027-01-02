@@ -181,7 +181,7 @@ capabilities! {
     CaseFold,
     /// Checked `u64` and `f64` arithmetic (`+`, `-`, `*`, `/`) with underflow, overflow, division-by-zero, and non-finite refusals.
     UnsignedAndFloatArith,
-    /// Ordering on `Option<T>` (`None` first in `Asc`, last in `Desc`) and stateless `seek_after` keyset pagination.
+    /// Ordering on `Option<T>` (`None` first in `Asc`, last in `Desc`) and stateless `page` keyset pagination.
     OptionOrder,
     /// Consecutive keyset pages ordered by a measure and a complete nullable composite group key.
     GroupedSeek,

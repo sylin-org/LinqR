@@ -1021,11 +1021,11 @@ fn check_pages<T: std::fmt::Debug + PartialEq>(
         let (chunk, rest) = remaining.split_at(size.min(remaining.len()));
         prop_assert_eq!(page.items.as_slice(), chunk);
         prop_assert_eq!(page.has_more, !rest.is_empty());
-        prop_assert_eq!(page.next_cursor.is_some(), page.has_more);
+        prop_assert_eq!(page.next.is_some(), page.has_more);
         if rest.is_empty() {
             return Ok(());
         }
-        cursor = page.next_cursor;
+        cursor = page.next;
         remaining = rest;
     }
 }
@@ -1231,14 +1231,22 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
             .select(|g| (g.key(), g.count()))
             .order_by(q!(|r| (r.1.desc(), r.0.1.desc(), r.0.0)));
         prop_assert_eq!(pages.on(slice).all().unwrap(), &expected_pages[..]);
+        let jump = explicit_pages.page(size).number(2).with_total();
+        let second = slice.ask(&jump).unwrap();
+        let expected_window: Vec<_> = expected_pages.iter().skip(size).take(size).cloned().collect();
+        prop_assert_eq!(&second.items, &expected_window);
+        prop_assert_eq!(second.total, expected_pages.len());
+        prop_assert_eq!(second.has_more, expected_pages.len() > size * 2);
+        prop_assert_eq!(&second, &docs.ask(&jump).unwrap());
+        prop_assert_eq!(&second, &rt.block_on(async { sqlite_tbl.ask(&jump).await }).unwrap());
         check_pages(&expected_pages, size, |cursor| {
-            explicit_pages.on(slice).seek_after(cursor, size).unwrap()
+            explicit_pages.on(slice).page(size).after(cursor).run().unwrap()
         })?;
         check_pages(&expected_pages, size, |cursor| {
-            rt.block_on(async { pages.on(sqlite_tbl).seek_after(cursor, size).await }).unwrap()
+            rt.block_on(async { pages.on(sqlite_tbl).page(size).after(cursor).await }).unwrap()
         })?;
         check_pages(&expected_pages, size, |cursor| {
-            explicit_pages.on(docs).seek_after(cursor, size).unwrap()
+            explicit_pages.on(docs).page(size).after(cursor).run().unwrap()
         })?;
 
         let by_reviewer = base
@@ -1276,7 +1284,7 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
             prop_assert_eq!(&grouped.on(table).all().unwrap(), &expected_groups);
             prop_assert_eq!(&by_reviewer_q.on(table).all().unwrap(), &expected_reviewers);
             check_pages(&expected_pages, size, |cursor| {
-                pages.on(table).seek_after(cursor, size).unwrap()
+                pages.on(table).page(size).after(cursor).run().unwrap()
             })?;
         });
 
@@ -1296,7 +1304,7 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
             prop_assert_eq!(rt.block_on(async { grouped.on(table).all().await }).unwrap(), expected_groups.clone());
             prop_assert_eq!(rt.block_on(async { by_reviewer_q.on(table).all().await }).unwrap(), expected_reviewers.clone());
             check_pages(&expected_pages, size, |cursor| {
-                rt.block_on(async { explicit_pages.on(table).seek_after(cursor, size).await }).unwrap()
+                rt.block_on(async { explicit_pages.on(table).page(size).after(cursor).await }).unwrap()
             })?;
         }
 
@@ -1323,7 +1331,7 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
             prop_assert_eq!(grouped.on(mongo).all().unwrap(), expected_groups);
             prop_assert_eq!(by_reviewer_q.on(mongo).all().unwrap(), expected_reviewers);
             check_pages(&expected_pages, size, |cursor| {
-                pages.on(mongo).seek_after(cursor, size).unwrap()
+                pages.on(mongo).page(size).after(cursor).run().unwrap()
             })?;
         }
     });
@@ -1890,7 +1898,7 @@ fn proptest_rebuild_operators_and_left_join_across_oracles() {
         );
 
         // 4. Metamorphic stateless pagination law across chained sorts, intervening filter, and `id.desc()`:
-        //    `concatenate(all seek_after pages) == execute(complete ordered query)` across all available engines.
+        //    `concatenate(all page pages) == execute(complete ordered query)` across all available engines.
         let seek_plan = LedgerOrder::plan()
             .order_by(|o| o.id.desc())
             .query(move |o| o.credit >= floor_opt || o.credit.is_none())
@@ -1902,24 +1910,24 @@ fn proptest_rebuild_operators_and_left_join_across_oracles() {
         let mut vec_pages = Vec::new();
         let mut cur = None;
         loop {
-            let page = seek_plan.on(&orders).seek_after(cur.as_ref(), page_size).unwrap();
+            let page = seek_plan.on(&orders).page(page_size).after(cur.as_ref()).run().unwrap();
             vec_pages.extend(page.items);
             if !page.has_more {
                 break;
             }
-            cur = page.next_cursor;
+            cur = page.next;
         }
         prop_assert_eq!(&vec_pages, &expected_seek);
 
         let mut sq_pages = Vec::new();
         let mut cur = None;
         loop {
-            let page = seek_plan.on(sq_orders).seek_after(cur.as_ref(), page_size).unwrap();
+            let page = seek_plan.on(sq_orders).page(page_size).after(cur.as_ref()).run().unwrap();
             sq_pages.extend(page.items);
             if !page.has_more {
                 break;
             }
-            cur = page.next_cursor;
+            cur = page.next;
         }
         prop_assert_eq!(&sq_pages, &expected_seek);
 
@@ -1940,12 +1948,12 @@ fn proptest_rebuild_operators_and_left_join_across_oracles() {
             let mut pages = Vec::new();
             let mut cur = None;
             loop {
-                let page = seek_plan.on(headers).seek_after(cur.as_ref(), page_size).unwrap();
+                let page = seek_plan.on(headers).page(page_size).after(cur.as_ref()).run().unwrap();
                 pages.extend(page.items);
                 if !page.has_more {
                     break;
                 }
-                cur = page.next_cursor;
+                cur = page.next;
             }
             prop_assert_eq!(&pages, &expected_seek);
         });
@@ -1969,14 +1977,14 @@ fn proptest_rebuild_operators_and_left_join_across_oracles() {
                 let mut cur = None;
                 loop {
                     let page = seek_plan.on(pg_orders)
-                        .seek_after(cur.as_ref(), page_size)
+                        .page(page_size).after(cur.as_ref())
                         .await
                         .unwrap();
                     pages.extend(page.items);
                     if !page.has_more {
                         break;
                     }
-                    cur = page.next_cursor;
+                    cur = page.next;
                 }
                 (r1, r2, r3, pages)
             });
@@ -2006,13 +2014,13 @@ fn proptest_rebuild_operators_and_left_join_across_oracles() {
             let mut cur = None;
             loop {
                 let page = seek_plan.on(ord_coll)
-                    .seek_after(cur.as_ref(), page_size)
+                    .page(page_size).after(cur.as_ref()).run()
                     .unwrap();
                 mongo_pages.extend(page.items);
                 if !page.has_more {
                     break;
                 }
-                cur = page.next_cursor;
+                cur = page.next;
             }
             prop_assert_eq!(&mongo_pages, &expected_seek);
         }

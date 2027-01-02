@@ -242,9 +242,11 @@ async fn a_served_page_can_be_followed_on_a_key_that_refuses_a_filter() -> anyho
             .under(&guard.on(&()))
             .order_by(|r| r.id)
             .select(|r| r.id)
-            .seek_after(cursor.as_ref(), 2)?;
+            .page(2)
+            .after(cursor.as_ref())
+            .run()?;
         seen.extend(page.items);
-        cursor = page.next_cursor;
+        cursor = page.next;
         if cursor.is_none() {
             break;
         }
@@ -255,14 +257,17 @@ async fn a_served_page_can_be_followed_on_a_key_that_refuses_a_filter() -> anyho
         .under(&guard.on(&()))
         .order_by(|r| r.id)
         .select(|r| r.id)
-        .seek_after(None, 1)?;
+        .page(1)
+        .run()?;
     // This filter is the very comparison the cursor makes, and it is the caller's.
     let filtered = rows
         .under(&guard.on(&()))
         .query(|r| r.id > 1)
         .order_by(|r| r.id)
         .select(|r| r.id)
-        .seek_after(first.next_cursor.as_ref(), 1);
+        .page(1)
+        .after(first.next.as_ref())
+        .run();
     assert!(matches!(
         filtered,
         Err(GuardedError::Denied(ref d)) if d.field == "id" && d.usage == ColumnUsage::Filter
@@ -282,10 +287,11 @@ async fn a_served_page_can_be_followed_on_a_key_that_refuses_a_filter() -> anyho
             .under(&permit)
             .order_by(|r| r.id)
             .select(|r| r.id)
-            .seek_after(cursor.as_ref(), 1)
+            .page(1)
+            .after(cursor.as_ref())
             .await?;
         seen.extend(page.items);
-        cursor = page.next_cursor;
+        cursor = page.next;
         if cursor.is_none() {
             break;
         }
@@ -312,7 +318,7 @@ async fn a_served_page_can_be_followed_on_a_key_that_refuses_a_filter() -> anyho
         .query(|r| r.id > 1)
         .order_by(|r| r.id)
         .select(|r| r.id)
-        .seek_after(None, 1)
+        .page(1)
         .await;
     assert!(matches!(
         filtered,

@@ -339,7 +339,7 @@ async fn repeated_history_keys_keep_secondary_order_and_refuse_seek() -> anyhow:
         [1, 2]
     );
     assert!(
-        matches!(table.order_by(|r| r.id).seek_after(None,1).await, Err(SeekError::Source(e)) if e.is_refusal())
+        matches!(table.order_by(|r| r.id).page(1).await, Err(SeekError::Source(e)) if e.is_refusal())
     );
     Ok(())
 }
@@ -379,7 +379,7 @@ async fn history_pages_complete_groups_with_ties_nulls_and_hidden_keys() -> anyh
     let local = scoped.locally(7).opaque(&[Metric::F_LABEL]);
     let small = scoped.locally(6).opaque(&[Metric::F_LABEL]);
     assert!(matches!(
-        sums.on(&small).seek_after(None, 1).await,
+        sums.on(&small).page(1).await,
         Err(SeekError::Source(e)) if e.reason::<linqr_store::CandidateLimit>().is_some()
     ));
     let expected = [3, 11, 5, 3, 6];
@@ -387,15 +387,15 @@ async fn history_pages_complete_groups_with_ties_nulls_and_hidden_keys() -> anyh
     for size in [1, 2, 3, 5, 6] {
         let mut cursor = None;
         for (index, chunk) in expected.chunks(size).enumerate() {
-            let question = sums.seek_after(cursor.as_ref(), size);
+            let question = sums.page(size).after(cursor.as_ref());
             let page = scoped.ask(&question).await?;
             assert_eq!(restricted.ask(&question).await?, page);
             assert_eq!(local.ask(&question).await?, page);
             assert_eq!(page.items, chunk);
             let more = (index + 1) * size < expected.len();
             assert_eq!(page.has_more, more);
-            assert_eq!(page.next_cursor.is_some(), more);
-            cursor = page.next_cursor;
+            assert_eq!(page.next.is_some(), more);
+            cursor = page.next;
         }
     }
 
@@ -403,7 +403,7 @@ async fn history_pages_complete_groups_with_ties_nulls_and_hidden_keys() -> anyh
     // the answer does not make its value safe to include in a cursor.
     let partial = report.order_by(|r| (r.1.desc(), r.0.0));
     assert!(matches!(
-        partial.on(&scoped).seek_after(None, 1).await,
+        partial.on(&scoped).page(1).await,
         Err(SeekError::RequiresUniqueSortKey)
     ));
     let hidden = Permit::new(
@@ -412,7 +412,7 @@ async fn history_pages_complete_groups_with_ties_nulls_and_hidden_keys() -> anyh
         (),
     );
     assert!(matches!(
-        table.under(&hidden).ask(&sums.seek_after(None, 1)).await,
+        table.under(&hidden).ask(&sums.page(1)).await,
         Err(GuardedError::Denied(_))
     ));
 
@@ -813,8 +813,8 @@ async fn history_bindings_refuse_first_and_continuation_pages() -> anyhow::Resul
     db.insert_named("current", &[sample(2), Metric { id: 2, ..sample(1) }])?;
     let log = db.open_history::<Metric>("metrics", Unbounded)?;
     log.append(&[sample(2), sample(1)])?;
-    let page = live.order_by(|r| r.id).seek_after(None, 1).await?;
-    let cursor = page.next_cursor.as_ref().unwrap();
+    let page = live.order_by(|r| r.id).page(1).await?;
+    let cursor = page.next.as_ref().unwrap();
     let window = Metric::plan()
         .order_by(|r| r.id)
         .prepare_seek(None, 1)?
@@ -846,20 +846,23 @@ async fn history_bindings_refuse_first_and_continuation_pages() -> anyhow::Resul
             db.table_named::<Metric>("current").with_name("METRICS"),
         ] {
             assert!(
-                matches!(table.order_by(|r| r.id).seek_after(after, 1).await,
+                matches!(table.order_by(|r| r.id).page(1).after(after).await,
                 Err(SeekError::Source(e)) if e.is_refusal())
             );
         }
         let blocking = db.blocking();
         let named = blocking.table_named::<Metric>("metrics");
-        assert!(matches!(named.order_by(|r| r.id).seek_after(after, 1),
-            Err(SeekError::Source(e)) if e.is_refusal()));
+        assert!(
+            matches!(named.order_by(|r| r.id).page(1).after(after).run(),
+            Err(SeekError::Source(e)) if e.is_refusal())
+        );
     }
     assert!(
         live.order_by(|r| r.id)
-            .seek_after(Some(cursor), 1)
+            .page(1)
+            .after(cursor)
             .await?
-            .next_cursor
+            .next
             .is_none()
     );
     Ok(())

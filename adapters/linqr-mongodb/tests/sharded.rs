@@ -65,10 +65,12 @@ fn ordered_pages_and_scoped_completion_across_shards() -> anyhow::Result<()> {
         assert_eq!(populated.len(), 2, "{populated:?}");
         let depot = (&table).scoped(|p| p.depot == 0);
         let ordered = Parcel::plan().order_by(|p| p.id).select(|p| p.id);
-        let first = ordered.on(&depot).seek_after(None, 31)?;
+        let first = ordered.on(&depot).page(31).run()?;
         let rest = ordered
             .on(&depot)
-            .seek_after(first.next_cursor.as_ref(), 128)?;
+            .page(128)
+            .after(first.next.as_ref())
+            .run()?;
         assert!(first.has_more && !rest.has_more);
         let ids: Vec<_> = first.items.into_iter().chain(rest.items).collect();
         assert_eq!(ids, (start..start + 256).step_by(2).collect::<Vec<_>>());

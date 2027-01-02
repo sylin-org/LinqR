@@ -135,6 +135,25 @@ where
     }
 }
 
+fn adapter_page<S, Out, C>(
+    source: S,
+    question: &Question<S::Entity, SeekOp<Out, C>>,
+    layout: SeekLayout,
+    input: InputCounter,
+) -> Result<SeekPage<Out>, SeekError<S::Error>>
+where
+    S: Executor<Family = SyncAdapter>,
+    Out: FromRow,
+    S::Error: From<EvalError>,
+{
+    let rows: Vec<ScalarRow> = source
+        .fetch_reporting(question.plan(), Fetch::All, input)
+        .map_err(SeekError::Source)?;
+    layout
+        .finish(rows.into_iter().map(ScalarRow::into_vec))
+        .map_err(|e| SeekError::Source(S::Error::from(EvalError::Decode(e))))
+}
+
 impl<S, Out, Mon> QuestionSync<S, Mon, SyncAdapter> for SeekOp<Out>
 where
     S: Executor<Family = SyncAdapter>,
@@ -149,9 +168,9 @@ where
         question: &Question<S::Entity, Self>,
         source: S,
         monitor: Mon,
-    ) -> Result<(SeekPage<Out>, RunReport), SeekError<S::Error>>
+    ) -> Result<(Self::Output, RunReport), Self::Error>
     where
-        Mon: Observe<SeekPage<Out>>,
+        Mon: Observe<Self::Item>,
     {
         scalar_with_input(
             monitor,
@@ -160,12 +179,41 @@ where
                 let layout = question
                     .layout()
                     .map_err(|e| e.map_source(S::Error::from))?;
-                let rows: Vec<ScalarRow> = source
-                    .fetch_reporting(question.plan(), Fetch::All, input)
+                adapter_page(source, question, layout, input)
+            },
+        )
+    }
+}
+
+impl<S, Out, Mon> QuestionSync<S, Mon, SyncAdapter> for SeekOp<Out, RowCount>
+where
+    S: Executor<Family = SyncAdapter>,
+    Out: FromRow,
+    S::Error: From<EvalError>,
+{
+    type Item = CountedPage<Out>;
+    type Output = CountedPage<Out>;
+    type Error = SeekError<S::Error>;
+
+    fn answer_sync(
+        question: &Question<S::Entity, Self>,
+        source: S,
+        monitor: Mon,
+    ) -> Result<(Self::Output, RunReport), Self::Error>
+    where
+        Mon: Observe<Self::Item>,
+    {
+        scalar_with_input(
+            monitor,
+            InputCounter::new(Mon::ACTIVE && S::COUNTS_INPUT),
+            |input| {
+                let layout = question
+                    .layout()
+                    .map_err(|e| e.map_source(S::Error::from))?;
+                let total = source
+                    .count_reporting(&question.count_plan(), input.clone())
                     .map_err(SeekError::Source)?;
-                layout
-                    .finish(rows.into_iter().map(ScalarRow::into_vec))
-                    .map_err(|e| SeekError::Source(S::Error::from(EvalError::Decode(e))))
+                Ok(adapter_page(source, question, layout, input)?.counted(total))
             },
         )
     }
@@ -443,6 +491,53 @@ where
     }
 }
 
+type PageAnswer<F, O, Mon, E> = PrecheckedFuture<ObserveScalarFuture<F, O, Mon>, SeekError<E>>;
+type PageRead<S, O> =
+    FinishSeekFuture<<S as AsyncExecutor>::FetchFuture<ScalarRow>, O, <S as AsyncExecutor>::Error>;
+
+fn observe_page<O, Mon: Observe<O>, E: From<EvalError> + Display, F>(
+    monitor: Mon,
+    counts_input: bool,
+    prepare: impl FnOnce() -> Result<SeekLayout, SeekError>,
+    read: impl FnOnce(SeekLayout, InputCounter) -> F,
+) -> PageAnswer<F, O, Mon, E> {
+    let start = Instant::now();
+    let input = InputCounter::new(Mon::ACTIVE && counts_input);
+    let layout = match prepare().map_err(|e| e.map_source(E::from)) {
+        Ok(layout) => layout,
+        Err(err) => {
+            if Mon::ACTIVE {
+                ActiveRun::begin(monitor, start, RunFacts::output(1)).fail(&err);
+            }
+            return PrecheckedFuture::Failed(Some(err));
+        }
+    };
+    let inner = read(layout, input.clone());
+    PrecheckedFuture::Running(
+        ObserveScalarFuture::new(inner, monitor, start, RunFacts::output(1)).with_input(input),
+        std::convert::identity,
+    )
+}
+
+struct PendingPage<S: AsyncExecutor> {
+    source: S,
+    plan: LogicalPlan<S::Entity>,
+    layout: SeekLayout,
+    input: InputCounter,
+}
+
+impl<S: AsyncExecutor> PendingPage<S> {
+    fn start<O>(self) -> PageRead<S, O> {
+        FinishSeekFuture {
+            fut: self
+                .source
+                .fetch_reporting_async::<ScalarRow>(self.plan, Fetch::All, self.input),
+            layout: self.layout,
+            _types: PhantomData,
+        }
+    }
+}
+
 impl<S, Out, Mon, Q> QuestionAsync<S, Mon, AsyncAdapter, Q> for SeekOp<Out>
 where
     S: AsyncExecutor<Family = AsyncAdapter>,
@@ -454,40 +549,91 @@ where
     type Item = SeekPage<Out>;
     type Output = SeekPage<Out>;
     type Error = SeekError<S::Error>;
-    type Fut = PrecheckedFuture<
-        ObserveScalarFuture<
-            FinishSeekFuture<S::FetchFuture<ScalarRow>, Out, S::Error>,
-            SeekPage<Out>,
-            Mon,
-        >,
-        SeekError<S::Error>,
-    >;
+    type Fut = PageAnswer<PageRead<S, Out>, Self::Output, Mon, S::Error>;
 
     fn answer_async(binding: Q, source: S, monitor: Mon) -> Self::Fut {
-        let start = Instant::now();
-        let input = InputCounter::new(Mon::ACTIVE && S::COUNTS_INPUT);
-        let layout = match binding
-            .question()
-            .layout()
-            .map_err(|e| e.map_source(S::Error::from))
-        {
-            Ok(layout) => layout,
-            Err(err) => {
-                if Mon::ACTIVE {
-                    ActiveRun::begin(monitor, start, RunFacts::output(1)).fail(&err);
+        let q = binding.question();
+        observe_page(
+            monitor,
+            S::COUNTS_INPUT,
+            || q.layout(),
+            |layout, input| {
+                PendingPage {
+                    source,
+                    plan: q.plan().clone(),
+                    layout,
+                    input,
                 }
-                return PrecheckedFuture::Failed(Some(err));
-            }
+                .start()
+            },
+        )
+    }
+}
+
+/// Complete and release the count before asking even a single-connection source for rows.
+pub struct CountThenPage<S: AsyncExecutor, O>(PagePhase<S, O>);
+
+enum PagePhase<S: AsyncExecutor, O> {
+    Counting(Option<(S::CountFuture, PendingPage<S>)>),
+    Reading(usize, PageRead<S, O>),
+}
+
+// Only the executor's Unpin futures are polled through a pin.
+impl<S: AsyncExecutor, O> Unpin for CountThenPage<S, O> {}
+
+impl<S, O> Future for CountThenPage<S, O>
+where
+    S: AsyncExecutor<Error: From<EvalError>>,
+    O: FromRow,
+{
+    type Output = Result<CountedPage<O>, SeekError<S::Error>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let phase = &mut self.get_mut().0;
+        if let PagePhase::Counting(pending) = phase {
+            let (count, _) = pending.as_mut().expect("count pending");
+            let total = std::task::ready!(Pin::new(count).poll(cx)).map_err(SeekError::Source)?;
+            let (_, page) = pending.take().expect("count completes once");
+            *phase = PagePhase::Reading(total, page.start());
+        }
+        let PagePhase::Reading(total, page) = phase else {
+            unreachable!()
         };
-        let (plan, _) = binding.detach().into_parts();
-        let inner = FinishSeekFuture {
-            fut: source.fetch_reporting_async::<ScalarRow>(plan, Fetch::All, input.clone()),
-            layout,
-            _types: PhantomData,
-        };
-        PrecheckedFuture::Running(
-            ObserveScalarFuture::new(inner, monitor, start, RunFacts::output(1)).with_input(input),
-            std::convert::identity,
+        Pin::new(page).poll(cx).map_ok(|page| page.counted(*total))
+    }
+}
+
+impl<S, Out, Mon, Q> QuestionAsync<S, Mon, AsyncAdapter, Q> for SeekOp<Out, RowCount>
+where
+    S: AsyncExecutor<Family = AsyncAdapter> + Clone,
+    Q: Binding<Entity = S::Entity, Op = Self>,
+    Out: FromRow,
+    S::Error: From<EvalError>,
+    Mon: Observe<CountedPage<Out>>,
+{
+    type Item = CountedPage<Out>;
+    type Output = CountedPage<Out>;
+    type Error = SeekError<S::Error>;
+    type Fut = PageAnswer<CountThenPage<S, Out>, Self::Output, Mon, S::Error>;
+
+    fn answer_async(binding: Q, source: S, monitor: Mon) -> Self::Fut {
+        let q = binding.question();
+        observe_page(
+            monitor,
+            S::COUNTS_INPUT,
+            || q.layout(),
+            |layout, input| {
+                let count = source
+                    .clone()
+                    .count_reporting_async(q.count_plan(), input.clone());
+                let pending = PendingPage {
+                    source,
+                    plan: q.plan().clone(),
+                    layout,
+                    input,
+                };
+                CountThenPage(PagePhase::Counting(Some((count, pending))))
+            },
         )
     }
 }

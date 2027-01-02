@@ -233,7 +233,7 @@ fn cursor_decode_rejects_corrupted_truncated_and_oversized_tokens_without_panic(
 
     for raw in raw_payloads {
         let cursor: Cursor = b64_encode(&raw).parse().unwrap();
-        let res = plan.on(&rows).seek_after(Some(&cursor), 5);
+        let res = plan.on(&rows).page(5).after(&cursor).run();
         assert!(
             matches!(res, Err(SeekError::InvalidCursor(_))),
             "expected InvalidCursor for payload {raw:?}, got {res:?}"
@@ -243,7 +243,7 @@ fn cursor_decode_rejects_corrupted_truncated_and_oversized_tokens_without_panic(
     // Non-base64 strings must also return InvalidCursor cleanly.
     for bad in ["", "!", "====", "abc$def", "a", "\0\0\0", "🦀🦀🦀"] {
         let cursor: Cursor = bad.parse().unwrap();
-        let res = plan.on(&rows).seek_after(Some(&cursor), 5);
+        let res = plan.on(&rows).page(5).after(&cursor).run();
         assert!(
             matches!(res, Err(SeekError::InvalidCursor(_))),
             "expected InvalidCursor for {bad:?}, got {res:?}"
@@ -352,7 +352,7 @@ proptest! {
         let rows = sample_records();
         let plan = Record::plan().order_by(|r| r.id);
         let cursor: Cursor = raw.parse().unwrap();
-        let res = plan.on(&rows).seek_after(Some(&cursor), 5);
+        let res = plan.on(&rows).page(5).after(&cursor).run();
         // Either rejected cleanly or (vanishingly rarely) decoded validly without panicking.
         let _ = res;
     }

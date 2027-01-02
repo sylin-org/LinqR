@@ -913,12 +913,12 @@ fn composite_keys_work_across_vec_sqlite_and_jsondoc() {
     for size in [1, 2, 3, 4, 5] {
         let mut cursor = None;
         for (index, chunk) in expected.chunks(size).enumerate() {
-            let whole = ranked.seek_after(cursor.as_ref(), size);
+            let whole = ranked.page(size).after(cursor.as_ref());
             let page = seed.ask(&whole).unwrap();
             assert_eq!(page.items, chunk);
             assert_eq!(sql_table.ask(&whole).unwrap(), page);
             assert_eq!(doc_coll.ask(&whole).unwrap(), page);
-            let projected = visible.seek_after(cursor.as_ref(), size);
+            let projected = visible.page(size).after(cursor.as_ref());
             let rows = seed.ask(&projected).unwrap();
             assert_eq!(
                 rows.items,
@@ -928,10 +928,10 @@ fn composite_keys_work_across_vec_sqlite_and_jsondoc() {
             assert_eq!(doc_coll.ask(&projected).unwrap(), rows);
             let more = (index + 1) * size < expected.len();
             assert_eq!(page.has_more, more);
-            assert_eq!(page.next_cursor.is_some(), more);
+            assert_eq!(page.next.is_some(), more);
             assert_eq!(rows.has_more, more);
-            assert_eq!(rows.next_cursor, page.next_cursor);
-            cursor = page.next_cursor;
+            assert_eq!(rows.next, page.next);
+            cursor = page.next;
         }
     }
 }

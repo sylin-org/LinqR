@@ -26,8 +26,9 @@ bridge can use `linqr` directly. The core is what the project is measured by.
   Materialize through an explicit terminal or by directly awaiting an asynchronously
   answerable bound query. `query.await` is exactly `query.all().await`. A detached
   `Plan`, `Rule` or `Question` cannot be awaited. Keep thread and runtime choices at the
-  endpoint. `Rows` drives pull-based row
-  streaming and `.chunks(n)` batching. `Monitor` / `Observe` observe execution lifecycle facts,
+  endpoint. `.stream()` and `.chunks(n)` open a single pull traversal.
+  `.page(n)` builds a stateless request. Run it with `.run()` on synchronous sources or
+  `.await` on asynchronous sources. Count the pre-window population only on `.with_total()`. `Monitor` / `Observe` observe execution lifecycle facts,
   items, percentages and timings outside the logical plan. `Executor` / `AsyncExecutor`
   (rows, counts and aggregate measures), `JoinSource` / `JoinBackend`, and `RowSource` carry
   logical plans and let sources choose their error types. Engine names, binding rules and translation belong to adapters.

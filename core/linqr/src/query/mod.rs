@@ -28,12 +28,11 @@
 
 use crate::capture::*;
 use crate::entity::HasKey;
-use crate::exec::{AllOp, Answer, AnswerOf, CollectOp, FirstOp, KeyArg, SeekOp};
+use crate::exec::{AllOp, Answer, AnswerOf, CollectOp, FirstOp, KeyArg};
 use crate::explicit::{Ex, ExShape, ExSortKeys, Q, run_explicit};
 use crate::ir::*;
 use crate::join::QueryInput;
 use crate::question::{Cardinality, Exists, Measures, NotExists, Question, RowCount};
-use crate::seek::Cursor;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Display;
 use std::future::Future;

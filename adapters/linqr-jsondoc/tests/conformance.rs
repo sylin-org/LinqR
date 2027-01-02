@@ -1,6 +1,6 @@
 //! Certifies the JSON document provider across every capability and mutant
 //! and exercises `JsonDoc::new()`, `Db` / `Collection`, `Rows`, `Monitor`,
-//! `Permit`, `join` / `left_join` / semi-joins, `seek_after`, and the expression operators.
+//! `Permit`, `join` / `left_join` / semi-joins, `page`, and the expression operators.
 
 #[path = "../../../storage/linqr-conformance/tests/support/matrix.rs"]
 mod matrix;
@@ -312,11 +312,12 @@ fn jsondoc_db_collection_exec_rows_monitor_row_scope_and_seek()
         ]
     );
 
-    // `.seek_after(..)` paginates across ordered pages including `Option<i64>` ordering.
+    // `.page(..)` paginates across ordered pages including `Option<i64>` ordering.
     let page1: SeekPage<Item> = col
         .query(|i| i.tenant_id == 7)
         .order_by(|i| i.points.desc())
-        .seek_after(None, 2)
+        .page(2)
+        .run()
         .unwrap();
     assert_eq!(
         page1.items.iter().map(|i| i.id).collect::<Vec<_>>(),
@@ -325,13 +326,15 @@ fn jsondoc_db_collection_exec_rows_monitor_row_scope_and_seek()
     let page2: SeekPage<Item> = col
         .query(|i| i.tenant_id == 7)
         .order_by(|i| i.points.desc())
-        .seek_after(page1.next_cursor.as_ref(), 2)
+        .page(2)
+        .after(page1.next.as_ref())
+        .run()
         .unwrap();
     assert_eq!(
         page2.items.iter().map(|i| i.id).collect::<Vec<_>>(),
         vec![2]
     );
-    assert!(page2.next_cursor.is_none());
+    assert!(page2.next.is_none());
 
     // `.explain()` returns `ExecutionPlan` with rendered JSON pipeline steps.
     let plan = col

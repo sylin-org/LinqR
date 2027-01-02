@@ -318,15 +318,9 @@ macro_rules! probes {
                     .all()
             );
             // The second page compares the computed key with the cursor's value.
-            let first = $run!(
-                (&o).order_by(|o| o.n / o.d)
-                    .select(|o| o.id)
-                    .seek_after(None, 1)
-            );
-            let cursor = first
-                .as_ref()
-                .ok()
-                .and_then(|page| page.next_cursor.clone());
+            let ranked = Order::plan().order_by(|o| o.n / o.d).select(|o| o.id);
+            let first = $run!((&o).ask(&ranked.page(1)));
+            let cursor = first.as_ref().ok().and_then(|page| page.next.clone());
             out.push((
                 format!("seek by a computed key, first page / {scope}"),
                 match first {
@@ -336,9 +330,7 @@ macro_rules! probes {
             ));
             record!(
                 "seek by a computed key, next page",
-                (&o).order_by(|o| o.n / o.d)
-                    .select(|o| o.id)
-                    .seek_after(cursor.as_ref(), 5)
+                (&o).ask(&ranked.page(5).after(cursor))
             );
         }
         out

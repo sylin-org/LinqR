@@ -223,8 +223,8 @@ macro_rules! local_contract {
             .select(|g| (g.key(), g.count())).order_by(|r| r.0);
         require(run!(grouped.on(&prices).all())? == [(0, 2), (2, 1), (4, 1)],
             "grouping used stored prices")?;
-        let page = run!(positive.on(&prices).seek_after(None, 1)).map_err(StorageError::engine)?;
-        let next = run!(positive.on(&prices).seek_after(page.next_cursor.as_ref(), 1))
+        let page = run!((&prices).ask(&positive.page(1))).map_err(StorageError::engine)?;
+        let next = run!((&prices).ask(&positive.page(1).after(page.next)))
             .map_err(StorageError::engine)?;
         require(page.items == [4] && page.has_more && next.items == [1] && !next.has_more,
             "a seek did not resume in decoded order")?;

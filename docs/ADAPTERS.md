@@ -8,7 +8,7 @@ A database adapter connects LinqR's logical query plans to a storage engine. For
 
 | Concern | Reuse |
 | --- | --- |
-| Query composition, source slots, checked arithmetic, terminal execution, `Rows`, `Monitor`, `seek_after` | `linqr`. Keep account rules and credentials outside the expression. |
+| Query composition, source slots, checked arithmetic, terminal execution, `Rows`, `Monitor`, `page` | `linqr`. Keep account rules and credentials outside the expression. |
 | Universal `Db<D>` / `Dataset<D, T>` handles, shape lowering, parameter positions, relation order, `ArtifactCache`, scalar decoding | `linqr-store`. Implement `DriverBase`. Supply native candidates with `InputDriver` or handle execution through `SyncDriver` or `AsyncDriver`. Convert normalized rows through `decode_row` or `decode_rows`. |
 | SQL queries and index DDL advice | `linqr_store::sql` (`default-features = false, features = ["sql"]`). Pass a `RelationalDialect` to `compile_relational`. Use `IndexDialect::Postgres.advise_indexes([&question])` for offline suggestions. For mixed workloads call `advisor.observe(&rule).observe(&question)`. |
 | Document queries | `linqr_store::doc` (`features = ["doc"]`). Read `DocPipeline::result`, `columns()` and `empty_defaults()`. Never infer the result from the spelling of the last stage. |

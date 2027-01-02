@@ -467,7 +467,10 @@ fn db_table_row_scope_and_rows_work_sync_and_async() {
     assert_eq!(rows.next().unwrap(), None);
     assert!(!driver.calls().pop().unwrap().exact_output_total);
 
-    let mut counted = restricted.select(|o| (o.id, o.tenant)).with_total().stream();
+    let mut counted = restricted
+        .select(|o| (o.id, o.tenant))
+        .with_total()
+        .stream();
     assert_eq!(counted.next().unwrap().unwrap().0, 1);
     assert_eq!(counted.total(), Some(2));
     let opened = driver.calls().pop().unwrap();

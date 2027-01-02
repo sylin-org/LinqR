@@ -57,7 +57,7 @@ A writable open verifies the schema and applies retention. Each nonempty
 append inserts and trims in a single savepoint. Live-table insert, replace
 and clear operations refuse managed history tables. Choose `HistoryRetention::Unbounded`
 to keep every observation. A history keeps secondary sort keys and refuses
-`seek_after` on individual observations, including the first page. For a
+`page` on individual observations, including the first page. For a
 limited read, order by fields that distinguish the observations. For a
 grouped report, include the complete group key in the order to page through
 the summaries. Keyset reads that rely on an ordinary table's mapped key

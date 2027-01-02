@@ -196,7 +196,7 @@ fn seek_key(relation: &StorageRelation<Binding>) -> Result<&'static Schema, &'st
     relation
         .has_unique_keys()
         .then_some(relation.schema())
-        .ok_or("seek_after requires a source with unique entity keys")
+        .ok_or("page requires a source with unique entity keys")
 }
 
 impl<D: DriverBase, T: Queryable> Input<D, T> for StoreJoin<'_, D> {

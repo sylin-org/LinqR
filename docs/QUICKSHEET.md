@@ -166,7 +166,9 @@ host dispatch single keys and batches to separate callbacks.
 | `top(n, key)` / `bottom(n, key)` | Highest or lowest `n` rows by `key`. | `table.top(5, \|t\| (t.points, t.id)).await?` |
 | `sum` / `avg` / `min` / `max` | `sum` gives zero for no values. `min`, `max` and `avg` return `Option` even for required fields. | `open.sum(\|t\| t.points)?` |
 | `aggregate` | Fold multiple measures in one pass or server query. On empty input `count` and `sum` give zero, `min`, `max` and `avg` give `None`. | `open.aggregate(\|t\| (t.count(), t.points.sum()))?` |
-| `seek_after(cursor, n)` | Return `SeekPage<Out>`. The next cursor encodes order keys and requires unmasked fields. | `ranked.seek_after(cursor.as_ref(), 20).await?` |
+| `page(n)` | Stateless page in unique order, including implicit entity keys. Inspect `items`, `has_more` and `next`. | `ranked.page(20).run()?` or `ranked.page(20).await?` |
+| `after(token)` / `number(i)` | Resume from a token or jump to a one-based page. Both use one extra row. | `ranked.page(20).after(previous.next).await?` |
+| `page(n).with_total()` | Add `total: usize` for the full filtered population. Two reads on adapters. | `ranked.page(20).number(3).with_total().run()?` |
 | `ask(&question)` | Run a saved question on a compatible source. | `table.ask(&workload).await?` |
 | `into_source` / `retain_matching` | Move owned rows from `Vec`/`VecDeque` or filter collections in place. | `tickets.retain_matching(\|t\| t.open)?` |
 

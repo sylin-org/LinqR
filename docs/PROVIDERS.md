@@ -336,7 +336,7 @@ Managed SQLite and JsonDoc accept an integer stored in an `f64` field only when 
 
 Collections, managed SQLite, PostgreSQL, JsonDoc, MongoDB, Parquet, Redb and Qdrant support row queries,
 count, existence, bounded cardinality, distinct values, stateless keyset pagination
-(`seek_after`), dynamic `ScalarRow` projection (`select_fields`), projected groups,
+(`page`), dynamic `ScalarRow` projection (`select_fields`), projected groups,
 relationship filters (`with` / `without`), composite-key inner joins,
 `left_join` and [aggregates](QUERY.md#group-members-or-compute-measures).
 

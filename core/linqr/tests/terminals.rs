@@ -89,7 +89,8 @@ fn direct_answers_on_collections_and_saved_questions() -> Result<(), EvalError> 
     assert_eq!(items.as_slice().ask(&summary)?, (4, 220, Some(40)));
     let page = items
         .order_by(|i| (i.score.desc(), i.id))
-        .seek_after(None, 2)
+        .page(2)
+        .run()
         .unwrap();
     assert_eq!(
         page.items.iter().map(|i| i.id).collect::<Vec<_>>(),

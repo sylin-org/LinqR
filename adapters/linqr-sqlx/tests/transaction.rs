@@ -583,14 +583,15 @@ async fn sqlx_sqlite_pool_and_tx_participate_in_uncommitted_transactions() -> an
         let seek1 = (&scoped)
             .order_by(|o| o.id)
             .select(|o| o.id)
-            .seek_after(None, 1)
+            .page(1)
             .await?;
         assert_eq!(seek1.items, vec![1]);
         assert!(seek1.has_more);
         let seek2 = (&scoped)
             .order_by(|o| o.id)
             .select(|o| o.id)
-            .seek_after(seek1.next_cursor.as_ref(), 1)
+            .page(1)
+            .after(seek1.next.as_ref())
             .await?;
         assert_eq!(seek2.items, vec![2]);
         assert!(!seek2.has_more);
@@ -738,14 +739,15 @@ async fn postgres_tx_participates_in_uncommitted_transactions() -> anyhow::Resul
         let seek1 = (&scoped)
             .order_by(|o| o.id)
             .select(|o| o.id)
-            .seek_after(None, 1)
+            .page(1)
             .await?;
         assert_eq!(seek1.items, vec![1]);
         assert!(seek1.has_more);
         let seek2 = (&scoped)
             .order_by(|o| o.id)
             .select(|o| o.id)
-            .seek_after(seek1.next_cursor.as_ref(), 1)
+            .page(1)
+            .after(seek1.next.as_ref())
             .await?;
         assert_eq!(seek2.items, vec![2]);
         assert!(!seek2.has_more);

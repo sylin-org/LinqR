@@ -6,8 +6,11 @@
 - Await an asynchronous bound query directly to collect the same answer as `.all().await`. Inspect a stored handle with `source()` and apply source-defined choices with `refine(choice)`, including through consuming permit wrappers.
 - Dispatch a single key or a batch with `linqr::lookup::KeyRequest`. Borrowed byte slices, composite keys and batches of borrowed text reuse `KeyArg`.
 - Reconcile visible rows in first-request order with `Lookup::try_new`. Query missing and present entries with ordinary closures and `q!`, including tuple key components. Import `linqr::lookup::Entry` explicitly.
+- Stream rows with `.stream()` or fixed batches with `.chunks(n)?`. Resume a stateless page with `.page(n).after(token)`, jump with `.number(i)` and request an explicit pre-window count with `.with_total()`.
 
 ### Upgrading from 0.4.2
+
+**Breaking Prelude change.** Migrate `.rows()`, `.pages(n)` and `.seek_after(cursor, n)` using the [migration table](https://github.com/sylin-org/LinqR/blob/v0.4.3/docs/ROADMAP.md#prelude-migration-for-043). The Rust cursor field is now `next`. Serialized tokens and the wire field `next_cursor` are unchanged.
 
 Update LinqR crates together. Existing `.all()` calls retain their behavior.
 Keep a positional result if repeated requests must produce repeated answers.

@@ -6,6 +6,14 @@
 | --- | --- | --- |
 | `query.rows()` | `query.stream()` | One traversal, `next()` or `pull(n)` |
 | `query.pages(n)?` | `query.chunks(n)?` | One traversal, fixed batches |
+| `query.seek_after(None, n)?` | `query.page(n).run()?` | One blocking page |
+| `query.seek_after(cursor.as_ref(), n).await?` | `query.page(n).after(cursor).await?` | One async page |
+| `plan.seek_after(cursor.as_ref(), n)` | `plan.page(n).after(cursor)` | A detached question |
+| `page.next_cursor` | `page.next` | Opaque token for the next request |
+
+The Rust batch type is now `Chunks`. The wire format retains `next_cursor`.
+For one-based jumps use `.page(n).number(i)`. Request the full count with
+`.page(n).with_total()`. See [ADR 0064](adr/0064-traversal-and-pages.md).
 
 ## M15 priorities
 
@@ -512,7 +520,7 @@ that state and can be asked again.
 
 An interrupted wait can resume without losing rows. A failed handler
 cancels the traversal, including any unread rows. Fixed pages leave the
-next item untouched. Across requests use `seek_after` and its opaque token
+next item untouched. Across requests use `page` and its opaque token
 instead of keeping a live traversal. `explain()` predicts access while
 `measure().all()` reports what a completed read delivered.
 
@@ -801,7 +809,7 @@ before relying on a particular first row.
 | A10 | Collect a set | `queue.select(\|t\| t.owner).collect::<BTreeSet<_>>()?` | The caller chooses the destination and its ordering. Choose a map for the last value per key in the requested order, or groups to retain all members. |
 | A11 | Keep the unmatched left row | `orders.left_join(lines.on(&items)).select(\|o, i\| (o.id, i.item_value)).all()?` | One absent right side for a parent with no items. A present zero is distinct. |
 | A12 | Reuse a two-source question | `let missing = paid_rule.without(&lines).select(\|o\| o.id).all();` | `(&orders, &items).ask(&missing)?` binds both roles. Keep per-role scopes separate even in a self-join. |
-| A13 | Page across requests | `ranked.seek_after(cursor, 20).await?` | Items and an optional next cursor. Reject unusable or masked tie-breakers before any read. |
+| A13 | Page across requests | `ranked.page(20).after(cursor).await?` | Items and an optional next cursor. Reject unusable or masked tie-breakers before any read. |
 
 #### Permissions and diagnostics
 

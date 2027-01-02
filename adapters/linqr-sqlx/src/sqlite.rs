@@ -310,7 +310,7 @@ impl SqlxSqliteDriver<'_> {
                         error.reason::<linqr_store::SchemaDrift>(),
                         Some(linqr_store::SchemaDrift::MissingUniqueKey { .. })
                     ) {
-                        StorageError::unsupported("seek_after requires a unique SQLite key")
+                        StorageError::unsupported("page requires a unique SQLite key")
                     } else {
                         error
                     }

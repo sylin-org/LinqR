@@ -326,7 +326,7 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
         .unwrap_err();
     assert!(matches!(ci_err, StorageError::Unsupported(_)));
 
-    // 2. `Permit`, `Rows` + `Chunks` + `Monitor` + `seek_after` + `explain`:
+    // 2. `Permit`, `Rows` + `Chunks` + `Monitor` + `page` + `explain`:
     let permit = Permit::new(
         Product::rule(|p| p.tenant_id == 7),
         Guard::allow_unclassified().with(DenyDiscount),
@@ -391,14 +391,15 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
     drop(pages);
     assert_eq!(*seen.lock().unwrap(), vec![1, 2, 3]);
 
-    let seek1 = tenant.order_by(|p| p.discount).seek_after(None, 2).await?;
+    let seek1 = tenant.order_by(|p| p.discount).page(2).await?;
     assert_eq!(
         seek1.items.iter().map(|p| p.id).collect::<Vec<_>>(),
         vec![2, 3]
     );
     let seek2 = tenant
         .order_by(|p| p.discount)
-        .seek_after(seek1.next_cursor.as_ref(), 2)
+        .page(2)
+        .after(seek1.next.as_ref())
         .await?;
     assert_eq!(
         seek2.items.iter().map(|p| p.id).collect::<Vec<_>>(),

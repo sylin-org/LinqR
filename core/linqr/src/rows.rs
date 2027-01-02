@@ -268,7 +268,7 @@ pub struct Traversal<S: RowSource<O, M>, O, M, D: Observe<S::Item>, Step, Timing
     timing: PhantomData<fn() -> Timing>,
 }
 
-/// A fixed-size view of a traversal. The last page can be short.
+/// A fixed-size view of a traversal. The last chunk can be short.
 pub type Chunks<'a, S, O = <S as LinqSource>::Entity, M = WholeRow, D = ()> =
     Rows<'a, S, O, M, D, NonZeroUsize>;
 

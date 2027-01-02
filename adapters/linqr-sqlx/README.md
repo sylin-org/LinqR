@@ -50,7 +50,7 @@ Use `Postgres::pool`, `Postgres::connect`, or `Postgres::tx` for PostgreSQL, and
 
 SQLite keyset reads check the mapped schema and unique key on the same transaction
 as the page. Repeated observations in a history table can be ordered and limited,
-but cannot use `seek_after`. A saved seek window used as a cursor buffers its result
+but cannot use `page`. A saved seek window used as a cursor buffers its result
 to keep validation and execution together.
 
 SQLx SQLite connections do not have the custom functions that `linqr-sqlite` registers, so `SqlxSqlite` refuses expressions that require them. On PostgreSQL, an evaluation error fails the SQL statement and aborts an enclosing transaction unless wrapped in a savepoint.

@@ -8,7 +8,7 @@ pub(crate) fn pagination<D: ConformanceTarget>(
     events: &[Event],
 ) {
     // 32. OptionOrder: `Option<T>` ordering (`None` first in `Asc`, last in `Desc`) and
-    //     stateless `seek_after` keyset pagination over `PreparedSeek`.
+    //     stateless `page` keyset pagination over `PreparedSeek`.
     {
         let cap = CapabilityTag::OptionOrder;
         check_rows(
@@ -68,6 +68,7 @@ pub(crate) fn pagination<D: ConformanceTarget>(
         ) {
             let mut cursor: Option<linqr::Cursor> = None;
             let mut remaining = seed.len() + 1;
+            let mut number = 0;
             loop {
                 assert!(
                     remaining > 0,
@@ -75,10 +76,13 @@ pub(crate) fn pagination<D: ConformanceTarget>(
                 );
                 remaining -= 1;
                 let mem_page = seed
-                    .ask(&plan.seek_after(cursor.as_ref(), page_size))
-                    .expect("reference seek_after succeeded");
+                    .ask(&plan.page(page_size).after(cursor.as_ref()))
+                    .expect("reference page succeeded");
+                number += 1;
                 let prepared = plan
-                    .prepare_seek(cursor.as_ref(), page_size)
+                    .page(page_size)
+                    .number(number)
+                    .into_prepared_seek()
                     .expect("valid seek plan");
                 let (tpl, params) =
                     lower_to_physical(None, prepared.logical_plan(), Fetch::All).unwrap();
@@ -92,7 +96,7 @@ pub(crate) fn pagination<D: ConformanceTarget>(
                             if !actual_page.has_more {
                                 break;
                             }
-                            cursor = actual_page.next_cursor;
+                            cursor = actual_page.next;
                         }
                         Ok(actual_page) => {
                             outcomes.push(TckOutcome::Failed {
@@ -134,7 +138,7 @@ pub(crate) fn pagination<D: ConformanceTarget>(
             outcomes,
             readings,
             cap,
-            "seek_after_nullable_i32_asc_whole_row",
+            "page_nullable_i32_asc_whole_row",
             Reading::plan().order_by(|r| (r.offset, r.id)),
             2,
         );
@@ -143,7 +147,7 @@ pub(crate) fn pagination<D: ConformanceTarget>(
             outcomes,
             readings,
             cap,
-            "seek_after_nullable_i32_desc_whole_row_explicit",
+            "page_nullable_i32_desc_whole_row_explicit",
             Reading::plan().order_by(q!(|r| ((r.offset, SortDir::Desc), r.id))),
             2,
         );
@@ -152,7 +156,7 @@ pub(crate) fn pagination<D: ConformanceTarget>(
             outcomes,
             seed,
             cap,
-            "seek_after_nullable_i64_asc_projected",
+            "page_nullable_i64_asc_projected",
             Product::plan()
                 .select(|p| (p.id, p.discount, p.tag))
                 .order_by(|r| (r.1, r.0)),
@@ -163,7 +167,7 @@ pub(crate) fn pagination<D: ConformanceTarget>(
             outcomes,
             seed,
             cap,
-            "seek_after_nullable_string_desc_projected_explicit",
+            "page_nullable_string_desc_projected_explicit",
             Product::plan()
                 .select(q!(|p| (p.id, p.discount, p.tag)))
                 .order_by(q!(|r| ((r.2, SortDir::Desc), r.0))),
@@ -177,7 +181,7 @@ pub(crate) fn pagination<D: ConformanceTarget>(
             outcomes,
             seed,
             CapabilityTag::GroupedSeek,
-            "seek_after_composite_group",
+            "page_composite_group",
             Product::plan()
                 .group_by(|p| (p.available, p.discount))
                 .select(|g| (g.key(), g.count()))

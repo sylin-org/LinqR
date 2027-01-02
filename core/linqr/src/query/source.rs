@@ -451,19 +451,6 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).aggregate(build)
     }
 
-    /// Fetches a keyset-paginated page of up to `limit` rows strictly after `cursor`.
-    fn seek_after(
-        self,
-        cursor: Option<&Cursor>,
-        limit: usize,
-    ) -> SourceAnswer<Self, SeekOp<Self::Entity>>
-    where
-        Self::Entity: FromRow,
-        (): Answer<Self, Question<Self::Entity, SeekOp<Self::Entity>>>,
-    {
-        Query::start(self, Plan::new()).seek_after(cursor, limit)
-    }
-
     /// Evaluates `policy` against every row in this source and returns violating rows with reasons.
     #[cfg(feature = "policy")]
     fn audit(

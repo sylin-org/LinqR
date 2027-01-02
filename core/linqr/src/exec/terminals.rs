@@ -156,15 +156,15 @@ impl<T: Queryable, Out, M> Plan<T, Out, M> {
         Question::new(self.logical.clone(), CollectOp::new())
     }
 
-    /// Detached question performing stateless keyset pagination.
-    pub fn seek_after(&self, cursor: Option<&Cursor>, limit: usize) -> Question<T, SeekOp<Out>>
+    /// Detach a resumable page for review or execution with `ask`.
+    pub fn page(&self, size: usize) -> Question<T, SeekOp<Out>>
     where
         Out: FromRow,
     {
         Question::page(
             self.logical.clone(),
-            cursor.cloned(),
-            limit,
+            crate::seek::Position::First,
+            size,
             SeekOp(PhantomData),
         )
     }
@@ -265,7 +265,7 @@ impl<M, O> After<M> for Measures<O> {
         self.clone()
     }
 }
-impl<M, O> After<M> for SeekOp<O> {
+impl<M, O, C> After<M> for SeekOp<O, C> {
     type Decoder = Self;
     fn after(&self) -> Self {
         self.clone()
@@ -393,14 +393,94 @@ impl<S: LinqSource, Out, M, I: crate::join::QueryInput<S>, D> Query<S, Out, M, I
             .answer(self.source.resolve(), self.plan.exactly(n))
     }
 
-    /// Executes stateless keyset pagination after `cursor` for up to `limit` items.
-    pub fn seek_after(self, cursor: Option<&Cursor>, limit: usize) -> QueryAnswer<S, SeekOp<Out>, D>
+    /// Start a stateless page. Call `.run()?` on sync sources or `.await?` on async sources.
+    pub fn page(self, size: usize) -> PageRequest<S, SeekOp<Out>, I, D>
     where
         Out: FromRow,
-        D: Answer<S, Question<S::Entity, SeekOp<Out>>>,
     {
+        PageRequest {
+            source: self.source,
+            question: self.plan.page(size),
+            delivery: self.delivery,
+        }
+    }
+}
+
+/// A lazy, source-bound page. A position can be chosen at most once.
+///
+/// ```compile_fail
+/// use linqr::prelude::*;
+/// let rows = vec![1i64, 2];
+/// let _ = rows.order_by(|n| *n).page(1).number(2).after("token");
+/// ```
+#[must_use = "run or await the page to execute it"]
+pub struct PageRequest<S: LinqSource, K, I = S, D = (), const POSITIONED: bool = false> {
+    source: I,
+    question: Question<S::Entity, K>,
+    delivery: D,
+}
+
+impl<S: LinqSource, O, C, I, D> PageRequest<S, SeekOp<O, C>, I, D> {
+    /// Continue from an opaque token or an optional token.
+    pub fn after(
+        self,
+        token: impl crate::seek::CursorInput,
+    ) -> PageRequest<S, SeekOp<O, C>, I, D, true> {
+        PageRequest {
+            source: self.source,
+            question: self.question.after(token),
+            delivery: self.delivery,
+        }
+    }
+
+    /// Jump to a one-based page with the same deterministic order and resumable cursor.
+    pub fn number(self, number: usize) -> PageRequest<S, SeekOp<O, C>, I, D, true> {
+        PageRequest {
+            source: self.source,
+            question: self.question.number(number),
+            delivery: self.delivery,
+        }
+    }
+}
+
+impl<S: LinqSource, O, I, D, const P: bool> PageRequest<S, SeekOp<O>, I, D, P> {
+    /// Count the full matching population before pagination. Requires a repeatable source.
+    /// The source determines whether both reads share a snapshot.
+    pub fn with_total(self) -> PageRequest<S, SeekOp<O, RowCount>, I, D, P> {
+        PageRequest {
+            source: self.source,
+            question: self.question.with_total(),
+            delivery: self.delivery,
+        }
+    }
+}
+
+impl<S: LinqSource, K, I: crate::join::QueryInput<S>, D, const P: bool> PageRequest<S, K, I, D, P>
+where
+    D: Answer<S, Question<S::Entity, K>>,
+{
+    /// Execute on a synchronous source.
+    pub fn run<R, E>(self) -> Result<R, E>
+    where
+        D: Answer<S, Question<S::Entity, K>, Output = Result<R, E>>,
+    {
+        self.delivery.answer(self.source.resolve(), self.question)
+    }
+}
+
+impl<S: LinqSource, K, I: crate::join::QueryInput<S>, D, const P: bool> IntoFuture
+    for PageRequest<S, K, I, D, P>
+where
+    D: Answer<S, Question<S::Entity, K>>,
+    QueryAnswer<S, K, D>: IntoFuture,
+{
+    type Output = <QueryAnswer<S, K, D> as IntoFuture>::Output;
+    type IntoFuture = <QueryAnswer<S, K, D> as IntoFuture>::IntoFuture;
+
+    fn into_future(self) -> Self::IntoFuture {
         self.delivery
-            .answer(self.source.resolve(), self.plan.seek_after(cursor, limit))
+            .answer(self.source.resolve(), self.question)
+            .into_future()
     }
 }
 

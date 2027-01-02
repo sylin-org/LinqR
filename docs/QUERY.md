@@ -49,7 +49,7 @@ struct Ticket { id: u64, tenant_id: u64, title: String, open: bool, points: i64,
 A non-nullable single-leaf field named `id` supplies the default unique key (`HasKey`).
 Mark one to eight non-nullable fields with `#[linqr(key)]` to declare a custom or composite
 primary key (overriding `id`); composite keys are queried with a tuple in `.find((k1, k2))`,
-establish sort and `seek_after` uniqueness only once every key column is present in the sort
+establish sort and `page` uniqueness only once every key column is present in the sort
 prefix, and emit a composite `PRIMARY KEY` in SQL DDL.
 A nested struct (including `Option<Nested>`) contributes its leaf columns. Mark non-persisted
 runtime fields such as caches or handles with `#[linqr(skip)]` or `#[linqr(ignore)]`.
@@ -255,14 +255,15 @@ determines whether a read returns immediately or needs `.await`.
 | --- | --- | --- |
 | Read one | `rows.next()?` | `rows.next().await?` |
 | Choose the next batch size | `rows.pull(n)?` | `rows.pull(n).await?` |
-| Read a fixed page | `pages.next()?` | `pages.next().await?` |
+| Read a fixed chunk | `chunks.next()?` | `chunks.next().await?` |
 | Visit each item | `query.for_each(show)?` | `query.for_each(show).await?` |
 | Stop on a failed write | `query.try_for_each(save)?` | `query.try_for_each(save).await?` |
 
-Create `rows` with `query.stream()` or `pages` with `query.chunks(n)?`. Each owns
-a single traversal. A zero page size fails before the source opens. No page
-reads ahead to discover whether another page exists. To resume across requests
-without retaining a traversal, use [`seek_after`](#order-windows-and-keyset-pagination).
+Create `rows` with `query.stream()` or `chunks` with `query.chunks(n)?`. Each owns
+one traversal. A zero chunk size fails before the source opens. Chunks do no
+lookahead. On a vector or slice, native `chunks` still returns slices. Start
+with a query for LinqR batches, for example `Ticket::plan().on(&tickets).chunks(20)?`.
+For independent requests, use [stateless pages](#order-windows-and-keyset-pagination).
 
 This loop passes batches from `ranked` to `render` until exhaustion (a `take` on the query caps the full traversal):
 
@@ -332,10 +333,31 @@ let composite = tickets.order_by(|t| (t.meta.priority.desc(), t.id)).all()?;
 let cheap_then_open = tickets.order_by(|t| t.points).take(2).query(|t| t.open).all()?;
 ```
 
-Use `seek_after(cursor.as_ref(), limit)` to request one page at a time. Start
-with `None`. Each `SeekPage` contains `items`, `has_more` and a `next_cursor`
-for the next request. On unchanged input, following the cursors returns the
-ordered result exactly once. Each page is a separate read.
+Call `ranked.page(20).run()?` on a collection or blocking table. Use
+`ranked.page(20).await?` on an async table. Each request reads up to 21
+ordered results. The extra row determines `has_more` and stays out of
+`items`. If there is more, `next` points at the last item delivered.
+Following `next` on unchanged input returns the ordered result exactly once.
+
+- Resume with `ranked.page(20).after(previous.next)`. Pass an owned or
+  borrowed `Cursor`, token text (`String` or `&str`), or an option of either.
+  Omit `after` for page one. A typed `None` also starts there, so stop
+  iterating when `next` is absent.
+- Jump with `ranked.page(20).number(3)`. This skips 40 rows and can be
+  slower than resuming from a cursor. The returned `next` works normally.
+  Zero, overflowing windows, prior `skip` or `take`, and combining positions
+  are invalid. A bound request allows one position at compile time.
+- Request `ranked.page(20).number(3).with_total()` for a `CountedPage`
+  with `total: usize`. This counts the matching population before **both**
+  offset and cursor, even on an empty last page. Ordinary pages never count.
+
+In memory both passes share one input. Scoped or one-shot inputs may buffer
+visible rows. SQL and document adapters run a separate count followed by a
+bounded read. Async adapters need a cloneable handle. For one consistent view
+use a handle that pins the same snapshot for both operations, such as a
+transaction with suitable isolation. With independent reads, concurrent writes
+can change the answer between operations. Always use `has_more` from the page
+read. Separate page requests also have no implicit snapshot.
 
 Choose an order that distinguishes every row in the result.
 
@@ -349,7 +371,7 @@ Choose an order that distinguishes every row in the result.
   repeat. Sorting by count and tenant alone returns
   `SeekError::RequiresUniqueSortKey`.
 
-On a detached plan, `seek_after` builds a reusable question for one page.
+On a detached plan, `page` builds a reusable question for one page.
 `query.ask(&page)` inherits the query's order. LinqR prepares the comparison,
 tie-breakers and one-row lookahead once for the complete query. Build a fresh
 question for each subsequent cursor.

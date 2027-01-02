@@ -559,7 +559,10 @@ async fn join_windows_restart_after_sort_and_group_boundaries() -> anyhow::Resul
     }
     let expected = vec![(true, 3)];
     assert_eq!(grouped!(SyncAdapter).all()?, expected);
-    assert_eq!(grouped!(AsyncAdapter).stream().pull(2).await?, Some(expected));
+    assert_eq!(
+        grouped!(AsyncAdapter).stream().pull(2).await?,
+        Some(expected)
+    );
     Ok(())
 }
 
@@ -690,7 +693,10 @@ async fn predicate_joins_evaluate_pairs_in_order_and_semi_joins_stop_on_a_match(
         };
     }
     let expected = vec![(1, Some(3)), (1, Some(4)), (2, None)];
-    assert_eq!(joined!(SyncAdapter).stream().pull(4)?, Some(expected.clone()));
+    assert_eq!(
+        joined!(SyncAdapter).stream().pull(4)?,
+        Some(expected.clone())
+    );
     assert_eq!(joined!(AsyncAdapter).all().await?, expected);
     let right = vec![quote(3, "A", 2), quote(4, "C", 0)];
     assert_eq!(

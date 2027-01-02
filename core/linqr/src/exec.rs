@@ -19,7 +19,7 @@ use crate::query::{
 use crate::question::{
     Cardinality, CountAnswer, Exists, Measures, NotExists, Question, RowCount, Terminal,
 };
-use crate::seek::{Cursor, SeekError, SeekLayout, SeekPage};
+use crate::seek::{CountedPage, SeekError, SeekLayout, SeekPage};
 use std::fmt::Display;
 use std::future::Future;
 use std::marker::PhantomData;
@@ -376,18 +376,30 @@ impl<Out, Dest: Collect<Out>, Mode> Terminal for CollectOp<Out, Dest, Mode> {
     }
 }
 
-/// Terminal executing stateless keyset pagination (`.seek_after(cursor, limit)`).
-pub struct SeekOp<Out>(PhantomData<fn() -> Out>);
+/// Stateless page. `RowCount` selects a page with a pre-window total.
+pub struct SeekOp<Out, Count = ()>(PhantomData<fn() -> (Out, Count)>);
 
-impl<Out> Clone for SeekOp<Out> {
+impl<Out, C> Clone for SeekOp<Out, C> {
     fn clone(&self) -> Self {
         Self(PhantomData)
     }
 }
 
+impl<Out> SeekOp<Out> {
+    pub(crate) fn counted(self) -> SeekOp<Out, RowCount> {
+        SeekOp(PhantomData)
+    }
+}
+
 impl<Out> Terminal for SeekOp<Out> {
     fn describe<T: Queryable>(&self, _: &LogicalPlan<T>) -> String {
-        "seek_after".into()
+        "page".into()
+    }
+}
+
+impl<Out> Terminal for SeekOp<Out, RowCount> {
+    fn describe<T: Queryable>(&self, _: &LogicalPlan<T>) -> String {
+        "page_with_total".into()
     }
 }
 
@@ -400,4 +412,4 @@ mod terminals;
 pub use adapter::ExplainAuditFuture;
 pub use adapter::{FinishCount, FinishSeekFuture};
 pub use futures::{Dispatch, ObserveRowsFuture, ObserveScalarFuture, PrecheckedFuture};
-pub use terminals::{After, AskTarget, KeyArg};
+pub use terminals::{After, AskTarget, KeyArg, PageRequest};
