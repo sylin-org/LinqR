@@ -74,7 +74,8 @@ impl<F: AsyncStoreFixture> ConformanceTarget for AsyncTarget<'_, F> {
         plan: &Plan<T>,
     ) -> Result<Vec<T>, StorageError> {
         let source = self.0.seed(0, seed)?;
-        self.0.block_on(plan.on(&source).all())
+        // Exercise the bound query's direct await against every row oracle.
+        self.0.block_on(plan.on(&source).into_future())
     }
 
     fn execute_count<T: TckEntity>(

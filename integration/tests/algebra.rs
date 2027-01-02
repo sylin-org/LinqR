@@ -6,6 +6,8 @@
 //!     with Parquet and redb as additional independent storage paths, live PostgreSQL and
 //!     MongoDB for relational cases, and live Qdrant for randomized vector queries.
 
+#[path = "algebra/lookup.rs"]
+mod lookup;
 #[path = "algebra/observable.rs"]
 mod observable;
 #[path = "algebra/stage_sequences.rs"]
