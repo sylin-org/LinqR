@@ -40,12 +40,12 @@ macro_rules! store_contract {
             .on_cancel(|p| events.lock().unwrap().push(("cancel", p.yielded)))
             .on_error(|_, p| events.lock().unwrap().push(("fail", p.yielded)))
             .on_finish(|r| events.lock().unwrap().push(("finish", r.progress.yielded)));
-        drop(plan.on(&source).observe(observe()).rows());
+        drop(plan.on(&source).observe(observe()).stream());
         if !events.lock().unwrap().is_empty() {
             return Err(StorageError::engine("unopened traversal reported progress"));
         }
         {
-            let mut abandoned = plan.on(&source).observe(observe()).rows();
+            let mut abandoned = plan.on(&source).observe(observe()).stream();
             if abandoned.next()$(.$wait)?.map_err(StorageError::engine)?.as_ref() != expected.first() {
                 return Err(StorageError::engine("cursor first item disagrees with all()"));
             }
@@ -56,7 +56,7 @@ macro_rules! store_contract {
         for exact in [false, true] {
             events.lock().unwrap().clear();
             let query = plan.on(&source).observe(observe());
-            let mut rows = if exact { query.with_total().rows() } else { query.rows() };
+            let mut rows = if exact { query.with_total().stream() } else { query.stream() };
             let mut actual = rows.pull(2)$(.$wait)?.map_err(StorageError::engine)?.unwrap_or_default();
             if actual.len() != 2 || rows.position() != 2 {
                 return Err(StorageError::engine("partial traversal reported incorrect delivery"));

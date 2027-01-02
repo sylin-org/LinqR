@@ -50,7 +50,7 @@ async fn a_text_cell_that_is_not_utf8_is_an_error_and_the_handle_keeps_working()
         ));
         assert_eq!(healthy().all().await?, ["fine"]);
     }
-    let mut pulled = ordered().rows();
+    let mut pulled = ordered().stream();
     assert_eq!(pulled.next().await.ok().flatten().as_deref(), Some("fine"));
     assert!(pulled.next().await.is_err());
     drop(pulled);

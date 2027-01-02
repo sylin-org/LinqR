@@ -155,7 +155,7 @@ fn default_scroll_resumes_at_the_page_boundary_without_prefetching() {
     assert_eq!(fixture.db.scan_stats().scrolls, 3);
     fixture.db.reset_scan_stats();
 
-    let mut cursor = docs.select(|d| d.id).rows();
+    let mut cursor = docs.select(|d| d.id).stream();
     for id in 1..=256 {
         assert_eq!(cursor.next().unwrap(), Some(id));
     }

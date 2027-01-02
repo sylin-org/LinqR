@@ -176,9 +176,9 @@ On vectors whose elements implement `Ord`, call `LinqSource::max(&tickets, |t| t
 
 | Operator | What it does | Example |
 | --- | --- | --- |
-| `rows()` | Start a lazy traversal. Request an exact selected total only when needed. | `let mut cursor = plan.on(&table).with_total().rows();` |
+| `stream()` | Start a lazy traversal. Request an exact selected total only when needed. | `let mut cursor = plan.on(&table).with_total().stream();` |
 | `next` / `pull` | Read one item or up to `n`. [Resume after a timeout](QUERY.md#reading-rows-and-pages). | `while let Some(page) = cursor.pull(20).await? { process(page); }` |
-| `pages(n)` | Choose a positive batch size before reading. | `let mut pages = plan.on(&table).pages(20)?;` |
+| `chunks(n)` | Choose a positive batch size before reading. | `let mut pages = plan.on(&table).chunks(20)?;` |
 | `for_each` / `try_for_each` | Handle rows and receive the completed `RunReport`. A fallible callback stops on its first error. | `query.for_each(async \|row\| show(row)).await?` or `query.try_for_each(save).await?` |
 | `position` / `total` / `percent` | Read delivered count, exact output total (when known), and whole percentage synchronously. | `(cursor.position(), cursor.total(), cursor.percent())` |
 | `Monitor::new()` | Build a reusable observer with `on_start`, `on_item`, `on_progress`, `on_percent`, `on_finish`, `on_error`, `on_cancel`. | `Monitor::new().on_percent(\|p\| show_percent(p))` |

@@ -693,7 +693,7 @@ async fn a_cursor_can_learn_its_total_during_a_run() {
     }
 
     let plan = Ticket::plan().select(|t| t.id);
-    let mut rows = plan.on(LateTotalSource).rows();
+    let mut rows = plan.on(LateTotalSource).stream();
     assert_eq!(rows.pull(1).await.unwrap(), Some(vec![1]));
     assert_eq!(rows.percent(), None);
     assert_eq!(rows.pull(1).await.unwrap(), Some(vec![2]));

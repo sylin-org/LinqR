@@ -124,7 +124,7 @@ report a vulnerability in LinqR, see the [security policy](../SECURITY.md).
 | Coverage | Tests |
 | --- | --- |
 | Capture, >128-column proxies, canonical form, replay drift and compile diagnostics | `core/linqr/tests/capture.rs`, `core/linqr/tests/ui` |
-| Direct terminal answers, pull-based `Rows`/`Pages`, `Monitor` lifecycle hooks and cancellation | `core/linqr/src/exec.rs`, `core/linqr/tests/terminals.rs`, `integration/tests/questions.rs` |
+| Direct terminal answers, pull-based `Rows`/`Chunks`, `Monitor` lifecycle hooks and cancellation | `core/linqr/src/exec.rs`, `core/linqr/tests/terminals.rs`, `integration/tests/questions.rs` |
 | Explicit materialization, first match, exact cardinality and source timing | [Terminals](../core/linqr/tests/terminals.rs), [async answer](../core/linqr/tests/ui/async_answer_requires_await.rs), [unfinished query](../core/linqr/tests/ui/query_needs_a_terminal.rs) |
 | Sync and async observation agree on fetch errors, mapping errors and cancellation | `core/linqr/src/exec/futures.rs`, `core/linqr/tests/terminals.rs` |
 | All six raw comparisons in both operand orders, below, at and above the boundary, checked against explicit answers for single rows, prepared scans and routing | [Router tests](../core/linqr/src/router.rs) |

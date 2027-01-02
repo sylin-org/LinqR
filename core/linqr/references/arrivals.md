@@ -32,7 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Reading { id: 1, online: false, battery_pct: 4, temp_c: 90 },
         Reading { id: 2, online: true, battery_pct: 9, temp_c: 80 },
     ]).chain(stream::pending());
-    let mut rows = Feed::new(incoming).query(|r| r.online).rows();
+    let mut rows = Feed::new(incoming).query(|r| r.online).stream();
     let reading = rows.next().await?.expect("first online reading");
     let matches = router.route(&reading)?;
     let mut actions = Vec::new();
@@ -58,7 +58,7 @@ how to retry failed pages and handle replayed IDs. If delivery must
 survive a restart, design durable checkpoints and idempotent effects.
 
 Use `.all().await?` to collect a finite feed. A query needs a terminal before you can await its answer.
-Use `.take(n)` before `.rows()` to stop after n matches. Avoid unbounded
+Use `.take(n)` before `.stream()` to stop after n matches. Avoid unbounded
 sorts, joins, grouping and distinct on a feed. When the same device sends
 another low reading, this example alerts again. To alert only on entry,
 [compare old and new state](platform.md).

@@ -16,10 +16,10 @@
 //!   branch, including before grouping for per-parent counts and sums.
 //! - **Cross-source membership:** `.with` and `.without` accept related rows from other
 //!   local handles and compose with `.join` and `.left_join`.
-//! - **Bounded-memory `Rows` / `Pages` streaming:** When the post-join plan contains no `Sort` or
-//!   `Group` barrier, `.rows()` and `.pages(n)` stream the left branch in chunks of
+//! - **Bounded-memory `Rows` / `Chunks` streaming:** When the post-join plan contains no `Sort` or
+//!   `Group` barrier, `.stream()` and `.chunks(n)` stream the left branch in chunks of
 //!   [`SEAM_IN_BATCH`] rows at most and probe right branches per chunk so
-//!   early-stopping reads (`take(k)`, `rows().pull(n)`) can stop before reading the rest of the input.
+//!   early-stopping reads (`take(k)`, `stream().pull(n)`) can stop before reading the rest of the input.
 
 use crate::collections::prepared::{RowSelection, try_retain};
 use crate::entity::{FromRow, Queryable};

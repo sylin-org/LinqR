@@ -150,7 +150,7 @@ async fn main() -> Result<()> {
     println!("09  Same question   Vec {local}, SQLite {stored}");
 
     // 10. Pull one page at a time. The database query has a stable order.
-    let mut cursor = low.on(&table).order_by(|v| v.id).select(|v| v.id).rows();
+    let mut cursor = low.on(&table).order_by(|v| v.id).select(|v| v.id).stream();
     let first = cursor.pull(2).await?.context("missing first page")?;
     let last = cursor.pull(2).await?.context("missing final page")?;
     assert_eq!(first, [1, 4]);
@@ -369,7 +369,7 @@ async fn filesystem() -> Result<()> {
     std::fs::write(&log, "first")?;
     let logs = FileEntry::rule(|f| f.matches("**/*.log") && f.size > 0);
     let files = logs.on(fs.files(root));
-    let mut changes = files.changes().pages(1)?;
+    let mut changes = files.changes().chunks(1)?;
     let initial = changes.next().await?.context("missing initial log")?;
 
     use std::io::Write;

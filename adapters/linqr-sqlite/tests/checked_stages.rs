@@ -182,7 +182,7 @@ async fn projection_only_observes_visible_rows_in_rows_and_monitors() -> anyhow:
 
     assert_eq!(selected.on(&db.blocking().table::<Reading>()).all()?, [0]);
     assert_eq!(selected.on(table).all().await?, [0]);
-    let mut cursor = selected.on(table).with_total().rows();
+    let mut cursor = selected.on(table).with_total().stream();
     assert_eq!(cursor.pull(1).await?, Some(vec![0]));
     assert_eq!(cursor.total(), Some(1));
     drop(cursor);
@@ -265,7 +265,7 @@ async fn streaming_sqlite_cursor_evaluates_lazily_counts_on_request_and_aborts_o
     //    evaluating `numerator + 1` on row 80; pulling 2 rows and dropping aborts cleanly!
     {
         let blocking = db.blocking().table_named::<Reading>("streaming_readings");
-        let mut sync_cur = fallible_proj.on(&blocking).with_total().rows();
+        let mut sync_cur = fallible_proj.on(&blocking).with_total().stream();
         assert_eq!(sync_cur.pull(2)?, Some(vec![11, 21]));
         assert_eq!(sync_cur.total(), Some(80));
         // Dropping early releases the statement without reaching row 80.
@@ -274,14 +274,14 @@ async fn streaming_sqlite_cursor_evaluates_lazily_counts_on_request_and_aborts_o
     // 2. Uncounted async cursor skips `COUNT(*) OVER ()` (`total() == None`), streams bounded
     //    batches, and aborts cleanly on drop before reaching row 80.
     {
-        let mut async_cur = fallible_proj.on(table).rows();
+        let mut async_cur = fallible_proj.on(table).stream();
         assert_eq!(async_cur.pull(5).await?, Some(vec![11, 21, 31, 41, 51]));
         assert_eq!(async_cur.total(), None);
     }
 
     // 3. Immediately reusing the connection after dropping an open cursor works without contention,
     //    and pulling all the way to row 80 surfaces the exact `ArithmeticOverflow`.
-    let mut full_cur = fallible_proj.on(table).rows();
+    let mut full_cur = fallible_proj.on(table).stream();
     let _first_79 = full_cur.pull(79).await?;
     let err = full_cur.pull(1).await.unwrap_err();
     assert!(matches!(
@@ -305,8 +305,8 @@ async fn nested_queries_and_two_readers_progress_across_refill_boundaries() -> a
             .collect();
         db.replace_rows(&rows)?;
         let sync = db.blocking().table::<Reading>();
-        let mut a = sync.order_by(|r| r.id).rows();
-        let mut b = (&table).order_by(|r| r.id.desc()).with_total().rows();
+        let mut a = sync.order_by(|r| r.id).stream();
+        let mut b = (&table).order_by(|r| r.id.desc()).with_total().stream();
         for id in 1..=n {
             let (ascending, descending) = (a.next()?, b.next().await?);
             assert_eq!(ascending.unwrap().id, id);
@@ -382,7 +382,7 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
     );
     assert_eq!(layered().sum(|r| r.score).await?, 6);
     assert_eq!(
-        layered().select(|r| r.score).rows().pull(3).await?.unwrap(),
+        layered().select(|r| r.score).stream().pull(3).await?.unwrap(),
         [3, 3]
     );
     assert!(layered().query(|r| r.id > 0).count().await.is_err());

@@ -156,7 +156,7 @@ async fn stage_boundaries_preserve_membership_order_and_demand() -> anyhow::Resu
                 assert_eq!(selected.on(&rows).all()?, expected);
                 assert_eq!((&table).ask(&all).await?, expected);
                 assert_eq!((&docs).ask(&all)?, expected);
-                let mut pages = selected.on(&table).pages(1).unwrap();
+                let mut pages = selected.on(&table).chunks(1).unwrap();
                 let mut paged = vec![];
                 while let Some(items) = pages.next().await? {
                     paged.extend(items);
@@ -282,7 +282,7 @@ async fn interrupted_page_waits_do_not_change_delivery_or_progress() -> anyhow::
         let mut rows = Feed::new(input)
             .query(|t| t.id != 5)
             .select(|t| t.id)
-            .rows();
+            .stream();
         assert!(rows.pull(4).now_or_never().is_none());
         assert_eq!(rows.position(), 0);
         assert_eq!(rows.next().await?, Some(2));
@@ -329,14 +329,14 @@ async fn feed_fetch_and_cursor_share_selection_and_first_error() -> anyhow::Resu
     let error = linqr_stream::FeedError::Evaluation(EvalError::DivisionByZero);
     assert_eq!(cost.on(feed()).first().await?, Some(-4));
     assert_eq!(cost.on(feed()).all().await, Err(error.clone()));
-    let mut cursor = cost.on(feed()).rows();
+    let mut cursor = cost.on(feed()).stream();
     assert_eq!(cursor.next().await?, Some(-4));
     assert!(matches!(cursor.next().await, Err(PageError::Source(e)) if e == error));
     let scope = Ticket::rule(|t| t.id != 5);
     let scoped = || feed().under(&scope);
     let expected = vec![-4, 3];
     assert_eq!(cost.on(scoped()).all().await?, expected);
-    assert_eq!(cost.on(scoped()).rows().pull(3).await?, Some(expected));
+    assert_eq!(cost.on(scoped()).stream().pull(3).await?, Some(expected));
     Ok(())
 }
 
@@ -359,12 +359,12 @@ async fn zero_output_does_not_cancel_required_work() -> anyhow::Result<()> {
     for plan in [checked.skip(10), sorted.take(0)] {
         assert_eq!(plan.on(&rows).all(), Err(err.clone()));
         assert_eq!(
-            plan.on(&rows).rows().next(),
+            plan.on(&rows).stream().next(),
             Err(PageError::Source(err.clone()))
         );
     }
     assert_eq!(
-        grouped.take(0).on(&rows).rows().next(),
+        grouped.take(0).on(&rows).stream().next(),
         Err(PageError::Source(err.clone()))
     );
     for q in [sorted.at_least(0), grouped.at_least(0)] {

@@ -147,7 +147,7 @@ fn local() {
         ids.on(black_box(&rows)).take(20).all().unwrap()
     });
     measure("LinqR first pull of 20", expected[..20].to_vec(), || {
-        ids.on(black_box(&rows)).rows().pull(20).unwrap().unwrap()
+        ids.on(black_box(&rows)).stream().pull(20).unwrap().unwrap()
     });
     let expected_sum = expected.iter().sum::<i64>();
     measure("Rust full traversal in pages of 256", expected_sum, || {
@@ -172,7 +172,7 @@ fn local() {
         sum
     });
     measure("LinqR full traversal in pages of 256", expected_sum, || {
-        let mut pages = ids.on(black_box(&rows)).pages(256).unwrap();
+        let mut pages = ids.on(black_box(&rows)).chunks(256).unwrap();
         let mut sum = 0;
         while let Some(page) = pages.next().unwrap() {
             sum += page.iter().sum::<i64>();
@@ -294,13 +294,13 @@ macro_rules! database_pages {
         let source = &$dataset;
         measure(&format!("{} first 20", $name), 20, || {
             $runtime.block_on(async {
-                let mut pages = $ids.on(source).pages(20).unwrap();
+                let mut pages = $ids.on(source).chunks(20).unwrap();
                 pages.next().await.unwrap().unwrap().len()
             })
         });
         measure(&format!("{} all pages of 256", $name), $sum, || {
             $runtime.block_on(async {
-                let mut pages = $ids.on(source).pages(256).unwrap();
+                let mut pages = $ids.on(source).chunks(256).unwrap();
                 let mut sum = 0;
                 while let Some(rows) = pages.next().await.unwrap() {
                     sum += rows.iter().sum::<i64>();
@@ -311,7 +311,7 @@ macro_rules! database_pages {
         measure(concat!($name, " rows all"), $sum, || {
             $runtime.block_on(async {
                 let mut sum = 0;
-                let mut cursor = $ids.on(source).rows();
+                let mut cursor = $ids.on(source).stream();
                 while let Some(id) = cursor.next().await.unwrap() {
                     sum += id;
                 }

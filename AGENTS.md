@@ -27,7 +27,7 @@ bridge can use `linqr` directly. The core is what the project is measured by.
   answerable bound query. `query.await` is exactly `query.all().await`. A detached
   `Plan`, `Rule` or `Question` cannot be awaited. Keep thread and runtime choices at the
   endpoint. `Rows` drives pull-based row
-  streaming and `.pages(n)` batching. `Monitor` / `Observe` observe execution lifecycle facts,
+  streaming and `.chunks(n)` batching. `Monitor` / `Observe` observe execution lifecycle facts,
   items, percentages and timings outside the logical plan. `Executor` / `AsyncExecutor`
   (rows, counts and aggregate measures), `JoinSource` / `JoinBackend`, and `RowSource` carry
   logical plans and let sources choose their error types. Engine names, binding rules and translation belong to adapters.
@@ -141,7 +141,7 @@ bridge can use `linqr` directly. The core is what the project is measured by.
   can report a modification while a keyed watch advances its revision silently
   because the permitted projection stayed equal. The watch owns visible equality.
   In `Rows` paging, the source supplies the exact selected total when known, the
-  monitor counts delivered rows, and `Rows::pull` and `Pages` control batch size.
+  monitor counts delivered rows, and `Rows::pull` and `Chunks` control batch size.
   See the [mechanism reuse principle](VISION.md#principles).
 - **One intent, one plan.** Express a convenience method through the canonical predicate at
   the caller's stage. Test plan structure and bound values, then test execution. Keep shorthand

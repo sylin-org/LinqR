@@ -355,7 +355,7 @@ them open, and the planner keeps its choice of index.
 
 Member lists (`g.rows()`, `Groups<K, _>`) and borrowed `.pairs()` require in-memory
 collections. `Feed` filters, projects, skips and takes in arrival order. It supports
-`first()`, `count()`, `exists()`, bounded cardinality, `rows()` / `pages(n)` pulls and single-pass
+`first()`, `count()`, `exists()`, bounded cardinality, `stream()` / `chunks(n)` pulls and single-pass
 whole-stream aggregates with constant accumulator space. It refuses sorting, grouping, distinct
 and joins before polling upstream with `FeedError::UnsupportedSort`, `UnsupportedGroup`,
 `UnsupportedDistinct` or `UnsupportedJoin`. `Feed::replay(rows)` builds a feed that delivers
@@ -428,7 +428,7 @@ MongoDB generates missing `_id` values on insert (`insert_ordered` sends rows in
 | `linqr-jsondoc`, `linqr-parquet`, `linqr-redb`, `linqr-qdrant` (`Dataset`) | `?` | Supports selected totals with `with_total()` and exposes compiled pushdown plans (`ProjectionMask`, row-group pruning, B-tree key ranges, or Qdrant `/points/query` filters) via `explain()`. |
 | `linqr_stream::Feed::new(stream)` | `.await?` | An open stream counts arrivals and yielded rows (`RunFacts::stream()`). Its total stays unknown. |
 
-Use `.observe(mon)` before a terminal, including `rows()` and `pages(n)`, to observe progress, delivery and cancellation. Use `.measure()` before a terminal for the answer and report alone.
+Use `.observe(mon)` before a terminal, including `stream()` and `chunks(n)`, to observe progress, delivery and cancellation. Use `.measure()` before a terminal for the answer and report alone.
 
 ## Inspect a run
 

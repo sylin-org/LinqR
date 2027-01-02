@@ -219,7 +219,7 @@ mod tests {
             // 3. Cancelled cursor
             let mon_cancel = tracing_monitor("items.stream");
             {
-                let mut cursor = items.observe(mon_cancel).rows();
+                let mut cursor = items.observe(mon_cancel).stream();
                 let _ = cursor.next().unwrap();
             }
         });

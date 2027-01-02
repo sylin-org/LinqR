@@ -178,7 +178,7 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
     macro_rules! observe {
         ($source:expr) => {{
             let source = $source;
-            let mut pager = bounded.on(source).with_total().rows();
+            let mut pager = bounded.on(source).with_total().stream();
             assert_eq!(pager.pull(1).await?, Some(vec![0]));
             assert_eq!(pager.total(), Some(1));
             drop(pager);
@@ -197,7 +197,7 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
                 .take(3)
                 .select(|r| r.id)
                 .with_total()
-                .rows();
+                .stream();
             assert_eq!(pages.pull(2).await?, Some(vec![5, 4]));
             assert_eq!(pages.total(), Some(3));
             assert_eq!(pages.pull(2).await?, Some(vec![3]));

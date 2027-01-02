@@ -544,19 +544,19 @@ fn local_pipeline() -> Result<(), Box<dyn std::error::Error>> {
     let mut reused = Vec::new();
     for trial in 0..105 {
         let start = Instant::now();
-        let mut owner = table.rows();
+        let mut owner = table.stream();
         let item = owner.pull(1)?.unwrap();
         let first_elapsed = start.elapsed();
         assert_eq!(item[0].points, rows[0].points);
         assert_eq!(item[0].open, rows[0].open);
         let start = Instant::now();
         drop(owner);
-        let mut next = table.rows();
+        let mut next = table.stream();
         assert!(next.pull(1)?.is_some());
         let reuse_elapsed = start.elapsed();
         drop(next);
         let cancel_elapsed = db.with_connection(|_| {
-            let mut waiter = async_table.rows();
+            let mut waiter = async_table.stream();
             let mut pull = Box::pin(waiter.pull(1));
             assert!(
                 pull.as_mut()
@@ -649,7 +649,7 @@ fn polling() -> Result<(), Box<dyn std::error::Error>> {
     });
     measure("SQLite cursor 65, await", 100, batch_sum, || {
         rt.block_on(async {
-            let mut rows = table.rows();
+            let mut rows = table.stream();
             let mut total = 0;
             while let Some(row) = rows.next().await.unwrap() {
                 if row.open {

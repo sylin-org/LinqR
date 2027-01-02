@@ -438,14 +438,14 @@ fn db_table_row_scope_and_rows_work_sync_and_async() {
     assert!(matches!(denied, Err(GuardedError::Denied(_))));
 
     let restricted = orders.under(&permit);
-    let mut denied_rows = restricted.with_total().rows();
+    let mut denied_rows = restricted.with_total().stream();
     assert!(matches!(
         denied_rows.next(),
         Err(PageError::Source(GuardedError::Denied(_)))
     ));
     assert!(matches!(denied_rows.next(), Err(PageError::Closed)));
-    assert!(matches!(orders.pages(0), Err(PageError::ZeroSize)));
-    drop(orders.rows());
+    assert!(matches!(orders.chunks(0), Err(PageError::ZeroSize)));
+    drop(orders.stream());
     assert_eq!(driver.calls().len(), before);
 
     let permitted = orders
@@ -461,13 +461,13 @@ fn db_table_row_scope_and_rows_work_sync_and_async() {
     // `o.id > 0` canonicalizes to `o.id >= 1`
     assert!(permit_call.params.contains(&Scalar::I64(1)));
 
-    let mut rows = orders.rows();
+    let mut rows = orders.stream();
     assert_eq!(rows.next().unwrap().unwrap().id, 1);
     assert_eq!(rows.next().unwrap().unwrap().id, 2);
     assert_eq!(rows.next().unwrap(), None);
     assert!(!driver.calls().pop().unwrap().exact_output_total);
 
-    let mut counted = restricted.select(|o| (o.id, o.tenant)).with_total().rows();
+    let mut counted = restricted.select(|o| (o.id, o.tenant)).with_total().stream();
     assert_eq!(counted.next().unwrap().unwrap().0, 1);
     assert_eq!(counted.total(), Some(2));
     let opened = driver.calls().pop().unwrap();
@@ -564,7 +564,7 @@ fn async_driver_works_across_borrowed_lifetime() {
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].id, 42);
 
-    let mut rows = orders.with_total().rows();
+    let mut rows = orders.with_total().stream();
     assert_eq!(block_on_ready(rows.next()).unwrap().unwrap().id, 42);
     assert_eq!(block_on_ready(rows.next()).unwrap(), None);
     assert_eq!(rows.total(), Some(1));

@@ -183,7 +183,7 @@ async fn rules_partition_vec_feed_and_sqlite_and_seal_the_scope() -> anyhow::Res
         let projection = plan.select(|invoice| invoice.id);
         let mut cursor = projection
             .on(Feed::new(futures_util::stream::iter(invoices.clone())))
-            .rows();
+            .stream();
         while let Some(id) = cursor.next().await? {
             streamed.push(id);
         }

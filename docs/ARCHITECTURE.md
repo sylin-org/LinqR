@@ -125,7 +125,7 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | Path | Tier | Contents |
 | --- | --- | --- |
 | `core/linqr-macros` | core | `#[derive(Queryable)]` (>128-column direct proxy fields, `Option<Nested>`, unit enums with optional `rename_all`/`rename`), `#[derive(Projection)]` (value constructors without `*Proj` leak), `q!` (single- and multi-row), `#[rules]` (`#[must]` / `#[should]`), `#[guard(..)]` |
-| `core/linqr` | core | entity contract, capture, logical plans (`ScalarRow`, backward column pruning), `Rows` / `Pages` / `Monitor`, `seek_after`, composite & `left_join`, `Rel<A, B>`, in-memory execution, `policy`, `guard` (`Permit<'_, T>`), `verify`, `router` (`Router<T>`) |
+| `core/linqr` | core | entity contract, capture, logical plans (`ScalarRow`, backward column pruning), `Rows` / `Chunks` / `Monitor`, `seek_after`, composite & `left_join`, `Rel<A, B>`, in-memory execution, `policy`, `guard` (`Permit<'_, T>`), `verify`, `router` (`Router<T>`) |
 | `core/linqr-fixture` | core | sample entities for workspace tests |
 | `storage/linqr-store` | storage | value-free `PhysicalTemplate`, `lower_to_physical`, `lower_join_to_physical`, `ArtifactCache`, `StorageError`, universal `Db<'a, D>` / `Dataset<'a, D, T>`, `sql` compiler (`pgvector` + `IndexDialect::advise_indexes`), `doc` pipeline compiler, `columnar` projection/row-group pruning compiler, `kv` order-preserving key-access compiler, `vector` pre-filter/Top-K search compiler, fused reference evaluators |
 | `storage/linqr-store-macros` | storage | `#[relational(..)]` table and column naming attribute |
@@ -137,7 +137,7 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | `adapters/linqr-parquet` | adapter | pure-Rust Apache Parquet and Arrow `RecordBatch` adapter (`Parquet::in_memory`, `Parquet::open_dir`) over `linqr_store::columnar` with `ProjectionMask` and row-group pruning |
 | `adapters/linqr-redb` | adapter | pure-Rust embedded single-file and in-memory `redb` key-value adapter (`Redb::in_memory`, `Redb::open`) over `linqr_store::kv` with B-tree key pushdown |
 | `adapters/linqr-qdrant` | adapter | pure-Rust Qdrant REST vector adapter (`Qdrant::connect`) over `linqr_store::vector` with pre-filtered `/points/query`, `SearchMode::Exact` default, and opt-in HNSW `SearchMode::Approximate` |
-| `adapters/linqr-stream` | stream source | `Feed<S>` (`RowStream`), single-pass $O(1)$ aggregates, `Rows` / `Pages` cursors, `running()` live totals, `follow` invalidation refresh, `KeyedView::snapshots` / `changes(capacity)?` / `KeyedView::follow` / `KeyedView`, and explicit-time `Feed::window` |
+| `adapters/linqr-stream` | stream source | `Feed<S>` (`RowStream`), single-pass $O(1)$ aggregates, `Rows` / `Chunks` cursors, `running()` live totals, `follow` invalidation refresh, `KeyedView::snapshots` / `changes(capacity)?` / `KeyedView::follow` / `KeyedView`, and explicit-time `Feed::window` |
 | `adapters/linqr-fs` | filesystem source | `Entries` directory traversal and `notify`-backed `.changes()` live membership feed |
 | `adapters/linqr-garde` | bridge | `validate_garde(&Policy<T>)` mapping structural `&ColumnDef` clause metadata onto `garde` field paths |
 | `adapters/linqr-cedar` | bridge | structured Cedar `when` emission and partial-evaluation `Rule<T>` lifting |
@@ -156,7 +156,7 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | `capture`, `explicit`, `expression` | unadorned-closure probe driver & MDD reducer, `q!` single- and multi-row AST lowering, typed `Ex<T>` operators |
 | `ir` | `#[non_exhaustive]` `Scalar`, `ScalarRow`, `PlanArena`, `ExprNode`, `Plan`, `LogicalStage`, backward `needed_fields`, reference evaluator |
 | `query`, `seek` | `Query`, `LinqSource`, `Rule<T>` (`&`, `\|`, `!`, `matches`), `Delta::matching`, `IntoFilter` / `IntoOrder` / `IntoSelect`, stateless keyset `Cursor` / `SeekPage` (`seek_after`) |
-| `exec`, `rows`, `monitor` | source-directed terminal answers, pull-based `Rows` / `Pages`, `Monitor` / `Observe` / `RunFacts` / `Progress` / `RunReport` |
+| `exec`, `rows`, `monitor` | source-directed terminal answers, pull-based `Rows` / `Chunks`, `Monitor` / `Observe` / `RunFacts` / `Progress` / `RunReport` |
 | `group`, `join`, `seam` | `GroupBy` (`group_by`), `Group` for both `aggregate` and grouped projections, server-pushed `GroupSpec`, `Rel<A, B>`, `join` and `left_join` for pairs, `with` and `without` for parent rows, bounded cross-source joins with `locally((left, right), max_rows)` |
 | `collections` | 64-row bitmask scans, prefix first-hit seeking, associative `i128`/`u128` `.sum()`, zero-copy borrows and `retain_matching` |
 | `policy`, `guard`, `verify`, `router` | `#[rules]` / `Policy<T>` (`audit`, `Policy::only`, `passing`, `failing`), `Guard` / `Permit<'_, T>`, interval & string/enum/field-chain `verify` (`Witness::materialize`, `audit_rules`), sub-linear `Router<T>` standing-query & CDC router |
@@ -460,7 +460,7 @@ independent of the native candidate type.
 
 Redb advances keys within one read snapshot. It skips intervening values by length and rewinds for earlier fields. Parquet projects the required leaves and uses footer counts for a zero-column scan. Qdrant requests just the required payload keys and their lossless numeric companions for both scrolls and native vector searches. With no required fields, it requests `with_payload: false` and still pages through point IDs.
 
-A flat typed query decodes straight into its result vector. With `.rows()`, dropping the cursor also stops upstream reads. An exact cursor total requires completing the selected output before the first delivery. A sort retains native candidates and evaluates sort keys before the window. A rejected or skipped row can avoid an invalid projected value. Schema checks, framing needed to reach a field, Arrow batch construction and HTTP response parsing can still fail earlier.
+A flat typed query decodes straight into its result vector. With `.stream()`, dropping the cursor also stops upstream reads. An exact cursor total requires completing the selected output before the first delivery. A sort retains native candidates and evaluates sort keys before the window. A rejected or skipped row can avoid an invalid projected value. Schema checks, framing needed to reach a field, Arrow batch construction and HTTP response parsing can still fail earlier.
 
 ### Joining native rows
 

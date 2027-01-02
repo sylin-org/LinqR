@@ -46,7 +46,7 @@ async fn watch(
     let signing = checks.subscribe(unsigned)?;
     let storage = checks.subscribe(Artifact::rule(|a| a.size_mb > 100))?;
 
-    let mut rows = releases.rows();
+    let mut rows = releases.stream();
     while let Some(artifact) = rows.next().await? {
         let matches = checks.route(&artifact)?;
         if matches.contains(&storage) {

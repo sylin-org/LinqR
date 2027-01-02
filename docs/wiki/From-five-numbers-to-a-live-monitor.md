@@ -173,7 +173,7 @@ Both answers are `3`. Only the table needs `.await`.
 Suppose we have room to show two IDs at a time.
 
 ```rust
-let mut cursor = low.on(&table).order_by(|v| v.id).select(|v| v.id).rows();
+let mut cursor = low.on(&table).order_by(|v| v.id).select(|v| v.id).stream();
 let first = cursor.pull(2).await?.context("missing first page")?;
 let last = cursor.pull(2).await?.context("missing final page")?;
 ```
@@ -285,7 +285,7 @@ Let's try an event we can cause ourselves. The program creates `worker.log` and 
 ```rust
 let logs = FileEntry::rule(|f| f.matches("**/*.log") && f.size > 0);
 let files = logs.on(fs.files(root));
-let mut changes = files.changes().pages(1)?;
+let mut changes = files.changes().chunks(1)?;
 let initial = changes.next().await?.context("missing initial log")?;
 ```
 

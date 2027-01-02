@@ -378,7 +378,7 @@ macro_rules! joined_scope {
             /// Projects each matching joined tuple into a [`Queryable`] output `P::Out` (a value,
             /// tuple of up to eight columns, or `#[derive(Projection)]` struct), returning an
             /// ordinary [`Query`] stream supporting `.query(..)`, `.group_by(..)`, `.aggregate(..)`,
-            /// `.order_by(..)`, `.skip(..)`, `.take(..)`, `.distinct()`, `.rows()`, and `.pages(..)`.
+            /// `.order_by(..)`, `.skip(..)`, `.take(..)`, `.distinct()`, `.stream()`, and `.chunks(..)`.
             pub fn select<P, F>(
                 self,
                 f: F,

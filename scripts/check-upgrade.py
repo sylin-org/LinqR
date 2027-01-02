@@ -1,4 +1,4 @@
-"""Build unchanged downstream crates, then exchange SQLite files and cursors."""
+"""Build downstream crates, then exchange SQLite files and cursors."""
 
 import argparse
 from pathlib import Path
@@ -31,6 +31,9 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[features]
+legacy-traversal = []
+
 [dependencies]
 linqr.workspace = true
 linqr-store.workspace = true
@@ -41,8 +44,10 @@ sample-adapter = { path = "adapter" }
 """ + "\n".join(deps) + "\n", encoding="utf8")
     target = ROOT / "target"
     env = dict(os.environ, CARGO_TARGET_DIR=str(target))
-    subprocess.run(["cargo", "build", "--manifest-path", str(manifest)], cwd=ROOT,
-                   env=env, check=True)
+    command = ["cargo", "build", "--manifest-path", str(manifest)]
+    if release and tuple(map(int, release.split("."))) < (0, 4, 3):
+        command.extend(["--features", "legacy-traversal"])
+    subprocess.run(command, cwd=ROOT, env=env, check=True)
     suffix = ".exe" if os.name == "nt" else ""
     binary = work / (name + suffix)
     shutil.copy2(target / "debug" / ("sample-reader" + suffix), binary)
@@ -71,8 +76,8 @@ publish = false
 linqr.workspace = true
 linqr-store.workspace = true
 """, encoding="utf8")
-        # Keep transitive resolutions where possible. Only the three direct
-        # LinqR dependencies change between builds of the same sources.
+        # Keep transitive resolutions where possible. Both binaries use the same adapter
+        # and exercise the traversal spelling supported by their LinqR release.
         shutil.copy2(ROOT / "Cargo.lock", work / "Cargo.lock")
         released = build(work, "released", args.baseline)
         candidate = build(work, "candidate")

@@ -18,7 +18,7 @@
 //!
 //! async fn print_visible(stream: impl Stream<Item = Event>) -> Result<(), PageError<FeedError>> {
 //!     let visible = Feed::new(stream).query(|event| event.visible);
-//!     let mut rows = visible.take(10).select(|event| event.id).rows();
+//!     let mut rows = visible.take(10).select(|event| event.id).stream();
 //!     while let Some(id) = rows.next().await? {
 //!         println!("{id}");
 //!     }
@@ -360,7 +360,7 @@ where
     Reading(FeedCursor<S, Out, ()>),
 }
 
-/// Collect from the same cursor as `.rows()`, with one input budget per poll.
+/// Collect from the same cursor as `.stream()`, with one input budget per poll.
 #[doc(hidden)]
 pub struct FeedFetchFuture<S: RowStream, Out>
 where

@@ -107,7 +107,7 @@ fn a_column_guard_preserves_known_collection_totals_without_skipping_row_scopes(
         let (other, run) = (&source).select(|t| t.id).measure().all().unwrap();
         assert_eq!(other, ids);
         assert_eq!(run.progress, report.progress);
-        let mut cursor = source.select(|t| t.id).rows();
+        let mut cursor = source.select(|t| t.id).stream();
         assert_eq!(cursor.progress().facts.input_total, None);
         assert_eq!(cursor.pull(6).unwrap().unwrap(), ids);
         // The reader scanned all six rows. A grant that admits two reports no input count.
@@ -121,7 +121,7 @@ fn a_column_guard_preserves_known_collection_totals_without_skipping_row_scopes(
 #[test]
 fn a_scoped_cursor_keeps_the_size_of_its_collection_to_itself() {
     let rows = tickets(6);
-    let mut whole = rows.rows();
+    let mut whole = rows.stream();
     assert_eq!(whole.pull(6).unwrap().unwrap().len(), 6);
     assert_eq!(whole.progress().seen, Some(6));
 
@@ -133,7 +133,7 @@ fn a_scoped_cursor_keeps_the_size_of_its_collection_to_itself() {
     // A pull cursor scans the collection underneath, so it reports no input count
     // before, during or after the run, in source order or after a sort.
     for plan in [Ticket::plan(), Ticket::plan().order_by(|t| t.id.desc())] {
-        let mut cursor = plan.on(&scoped).rows();
+        let mut cursor = plan.on(&scoped).stream();
         assert_eq!(
             (cursor.progress().seen, cursor.progress().facts.input_total),
             (None, None)

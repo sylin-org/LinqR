@@ -392,7 +392,7 @@ async fn dropping_a_prefetched_cursor_returns_the_only_connection() -> anyhow::R
         .order_by(|r| r.id)
         .select(|r| r.id)
         .with_total()
-        .pages(2)?;
+        .chunks(2)?;
     assert_eq!(timeout(deadline, pages.next()).await??, Some(vec![1, 2]));
     assert_eq!(pages.total(), Some(256));
     assert!(pool.try_acquire().is_none());

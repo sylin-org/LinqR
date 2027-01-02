@@ -994,7 +994,7 @@ proptest! {
         }
 
         let mut pages = orders.query(q!(|o| o.paid)).order_by(|o| o.id)
-            .take(right_limit).select(q!(|o| o.id)).rows();
+            .take(right_limit).select(q!(|o| o.id)).stream();
         let mut paged = Vec::new();
         while let Some(page) = pages.pull(1 + items.len() % 5).unwrap() {
             paged.extend(page);

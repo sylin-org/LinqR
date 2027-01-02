@@ -1,4 +1,4 @@
-//! Unified pull-first row and page cursors (`Rows` and `Pages`).
+//! Pull-first row and chunk cursors (`Rows` and `Chunks`).
 //!
 //! Sources implement [`RowSource`] (and optionally [`SyncRowSource`]) to open a single cursor
 //! backed by [`AsyncCursor`] or [`SyncCursor`]. Callers pull individual rows or variable/fixed
@@ -269,7 +269,7 @@ pub struct Traversal<S: RowSource<O, M>, O, M, D: Observe<S::Item>, Step, Timing
 }
 
 /// A fixed-size view of a traversal. The last page can be short.
-pub type Pages<'a, S, O = <S as LinqSource>::Entity, M = WholeRow, D = ()> =
+pub type Chunks<'a, S, O = <S as LinqSource>::Entity, M = WholeRow, D = ()> =
     Rows<'a, S, O, M, D, NonZeroUsize>;
 
 impl<'a, S, O: 'a, M: 'a, D, Step, F> Rows<'a, S, O, M, D, Step, F>
@@ -533,7 +533,7 @@ where
     D: RowDelivery<Observer: Observe<S::Item>>,
 {
     /// Open on the first read. Dropping an unopened traversal does no work.
-    pub fn rows<'a>(self) -> Rows<'a, S, O, M, D::Observer>
+    pub fn stream<'a>(self) -> Rows<'a, S, O, M, D::Observer>
     where
         S: 'a,
         O: 'a,
@@ -550,10 +550,10 @@ where
 
     /// Choose a positive batch size before opening the source.
     #[allow(clippy::type_complexity)]
-    pub fn pages<'a>(
+    pub fn chunks<'a>(
         self,
         size: usize,
-    ) -> Result<Pages<'a, S, O, M, D::Observer>, PageError<S::Error>>
+    ) -> Result<Chunks<'a, S, O, M, D::Observer>, PageError<S::Error>>
     where
         S: 'a,
         O: 'a,
@@ -570,26 +570,17 @@ where
     }
 }
 
-/// Pull unfiltered rows or pages directly from a source.
+/// Pull unfiltered rows directly from a source.
 pub trait RowsExt<E: crate::entity::Queryable>:
     RowSource<E, WholeRow, Entity = E, Family: RowFamily>
 {
     /// Opens a lazy row traversal over all rows of this source.
-    fn rows<'a>(self) -> Rows<'a, Self, E>
+    fn stream<'a>(self) -> Rows<'a, Self, E>
     where
         Self: 'a,
         E: 'a,
     {
-        Query::start(self, Plan::new()).rows()
-    }
-
-    /// Opens a lazy paged traversal yielding batches of up to `size` rows.
-    fn pages<'a>(self, size: usize) -> Result<Pages<'a, Self, E>, PageError<Self::Error>>
-    where
-        Self: 'a,
-        E: 'a,
-    {
-        Query::start(self, Plan::new()).pages(size)
+        Query::start(self, Plan::new()).stream()
     }
 
     /// Requests an exact selected total on an unfiltered query over this source.
@@ -602,6 +593,29 @@ impl<E: crate::entity::Queryable, S: RowSource<E, WholeRow, Entity = E, Family: 
     RowsExt<E> for S
 {
 }
+
+/// Families that offer `.chunks(size)` directly on a source handle.
+/// In-memory collections keep native slice chunking. A bound query always
+/// supports LinqR chunking when its source supports traversal.
+pub trait ChunkFamily: RowFamily {}
+impl ChunkFamily for crate::exec::SyncAdapter {}
+impl ChunkFamily for crate::exec::AsyncAdapter {}
+#[cfg(feature = "guard")]
+impl<F: RowFamily> ChunkFamily for crate::guard::GuardedFamily<F> {}
+
+/// Batched traversal on adapter and guarded handles.
+pub trait ChunksExt<E: crate::entity::Queryable>: RowsExt<E> {
+    /// Opens a lazy traversal yielding batches of up to `size` rows.
+    fn chunks<'a>(self, size: usize) -> Result<Chunks<'a, Self, E>, PageError<Self::Error>>
+    where
+        Self: 'a,
+        E: 'a,
+    {
+        Query::start(self, Plan::new()).chunks(size)
+    }
+}
+
+impl<E: crate::entity::Queryable, S: RowsExt<E, Family: ChunkFamily>> ChunksExt<E> for S {}
 
 // The open and read endpoints differ. Delivery, cancellation and batching do not.
 macro_rules! traversal {
@@ -706,7 +720,7 @@ macro_rules! traversal {
             $($async)* fn try_for_each<E: From<Self::Error>, F: $callback(Self::Item) -> Result<(), E>>(
                 self, mut f: F,
             ) -> Result<RunReport, E> {
-                let mut rows = self.rows();
+                let mut rows = self.stream();
                 while let Some(item) = rows.advance()$($wait)*? {
                     f(item)$($wait)*?;
                 }
@@ -874,7 +888,7 @@ mod tests {
                 Step::Item(ItemRow { id: 3 }),
             ],
         );
-        let mut rows = source.rows();
+        let mut rows = source.stream();
         assert_eq!(rows.position(), 0);
         assert_eq!(rows.total(), Some(3));
         assert_eq!(rows.percent(), Some(0));
@@ -907,7 +921,7 @@ mod tests {
             RunFacts::output(2),
             vec![Step::Item(ItemRow { id: 10 }), Step::Err(MockError("boom"))],
         );
-        let mut failing_rows = failing.rows();
+        let mut failing_rows = failing.stream();
         assert_eq!(
             block_on_ready(failing_rows.pull(2)),
             Err(PageError::Source(MockError("boom")))
@@ -919,7 +933,7 @@ mod tests {
         assert_eq!(block_on_ready(failing_rows.next()), Err(PageError::Closed));
         // Exact empty run moves from 0% to 100% upon exhaustion.
         let empty = MockSource::new(RunFacts::output(0), RunFacts::output(0), vec![]);
-        let mut empty_rows = empty.rows();
+        let mut empty_rows = empty.stream();
         assert_eq!(empty_rows.percent(), Some(0));
         assert!(!empty_rows.progress().is_finished());
         assert_eq!(block_on_ready(empty_rows.pull(2)), Ok(None));
@@ -981,7 +995,7 @@ mod tests {
             }
             let mut rows = MockSource::new(RunFacts::unknown(), RunFacts::unknown(), steps)
                 .observe(make_monitor(events.clone()))
-                .rows();
+                .stream();
             assert_eq!(block_on_ready(rows.next()), Ok(Some(ItemRow { id: 1 })));
             assert!(poll_once(Box::pin(rows.pull(4)).as_mut()).is_pending());
             assert_eq!(rows.position(), 1);
@@ -1012,7 +1026,7 @@ mod tests {
             events.lock().unwrap().clear();
         }
 
-        // 1. Clean completion via Pages.
+        // 1. Clean completion via Chunks.
         let ok_source = MockSource::new(
             RunFacts::output(2),
             RunFacts::output(2),
@@ -1020,7 +1034,7 @@ mod tests {
         );
         let mut pages = ok_source
             .observe(make_monitor(events.clone()))
-            .pages(2)
+            .chunks(2)
             .unwrap();
         assert_eq!(
             block_on_ready(pages.next()),
@@ -1039,7 +1053,7 @@ mod tests {
             RunFacts::unknown(),
             vec![Step::Item(ItemRow { id: 7 }), Step::Err(MockError("disk"))],
         );
-        let mut err_rows = err_source.observe(make_monitor(events.clone())).rows();
+        let mut err_rows = err_source.observe(make_monitor(events.clone())).stream();
         assert_eq!(block_on_ready(err_rows.next()), Ok(Some(ItemRow { id: 7 })));
         assert_eq!(
             block_on_ready(err_rows.next()),
@@ -1061,7 +1075,7 @@ mod tests {
                 Step::PendingThenItem(ItemRow { id: 12 }),
             ],
         );
-        let mut cancel_rows = cancel_source.observe(make_monitor(events.clone())).rows();
+        let mut cancel_rows = cancel_source.observe(make_monitor(events.clone())).stream();
         {
             let fut = cancel_rows.pull(2);
             let mut pinned = Box::pin(fut);
@@ -1177,7 +1191,7 @@ mod tests {
             ],
         );
 
-        let mut rows = source.observe(monitor).rows();
+        let mut rows = source.observe(monitor).stream();
         {
             let mut fut = Box::pin(rows.pull(5));
             assert!(matches!(poll_once(fut.as_mut()), Poll::Pending));

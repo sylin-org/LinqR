@@ -932,7 +932,7 @@ mod tests {
         drop(table.observe(monitor()).seek_after(None, 0).into_future());
         assert!(driver.inner.worker.lock().unwrap().is_none());
 
-        let mut rows = table.order_by(|r| r.id).rows();
+        let mut rows = table.order_by(|r| r.id).stream();
         for expected in [1, 34] {
             {
                 let _busy = driver.lock_conn()?;
@@ -967,7 +967,7 @@ mod tests {
                         .on_start(|_| events.lock().unwrap().push("start"))
                         .on_cancel(|_| events.lock().unwrap().push("cancel")),
                 )
-                .rows();
+                .stream();
             let mut wait = std::pin::pin!(opening.next());
             assert!(
                 wait.as_mut()
@@ -999,7 +999,7 @@ mod tests {
                     .on_cancel(|_| panic!("only the wait was dropped"))
                     .on_finish(|_| panic!("the query must fail")),
             )
-            .rows();
+            .stream();
         assert_eq!(rows.next().await?, Some(1));
         assert_eq!(rows.next().await?, Some(2));
         {
@@ -1040,7 +1040,7 @@ mod tests {
         let driver = SqliteDriver::from_connection(Connection::open_in_memory()?)?;
         let table = driver.blocking().create_table::<Sample>()?;
         driver.insert(&(1..=64).map(|id| Sample { id }).collect::<Vec<_>>())?;
-        let reader = || table.order_by(|r| r.id).select(|r| r.id).rows();
+        let reader = || table.order_by(|r| r.id).select(|r| r.id).stream();
         let mut first = reader();
         let mut second = reader();
         assert_eq!(first.next()?, Some(1));

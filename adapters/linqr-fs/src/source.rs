@@ -354,7 +354,7 @@ mod tests {
         std::fs::write(dir.join("c.txt"), "ccc").unwrap();
 
         let files = fs.files(&dir);
-        let mut rows = files.order_by(|f| f.name).query(|f| f.size >= 2).rows();
+        let mut rows = files.order_by(|f| f.name).query(|f| f.size >= 2).stream();
         let mut names = Vec::new();
         while let Some(entry) = rows.next().unwrap() {
             names.push(entry.name);

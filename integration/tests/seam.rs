@@ -172,7 +172,7 @@ async fn three_way_sqlite_vec_jsondoc_seam_join_sync_and_async() -> anyhow::Resu
     let by_tier = tiers_first
         .join(orders_next.on(|t, o| t.id == o.tier_id))
         .select(|t, o| (t.id, o.amount))
-        .rows()
+        .stream()
         .pull(4)
         .await?;
     assert_eq!(by_tier, Some(vec![(10, 100), (20, 250)]));
@@ -344,9 +344,9 @@ async fn seam_phase2_semi_joins_having_composite_pushdown_and_bounded_streaming(
         .await?;
     assert_eq!(high_qty_async, vec![1]);
 
-    // 4. Bounded-memory chunked `Rows` / `Pages` streaming proof (> 2 * SEAM_IN_BATCH = 1,200 rows):
+    // 4. Bounded-memory chunked `Rows` / `Chunks` streaming proof (> 2 * SEAM_IN_BATCH = 1,200 rows):
     // Rows 1..=900 map to region "US" (divisor = 2). Rows 901..=1200 map to region "POISON"
-    // (divisor = 0!). Pulling the first 3 rows via `.rows()` or `.pages(2)` must stream ONLY the
+    // (divisor = 0!). Pulling the first 3 rows via `.stream()` or `.chunks(2)` must stream ONLY the
     // first 512-row chunk and NEVER evaluate the poison tail chunk!
     let big_sqlite = Sqlite::in_memory()?;
     let big_orders_tbl = big_sqlite.blocking().create_table::<Order>()?;
@@ -388,7 +388,7 @@ async fn seam_phase2_semi_joins_having_composite_pushdown_and_bounded_streaming(
         .join(regions.on(|o, r| o.region_code == r.code))
         .query(|o, r| o.amount / r.divisor == 50)
         .select(|o, r| (o.id, r.currency))
-        .rows();
+        .stream();
     let first_three = sync_cursor.pull(3)?.expect("non-empty batch");
     assert_eq!(
         first_three,
@@ -401,14 +401,14 @@ async fn seam_phase2_semi_joins_having_composite_pushdown_and_bounded_streaming(
     assert_eq!(sync_cursor.position(), 3);
     drop(sync_cursor);
 
-    // Async `Pages::next().await` on the worker also streams chunk 0 lazily!
+    // Async `Chunks::next().await` on the worker also streams chunk 0 lazily!
     let worker = big_sqlite.table::<Order>();
     let (orders, regions) = locally((worker.order_by(|o| o.id), &region_coll), 2000);
     let mut async_pages = orders
         .join(regions.on(|o, r| o.region_code == r.code))
         .query(|o, r| o.amount / r.divisor == 50)
         .select(|o, _r| o.id)
-        .pages(4)
+        .chunks(4)
         .unwrap();
     let page1 = async_pages.next().await?.expect("first page");
     assert_eq!(page1, vec![1, 2, 3, 4]);
@@ -460,8 +460,8 @@ async fn rejected_last_place_still_exhausts_the_join_window() -> anyhow::Result<
     assert_eq!(joined!(SyncAdapter, 1).count()?, 0);
     assert_eq!(joined!(AsyncAdapter, 1).all().await?, expected);
     assert_eq!(joined!(SyncAdapter, 1).all()?, expected);
-    assert_eq!(joined!(SyncAdapter, 1).rows().pull(2)?, None);
-    assert_eq!(joined!(AsyncAdapter, 1).rows().pull(2).await?, None);
+    assert_eq!(joined!(SyncAdapter, 1).stream().pull(2)?, None);
+    assert_eq!(joined!(AsyncAdapter, 1).stream().pull(2).await?, None);
 
     // Widening the window makes the second row's error observable.
     assert!(matches!(
@@ -469,7 +469,7 @@ async fn rejected_last_place_still_exhausts_the_join_window() -> anyhow::Result<
         Err(SeamError::Eval(EvalError::DivisionByZero))
     ));
     assert!(matches!(
-        joined!(AsyncAdapter, 2).rows().pull(2).await,
+        joined!(AsyncAdapter, 2).stream().pull(2).await,
         Err(PageError::Source(SeamError::Eval(
             EvalError::DivisionByZero
         )))
@@ -496,8 +496,8 @@ async fn join_windows_span_chunks_and_drain_accepted_rows() -> anyhow::Result<()
                 .query(|row| row.1)
         };
     }
-    let mut sync = joined!(SyncAdapter).rows();
-    let mut pages = joined!(AsyncAdapter).pages(1).unwrap();
+    let mut sync = joined!(SyncAdapter).stream();
+    let mut pages = joined!(AsyncAdapter).chunks(1).unwrap();
     for divisor in [1, 2] {
         let expected = Some(vec![(divisor, true)]);
         assert_eq!(sync.pull(1)?, expected);
@@ -523,7 +523,7 @@ async fn exhausted_semi_join_does_not_pull_another_chunk() -> anyhow::Result<()>
                 .query(|l| l.active)
                 .join(branch!($mode, &right).on(|l, r| l.code == r.code))
                 .select(|l, _| l.divisor)
-                .rows()
+                .stream()
         };
     }
     assert_eq!(joined!(SyncAdapter).pull(1)?, None);
@@ -559,7 +559,7 @@ async fn join_windows_restart_after_sort_and_group_boundaries() -> anyhow::Resul
     }
     let expected = vec![(true, 3)];
     assert_eq!(grouped!(SyncAdapter).all()?, expected);
-    assert_eq!(grouped!(AsyncAdapter).rows().pull(2).await?, Some(expected));
+    assert_eq!(grouped!(AsyncAdapter).stream().pull(2).await?, Some(expected));
     Ok(())
 }
 
@@ -610,14 +610,14 @@ async fn windowed_right_preserves_duplicates_and_null_padding_across_chunks() ->
     assert_eq!(joined!(AsyncAdapter).all().await?, expected);
     assert_eq!(
         joined!(SyncAdapter)
-            .rows()
+            .stream()
             .pull(expected.len() + 1)?
             .unwrap(),
         expected
     );
     assert_eq!(
         joined!(AsyncAdapter)
-            .rows()
+            .stream()
             .pull(expected.len() + 1)
             .await?
             .unwrap(),
@@ -650,7 +650,7 @@ async fn composite_probes_match_whole_keys_and_preserve_input_order() -> anyhow:
     }
     assert_eq!(joined!(SyncAdapter).all()?, [1, 2, 3]);
     assert_eq!(
-        joined!(AsyncAdapter).rows().pull(5).await?,
+        joined!(AsyncAdapter).stream().pull(5).await?,
         Some(vec![1, 2, 3])
     );
     assert_eq!(
@@ -690,7 +690,7 @@ async fn predicate_joins_evaluate_pairs_in_order_and_semi_joins_stop_on_a_match(
         };
     }
     let expected = vec![(1, Some(3)), (1, Some(4)), (2, None)];
-    assert_eq!(joined!(SyncAdapter).rows().pull(4)?, Some(expected.clone()));
+    assert_eq!(joined!(SyncAdapter).stream().pull(4)?, Some(expected.clone()));
     assert_eq!(joined!(AsyncAdapter).all().await?, expected);
     let right = vec![quote(3, "A", 2), quote(4, "C", 0)];
     assert_eq!(
@@ -787,7 +787,7 @@ async fn a_semi_join_window_precedes_an_outer_probe() -> anyhow::Result<()> {
     }
     assert_eq!(joined!(SyncAdapter).all()?, [None]);
     assert_eq!(
-        joined!(AsyncAdapter).rows().pull(2).await?,
+        joined!(AsyncAdapter).stream().pull(2).await?,
         Some(vec![None])
     );
     Ok(())
@@ -849,7 +849,7 @@ async fn repeated_probes_spend_the_same_cursor_budget() -> anyhow::Result<()> {
     let mut rows = left
         .join(right.on(|l, r| *l == *r))
         .select(|l, _| *l)
-        .rows();
+        .stream();
     assert_eq!(rows.pull(n)?.unwrap().len(), n);
     assert!(
         matches!(rows.pull(1), Err(PageError::Source(SeamError::RowLimit { limit })) if limit == n + 2)
@@ -867,7 +867,7 @@ async fn repeated_probes_spend_the_same_cursor_budget() -> anyhow::Result<()> {
     let mut rows = left
         .join(right.on(|l, r| *l == r.id))
         .select(|l, _| *l)
-        .rows();
+        .stream();
     assert_eq!(rows.pull(n).await?.unwrap().len(), n);
     assert!(
         matches!(rows.pull(1).await, Err(PageError::Source(SeamError::RowLimit { limit })) if limit == n + 2)
@@ -941,10 +941,10 @@ async fn bounded_local_terminals_and_send_cursors_share_a_tight_budget() -> anyh
             selected().all().await,
             Err(SeamError::RowLimit { limit: 2 })
         ));
-        let mut rows = selected().take(1).rows();
+        let mut rows = selected().take(1).stream();
         assert_send(&rows);
         assert_eq!(rows.next().await?, Some(1));
-        let mut pages = selected().take(1).pages(1)?;
+        let mut pages = selected().take(1).chunks(1)?;
         assert_send(&pages);
         assert_eq!(pages.next().await?, Some(vec![1]));
         anyhow::Ok(())
@@ -972,7 +972,7 @@ async fn every_borrowed_collection_can_supply_a_local_branch() -> anyhow::Result
             let mut rows = left
                 .join(right.on(|a, b| *a == b.id))
                 .select(|a, _| *a)
-                .rows();
+                .stream();
             assert_eq!(rows.next().await?, Some(1));
             assert!(rows.next().await?.is_none());
         }};

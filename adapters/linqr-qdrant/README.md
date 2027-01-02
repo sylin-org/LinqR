@@ -20,7 +20,7 @@ entire filter to be supported. The planner records that coverage on
 `VectorAccess::fully_pushed_filter`, and the adapter checks whether
 Qdrant can express it exactly.
 
-Single-collection scrolls request another page only when the query needs more rows. `scan_stats().points_fetched` includes the whole response, even if `exists()` succeeds on its first point. Dropping a flat `.rows()` cursor prevents further page requests.
+Single-collection scrolls request another page only when the query needs more rows. `scan_stats().points_fetched` includes the whole response, even if `exists()` succeeds on its first point. Dropping a flat `.stream()` cursor prevents further page requests.
 
 ## Mandatory scopes
 

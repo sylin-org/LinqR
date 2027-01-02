@@ -73,7 +73,7 @@ async fn dropped_mongo_pages_allow_a_fresh_read_on_one_connection() -> anyhow::R
     let rows: Vec<_> = (1..=256).map(|id| Job { id }).collect();
     db.replace_ordered_named(fixture.name(), &rows).await?;
     let jobs = db.collection_named::<Job>(fixture.name());
-    let mut pages = jobs.order_by(|r| r.id).select(|r| r.id).pages(2)?;
+    let mut pages = jobs.order_by(|r| r.id).select(|r| r.id).chunks(2)?;
     let deadline = Duration::from_secs(5);
     assert_eq!(timeout(deadline, pages.next()).await??, Some(vec![1, 2]));
     drop(pages);
@@ -326,7 +326,7 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
         .unwrap_err();
     assert!(matches!(ci_err, StorageError::Unsupported(_)));
 
-    // 2. `Permit`, `Rows` + `Pages` + `Monitor` + `seek_after` + `explain`:
+    // 2. `Permit`, `Rows` + `Chunks` + `Monitor` + `seek_after` + `explain`:
     let permit = Permit::new(
         Product::rule(|p| p.tenant_id == 7),
         Guard::allow_unclassified().with(DenyDiscount),
@@ -372,7 +372,7 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
                 .on_start(|_| events.lock().unwrap().push(("start", 0)))
                 .on_cancel(|p| events.lock().unwrap().push(("cancel", p.yielded))),
         )
-        .rows();
+        .stream();
     assert_eq!(partial.next().await?, Some(1));
     drop(partial);
     assert_eq!(events.into_inner().unwrap(), [("start", 0), ("cancel", 1)]);
@@ -383,7 +383,7 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
         .select(|p| p.id)
         .observe(Monitor::new().on_item(|id: &u64, _| seen.lock().unwrap().push(*id)))
         .with_total()
-        .pages(2)?;
+        .chunks(2)?;
     assert_eq!(pages.next().await?.unwrap(), vec![1, 2]);
     assert_eq!(pages.total(), Some(3));
     assert_eq!(pages.next().await?.unwrap(), vec![3]);

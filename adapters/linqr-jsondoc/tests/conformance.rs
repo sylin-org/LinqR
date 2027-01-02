@@ -260,7 +260,7 @@ fn jsondoc_db_collection_exec_rows_monitor_row_scope_and_seek()
     let sync_rows = col.query(|i| i.tenant_id == 7).order_by(|i| i.id).all()?;
     assert_eq!(sync_rows.len(), 3);
 
-    // `.rows()` pull cursor + `Monitor` + exact `output_total`.
+    // `.stream()` pull cursor + `Monitor` + exact `output_total`.
     let mut started = Vec::new();
     let mut seen_ids = Vec::new();
     let mut finished = None;
@@ -274,7 +274,7 @@ fn jsondoc_db_collection_exec_rows_monitor_row_scope_and_seek()
                 .on_item(|item: &Item, _| seen_ids.push(item.id))
                 .on_finish(|report| finished = Some(report.progress.yielded)),
         )
-        .rows();
+        .stream();
     assert_eq!(cursor.next()?.map(|r| r.id), Some(1));
     assert_eq!(cursor.total(), Some(3));
     assert_eq!(cursor.next()?.map(|r| r.id), Some(2));

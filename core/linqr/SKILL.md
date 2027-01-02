@@ -36,7 +36,7 @@ matches the task. CI runs the examples against `linqr 0.4.2`.
 | Task | Reference |
 | --- | --- |
 | Reuse a predicate, apply tenant row scopes, or run a policy audit | [Save a rule, plan or question](references/queries.md) |
-| Move a query to a table, file, or another backend (`StorageError`, `.rows()`) | [Choose a provider and check execution](references/providers.md) |
+| Move a query to a table, file, or another backend (`StorageError`, `.stream()`) | [Choose a provider and check execution](references/providers.md) |
 | Query OS observations across machines with different units and capabilities | [Normalize platform data](references/platform.md) |
 | Handle arrivals or route one event to several listeners with `router` | [Consume and route arrivals](references/arrivals.md) |
 | Follow current state, refresh on signals, or detect additions, edits, and removals | [Choose a watch and reconcile snapshots](references/snapshots.md) |

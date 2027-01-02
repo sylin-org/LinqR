@@ -16,7 +16,7 @@ Minimum supported Rust version: `1.89` (no async runtime dependency; works with 
 | --- | --- | --- |
 | Primary items and state updates | Attach the latest observed value | [`with_signal`](#attach-the-latest-state) |
 | Timestamped arrivals | Keep rows around an incident | [`PreRoll`](#keep-history-around-a-trigger) |
-| Append-only stream of arrivals | Filter/project items as they arrive | `Feed::new(stream).query(...).rows()` |
+| Append-only stream of arrivals | Filter/project items as they arrive | `Feed::new(stream).query(...).stream()` |
 | Append-only stream of arrivals | Running count/sum/min/max/avg | `Feed::new(stream).running().ask(&question)` |
 | Append-only stream with explicit UTC timestamps | Rolling count over `(t - window, t]` | `feed.window(duration, capacity).ask(&count)` |
 | Mutable table/source + invalidation signals | Current answer, suppressing equal results | `source.follow(signals).ask(&question)` |

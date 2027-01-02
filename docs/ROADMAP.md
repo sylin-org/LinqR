@@ -1,5 +1,12 @@
 # Implementation roadmap
 
+## Prelude migration for 0.4.3
+
+| Before | Now | Lifetime |
+| --- | --- | --- |
+| `query.rows()` | `query.stream()` | One traversal, `next()` or `pull(n)` |
+| `query.pages(n)?` | `query.chunks(n)?` | One traversal, fixed batches |
+
 ## M15 priorities
 
 [Implemented work](#shipped-milestones) · [Deferred work](#deferred-work) · [Known verification gaps](#known-verification-gaps) · [Path to 1.0.0](#path-to-100)
@@ -492,14 +499,14 @@ that state and can be asked again.
 
 | Before | Now | Meaning |
 | --- | --- | --- |
-| `query.rows().next_sync()?` | `query.rows().next()?` | Sync sources answer directly. Async sources use `next().await?`. Choose `db.blocking()` for a synchronous SQLite handle. |
-| `query.rows().pull_sync(n)?` | `query.rows().pull(n)?` | Change the batch size between reads. A zero-sized request leaves the position unchanged. |
-| `query.rows().pages(n)` | `query.pages(n)?` | Check the size before opening. A page owns the same traversal state as a single-row read. |
-| `query.rows().uncounted()` | `query.rows()` | No extra count by default. A source can report an exact total it already knows. |
-| `query.rows()` when a count is needed | `query.with_total().rows()` | Request an exact selected count where supported. An open feed still has no denominator. |
-| `query.rows().monitor(m)` | `query.observe(m).rows()` | Configure observation before execution. For progress alone, use `query.on_progress(render)`. |
+| `query.stream().next_sync()?` | `query.stream().next()?` | Sync sources answer directly. Async sources use `next().await?`. Choose `db.blocking()` for a synchronous SQLite handle. |
+| `query.stream().pull_sync(n)?` | `query.stream().pull(n)?` | Change the batch size between reads. A zero-sized request leaves the position unchanged. |
+| `query.stream().chunks(n)` | `query.chunks(n)?` | Check the size before opening. A page owns the same traversal state as a single-row read. |
+| `query.stream().uncounted()` | `query.stream()` | No extra count by default. A source can report an exact total it already knows. |
+| `query.stream()` when a count is needed | `query.with_total().stream()` | Request an exact selected count where supported. An open feed still has no denominator. |
+| `query.stream().monitor(m)` | `query.observe(m).stream()` | Configure observation before execution. For progress alone, use `query.on_progress(render)`. |
 | `Monitor::lifecycle()` or `LifecycleMonitor::new()` | `Monitor::new()` | Reuse one monitor across answer types until an item callback fixes its type. |
-| `query.rows().try_for_each(save)` | `query.try_for_each(save)` | The first source or handler error returns directly. Only manual reads need `PageError`. |
+| `query.stream().try_for_each(save)` | `query.try_for_each(save)` | The first source or handler error returns directly. Only manual reads need `PageError`. |
 | `try_for_each` with an always-successful callback | `query.for_each(show)` | Consume each item once. The result is the completed run report. |
 | Separate default and options methods on row sources | `open_rows(plan, with_total)` and `open_rows_sync(plan, with_total)` | Forward one demand flag per endpoint. Guards check the plan before opening. |
 
@@ -750,7 +757,7 @@ before relying on a particular first row.
 | Case | Intent | Proposed Rust | Expected outcome |
 | --- | --- | --- | --- |
 | 07 | Watch open IDs arrive | `arrivals.query(&open).select(\|t\| t.id).on_progress(report).for_each(show).await?` | Each matching arrival, even a repeated ID. Report delivery even when the total is unknown. |
-| 08 | Pull two IDs at a time | `let mut pages = ordered_ids.pages(2)?;` | `pages.next()?` gives [3, 4], then [2], then end. No automatic drain. |
+| 08 | Pull two IDs at a time | `let mut pages = ordered_ids.chunks(2)?;` | `pages.next()?` gives [3, 4], then [2], then end. No automatic drain. |
 | 16 | Watch Rust files | `fs.files(root).query(\|f\| f.matches("**/*.rs")).changes().for_each(show).await?` | Initial matching inventory, then file changes. An empty directory waits. |
 | 19 | Keep open points current | `let mut totals = table.follow(signals).query(&open).sum(\|t\| t.points);` | First poll reads 21. A signal yielding 21 stays silent. The next changed sum is delivered. |
 
@@ -811,7 +818,7 @@ before relying on a particular first row.
 
 | Case | Intent | Proposed Rust | Expected outcome |
 | --- | --- | --- | --- |
-| E1 | Read one more row | `let mut rows = table.query(&open).rows(); let row = rows.next().await?;` | A cancelled wait can resume. Only exhaustion means end. A failed source cannot look empty. |
+| E1 | Read one more row | `let mut rows = table.query(&open).stream(); let row = rows.next().await?;` | A cancelled wait can resume. Only exhaustion means end. A failed source cannot look empty. |
 | E2 | Pay for a percentage | `table.query(&open).with_total().on_progress(render).for_each(show).await?` | Compute the exact selected total only on request where supported. Unknown totals give no invented percentage. |
 | E3 | Stop on a write failure | `table.query(&open).try_for_each(save).await?` | Return the first failure. Release the cursor and distinguish cancellation from success. |
 | E4 | Observe without retaining | `table.query(&open).observe(&mut observer).for_each(send).await?` | One lifecycle per execution. Observe progress and the final outcome without collecting rows. |

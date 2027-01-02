@@ -182,7 +182,7 @@ macro_rules! local_contract {
         require(matches!(run!(plan.on(&short).count()), Err(StorageError::Unsupported(_))),
             "count returned a partial answer on overflow")?;
         {
-            let mut rows = plan.on(&short).observe(observe()).rows();
+            let mut rows = plan.on(&short).observe(observe()).stream();
             require(run!(rows.next()).map_err(StorageError::engine)? == Some(1),
                 "first match was buffered until overflow")?;
         }
@@ -190,7 +190,7 @@ macro_rules! local_contract {
             "dropping a split cursor must cancel it after one candidate")?;
         events.lock().unwrap().clear();
         {
-            let mut rows = plan.on(&short).observe(observe()).rows();
+            let mut rows = plan.on(&short).observe(observe()).stream();
             require(run!(rows.next()).map_err(StorageError::engine)? == Some(1),
                 "fresh read after cancellation lost its first row")?;
             require(matches!(run!(rows.next()), Err(PageError::Source(StorageError::Unsupported(_))))
@@ -202,7 +202,7 @@ macro_rules! local_contract {
         require(*events.lock().unwrap() == [("error", Some(4), 1)],
             "overflow must report one failure with the probe and prior delivery")?;
         {
-            let mut rows = plan.on(&exact).with_total().rows();
+            let mut rows = plan.on(&exact).with_total().stream();
             require(run!(rows.pull(3)).map_err(StorageError::engine)? == Some(vec![1, 4])
                 && rows.total() == Some(2) && rows.progress().seen == Some(4),
                 "exact total must count outputs and preserve candidate progress")?;

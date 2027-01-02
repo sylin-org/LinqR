@@ -243,7 +243,7 @@ let mut pages = tickets.query(|t| t.open)
     .order_by(|t| (t.points.desc(), t.id))
     .take(3)
     .select(|t| t.id)
-    .pages(2)?;
+    .chunks(2)?;
 
 assert_eq!(pages.next()?, Some(vec![3, 4]));
 assert_eq!(pages.position(), 2);
@@ -387,7 +387,7 @@ let rust = FileEntry::value(|f| f.matches("**/*.rs"));
 
 let bytes = by_path.sum(|f| f.size)?;
 let count = by_file.count()?;
-let mut changes = fs.files(root).query(&rust).changes().rows();
+let mut changes = fs.files(root).query(&rust).changes().stream();
 let next = changes.pull(1).await?;
 ```
 

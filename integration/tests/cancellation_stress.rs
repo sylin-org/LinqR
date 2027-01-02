@@ -65,12 +65,12 @@ async fn sqlite_concurrent_cancellation_recovers_cleanly() {
             let table = db.table::<StressRow>();
             match worker % 4 {
                 0 => {
-                    let mut cursor = table.order_by(|r| r.id).rows();
+                    let mut cursor = table.order_by(|r| r.id).stream();
                     let _ = cursor.next().await;
                     drop(cursor);
                 }
                 1 => {
-                    let mut pages = table.order_by(|r| r.id).pages(7).unwrap();
+                    let mut pages = table.order_by(|r| r.id).chunks(7).unwrap();
                     let _ = pages.next().await;
                     drop(pages);
                 }
@@ -133,7 +133,7 @@ async fn live_postgres_concurrent_cancellation_recovers_cleanly() {
             let tbl = db.table_named::<StressRow>(tname);
             match worker % 3 {
                 0 => {
-                    let mut cursor = tbl.order_by(|r| r.id).rows();
+                    let mut cursor = tbl.order_by(|r| r.id).stream();
                     let _ = cursor.next().await;
                     drop(cursor);
                 }
@@ -182,7 +182,7 @@ async fn live_mongodb_concurrent_cancellation_recovers_cleanly() {
             let coll = mongo.collection_named::<StressRow>(cname);
             match worker % 3 {
                 0 => {
-                    let mut cursor = coll.order_by(|r| r.id).rows();
+                    let mut cursor = coll.order_by(|r| r.id).stream();
                     let _ = cursor.next().await;
                     drop(cursor);
                 }
@@ -225,7 +225,7 @@ fn live_qdrant_concurrent_cursor_drop_recovers_cleanly() {
             std::thread::spawn(move || {
                 let coll = db.collection_named::<StressRow>(cname);
                 if worker.is_multiple_of(2) {
-                    let mut cursor = coll.order_by(|r| r.id).rows();
+                    let mut cursor = coll.order_by(|r| r.id).stream();
                     let _ = cursor.next();
                     drop(cursor);
                 } else {

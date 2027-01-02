@@ -584,13 +584,13 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
             1 => by_stage.on(feed).first().await.unwrap_err(),
             2 => by_stage.on(feed).count().await.unwrap_err(),
             3 => by_stage.on(feed).exists().await.unwrap_err(),
-            4 => match by_stage.on(feed).rows().next().await {
+            4 => match by_stage.on(feed).stream().next().await {
                 Err(PageError::Source(e)) => e,
                 _ => panic!("expected a source refusal"),
             },
             _ => match by_stage
                 .on(feed.scoped(|d| d.tenant_id == 1))
-                .rows()
+                .stream()
                 .pull(2)
                 .await
                 .unwrap_err()
@@ -626,7 +626,7 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
     assert_eq!(sql_report.progress.yielded, 3);
     assert_eq!(watched_sql.into_inner().unwrap(), expected_stages);
 
-    let mut sql_pager = by_stage.on(sqlite).with_total().rows();
+    let mut sql_pager = by_stage.on(sqlite).with_total().stream();
     let p1 = sql_pager.pull(2).await?.unwrap();
     assert_eq!(p1.len(), 2);
     assert_eq!(sql_pager.total(), Some(3));
@@ -727,7 +727,7 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
         assert_eq!(mongo_report.progress.yielded, 3);
         assert_eq!(watched_mongo.into_inner().unwrap(), expected_stages);
 
-        let mut mongo_pager = by_stage.on(async_mongo).with_total().rows();
+        let mut mongo_pager = by_stage.on(async_mongo).with_total().stream();
         let mp1 = mongo_pager.pull(2).await?.unwrap();
         assert_eq!(mp1.len(), 2);
         assert_eq!(mongo_pager.total(), Some(3));

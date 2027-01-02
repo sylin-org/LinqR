@@ -232,7 +232,7 @@ Evaluated against the four tickets, this returns `Count(2)`.
 | Named predicate | Save a `Func<T,bool>` or `Expression<Func<T,bool>>`. | `Ticket::rule(\|t\| ..)` returns a composable `Rule<T>` (`&`, `\|`, `!`); `q!(T => \|x, arg: V\| ..)` builds a function that builds a rule per argument. |
 | Reuse a complete query | `IQueryable<T>` retains its source; compiled queries cache shapes. | `T::plan()` describes stages without a source. `plan.on(source)` binds it to any compatible collection, database `Dataset`, or `Feed`. |
 | Scope & govern a source | Compose a prefiltered source or EF Core model-level query filters. | `.scoped(..)` restricts rows before user stages. `.under(&permit)` also restricts how a query filters, sorts, and projects columns (including veiling). |
-| Unified execution & streaming | Sync `Enumerable`, `IAsyncEnumerable` / `AsAsyncEnumerable()`, and EF Core `*Async` methods. | Collections return a `Result`. Async stores return a future. `.rows()` and `.pages(n)` stream incrementally. |
+| Unified execution & streaming | Sync `Enumerable`, `IAsyncEnumerable` / `AsAsyncEnumerable()`, and EF Core `*Async` methods. | Collections return a `Result`. Async stores return a future. `.stream()` and `.chunks(n)` stream incrementally. |
 
 ## Sequence operators
 

@@ -164,7 +164,7 @@ pub mod prelude {
     #[cfg(feature = "router")]
     #[cfg_attr(docsrs, doc(cfg(feature = "router")))]
     pub use crate::router::{Router, SubId};
-    pub use crate::rows::{AsyncForEach, ForEach, PageError, Pages, Rows, RowsExt};
+    pub use crate::rows::{AsyncForEach, Chunks, ChunksExt, ForEach, PageError, Rows, RowsExt};
     pub use crate::scoped::{ScopeExt, Scoped, Under};
     pub use crate::seam::{SeamError, locally};
     pub use crate::seek::{Cursor, SeekError, SeekPage};
@@ -209,8 +209,8 @@ pub use query::{
 };
 pub use question::{Cardinality, Question};
 pub use rows::{
-    AsyncCursor, AsyncForEach, ForEach, PageError, Pages, ReadyCursor, RowSource, Rows, RowsExt,
-    SyncCursor, SyncRowSource,
+    AsyncCursor, AsyncForEach, Chunks, ChunksExt, ForEach, PageError, ReadyCursor, RowSource, Rows,
+    RowsExt, SyncCursor, SyncRowSource,
 };
 pub use scoped::{ScopeExt, Scoped, Under};
 pub use seek::{Cursor, SeekError, SeekPage};

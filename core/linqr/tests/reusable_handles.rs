@@ -131,8 +131,8 @@ fn row_scopeted_and_guarded_handles_are_reusable_without_borrows_and_seal_scopes
     assert_eq!(high_invoices.count().unwrap(), 1);
     assert_eq!(tenant_invoices.count().unwrap(), 2);
 
-    // Cursor streaming (`rows()`) does NOT consume `tenant_invoices`!
-    let mut cursor = tenant_invoices.order_by(|i| i.id).rows();
+    // Cursor streaming (`stream()`) does NOT consume `tenant_invoices`!
+    let mut cursor = tenant_invoices.order_by(|i| i.id).stream();
     assert_eq!(cursor.next().unwrap().unwrap().id, 1);
     drop(cursor);
     assert_eq!(tenant_invoices.find(2).unwrap().unwrap().id, 2);

@@ -243,14 +243,14 @@ fn btree_point_get_multi_point_and_composite_key_range_avoid_full_scans() {
     assert_eq!(db.scan_stats().entries_read, 1);
 
     db.reset_scan_stats();
-    let mut cursor = tbl.query(|e| e.seq >= -5).select(|e| e.seq).rows();
+    let mut cursor = tbl.query(|e| e.seq >= -5).select(|e| e.seq).stream();
     assert_eq!(cursor.next().unwrap(), Some(-5));
     assert_eq!(cursor.total(), None);
     drop(cursor);
     assert_eq!(db.scan_stats().entries_read, 1);
 
     db.reset_scan_stats();
-    let mut exact = tbl.take(3).select(|e| e.seq).with_total().rows();
+    let mut exact = tbl.take(3).select(|e| e.seq).with_total().stream();
     assert_eq!(exact.next().unwrap(), Some(-5));
     assert_eq!(exact.total(), Some(3));
     assert_eq!(db.scan_stats().entries_read, 3);

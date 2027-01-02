@@ -199,16 +199,16 @@ fn scope_and_page_share_one_demand() {
     let rows = vec![Row { id: 1, x: 2, y: 1 }, Row { id: 2, x: 1, y: 0 }];
     let scoped = rows.scoped(|r| r.x / r.y > 0);
     let ids = Row::plan().select(|r| r.id);
-    let mut pages = ids.on(&scoped).rows();
+    let mut pages = ids.on(&scoped).stream();
     assert_eq!(pages.pull(1).unwrap(), Some(vec![1]));
     assert!(matches!(
         pages.pull(1),
         Err(PageError::Source(EvalError::DivisionByZero))
     ));
     drop(pages);
-    assert_eq!(ids.on(&scoped).take(0).rows().pull(1).unwrap(), None);
+    assert_eq!(ids.on(&scoped).take(0).stream().pull(1).unwrap(), None);
     assert_eq!(
-        ids.on(&scoped).take(1).rows().pull(3).unwrap(),
+        ids.on(&scoped).take(1).stream().pull(3).unwrap(),
         Some(vec![1])
     );
 }

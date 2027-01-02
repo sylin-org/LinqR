@@ -31,11 +31,11 @@ SQLite computes the count inside the database and returns one integer. See [Insp
 
 ## Streaming rows with a cursor
 
-Read matches one at a time with `rows()`. Order by ID to get ticket 41 before 43.
+Read matches one at a time with `stream()`. Order by ID to get ticket 41 before 43.
 
 <!-- example: wiki_cursor -->
 ```rust
-let mut rows = table.query(waiting.test()).order_by(|t| t.id).rows();
+let mut rows = table.query(waiting.test()).order_by(|t| t.id).stream();
 while let Some(ticket) = rows.next().await? {
     println!("Waiting: {}", ticket.id);
 }
@@ -84,7 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     db.insert(&tickets)?;
     let stored = table.ask(&reviews).await?;
 
-    let mut rows = table.query(waiting.test()).order_by(|t| t.id).rows();
+    let mut rows = table.query(waiting.test()).order_by(|t| t.id).stream();
     while let Some(ticket) = rows.next().await? {
         println!("Waiting: {}", ticket.id);
     }

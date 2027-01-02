@@ -550,7 +550,7 @@ fn layered_permits_keep_user_fields_scopes_and_presentation_separate() {
     }
     assert_eq!((&restricted).count().unwrap(), 2);
     assert_eq!(
-        (&restricted).select(|r| r.id).rows().next().unwrap(),
+        (&restricted).select(|r| r.id).stream().next().unwrap(),
         Some(2)
     );
     let narrowed = permit.and(&Permit::from(Row::rule(|r| r.id > 2)));
@@ -589,7 +589,7 @@ fn layered_permits_keep_user_fields_scopes_and_presentation_separate() {
     let wrapped = source().under(&permit);
     assert_eq!(wrapped.sum(|r| r.id).unwrap(), 5);
     let narrow = source().under(&second);
-    assert!(narrow.select(|r| r.id).rows().pull(1).unwrap().is_none());
+    assert!(narrow.select(|r| r.id).stream().pull(1).unwrap().is_none());
     let forbidden = WireQuery::try_from(json!({
         "select":["name"], "filter":{"field":"hidden","op":"eq","value":false}
     }))

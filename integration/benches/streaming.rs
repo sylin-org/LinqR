@@ -27,7 +27,7 @@ fn run(count: usize, width: usize, sites: usize, early: bool) {
             let base = LIVE.load(Relaxed);
             PEAK.store(base, Relaxed);
             let start = Instant::now();
-            let mut rows = $query.rows();
+            let mut rows = $query.stream();
             let first = rows.next().unwrap().unwrap();
             let first_us = start.elapsed().as_micros();
             let first_reads = input.reads() - before;

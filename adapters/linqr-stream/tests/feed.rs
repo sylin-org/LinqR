@@ -114,10 +114,10 @@ fn a_page_does_not_prefetch_and_an_unopened_consumer_does_not_poll() {
     );
     assert_eq!(observed.load(Ordering::Relaxed), 0);
     assert!(matches!(
-        ids.on(arrivals()).pages(0),
+        ids.on(arrivals()).chunks(0),
         Err(PageError::ZeroSize)
     ));
-    let mut pages = ids.on(arrivals()).pages(2).unwrap();
+    let mut pages = ids.on(arrivals()).chunks(2).unwrap();
     assert_eq!(reads.load(Ordering::Relaxed), 0);
     assert_eq!(
         pages.next().now_or_never().unwrap().unwrap(),
@@ -226,7 +226,7 @@ fn capture_refusal_never_opens_or_polls_a_feed() {
     let mut rows = Feed::new(never_poll())
         .query(plan.test())
         .observe(mon)
-        .rows();
+        .stream();
     assert_eq!(
         rows.next().now_or_never().unwrap(),
         Err(linqr::PageError::Source(refused.clone()))
@@ -236,7 +236,7 @@ fn capture_refusal_never_opens_or_polls_a_feed() {
     let mut pages = Feed::new(never_poll())
         .query(plan.test())
         .select(|event| event.id)
-        .pages(1)
+        .chunks(1)
         .unwrap();
     assert!(matches!(
         pages.next().now_or_never().unwrap(),
@@ -365,7 +365,7 @@ fn dropping_a_pending_cursor_disconnects_a_live_sender_and_cancels_monitor() {
         let mut rows = Feed::new(rx)
             .take(1)
             .observe(Monitor::new().on_cancel(|_| canceled = true))
-            .rows();
+            .stream();
         let mut run = Box::pin(rows.next());
         assert!(
             run.as_mut()
@@ -432,7 +432,7 @@ fn evaluation_error_disconnects_a_live_sender() {
     let mut rows = Feed::new(rx)
         .select(q!(|reading| reading.value))
         .observe(Monitor::new().on_item(|_, _| panic!("invalid data reached the callback")))
-        .rows();
+        .stream();
     assert!(matches!(
         rows.next().now_or_never(),
         Some(Err(linqr::PageError::Source(FeedError::Evaluation(
@@ -718,11 +718,11 @@ fn feed_supports_scoped_async_terminals_sums_and_micro_batch_paging() {
             .unwrap()
     );
 
-    // 3. Live stream micro-batch `.pages(2)`:
+    // 3. Live stream micro-batch `.chunks(2)`:
     let mut pages = Feed::new(make_stream())
         .scoped(|e| e.tenant == 42)
         .select(|e| (e.id, e.amount))
-        .pages(2)
+        .chunks(2)
         .unwrap();
     assert_eq!(
         pages.next().now_or_never().unwrap().unwrap(),
@@ -864,7 +864,7 @@ fn distinct_and_joins_refuse_without_polling_upstream() {
     let mut distinct_pages = Feed::new(counted_left())
         .select(|r| r.id)
         .distinct()
-        .pages(4)
+        .chunks(4)
         .unwrap();
     assert_eq!(
         distinct_pages.next().now_or_never().unwrap(),
@@ -988,7 +988,7 @@ fn distinct_and_joins_refuse_without_polling_upstream() {
             .unwrap(),
         Err(FeedError::UnsupportedJoin)
     );
-    let mut joined_pages = make_joined().pages(4).unwrap();
+    let mut joined_pages = make_joined().chunks(4).unwrap();
     assert_eq!(
         joined_pages.next().now_or_never().unwrap(),
         Err(PageError::Source(FeedError::UnsupportedJoin))
@@ -1057,7 +1057,7 @@ fn distinct_and_joins_refuse_without_polling_upstream() {
             .unwrap(),
         Err(FeedError::UnsupportedJoin)
     );
-    let mut rel_pages = make_without().pages(4).unwrap();
+    let mut rel_pages = make_without().chunks(4).unwrap();
     assert_eq!(
         rel_pages.next().now_or_never().unwrap(),
         Err(PageError::Source(FeedError::UnsupportedJoin))
@@ -1408,14 +1408,14 @@ fn dropping_waits_preserves_filtered_input_and_partial_pages() {
     let mut rows = Feed::new(input)
         .query(|e| e.visible)
         .select(|e| e.id)
-        .rows();
+        .stream();
     assert!(rows.next().now_or_never().is_none());
     assert_eq!(rows.next().now_or_never(), Some(Ok(Some(65))));
     assert_eq!(rows.next().now_or_never(), Some(Ok(None)));
     assert_eq!(rows.report().unwrap().progress.seen, Some(65));
 
     let (mut tx, rx) = mpsc::channel::<Event>(4);
-    let mut rows = Feed::new(rx).select(|e| e.id).rows();
+    let mut rows = Feed::new(rx).select(|e| e.id).stream();
     for id in 1..=3 {
         tx.try_send(Event { id, visible: true }).unwrap();
     }

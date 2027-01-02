@@ -820,7 +820,7 @@ fn detached_grouped_plan_supports_post_group_having_window_watch_paging_and_comp
     assert_eq!(watched, vec![800, 640, 310]);
     assert_eq!(report.progress.yielded, 3);
 
-    let mut pager = leaderboard.on(slice).rows();
+    let mut pager = leaderboard.on(slice).stream();
     let page1 = pager.pull(2).unwrap().unwrap();
     let page2 = pager.pull(2).unwrap().unwrap();
     assert_eq!(page1.len(), 2);

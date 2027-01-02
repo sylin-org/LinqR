@@ -152,7 +152,7 @@ async fn one_ordered_plan_pulls_the_same_pages_from_vec_and_databases() -> anyho
         .take(3)
         .select(|a| a.id);
     let data = articles();
-    let mut local = plan.on(&data).rows();
+    let mut local = plan.on(&data).stream();
     let first = local.pull(1)?;
     let rest = local.pull(4)?;
     assert_eq!(
@@ -167,7 +167,7 @@ async fn one_ordered_plan_pulls_the_same_pages_from_vec_and_databases() -> anyho
     let sqlite_db = Sqlite::in_memory()?;
     let sql = sqlite_db.create_table::<NewsArticle>()?;
     sqlite_db.insert(&data)?;
-    let mut cursor = plan.on(&sql).with_total().rows();
+    let mut cursor = plan.on(&sql).with_total().stream();
     assert_eq!((cursor.position(), cursor.total()), (0, None));
     assert_eq!(cursor.pull(1).await?, first);
     assert_eq!(
@@ -186,7 +186,7 @@ async fn one_ordered_plan_pulls_the_same_pages_from_vec_and_databases() -> anyho
         let uri = live::discover_uri().expect("scratch database is available");
         let mongo_db = Mongo::connect(&uri, db.name()).await?;
         let mongo = mongo_db.collection_named::<NewsArticle>(scratch.0.name());
-        let mut cursor = plan.on(&mongo).with_total().rows();
+        let mut cursor = plan.on(&mongo).with_total().stream();
         assert_eq!(cursor.pull(1).await?, first);
         assert_eq!(cursor.pull(4).await?, rest);
         assert_eq!(cursor.pull(1).await?, None);
@@ -260,7 +260,7 @@ async fn interrupted_pull_preserves_buffer_and_drop_releases_the_cursor() {
 
     let dropped = Arc::new(AtomicBool::new(false));
     let plan = NewsArticle::plan().select(|a| a.id);
-    let mut rows = plan.on(HangingSource(dropped.clone())).rows();
+    let mut rows = plan.on(HangingSource(dropped.clone())).stream();
     let mut pull = Box::pin(rows.pull(2));
     assert_eq!(futures_util::poll!(&mut pull), Poll::Pending);
     drop(pull);

@@ -185,7 +185,7 @@ index in a new plan can silently read a different column of the same type.
 - `StreamingStages::new` and `StreamingSelection::from_logical` report the first
   `StreamBarrier`. A finite source can buffer for a sort, group or distinct.
   A live source can return a specific unsupported operation before polling.
-  Collect with the same cursor as `.rows()` so an output decode failure surfaces
+  Collect with the same cursor as `.stream()` so an output decode failure surfaces
   before a later input error or a pending read.
 - A streaming adapter can feed selected source rows to `MeasureFold::push_row`.
   Use `snapshot()` for a running answer and `finish()` for a final answer.
@@ -297,8 +297,8 @@ The expected count is 1: the first block applies the tenant filter, sort, and tw
 ## Pull cursors and monitoring
 
 If you supply your own execution, implement `open_cursor_sync` on `SyncDriver` (`SyncCursor`) or `open_cursor_async` on `AsyncDriver`
-(`AsyncCursor`). `linqr-store` wires `Dataset<D, T>` into `linqr::rows::RowSource`, so `.rows()`
-and `.pages(n)` work automatically with `Monitor` hooks (`on_start`, `on_item`, `on_progress`,
+(`AsyncCursor`). `linqr-store` wires `Dataset<D, T>` into `linqr::rows::RowSource`, so `.stream()`
+and `.chunks(n)` work automatically with `Monitor` hooks (`on_start`, `on_item`, `on_progress`,
 `on_percent`, `on_finish`, `on_error`, `on_cancel`) and resumable `pull` waits. Dropping the `try_for_each` future cancels its traversal.
 
 ## Mandatory certification baseline
@@ -314,7 +314,7 @@ and `.pages(n)` work automatically with `Monitor` hooks (`on_start`, `on_item`, 
 
 Certification requires every baseline tag to verify and every executed case to avoid failure across
 all capabilities. Store fixtures run typed queries through `all()`, then check
-the order and contents of `rows()` and `with_total().rows()` after cancelling an
+the order and contents of `stream()` and `with_total().stream()` after cancelling an
 earlier read. A counted cursor must report the window length. The suite checks
 each scoped `explain()` step and injects deliberate leaks to verify the check.
 Set `SIGNED_STORAGE = true` when the engine must return `StorageError::Value`

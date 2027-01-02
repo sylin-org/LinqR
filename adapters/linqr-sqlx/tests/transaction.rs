@@ -574,7 +574,7 @@ async fn sqlx_sqlite_pool_and_tx_participate_in_uncommitted_transactions() -> an
             .order_by(|o| o.id)
             .select(|o| o.id)
             .with_total()
-            .pages(1)?;
+            .chunks(1)?;
         assert_eq!(pages.next().await?.unwrap(), vec![1]);
         assert_eq!(pages.total(), Some(2));
         assert_eq!(pages.next().await?.unwrap(), vec![2]);
@@ -727,7 +727,7 @@ async fn postgres_tx_participates_in_uncommitted_transactions() -> anyhow::Resul
             .select(|o| o.id)
             .observe(mon)
             .with_total()
-            .pages(1)?;
+            .chunks(1)?;
         assert_eq!(pages.next().await?.unwrap(), vec![1]);
         assert_eq!(*start_total.lock().unwrap(), Some(2));
         assert_eq!(pages.total(), Some(2));

@@ -81,7 +81,7 @@ async fn buffered_questions_match_the_same_inventory_in_memory() {
     assert_eq!(selected.on(&files).exists().unwrap(), !expected.is_empty());
     assert_eq!(selected.on(&files).exactly(1).unwrap(), expected.len() == 1);
     assert_eq!(
-        selected.on(&files).rows().pull(9).unwrap().unwrap(),
+        selected.on(&files).stream().pull(9).unwrap().unwrap(),
         expected
     );
     let grouped = FileEntry::plan()
@@ -225,13 +225,13 @@ async fn finite_barriers_progress_and_pages() {
         .unwrap();
     assert_eq!(groups, [(1, 1, 3), (2, 1, 5), (3, 1, 1)]);
 
-    let mut rows = query().order_by(|f| f.depth).rows();
+    let mut rows = query().order_by(|f| f.depth).stream();
     assert_eq!(rows.pull(2).unwrap().unwrap().len(), 2);
     assert_eq!(rows.total(), Some(3));
     assert_eq!(rows.pull(2).unwrap().unwrap().len(), 1);
     assert_eq!(rows.percent(), Some(100));
 
-    let mut pages = query().pages(2).unwrap();
+    let mut pages = query().chunks(2).unwrap();
     assert_eq!(pages.next().unwrap().unwrap().len(), 2);
     assert_eq!(pages.total(), None);
 
@@ -276,7 +276,7 @@ async fn errors_are_not_exhaustion_and_unsupported_views_fail_before_open() {
             .is_err()
     );
     assert!(fs.files(&missing).sum(|f| f.size).is_err());
-    assert!(fs.files(&missing).rows().next().is_err());
+    assert!(fs.files(&missing).stream().next().is_err());
 
     let mut opened = false;
     assert!(matches!(
@@ -288,7 +288,7 @@ async fn errors_are_not_exhaustion_and_unsupported_views_fail_before_open() {
         Err(FeedError::Input(std::io::ErrorKind::NotFound, _))
     ));
     assert!(!opened);
-    assert!(fs.files(&missing).rows().pull(1).is_err());
+    assert!(fs.files(&missing).stream().pull(1).is_err());
     assert!(matches!(
         fs.files(&missing)
             .take(5)
@@ -396,7 +396,7 @@ async fn initial_rows_are_additions_and_event_streams_are_queryable() {
     .unwrap()
     .unwrap();
     assert_eq!(events, [3, 5]);
-    let mut pages = feed().pages(1).unwrap();
+    let mut pages = feed().chunks(1).unwrap();
     let first = timeout(Duration::from_secs(5), pages.next())
         .await
         .unwrap()
@@ -573,7 +573,7 @@ fn file_terminals_observe_the_same_window_as_the_inventory() {
         let p = plan.select(|f| f.size);
         let expected = p.on(&rows).all().map_err(FeedError::Evaluation);
         assert_eq!(p.on(&entries).all(), expected);
-        let page = p.on(&entries).rows().pull(rows.len() + 1);
+        let page = p.on(&entries).stream().pull(rows.len() + 1);
         assert_eq!(
             page.map(Option::unwrap_or_default),
             expected.map_err(PageError::Source)
@@ -639,14 +639,14 @@ fn a_file_dated_outside_the_nanosecond_range_is_listed_without_a_time() {
 fn exact_totals_count_selected_files_on_each_handle() {
     let dir = tree();
     let files = fs.files(dir.path());
-    let mut rows = (&files).query(|f| f.matches("**/*.rs")).with_total().rows();
+    let mut rows = (&files).query(|f| f.matches("**/*.rs")).with_total().stream();
     assert!(rows.next().unwrap().is_some());
     assert_eq!(rows.total(), Some(3));
     let scoped = (&files).under(&FileEntry::rule(|f| f.size > 1));
     let mut selected = (&scoped)
         .query(|f| f.matches("**/*.rs"))
         .with_total()
-        .rows();
+        .stream();
     assert!(selected.next().unwrap().is_some());
     assert_eq!(selected.total(), Some(2));
 }

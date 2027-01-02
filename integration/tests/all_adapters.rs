@@ -680,7 +680,7 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
             .group_by(|row| row.0)
             .select(|g| (g.key(), g.count(), g.1.sum()))
             .order_by(|r| r.0)
-            .rows();
+            .stream();
         assert_eq!(
             pages.pull(2).await.unwrap(),
             Some(expected_tier_rollup[..2].to_vec())

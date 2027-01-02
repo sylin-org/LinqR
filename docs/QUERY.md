@@ -10,7 +10,7 @@ Stages run in the order you write them. Use `query` to filter rows. Write the co
 
 A terminal asks for an answer. Use `.count()?` on a collection or synchronous
 store and `.count().await?` on an asynchronous source. Choose `.all()` to
-materialize rows, `.first()` for an optional first match or `.rows()` for a
+materialize rows, `.first()` for an optional first match or `.stream()` for a
 cursor. Directly awaiting an asynchronous bound query materializes the same
 answer as `.all().await`. Building the query does no work at the source.
 
@@ -259,7 +259,7 @@ determines whether a read returns immediately or needs `.await`.
 | Visit each item | `query.for_each(show)?` | `query.for_each(show).await?` |
 | Stop on a failed write | `query.try_for_each(save)?` | `query.try_for_each(save).await?` |
 
-Create `rows` with `query.rows()` or `pages` with `query.pages(n)?`. Each owns
+Create `rows` with `query.stream()` or `pages` with `query.chunks(n)?`. Each owns
 a single traversal. A zero page size fails before the source opens. No page
 reads ahead to discover whether another page exists. To resume across requests
 without retaining a traversal, use [`seek_after`](#order-windows-and-keyset-pagination).
@@ -268,7 +268,7 @@ This loop passes batches from `ranked` to `render` until exhaustion (a `take` on
 
 <!-- example: draw -->
 ```rust
-let mut pages = ranked.rows();
+let mut pages = ranked.stream();
 while let Some(page) = pages.pull(20).await? {
     render(page);
 }
@@ -644,7 +644,7 @@ supplies the parent role even when both inputs have the same row type.
 
 Use `.measure()` before a terminal to receive `(answer, report)`.
 Use `.observe(monitor)` for the same report with item or lifecycle callbacks.
-Use `query.observe(monitor).rows()` or `query.observe(monitor).pages(n)?` to
+Use `query.observe(monitor).stream()` or `query.observe(monitor).chunks(n)?` to
 observe a traversal. For a progress callback alone, use `query.on_progress(render)`.
 A monitor without item callbacks can observe different answer types across runs.
 Plans contain no callbacks.
@@ -750,7 +750,7 @@ restrictions. `Permit::new(rule, guard, context)` owns both. Repeated grants
 intersect, and `permit.and(&extra)` combines them before binding.
 
 A column guard preserves the known length of a collection. A row rule hides
-the input total. Collected results report the in-scope count, while `rows()`
+the input total. Collected results report the in-scope count, while `stream()`
 leaves `Progress::seen` unset on scoped collections. `permit.matches(&rule, &row)`
 checks column access and skips the caller predicate on excluded rows.
 

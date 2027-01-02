@@ -103,7 +103,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let before = input.reads();
     {
+        #[cfg(feature = "legacy-traversal")]
         let mut rows = external.select(|s| s.id).rows();
+        #[cfg(not(feature = "legacy-traversal"))]
+        let mut rows = external.select(|s| s.id).stream();
         assert_eq!(rows.next()?, Some(1));
     }
     assert_eq!(input.open_readers(), 0);

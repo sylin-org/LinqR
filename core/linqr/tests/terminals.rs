@@ -204,7 +204,7 @@ fn report_and_reusable_lifecycle_monitor_track_success_error_and_cancel() {
                     .on_finish(|_| finish_called = true)
                     .on_error(|_, _| error_called = true),
             )
-            .rows();
+            .stream();
         assert_eq!(cursor.next().unwrap().unwrap().id, 10);
         assert_eq!(cursor.next().unwrap().unwrap().id, 20);
         assert_eq!(cursor.position(), 2);
@@ -217,7 +217,7 @@ fn report_and_reusable_lifecycle_monitor_track_success_error_and_cancel() {
 #[test]
 fn rows_pages_and_callbacks_share_delivery() -> Result<(), Box<dyn std::error::Error>> {
     let items = sample_items();
-    let mut rows = items.order_by(|i| i.id).rows();
+    let mut rows = items.order_by(|i| i.id).stream();
     let mut ids = Vec::new();
     while let Some(item) = rows.next()? {
         ids.push(item.id);
@@ -225,7 +225,7 @@ fn rows_pages_and_callbacks_share_delivery() -> Result<(), Box<dyn std::error::E
     assert!(rows.report().is_some());
     assert_eq!(ids, [10, 20, 30, 42, 50]);
 
-    let mut pages = items.order_by(|i| i.id).pages(3)?;
+    let mut pages = items.order_by(|i| i.id).chunks(3)?;
     for expected in ids.chunks(3) {
         let page = pages.next()?.unwrap();
         assert_eq!(page.iter().map(|i| i.id).collect::<Vec<_>>(), expected);
@@ -567,10 +567,10 @@ fn first_respects_the_source_and_its_rules() -> Result<(), EvalError> {
 fn requested_memory_totals_count_the_selection_and_groups_know_their_size() {
     let items = sample_items();
     let active = items.iter().filter(|i| i.active).count() as u64;
-    let mut plain = items.query(|i| i.active).rows();
+    let mut plain = items.query(|i| i.active).stream();
     assert!(plain.next().unwrap().is_some());
     assert_eq!(plain.total(), None);
-    let mut rows = items.query(|i| i.active).with_total().rows();
+    let mut rows = items.query(|i| i.active).with_total().stream();
     assert!(rows.next().unwrap().is_some());
     assert_eq!(rows.total(), Some(active));
     let mut owned = items
@@ -580,16 +580,16 @@ fn requested_memory_totals_count_the_selection_and_groups_know_their_size() {
         .skip(1)
         .select(|i| i.id)
         .with_total()
-        .rows();
+        .stream();
     assert_eq!(owned.pull(100).unwrap().unwrap().len() as u64, active - 1);
     assert_eq!(owned.total(), Some(active - 1));
     let mut grouped = items
         .group_by(|i| i.active)
         .select(|g| (g.key(), g.count()))
-        .rows();
+        .stream();
     assert!(grouped.next().unwrap().is_some());
     assert_eq!(grouped.total(), Some(2));
-    let mut empty = items.query(|i| i.id == 999).with_total().rows();
+    let mut empty = items.query(|i| i.id == 999).with_total().stream();
     assert_eq!(empty.next().unwrap(), None);
     assert_eq!(empty.total(), Some(0));
 }

@@ -434,7 +434,7 @@ async fn live_pg_database_supports_row_scopes_joins_semi_joins_grouping_rows_and
                 .on_cancel(|p| events.lock().unwrap().push(("cancel", p.yielded))),
         )
         .with_total()
-        .pages(1)?;
+        .chunks(1)?;
     let p1 = pages.next().await?.unwrap();
     assert_eq!(p1, vec![1]);
     assert_eq!(pages.total(), Some(2));
@@ -818,7 +818,7 @@ async fn cancelling_before_startup_releases_the_pool_waiter() -> anyhow::Result<
                 .on_start(|_| events.lock().unwrap().push(("start", 0)))
                 .on_cancel(|p| events.lock().unwrap().push(("cancel", p.yielded))),
         )
-        .rows();
+        .stream();
     assert!(timeout(deadline, blocked.pull(1)).await.is_err());
     drop(blocked);
     assert_eq!(events.into_inner().unwrap(), [("start", 0), ("cancel", 0)]);
@@ -830,7 +830,7 @@ async fn cancelling_before_startup_releases_the_pool_waiter() -> anyhow::Result<
     tokio::task::yield_now().await;
     drop(held);
     // The pool serves existing waiters first. The first successful read must be #1.
-    let mut pages = jobs.select(|j| j.id).with_total().pages(1)?;
+    let mut pages = jobs.select(|j| j.id).with_total().chunks(1)?;
     assert_eq!(pages.next().await?, Some(vec![1]));
     assert_eq!(pages.total(), Some(1));
     Ok(())
@@ -882,7 +882,7 @@ async fn integer_arithmetic_and_checked_projection_use_the_logical_input() -> an
         .order_by(|l| (l.n, l.id))
         .take(1)
         .select(|l| l.n + 1);
-    let mut pages = p.on(lines).with_total().pages(1)?;
+    let mut pages = p.on(lines).with_total().chunks(1)?;
     assert_eq!(pages.next().await?, Some(vec![0]));
     assert_eq!(pages.total(), Some(1));
     drop(pages);

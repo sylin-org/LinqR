@@ -132,28 +132,28 @@ async fn short_stage_sequences_preserve_results_and_first_error() -> anyhow::Res
                 // One page bigger than the input drains every possible answer.
                 let size = rows.len() + 1;
                 assert_eq!(
-                    drain(p.on(&rows).rows().pull(size)),
+                    drain(p.on(&rows).stream().pull(size)),
                     expected,
                     "Vec cursor {p}"
                 );
                 assert_eq!(
-                    evaluated(drain(p.on(sql).rows().pull(size).await)),
+                    evaluated(drain(p.on(sql).stream().pull(size).await)),
                     expected,
                     "SQLite cursor {p}"
                 );
                 assert_eq!(
-                    evaluated(drain(p.on(docs).rows().pull(size))),
+                    evaluated(drain(p.on(docs).stream().pull(size))),
                     expected,
                     "JsonDoc cursor {p}"
                 );
                 // A single branch isolates post-join stages from join cardinality.
                 assert_eq!(
-                    drain(p.on(locally((&rows, docs), 10).0).rows().pull(size)).map_err(seam_eval),
+                    drain(p.on(locally((&rows, docs), 10).0).stream().pull(size)).map_err(seam_eval),
                     expected,
                     "sync seam cursor {p}"
                 );
                 assert_eq!(
-                    drain(p.on(locally((&rows, sql), 10).0).rows().pull(size).await)
+                    drain(p.on(locally((&rows, sql), 10).0).stream().pull(size).await)
                         .map_err(seam_eval),
                     expected,
                     "async seam cursor {p}"
@@ -168,7 +168,7 @@ async fn short_stage_sequences_preserve_results_and_first_error() -> anyhow::Res
                     expected.clone().map_err(FeedError::Evaluation)
                 };
                 assert_eq!(
-                    drain(p.on(feed()).rows().pull(size).await),
+                    drain(p.on(feed()).stream().pull(size).await),
                     stream_result,
                     "Feed cursor {p}"
                 );
