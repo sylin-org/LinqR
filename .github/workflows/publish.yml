@@ -1,0 +1,54 @@
+name: Publish LinqR
+on:
+  push:
+    tags: ['v*']
+  workflow_run:
+    workflows: [LinqR]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  release:
+    if: >-
+      github.repository == 'sylin-org/LinqR' &&
+      ((github.event_name == 'push' && !github.event.deleted) ||
+       (github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.gate.outputs.tag }}
+      commit: ${{ steps.gate.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+      - name: Match the version tag to verified main
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/release_gate.py
+
+  crates:
+    needs: release
+    if: needs.release.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    concurrency: crates-io
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release.outputs.commit }}
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - run: rustup override set 1.100.1
+      - name: Publish verified crates in dependency order
+        run: python3 -B .github/publish.py
+        env:
+          RELEASE_REF: ${{ needs.release.outputs.tag }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

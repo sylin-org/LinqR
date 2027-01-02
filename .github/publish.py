@@ -9,6 +9,8 @@ import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from release_gate import head, tag_matches
+
 
 def release_order(packages):
     public = {p["name"]: p for p in packages if p["publish"] == ["crates-io"]}
@@ -83,8 +85,11 @@ def main():
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]))
     ordered = release_order(meta["packages"])
     print("Release order:", ", ".join(ordered), flush=True)
-    if not token or any(os.environ.get("GITHUB_REF") != f"refs/tags/v{v}" for v in ordered.values()):
+    tag = os.environ.get("RELEASE_REF")
+    if not token or not tag or any(tag != f"refs/tags/v{v}" for v in ordered.values()):
         raise SystemExit("Expected a matching version tag and registry token")
+    if not tag_matches(tag, head()):
+        raise SystemExit("Release tag no longer matches this commit")
     throttled = False
     for name, version in ordered.items():
         status = registry_status(name, version, Path(meta["target_directory"]))

@@ -172,6 +172,16 @@ bridge can use `linqr` directly. The core is what the project is measured by.
 
 ## Before you finish
 
+Run focused regression tests for the change. Check formatting and lint the affected
+Rust crates. Include the relevant adapter tests for provider changes. For workflow
+changes, check the affected scripts and lint the workflow files.
+
+Use the full command list below when requested or when reproducing the complete
+CI run locally. Otherwise let CI cover the matrix on pull requests and `main`.
+Reuse results for the same commit when releasing.
+
+### Full verification reference
+
 Run the checks from the repository root. For live tests, set `LINQR_TEST_POSTGRES_URI`,
 `LINQR_TEST_MONGODB_URI`, `LINQR_TEST_PGVECTOR_URI` and `LINQR_TEST_QDRANT_URI`
 to disposable services. The pgvector database must allow the `vector` extension.

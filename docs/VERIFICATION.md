@@ -45,6 +45,12 @@ agree with ordinary Rust. Translating a plan must preserve its results and
 observable errors. A database adapter must match that behavior for every
 [capability it claims](PROVIDERS.md#conformance-matrix).
 
+### Full verification reference
+
+Choose focused checks for local changes. CI runs the full matrix on pull
+requests and pushes to `main`. [Release verification](../CONTRIBUTING.md#release-verification)
+reuses the successful `main` run for the tagged commit.
+
 Run the checks from the repository root. For live tests, set `LINQR_TEST_POSTGRES_URI`,
 `LINQR_TEST_MONGODB_URI`, `LINQR_TEST_PGVECTOR_URI` and `LINQR_TEST_QDRANT_URI`
 to disposable services. The pgvector database must allow the `vector` extension.

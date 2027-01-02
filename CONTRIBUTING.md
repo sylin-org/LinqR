@@ -10,6 +10,12 @@ Keep logs, probes, and disposable datasets inside a dedicated subdirectory of `t
 
 ## Running verification locally
 
+Start with the regression tests for your change, formatting and linting for
+affected crates, and any relevant adapter tests. The commands below reproduce
+the full verification matrix. CI runs it on pull requests and pushes to `main`.
+New pull request commits cancel outdated checks for that pull request.
+Use **Run workflow** on LinqR for an optional check of another branch.
+
 Run the checks from the repository root. For live tests, set `LINQR_TEST_POSTGRES_URI`,
 `LINQR_TEST_MONGODB_URI`, `LINQR_TEST_PGVECTOR_URI` and `LINQR_TEST_QDRANT_URI`
 to disposable services. The pgvector database must allow the `vector` extension.
@@ -109,6 +115,14 @@ minimum Rust version. Run `python -B .github/check_guidance.py` to compare
 the table with Cargo metadata.
 
 ## Release verification
+
+Push the release commit to `main` and tag that same commit `v<workspace version>`.
+The [publication workflow](.github/workflows/publish.yml) checks for both the
+tag and a successful LinqR push run on `main` at that exact commit. Either can
+arrive first. The wiki and crates share the same verification run. A standalone
+`dev` push or tag does not start another test matrix.
+
+For changes to the release checks, run `python -B .github/test_release_gate.py`.
 
 Run `python -B .github/check_packages.py` from a clean checkout (or with `--allow-dirty` locally). It verifies direct runtime dependencies of `linqr` and `linqr-store`, runs `cargo publish --dry-run` in a temporary directory under `target/`, compares both license files in every crate archive against the repository root, verifies that the packaged `linqr` skill matches [`skills/linqr/`](skills/linqr/SKILL.md) byte-for-byte, and cleans up its temporary build directory on exit.
 
