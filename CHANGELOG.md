@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.3
+
+- Clone a bound query when its input and delivery handles support cloning. Each branch runs separately and retains its source restrictions.
+- Await an asynchronous bound query directly to collect the same answer as `.all().await`. Inspect a stored handle with `source()` and apply source-defined choices with `refine(choice)`, including through consuming permit wrappers.
+- Dispatch a single key or a batch with `linqr::lookup::KeyRequest`. Borrowed byte slices, composite keys and batches of borrowed text reuse `KeyArg`.
+- Reconcile visible rows in first-request order with `Lookup::try_new`. Query missing and present entries with ordinary closures and `q!`, including tuple key components. Import `linqr::lookup::Entry` explicitly.
+
+### Upgrading from 0.4.2
+
+Update LinqR crates together. Existing `.all()` calls retain their behavior.
+Keep a positional result if repeated requests must produce repeated answers.
+See the [ordered lookup guide](https://github.com/sylin-org/LinqR/blob/v0.4.3/docs/QUERY.md#ordered-lookups).
+
 ## 0.4.2
 
 - Retrieve declared rules with `T::declared_policy()?` and a `T: DeclaredPolicy` bound. Duplicate codes, duplicate predicates and capture failures return `RuleError`. Named structs can explicitly declare an empty policy with `#[linqr(no_policy)]`.
