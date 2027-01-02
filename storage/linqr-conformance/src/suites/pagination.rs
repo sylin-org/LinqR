@@ -69,7 +69,7 @@ pub(crate) fn pagination<D: ConformanceTarget>(
             let mut cursor: Option<linqr::Cursor> = None;
             let mut remaining = seed.len() + 1;
             let mut number = 0;
-            loop {
+            'pages: loop {
                 assert!(
                     remaining > 0,
                     "reference cursor did not advance on {case_name}"
@@ -79,57 +79,60 @@ pub(crate) fn pagination<D: ConformanceTarget>(
                     .ask(&plan.page(page_size).after(cursor.as_ref()))
                     .expect("reference page succeeded");
                 number += 1;
-                let prepared = plan
-                    .page(page_size)
-                    .number(number)
-                    .into_prepared_seek()
-                    .expect("valid seek plan");
-                let (tpl, params) =
-                    lower_to_physical(None, prepared.logical_plan(), Fetch::All).unwrap();
-                let fused_rows = eval_fused_projected(&tpl, &params, seed)
-                    .expect("fused seek reference succeeded");
-                assert_eq!(prepared.finish_rows(fused_rows).unwrap(), mem_page);
-                match driver.execute_projected(seed, &tpl, &params) {
-                    Ok(raw_rows) => match prepared.finish_rows(raw_rows) {
-                        Ok(actual_page) if actual_page == mem_page => {
-                            outcomes.push(TckOutcome::Verified(capability));
-                            if !actual_page.has_more {
-                                break;
+                // Exercise both lowerings. Only cursor resumption requires a
+                // comparison filter, while numbered jumps require an offset.
+                for request in [
+                    plan.page(page_size).after(cursor.as_ref()),
+                    plan.page(page_size).number(number),
+                ] {
+                    let prepared = request.into_prepared_seek().expect("valid seek plan");
+                    let (tpl, params) =
+                        lower_to_physical(None, prepared.logical_plan(), Fetch::All).unwrap();
+                    let fused_rows = eval_fused_projected(&tpl, &params, seed)
+                        .expect("fused seek reference succeeded");
+                    assert_eq!(prepared.finish_rows(fused_rows).unwrap(), mem_page);
+                    match driver.execute_projected(seed, &tpl, &params) {
+                        Ok(raw_rows) => match prepared.finish_rows(raw_rows) {
+                            Ok(actual_page) if actual_page == mem_page => {}
+                            Ok(actual_page) => {
+                                let reason = format!(
+                                    "page mismatch: expected {mem_page:?}, got {actual_page:?}"
+                                );
+                                outcomes.push(TckOutcome::Failed {
+                                    case_name,
+                                    capability,
+                                    reason,
+                                });
+                                break 'pages;
                             }
-                            cursor = actual_page.next;
+                            Err(err) => {
+                                outcomes.push(TckOutcome::Failed {
+                                    case_name,
+                                    capability,
+                                    reason: format!("seek finish_rows failed: {err:?}"),
+                                });
+                                break 'pages;
+                            }
+                        },
+                        Err(e) if e.is_refusal() => {
+                            outcomes.push(TckOutcome::Unsupported(capability));
+                            break 'pages;
                         }
-                        Ok(actual_page) => {
+                        Err(other) => {
                             outcomes.push(TckOutcome::Failed {
                                 case_name,
                                 capability,
-                                reason: format!(
-                                    "seek page mismatch: expected {mem_page:?}, got {actual_page:?}"
-                                ),
+                                reason: format!("unexpected seek error: {other:?}"),
                             });
-                            break;
+                            break 'pages;
                         }
-                        Err(err) => {
-                            outcomes.push(TckOutcome::Failed {
-                                case_name,
-                                capability,
-                                reason: format!("seek finish_rows failed: {err:?}"),
-                            });
-                            break;
-                        }
-                    },
-                    Err(e) if e.is_refusal() => {
-                        outcomes.push(TckOutcome::Unsupported(capability));
-                        break;
-                    }
-                    Err(other) => {
-                        outcomes.push(TckOutcome::Failed {
-                            case_name,
-                            capability,
-                            reason: format!("unexpected seek error: {other:?}"),
-                        });
-                        break;
                     }
                 }
+                outcomes.push(TckOutcome::Verified(capability));
+                if !mem_page.has_more {
+                    break;
+                }
+                cursor = mem_page.next;
             }
         }
 
